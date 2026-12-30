@@ -1,0 +1,17 @@
+{
+  "tagline": "Fluido mesmo sob carga.",
+  "title": "Entrar",
+  "expired": "Sua sessão terminou. Entre de novo para continuar.",
+  "loggedOut": "Você saiu.",
+  "password": "Senha de administrador",
+  "passwordHint": "A senha do root do roteador, a mesma que o LuCI pede.",
+  "error.service": "O serviço de login do roteador não está respondendo. Reinicie o roteador e tente de novo.",
+  "error.wrongPassword": "Senha incorreta.",
+  "error.unreachable": "O roteador não está respondendo. Verifique a conexão.",
+  "submit": "Entrar",
+  "new.title": "Novo ou recém-redefinido?",
+  "new.body": "O roteador ainda não tem senha: deixe o campo em branco e entre. Até você definir uma, qualquer pessoa com um cabo ligado ao roteador pode fazer o mesmo; por isso, defina uma antes de tudo, em Acesso ao roteador, na seção Segurança.",
+  "joinBench": "Entrar em uma bancada de testes",
+  "luci": "Avançado (LuCI)",
+  "login.thisIsTheDemoAnyPasswordWorks": "Nesta demonstração, qualquer senha funciona."
+}

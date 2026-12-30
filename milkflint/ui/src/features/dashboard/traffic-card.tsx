@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Throughput: download and upload over the last minutes, on the internet port
 // or to and from Wi-Fi devices; which one is kept in this browser.
 import type { ReactElement } from 'react';
@@ -15,8 +16,24 @@ import { SeriesSwatch } from '@/components/charts/series-swatch';
 import { seriesDash } from '@/components/charts/series';
 
 const views = {
-  internet: { label: 'Internet', down: 'wanDown', up: 'wanUp', hint: 'Traffic on the WAN port' },
-  wifi: { label: 'Wi-Fi', down: 'wifiDown', up: 'wifiUp', hint: 'Traffic to and from Wi-Fi devices' },
+  internet: {
+    get label(): string {
+      return tx('dashboard', 'glance.internet');
+    },
+    down: 'wanDown',
+    up: 'wanUp',
+    get hint(): string {
+      return tx('dashboard', 'traffic.hint.internet');
+    },
+  },
+  wifi: {
+    label: 'Wi-Fi',
+    down: 'wifiDown',
+    up: 'wifiUp',
+    get hint(): string {
+      return tx('dashboard', 'traffic.hint.wifi');
+    },
+  },
 } as const;
 type View = keyof typeof views;
 const shownView = storedValue<View>(
@@ -34,6 +51,46 @@ export function TrafficCard({ d }: { d: Dashboard }): ReactElement {
   const tall = useWidgetInfo().size.h === 2;
   const v = views[view];
   const last = d.history[d.history.length - 1];
+  return (
+    <Widget
+      description={v.hint}
+      aside={
+        <Segmented
+          label={tx('dashboard', 'traffic.shown')}
+          value={view}
+          options={(Object.keys(views) as View[]).map((key) => ({ value: key, label: views[key].label }))}
+          onChange={(key) => {
+            shownView.save(key);
+          }}
+        />
+      }
+    >
+      {/* one row tall and wide enough: the figures beside the graph, so the graph has the height */}
+      <div className={cn('flex flex-1 flex-col gap-3 px-5', !tall && '@sm:flex-row @sm:gap-6')}>
+        <dl className={cn('flex gap-8', !tall && '@sm:flex-col @sm:justify-center @sm:gap-1')}>
+          <Legend color={DOWN} label={tx('dashboard', 'tile.internet.spark')} value={last?.[v.down]} />
+          <Legend color={UP} label={tx('dashboard', 'sqm.upload')} value={last?.[v.up]} />
+        </dl>
+        <TrafficPlot d={d} view={view} className={tall ? 'min-h-24' : 'min-h-6'} />
+      </div>
+    </Widget>
+  );
+}
+
+/** The same two-minute history and scale in Home and MilkGlance. */
+export function TrafficPlot({
+  d,
+  view,
+  className,
+  compact = false,
+}: {
+  d: Dashboard;
+  view: View;
+  className: string;
+  compact?: boolean;
+}): ReactElement {
+  const v = views[view];
+  const last = d.history[d.history.length - 1];
   const seconds = (HISTORY * POLL_MS) / 1000;
   // the newest sample is the one this poll took
   const to = last?.t ?? 0;
@@ -49,49 +106,45 @@ export function TrafficCard({ d }: { d: Dashboard }): ReactElement {
   const max = niceCeil(Math.max(peak * 1.1, 1e6));
 
   return (
-    <Widget
-      description={v.hint}
-      aside={
-        <Segmented
-          label="Traffic shown"
-          value={view}
-          options={(Object.keys(views) as View[]).map((key) => ({ value: key, label: views[key].label }))}
-          onChange={(key) => {
-            shownView.save(key);
-          }}
-        />
+    <TimeChart
+      fill={!compact}
+      bare={compact}
+      lines={[
+        {
+          label: tx('dashboard', 'tile.internet.spark'),
+          color: DOWN,
+          points: d.history.map((s) => [s.t, s[v.down] ?? null] as const),
+          area: true,
+        },
+        {
+          label: tx('dashboard', 'sqm.upload'),
+          color: UP,
+          points: d.history.map((s) => [s.t, s[v.up] ?? null] as const),
+          area: true,
+        },
+      ]}
+      from={from}
+      to={to}
+      max={max}
+      step={POLL_MS / 1000}
+      format={formatBitrate}
+      label={tx('dashboard', 'trafficCard.downloadAndUploadOverTheLastMinutes', {
+        label: v.label,
+        value: String(seconds / 60),
+      })}
+      xLabels={agoLabels(from, to, tx('dashboard', 'time.minutes', { minutes: seconds / 60 }))}
+      className={className}
+      empty={
+        peak === 0
+          ? tx('dashboard', 'trafficCard.noTrafficInTheLastMinutes', { value: String(seconds / 60) })
+          : peak < max / 50
+            ? tx('dashboard', 'trafficCard.quietAtMostInTheLastMinutes', {
+                value: formatBitrate(peak),
+                value2: String(seconds / 60),
+              })
+            : undefined
       }
-    >
-      {/* one row tall and wide enough: the figures beside the graph, so the graph has the height */}
-      <div className={cn('flex flex-1 flex-col gap-3 px-5', !tall && '@sm:flex-row @sm:gap-6')}>
-        <dl className={cn('flex gap-8', !tall && '@sm:flex-col @sm:justify-center @sm:gap-1')}>
-          <Legend color={DOWN} label="Download" value={last?.[v.down]} />
-          <Legend color={UP} label="Upload" value={last?.[v.up]} />
-        </dl>
-        <TimeChart
-          fill
-          lines={[
-            { label: 'Download', color: DOWN, points: d.history.map((s) => [s.t, s[v.down] ?? null] as const), area: true },
-            { label: 'Upload', color: UP, points: d.history.map((s) => [s.t, s[v.up] ?? null] as const), area: true },
-          ]}
-          from={from}
-          to={to}
-          max={max}
-          step={POLL_MS / 1000}
-          format={formatBitrate}
-          label={`${v.label} download and upload over the last ${String(seconds / 60)} minutes`}
-          xLabels={agoLabels(from, to, `${String(seconds / 60)} min`)}
-          className={tall ? 'min-h-24' : 'min-h-6'}
-          empty={
-            peak === 0
-              ? `No traffic in the last ${String(seconds / 60)} minutes`
-              : peak < max / 50
-                ? `Quiet: at most ${formatBitrate(peak)} in the last ${String(seconds / 60)} minutes`
-                : undefined
-          }
-        />
-      </div>
-    </Widget>
+    />
   );
 }
 

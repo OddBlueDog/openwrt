@@ -174,6 +174,13 @@ test('the form refuses what the router would', () => {
     refused.error?.issues.map((i) => i.path),
     [['lists']],
   );
+  // a list only a group has takes a place too, once
+  const kids = new Map([
+    ['kids', ['Kids']],
+    ['l0', ['Kids']],
+  ]);
+  assert.equal(formSchema(catalog, kids).safeParse({ ...ok, lists: ids(31) }).success, true);
+  assert.equal(formSchema(catalog, kids).safeParse({ ...ok, lists: ids(32) }).success, false);
 });
 
 test('memory as the router counts it: 17 bytes a rule and 4 MB; a list with no size as 100,000 rules', () => {
@@ -367,6 +374,11 @@ test('a list’s last update and a line not taken, in words', () => {
   assert.equal(resultText(limited, null), 'Too many rules to load the whole list');
   assert.equal(unkeepable({ result: null, failed: limited.reason }), 'Too many rules to load the whole list.');
   // a list that came with no rules was fetched: it isn't worded as a failed fetch
+  // a pasted list whose text is gone: nothing was fetched
+  const gone = { name: 'a', verdict: 'failed', reason: 'unreadable', rules: null } as const;
+  assert.equal(resultText(gone, null), 'It couldn’t be read');
+  assert.equal(resultText(gone, 1_800_000_000), 'Not in use: it couldn’t be read');
+  assert.equal(unkeepable({ result: null, failed: gone.reason }), 'It couldn’t be read.');
   const none = { name: 'a', verdict: 'failed', reason: 'no-rules', rules: 0, not_understood: 1008 } as const;
   assert.equal(resultText(none, null), 'Nothing in it could be used (1,008 lines not understood)');
   assert.equal(resultText({ ...none, not_understood: 1 }, null), 'Nothing in it could be used (1 line not understood)');
@@ -477,6 +489,7 @@ test('a lookup’s time of day, its type by name, what was done and how long it 
   assert.equal(outcomeText('blocked', ['HaGeZi’s Pro Blocklist']), 'Blocked by HaGeZi’s Pro Blocklist');
   assert.equal(outcomeText('observed', ['A', 'B']), 'Would be blocked by A, B');
   assert.equal(outcomeText('forwarded', []), 'Looked up');
+  assert.equal(outcomeText('rewritten', []), 'Given safe results');
   assert.equal(outcomeText('something-new', []), 'something-new');
   assert.equal(tookText(400), '0.4 ms');
   assert.equal(tookText(10_663), '11 ms');

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
 // Diagnostics: the switches that change how the router runs while chasing a
 // dropout or a crash (the debug log's counters and snapshot, the kernel's
 // memory error checker, KFENCE). They live in milkflint.logs with the Logs
@@ -19,20 +21,32 @@ const rows: { key: Diagnostic; option: string; label: string; text: string }[] =
   {
     key: 'counters',
     option: 'debug_counters',
-    label: 'Debug counters',
-    text: 'The load and packets at each hop, every interval, in the debug log. For chasing a dropout: each interval the CPU, CAKE, the WAN port and Wi-Fi, and once a minute memory, the WAN and service restarts. The interval is Sample every, on the Logs page.',
+    get label(): string {
+      return tx('tuning', 'diagnostics.counters.label');
+    },
+    get text(): string {
+      return tx('tuning', 'diagnostics.counters.text');
+    },
   },
   {
     key: 'snapshot',
     option: 'debug_snapshot',
-    label: 'Snapshot on trouble',
-    text: 'Everything at once, in the debug log, when the connection stops. When Network Quality loses the internet or DNS, or a device gets NO TX: every queue, CPU, the Wi-Fi hardware queues and the last kernel lines, at most once a minute.',
+    get label(): string {
+      return tx('tuning', 'diagnostics.snapshot.label');
+    },
+    get text(): string {
+      return tx('tuning', 'diagnostics.snapshot.text');
+    },
   },
   {
     key: 'kfence',
     option: 'kfence',
-    label: 'Memory error checker (KFENCE)',
-    text: 'Reports memory the kernel misuses, on the Logs page’s Crashes tab. For chasing a crash: the kernel’s KFENCE watches a sample of its memory allocations, one every tenth of a second, and reports a use-after-free or out-of-bounds access with the code that made it. It uses 2 MB of memory and a little CPU while it’s on, and turning it on or off needs no restart.',
+    get label(): string {
+      return tx('tuning', 'diagnostics.kfence.label');
+    },
+    get text(): string {
+      return tx('tuning', 'diagnostics.kfence.text');
+    },
   },
 ];
 
@@ -47,16 +61,16 @@ export function DiagnosticsCard({
   return (
     <Card id="diagnostics" className="scroll-mt-6">
       <CardHeading
-        title="Diagnostics"
-        description="For chasing a dropout or a crash; each costs a little while it’s on, so they start off."
+        title={tx('tuning', 'now.diagnostics')}
+        description={tx('tuning', 'diagnostics.description')}
         status={
           on > 0 && (
             <>
-              What they record is on the{' '}
+              {tx('tuning', 'diagnostics.whatTheyRecordIsOnThe')}{' '}
               <Link {...pageLink('logs')} className="font-medium link">
-                Logs
-              </Link>{' '}
-              page.
+                {tx('tuning', 'diagnostics.logs')}
+              </Link>
+              {carryOn(tx('tuning', 'diagnostics.page'))}
             </>
           )
         }

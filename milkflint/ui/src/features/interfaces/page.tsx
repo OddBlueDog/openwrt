@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Interfaces & devices: every interface netifd runs, with Start, Stop and
 // Restart (#/interfaces), and the router's ports, bridges and VLANs, each
 // of which can have a MAC address or MTU of its own (#/interfaces/devices).
@@ -20,16 +21,26 @@ import { interfacesQueries } from './queries';
 
 type Tab = 'interfaces' | 'devices';
 const TABS: readonly { id: Tab; label: string }[] = [
-  { id: 'interfaces', label: 'Interfaces' },
-  { id: 'devices', label: 'Devices' },
+  {
+    id: 'interfaces',
+    get label(): string {
+      return tx('interfaces', 'interfacesTab.interfaces');
+    },
+  },
+  {
+    id: 'devices',
+    get label(): string {
+      return tx('interfaces', 'devicesTab.devices');
+    },
+  },
 ];
 
 export function InterfacesPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Interfaces & devices"
-        description="Every network interface and what it runs on: start, stop or restart one, or give a port its own MAC address or MTU."
+        title={tx('interfaces', 'page.interfacesDevices')}
+        description={tx('interfaces', 'page.everyNetworkInterfaceAndWhatItRuns')}
       />
       <PageBoundary>
         <InterfacesBody />
@@ -49,7 +60,7 @@ function InterfacesBody(): ReactElement {
     <div className="flex flex-col gap-4">
       <ApplyStatus state={state} />
       <Tabs
-        label="Interfaces and devices"
+        label={tx('interfaces', 'page.interfacesAndDevices')}
         prefix="interfaces"
         items={TABS}
         value={tab}

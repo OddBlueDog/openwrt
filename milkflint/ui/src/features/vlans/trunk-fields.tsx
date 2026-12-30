@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // A subnet carried to a managed switch or access point: its VLAN ID and the
 // ports that carry it tagged, beside whatever else they carry (one cable,
 // several subnets). Folded under the sheet's other ways in, as most homes
@@ -41,18 +43,15 @@ export function TrunkFields({
   const tagged = taggedPorts(vlans, vkey, order).map((d) => ports.find((p) => p.device === d)?.label ?? d);
   return (
     <MoreSettings
-      title="Through a switch or access point"
+      title={tx('vlans', 'trunkFields.throughASwitchOrAccessPoint')}
       summary={trunkSummary(v.vid, tagged)}
       forceOpen={vidError !== undefined}
     >
       <Field
         id={`${at}-vid`}
-        label="VLAN ID"
+        label={tx('vlans', 'mainSheet.vLANID')}
         error={vidError}
-        {...explain(
-          'The number its traffic carries on a tagged cable: set the same on the switch or access point. 2 to 4094, one per subnet.',
-          [`network.${section}.vlan`],
-        )}
+        {...explain(tx('vlans', 'trunkFields.theNumberItsTrafficCarriesOnA'), [`network.${section}.vlan`])}
       >
         <Input
           id={`${at}-vid`}
@@ -68,14 +67,11 @@ export function TrunkFields({
       </Field>
       <Field
         id={`${at}-tagged`}
-        label="Tagged on"
-        {...explain(
-          'The ports a managed switch or access point is plugged into. Its traffic leaves them with the VLAN ID on, so one cable carries this subnet beside the others; a plain device there doesn’t see it.',
-          [`network.${section}.ports`],
-        )}
+        label={tx('vlans', 'trunkFields.taggedOn')}
+        {...explain(tx('vlans', 'trunkFields.thePortsAManagedSwitchOrAccess'), [`network.${section}.ports`])}
       >
         <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap gap-2" role="group" aria-label="Tagged on">
+          <div className="flex flex-wrap gap-2" role="group" aria-label={tx('vlans', 'trunkFields.taggedOn')}>
             {ports.map((p) => {
               const role = roleOf(vlans, vkey, p.device);
               const on = role === 'tagged';
@@ -89,9 +85,9 @@ export function TrunkFields({
                   disabled={plugged || taken !== undefined}
                   title={
                     taken !== undefined
-                      ? `${p.label} is in ${taken}’s own bridge`
+                      ? tx('vlans', 'trunkFields.isInSOwnBridge', { label: p.label, taken })
                       : plugged
-                        ? `Devices plugged into ${p.label} join it already, untagged`
+                        ? tx('vlans', 'trunkFields.devicesPluggedIntoJoinItAlreadyUntagged', { label: p.label })
                         : undefined
                   }
                   onClick={() => {
@@ -105,16 +101,20 @@ export function TrunkFields({
                   )}
                 >
                   {p.label}
-                  {plugged && <span className="sr-only">: joins it untagged already</span>}
-                  {taken !== undefined && <span className="sr-only">: used by {taken}</span>}
+                  {plugged && <span className="sr-only">{tx('vlans', 'trunkFields.joinsItUntaggedAlready')}</span>}
+                  {taken !== undefined && (
+                    <span className="sr-only">
+                      <T ns="vlans" k="trunkFields.usedBy" values={{ taken }} />
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
           <p className="text-xs text-muted-foreground">
             {tagged.length === 0
-              ? `Pick the port the switch or access point is plugged into, then set VLAN ${v.vid} tagged on its port to the router.`
-              : `On the switch or access point: VLAN ${v.vid}, tagged, on the port its cable to ${portsText(tagged)} is in.`}
+              ? tx('vlans', 'trunkFields.pickThePortTheSwitchOrAccess', { vid: v.vid })
+              : tx('vlans', 'trunkFields.onTheSwitchOrAccessPointVLAN', { vid: v.vid, value: portsText(tagged) })}
           </p>
         </div>
       </Field>

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // A latency chart with its table: clock times along the bottom, a band up to
 // the worst answer where a point stands for several probes, red marks where
 // probes were lost, grey where nothing was recorded. The table under it is
@@ -59,13 +61,21 @@ function LossStrip({ lines, start, end }: { lines: readonly ChartLine[]; start: 
         title: formatSliceTime(slice.from, slice.to, span),
         rows: [
           ...(slice.lines.length === 0
-            ? [{ label: slice.rounds === 0 ? 'Nothing measured' : 'Every probe answered', value: '' }]
+            ? [
+                {
+                  label:
+                    slice.rounds === 0
+                      ? tx('network-quality', 'strip.nothingMeasured')
+                      : tx('network-quality', 'strip.allAnswered'),
+                  value: '',
+                },
+              ]
             : slice.lines.map((l) => ({
                 label: l.label,
-                value: `${String(l.lost)} of ${String(l.rounds)} lost`,
+                value: tx('network-quality', 'strip.lineLost', { lost: String(l.lost), rounds: String(l.rounds) }),
                 color: l.color,
               }))),
-          { label: 'A darker mark is a bigger share lost; one mark can be a single probe, not an outage.', value: '' },
+          { label: tx('network-quality', 'latencyChart.aDarkerMarkIsABiggerShare'), value: '' },
         ],
       };
     },
@@ -73,7 +83,9 @@ function LossStrip({ lines, start, end }: { lines: readonly ChartLine[]; start: 
   );
   return (
     <div className="relative mt-1.5 rounded-sm bg-muted/60">
-      <span className="absolute top-1/2 right-full -translate-y-1/2 pr-2 text-xs text-muted-foreground">lost</span>
+      <span className="absolute top-1/2 right-full -translate-y-1/2 pr-2 text-xs text-muted-foreground">
+        {tx('network-quality', 'hover.lost')}
+      </span>
       <BarChart
         bars={bars}
         max={1}
@@ -82,8 +94,8 @@ function LossStrip({ lines, start, end }: { lines: readonly ChartLine[]; start: 
         card={card}
         label={
           bins.length === 0
-            ? 'No probes lost'
-            : `Probes lost at ${String(bins.length)} points in this span; the table has each line's share`
+            ? tx('network-quality', 'strip.none')
+            : tx('network-quality', 'latencyChart.probesLostAtPointsInThisSpan', { length: String(bins.length) })
         }
         className="h-2"
       />
@@ -137,7 +149,7 @@ function Plot({
       };
     });
   }, [lines, start, end, step, hoverFormat]);
-  const xLabels = useMemo(() => [...timeTicks(start, end), { t: end, label: 'now' }], [start, end]);
+  const xLabels = useMemo(() => [...timeTicks(start, end), { t: end, label: tx('network-quality', 'plot.now') }], [start, end]);
   const bands = useMemo(() => unrecorded(allLines, start, end), [allLines, start, end]);
   // one mark per slice of the span for a line's points above the top, not one each
   const cuts = useMemo(() => offScale(lines, start, end, max), [lines, start, end, max]);
@@ -154,7 +166,7 @@ function Plot({
         step={step}
         format={format}
         hoverFormat={hoverFormat}
-        label={`${label} over the last ${spanLabel}`}
+        label={tx('network-quality', 'latencyChart.overTheLast', { label, spanLabel })}
         xLabels={xLabels}
         xGrid
         cuts={cuts}
@@ -169,8 +181,18 @@ function Plot({
         <p className="flex items-start gap-1 text-xs text-muted-foreground">
           <ChevronUpIcon aria-hidden="true" strokeWidth={3} className="mt-0.5 size-3 shrink-0" />
           <span>
-            The scale stops at {format(max)}: {above.count === 1 ? 'one point is' : `${formatNumber(above.count)} points are`}{' '}
-            above it, marked at the top; the highest was {hoverFormat(above.highest)}.
+            <T
+              ns="network-quality"
+              k="latencyChart.theScaleStopsAtAboveItMarked"
+              values={{
+                value: format(max),
+                value2:
+                  above.count === 1
+                    ? tx('network-quality', 'latencyChart.onePointIs')
+                    : tx('network-quality', 'latencyChart.pointsAre', { value: formatNumber(above.count) }),
+                value3: hoverFormat(above.highest),
+              }}
+            />
           </span>
         </p>
       )}
@@ -223,14 +245,18 @@ function StatsTable({
   const columns = useMemo(
     (): Column<StatsRow>[] => [
       {
-        label: `Last ${spanLabel}`,
+        label: tx('network-quality', 'latencyChart.last', { spanLabel }),
         // the name truncates rather than push the figures out
         className: 'w-[31%] max-w-0 py-1 pr-2 pl-0 sm:w-auto',
         cell: ({ line, dash, off }) => (
           <button
             type="button"
             aria-pressed={!off}
-            title={off ? `Show ${line.label}` : `Hide ${line.label}`}
+            title={
+              off
+                ? tx('network-quality', 'latencyChart.show', { label: line.label })
+                : tx('network-quality', 'latencyChart.hide', { label: line.label })
+            }
             className="flex w-full min-w-0 items-center gap-2 rounded-sm py-0.5 text-left text-xs outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring sm:text-sm"
             onClick={() => {
               onToggle(line.key);
@@ -244,7 +270,9 @@ function StatsTable({
             ) : (
               <SeriesSwatch color={line.color} dash={dash} className={cn(off && 'opacity-40')} />
             )}
-            <span className={cn('min-w-0 font-medium sm:truncate', off && 'font-normal line-through')}>{line.label}</span>
+            <span className={cn('min-w-0 font-medium wrap-anywhere sm:truncate', off && 'font-normal line-through')}>
+              {line.label}
+            </span>
             {line.detail !== undefined && (
               <span className="hidden truncate font-mono text-xs font-normal text-muted-foreground lg:inline">{line.detail}</span>
             )}
@@ -252,36 +280,38 @@ function StatsTable({
         ),
       },
       {
-        label: 'Now',
+        label: tx('network-quality', 'table.now'),
         className: cn(FIGURE, 'w-[17%]'),
         cell: ({ line, stats }) =>
           stats.now === null ? (
-            <span className="text-xs text-destructive sm:text-sm">{line.countLoss ? 'lost' : '—'}</span>
+            <span className="text-xs text-destructive sm:text-sm">
+              {line.countLoss ? tx('network-quality', 'hover.lost') : '—'}
+            </span>
           ) : (
             figure(stats.now, format, 'font-medium')
           ),
       },
       {
-        label: 'Typical',
-        title: 'The median',
+        label: tx('network-quality', 'table.typical.label'),
+        title: tx('network-quality', 'table.typical.title'),
         className: cn(FIGURE, 'w-[18%]'),
         cell: ({ stats }) => figure(stats.typical, format),
       },
       {
-        label: 'Best',
-        title: 'The fastest answer',
+        label: tx('network-quality', 'table.best.label'),
+        title: tx('network-quality', 'table.best.title'),
         className: cn(FIGURE, 'hidden sm:table-cell'),
         cell: ({ stats }) => figure(stats.best, format),
       },
       {
-        label: 'Worst',
-        title: '95th percentile',
+        label: tx('network-quality', 'stat.worst.label'),
+        title: tx('network-quality', 'stat.worst.hint'),
         className: cn(FIGURE, 'w-[17%]'),
         cell: ({ stats }) => figure(stats.worst, format),
       },
       {
-        label: 'Lost',
-        title: 'Probes without an answer',
+        label: tx('network-quality', 'table.lost.label'),
+        title: tx('network-quality', 'table.lost.title'),
         className: cn(FIGURE, 'w-[17%]'),
         cell: ({ line, stats }) => (
           <span className={cn('text-xs sm:text-sm', line.countLoss && stats.loss > 0 && 'text-warning')}>
@@ -294,11 +324,11 @@ function StatsTable({
   );
   return (
     <DataTable
-      label={`Each line over the last ${spanLabel}`}
+      label={tx('network-quality', 'latencyChart.eachLineOverTheLast', { spanLabel })}
       columns={columns}
       rows={rows}
       rowKey={(r) => r.line.key}
-      empty="No lines."
+      empty={tx('network-quality', 'latency-chart.empty')}
       framed={false}
       cards={false}
       rowProps={(r) => ({ className: cn(r.off && 'text-muted-foreground') })}
@@ -337,8 +367,11 @@ function DownloadButton({ csv }: { csv: () => Promise<{ name: string; text: stri
     <div className="flex items-center gap-2">
       {error !== undefined && <span className="text-xs text-destructive">{error}</span>}
       <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void save()}>
-        {busy ? <LoaderCircleIcon className="animate-spin" /> : <DownloadIcon />}
-        Download CSV
+        <T
+          ns="network-quality"
+          k="latencyChart.downloadCSV"
+          values={{ value: busy ? <LoaderCircleIcon className="animate-spin" /> : <DownloadIcon /> }}
+        />
       </Button>
     </div>
   );
@@ -396,10 +429,7 @@ export function LatencyChart({
       />
       <StatsTable lines={lines} hidden={hidden} dashing={dashing} spanLabel={spanLabel} format={hoverFormat} onToggle={toggle} />
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="min-w-0 flex-1 basis-64 text-xs text-muted-foreground">
-          The scale fits the lines shown, so it may not start at 0. Select a name to hide its line and the scale fits the rest.
-          Hover over or tap the “lost” strip to see what was lost when; grey is time with nothing recorded.
-        </p>
+        <p className="min-w-0 flex-1 basis-64 text-xs text-muted-foreground">{tx('network-quality', 'chart.explain')}</p>
         <DownloadButton csv={csv} />
       </div>
     </div>

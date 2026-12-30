@@ -1,4 +1,4 @@
-/* The demo's Download button (download.tsx): bottom right, in a close
+/* The demo's Download button (download.tsx): bottom right or in the phone header, in a close
    aura of blue and violet that ebbs and swells unevenly. Only the demo build
    loads this file. */
 
@@ -193,8 +193,30 @@
   }
 }
 
+/* On a phone keep the button clear of the map's device rows. The link's
+   text stays as its accessible name, with only the icon shown. */
+@media (width < 40rem) {
+  html[data-demo-download] header[data-slot='sidebar'] {
+    padding-right: 4.25rem;
+  }
+  .mf-download {
+    top: calc(var(--mf-sticky-top, 3.5rem) / 2 - 1.375rem);
+    right: 0.75rem;
+    bottom: auto;
+    z-index: 31;
+    width: 2.75rem;
+    height: 2.75rem;
+    justify-content: center;
+    gap: 0;
+    padding: 0;
+    font-size: 0;
+  }
+}
+
 /* what else sits at the bottom of the page rides above the button */
-html[data-demo-download] [data-slot='bottom-bar'],
-html[data-demo-download] [data-slot='toasts'] {
-  bottom: calc(var(--mf-sticky-bottom, 0px) + 5.5rem);
+@media (width >= 40rem) {
+  html[data-demo-download] [data-slot='bottom-bar'],
+  html[data-demo-download] [data-slot='toasts'] {
+    bottom: calc(var(--mf-sticky-bottom, 0px) + 5.5rem);
+  }
 }

@@ -10,14 +10,16 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { type Entry, recordingSchema } from '../src/demo/recording.ts';
+import type { DashboardWidget } from '../src/theme/contract.ts';
+import { honeyMilk } from '../src/theme/themes/honey-milk.ts';
 
 const raw = fileURLToPath(new URL('../demo/recording.raw.json', import.meta.url));
 const out = fileURLToPath(new URL('../demo/recording.json', import.meta.url));
 const config = readFileSync(fileURLToPath(new URL('../../source/config.seed', import.meta.url)), 'utf8');
 const version = /^CONFIG_VERSION_NUMBER="([^"]+)"/m.exec(config)?.[1] ?? 'demo';
 
-const revision = 'r33513-2781973f34';
-const kernel = '6.12.121';
+const revision = 'r33553-be3d18fc70';
+const kernel = '6.12.122';
 const recording = recordingSchema.parse(JSON.parse(readFileSync(raw, 'utf8')));
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -49,6 +51,22 @@ calls['milkflint.netquality.status'] = (calls['milkflint.netquality.status'] ?? 
   (e) => isObject(e.params) && e.params['since'] === 0,
 );
 for (const a of answers('milkflint.netquality.status')) if (isObject(a)) a['samples'] = [];
+
+// Start from the current Home, not the VM's saved layout from an older
+// release. Keep the demo's extra security and device widgets above Usage.
+const widgets: DashboardWidget[] = [...honeyMilk.dashboard.widgets];
+const usage = widgets.findIndex((w) => w.id === 'usage');
+widgets.splice(
+  usage < 0 ? widgets.length : usage,
+  0,
+  { id: 'dnsfilter-insights', size: { w: 4, h: 2 } },
+  { id: 'device-control', size: { w: 2, h: 1 } },
+  { id: 'dnsfilter', size: { w: 1, h: 1 } },
+  { id: 'banip', size: { w: 1, h: 1 } },
+);
+calls['milkflint.home.get'] = [reply({ widgets })];
+// The map follows Smart Queue until the visitor enters a line speed.
+calls['milkflint.line.get'] = [reply({})];
 
 // --- the board and the firmware
 for (const b of answers('system.board')) {
@@ -230,6 +248,25 @@ for (const a of answers('milkflint.connections.list')) {
     if (row['rport'] === 8199) row['rport'] = 443;
   });
 }
+// The VM's connections change order between reads. Replay only interpolates
+// counters for matching rows, so Ethernet would look idle on the map. Keep
+// the busy table and grow its per-connection and per-device bytes together
+// over 20 seconds (about 40 Mbit/s, like the recorded internet port).
+for (const entry of calls['milkflint.connections.list'] ?? []) {
+  if (!isObject(entry.params) || entry.params['rows'] !== 500) continue;
+  const last = entry.samples.at(-1);
+  if (!last || !Array.isArray(last.r) || last.r[0] !== 0) continue;
+  const next = structuredClone(last.r);
+  for (const row of objects(next[1])) {
+    for (const key of ['in_bytes', 'out_bytes', 'in', 'out', 'bytes']) {
+      if (typeof row[key] === 'number') row[key] *= 2;
+    }
+  }
+  entry.samples = [
+    { t: 0, r: last.r },
+    { t: 20_000, r: next },
+  ];
+}
 
 // Keep the VM's aggregate filter counters and public list catalog. The
 // lookups and rules below use reserved names only.
@@ -306,16 +343,18 @@ const cpus = [0, 1, 2, 3];
 for (const a of answers('milkflint.tuning.status')) {
   if (!isObject(a)) continue;
   if (Array.isArray(a['radios'])) a['radios'] = a['radios'].slice(0, 2);
-  a['steering'] = { cpus: 4, ethernet: cpus, wifi: cpus, rps: [], realtime: true };
+  a['steering'] = { cpus: 4, ethernet: cpus, wifi: cpus, rps: [], softirq: true };
   a['tx_tokens'] = { mode: 'indexed', reason: null };
-  if (isObject(a['knobs']))
+  if (isObject(a['knobs'])) {
+    // the recording is of a release that still reported these
+    for (const gone of ['lan_rps', 'dsa_gro', 'ifb_loaded']) Reflect.deleteProperty(a['knobs'], gone);
     Object.assign(a['knobs'], {
       rx_delay: 80,
       rx_dim_per_ring: false,
       qdma_tx_dim: false,
-      lan_rps: [1, 2, 3],
       pdma_stag: false,
-      dsa_gro: false,
+      cake_wake_slack: 0,
+      ifb_direct: true,
       wifi_retries: 15,
       wifi_vo_aggr: true,
       wifi_indexed_tokens: true,
@@ -325,20 +364,18 @@ for (const a of answers('milkflint.tuning.status')) {
       upload_hash: true,
       tx_segments: true,
     });
+  }
 }
 for (const e of calls['milkflint.pipeline'] ?? []) {
   for (const s of e.samples) {
     if (!Array.isArray(s.r) || !isObject(s.r[1])) continue;
     const data = s.r[1];
     data['rss'] = { dev: 'eth1', rings: 4, table: [0, 43, 43, 42] };
-    data['rings'] = cpus.map((ring) => {
-      const runs = Math.floor(s.t / (ring + 2));
-      return {
-        ring,
-        irq: { irq: 120 + ring, cpus: [ring], count: runs },
-        thread: { name: `napi/eth1-${String(ring)}`, cpus: [ring], time: Math.floor(runs / 400), runs, wait: runs * 1200 },
-      };
-    });
+    data['rings'] = cpus.map((ring) => ({
+      ring,
+      irq: { irq: 120 + ring, cpus: [ring], count: Math.floor(s.t / (ring + 2)) },
+      thread: null,
+    }));
   }
 }
 for (const a of answers('milkflint.adminpassword.status')) if (isObject(a)) a['set'] = true;

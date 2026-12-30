@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  type Connections,
+  connectionsOf,
+  type DdnsForm,
   ddnsFormSchema,
   type DdnsStatus,
   emptyForm,
   entriesFrom,
   entryState,
+  followsLinks,
   formOf,
+  isMissingInterface,
+  linkOptions,
   moreSettingsSummary,
   newSectionName,
   normaliseDuckSubdomain,
@@ -18,15 +24,29 @@ import {
   toToggleChanges,
   wanSummary,
 } from '@/features/ddns/model';
+import { changes, newLine, type Config, type Plan } from '@/features/multi-wan/model';
 import type { NetworkInterface } from '@/lib/api/network';
-import type { Section } from '@/lib/api/uci';
+import { type Change, type Section, str } from '@/lib/api/uci';
 import { formErrors } from '@/lib/form/errors';
+import { applied, section as uciSection } from './uci-fixture.ts';
+import {
+  allUplinksDown,
+  customPriorityDualWan,
+  invertedDualWan,
+  ipv6UnderIpv4OnlyMultiWan,
+  softFailoverDualWan,
+} from './uplink-fixture.ts';
 
 const section = (name: string, opts: Record<string, string>, type = 'service'): Section => ({
   '.type': type,
   '.name': name,
   ...opts,
 });
+
+/** One connection, no Multi-WAN. */
+const alone: Connections = { links: [{ name: 'wan', family: 'ipv4' }], shared: [] };
+/** Multi-WAN failing over between the WAN port and one on LAN 2. */
+const failover: Connections = { links: [...alone.links, { name: 'mfwan_lan2', family: 'ipv4' }], shared: [] };
 
 test('duckdns subdomain normalisation strips trailing domain and whitespace', () => {
   assert.equal(normaliseDuckSubdomain(' myhome '), 'myhome');
@@ -336,8 +356,249 @@ test('toggle, delete, runtime state, summary, and WAN classification', () => {
     proto: 'dhcp',
     'ipv4-address': [{ address: ip, mask: 24 }],
   });
-  assert.equal(wanSummary([wan('203.0.113.5')]).reach, 'public');
-  assert.equal(wanSummary([wan('100.64.10.2')]).reach, 'cgnat');
-  assert.equal(wanSummary([wan('192.168.100.2')]).reach, 'private');
-  assert.equal(wanSummary([]).reach, 'none');
+  assert.equal(wanSummary([wan('203.0.113.5')], alone).reach, 'public');
+  assert.equal(wanSummary([wan('100.64.10.2')], alone).reach, 'cgnat');
+  assert.equal(wanSummary([wan('192.168.100.2')], alone).reach, 'private');
+  assert.equal(wanSummary([], alone).reach, 'none');
+});
+
+const network = (proto: string): Section[] => [
+  uciSection('interface', 'lan', { device: 'br-lan' }),
+  uciSection('device', 'bridge', { type: 'bridge', name: 'br-lan', ports: ['lan1', 'lan2'] }),
+  uciSection('interface', 'wan', { proto, ...(proto === 'qmi' ? { mf_usb: '1' } : { device: 'eth1' }) }),
+  uciSection('interface', 'wan6', { proto: 'dhcpv6' }),
+  uciSection('interface', 'wan_usb', { proto: 'qmi', mf_usb: '1' }),
+];
+/** The router with Multi-WAN as `plan` saves it; off without one. */
+function router(plan?: Partial<Plan>, proto = 'dhcp'): Config {
+  const off: Config = {
+    network: network(proto),
+    firewall: [uciSection('zone', 'outside', { name: 'wan', network: ['wan', 'wan6', 'wan_usb'] })],
+    mwan3: [uciSection('globals', 'globals', { enabled: '0', mmx_mask: '0x3F00' })],
+    ports: ['lan1', 'lan2'].map((device) => ({ role: 'lan', device })),
+  };
+  if (plan === undefined) return off;
+  const { network: n, firewall, mwan3 } = off;
+  const links = [newLine('wan', 'ipv4'), newLine('mfwan_lan2', 'ipv4', 'lan2'), newLine('wan_usb_4', 'ipv4')];
+  const saved = applied(
+    { network: n, firewall, mwan3 },
+    changes({ enabled: true, strategy: 'backup', links, rules: [], ...plan }, off),
+  );
+  return { ...off, ...saved };
+}
+
+test('the connections a hostname can come from: Multi-WAN’s links while it’s on, else the main one', () => {
+  const names = (c: Config): string[] => connectionsOf(c).links.map((l) => l.name);
+  assert.deepEqual(names(router()), ['wan']);
+  // a modem's address is on the interface netifd adds
+  assert.deepEqual(names(router(undefined, 'qmi')), ['wan_4']);
+  assert.deepEqual(names(router({})), ['wan', 'mfwan_lan2', 'wan_usb_4']);
+  assert.deepEqual(connectionsOf(null), { links: [], shared: [] });
+
+  // sharing: several links in front at once
+  const tiers = ['1', '2', '2'].map((tier, i) => ({ ...newLine(['wan', 'mfwan_lan2', 'wan_usb_4'][i] ?? '', 'ipv4'), tier }));
+  const links = tiers.map((l) => (l.name === 'mfwan_lan2' ? { ...l, port: 'lan2' } : l));
+  assert.deepEqual(connectionsOf(router({})).shared, []);
+  assert.deepEqual(connectionsOf(router({ strategy: 'balance' })).shared, ['ipv4']);
+  assert.deepEqual(connectionsOf(router({ strategy: 'custom', links })).shared, []);
+  assert.deepEqual(connectionsOf(router({ strategy: 'custom', links: links.map((l) => ({ ...l, tier: '1' })) })).shared, [
+    'ipv4',
+  ]);
+});
+
+test('a new hostname follows Multi-WAN’s failover, and otherwise has the main connection’s address', () => {
+  const start = (c: Connections): string[] => {
+    const f = emptyForm('desec', c);
+    return [f.ipSource, f.interfaceName];
+  };
+  assert.deepEqual(start(failover), ['web', 'wan']);
+  assert.deepEqual(start({ ...failover, shared: ['ipv4'] }), ['network', 'wan']);
+  assert.deepEqual(start(alone), ['network', 'wan']);
+  assert.deepEqual(start({ links: [{ name: 'wan_4', family: 'ipv4' }], shared: [] }), ['network', 'wan_4']);
+  assert.deepEqual(start({ links: [], shared: [] }), ['network', 'wan']);
+  assert.equal(followsLinks('ipv4', failover), true);
+  assert.equal(followsLinks('ipv4', alone), false);
+  assert.equal(followsLinks('ipv6', { ...failover, links: failover.links.map((l) => ({ ...l, family: 'ipv6' })) }), false);
+});
+
+test('the connections offered are the IP version’s, with the one a hostname has first', () => {
+  const both: Connections = { ...failover, links: [...failover.links, { name: 'wan6', family: 'ipv6' }] };
+  assert.deepEqual(linkOptions('ipv4', undefined, both), ['wan', 'mfwan_lan2']);
+  assert.deepEqual(linkOptions('ipv6', undefined, both), ['wan6']);
+  assert.deepEqual(linkOptions('ipv6', undefined, failover), ['wan6']);
+  const entry = { ipVersion: 'ipv4', interfaceName: 'mfwan_lan2' } as const;
+  assert.deepEqual(linkOptions('ipv4', entry, both), ['mfwan_lan2', 'wan']);
+  // one set in LuCI, and none of it for the other IP version
+  assert.deepEqual(linkOptions('ipv4', { ...entry, interfaceName: 'wan2' }, alone), ['wan2', 'wan']);
+  assert.deepEqual(linkOptions('ipv6', entry, both), ['wan6']);
+});
+
+/** What a save of `over` leaves of a hostname's address options, stored as `options`. */
+function readdressed(options: Record<string, string>, over: Partial<DdnsForm>): (string | undefined)[] {
+  const before = section('home', { service_name: 'desec.io', lookup_host: 'home.dedyn.io', password: 't', ...options });
+  const entry = entriesFrom([before])[0];
+  assert.ok(entry !== undefined);
+  const saved: Change[] = toSaveChanges({ ...formOf(entry), ...over }, entry, [before]);
+  const after = applied({ ddns: [before] }, saved)['ddns']?.[0];
+  return ['interface', 'ip_source', 'ip_network', 'bind_network'].map((o) => str(after, o));
+}
+
+test('a hostname kept to one connection reads its address, sends through it and stops with it', () => {
+  const wan = { interface: 'wan', ip_source: 'network', ip_network: 'wan' };
+  const onLan2 = ['mfwan_lan2', 'network', 'mfwan_lan2', undefined];
+  assert.deepEqual(readdressed(wan, { interfaceName: 'mfwan_lan2' }), onLan2);
+  assert.deepEqual(
+    readdressed({ interface: 'wan', ip_source: 'web' }, { ipSource: 'network', interfaceName: 'mfwan_lan2' }),
+    onLan2,
+  );
+  // asking the internet goes out on whichever link is in use: bound to none
+  assert.deepEqual(readdressed({ ...wan, bind_network: 'wan' }, { ipSource: 'web' }), ['wan', 'web', undefined, undefined]);
+  assert.deepEqual(readdressed(wan, { ipVersion: 'ipv6', interfaceName: 'wan6' }), ['wan6', 'network', 'wan6', undefined]);
+});
+
+test('what LuCI set about the address stays until it’s changed on the page', () => {
+  const luci: Record<string, string>[] = [
+    { interface: 'wan2', ip_source: 'network', ip_network: 'wan_static' },
+    { interface: 'wan', ip_source: 'web', bind_network: 'wan2' },
+    { interface: 'loopback', ip_source: 'web', ip_network: 'wan' },
+    { ip_source: 'network' },
+  ];
+  for (const options of luci)
+    assert.deepEqual(
+      readdressed(options, { checkMinutes: '30' }),
+      ['interface', 'ip_source', 'ip_network', 'bind_network'].map((o) => options[o]),
+      JSON.stringify(options),
+    );
+  // loopback only keeps the updater running: never an address to read
+  assert.deepEqual(readdressed({ interface: 'loopback', ip_source: 'web' }, { ipSource: 'network' }), [
+    'wan',
+    'network',
+    'wan',
+    undefined,
+  ]);
+});
+
+test('a hostname kept to the main connection still has it after a move to or from a modem', () => {
+  const modem: Connections = { links: [{ name: 'wan_4', family: 'ipv4' }], shared: [] };
+  for (const [stored, now, connections] of [
+    ['wan', 'wan_4', modem],
+    ['wan_4', 'wan', alone],
+    ['wan2', 'wan2', alone],
+  ] as const) {
+    const entry = entriesFrom([section('home', { ip_source: 'network', ip_network: stored })])[0];
+    assert.ok(entry !== undefined);
+    assert.equal(formOf(entry, connections).interfaceName, now);
+    assert.equal(linkOptions('ipv4', entry, connections)[0], now);
+  }
+  assert.deepEqual(linkOptions('ipv4', { ipVersion: 'ipv4', interfaceName: 'wan' }, modem), ['wan_4']);
+  // the modem's IPv4 link has no address for an IPv6 hostname
+  assert.equal(linkOptions('ipv6', { ipVersion: 'ipv6', interfaceName: 'wan' }, modem)[0], 'wan');
+});
+
+test('More settings’ summary names a connection other than the main one', () => {
+  const form = emptyForm('desec');
+  assert.equal(moreSettingsSummary({ ...form, interfaceName: 'mfwan_lan2' }), 'LAN 2');
+  assert.equal(moreSettingsSummary({ ...form, interfaceName: 'wan_4' }), 'IPv4 · Internet port · every 10 min');
+  assert.equal(moreSettingsSummary({ ...form, ipSource: 'web', interfaceName: 'mfwan_lan2' }), 'Ask the internet');
+});
+
+test('the internet address is a link’s that is up, the main one’s first, and never the LAN’s', () => {
+  const iface = (name: string, up: boolean, ip?: string): NetworkInterface => ({
+    interface: name,
+    up,
+    proto: 'dhcp',
+    ...(ip === undefined ? {} : { [ip.includes(':') ? 'ipv6-address' : 'ipv4-address']: [{ address: ip, mask: 24 }] }),
+  });
+  const home = [iface('loopback', true, '127.0.0.1'), iface('lan', true, '192.168.1.1')];
+  const backup = iface('mfwan_lan2', true, '198.51.100.2');
+  assert.deepEqual(wanSummary([...home, backup, iface('wan', true, '203.0.113.5')], failover), {
+    ipv4: '203.0.113.5',
+    ipv6: undefined,
+    reach: 'public',
+  });
+  assert.equal(wanSummary([...home, iface('wan', false, '203.0.113.5'), backup], failover).ipv4, '198.51.100.2');
+  assert.deepEqual(wanSummary([...home, iface('wan', false), iface('mfwan_lan2', false)], failover), {
+    ipv4: undefined,
+    ipv6: undefined,
+    reach: 'none',
+  });
+  assert.equal(wanSummary(home, alone).reach, 'none');
+  assert.equal(wanSummary([iface('wan6', true, 'fe80::1'), iface('wan', true, '2001:db8::2')], alone).ipv6, '2001:db8::2');
+});
+
+test('connectionsOf sorts custom priority tiers and wanSummary honours inverted Dual-WAN, soft failover, and IPv6', () => {
+  const custom = customPriorityDualWan();
+  assert.deepEqual(
+    connectionsOf(custom.config).links.map((l) => l.name),
+    ['mfwan_lan1', 'wan_usb_4', 'wan'],
+  );
+
+  const inv = invertedDualWan();
+  const invConn = connectionsOf(inv.config);
+  assert.deepEqual(wanSummary(inv.interfaces, invConn), {
+    ipv4: '203.0.113.10',
+    ipv6: undefined,
+    reach: 'public',
+  });
+  assert.deepEqual(wanSummary(inv.interfaces, invConn, inv.config, inv.health), {
+    ipv4: '203.0.113.10',
+    ipv6: undefined,
+    reach: 'public',
+  });
+
+  const soft = softFailoverDualWan();
+  assert.deepEqual(wanSummary(soft.interfaces, connectionsOf(soft.config), soft.config, soft.health), {
+    ipv4: '198.51.100.20',
+    ipv6: undefined,
+    reach: 'public',
+  });
+
+  const down = allUplinksDown();
+  assert.deepEqual(wanSummary(down.interfaces, connectionsOf(down.config), down.config, down.health), {
+    ipv4: undefined,
+    ipv6: undefined,
+    reach: 'none',
+  });
+
+  const v6 = ipv6UnderIpv4OnlyMultiWan();
+  assert.deepEqual(wanSummary(v6.interfaces, connectionsOf(v6.config), v6.config, v6.health), {
+    ipv4: '203.0.113.10',
+    ipv6: '2001:db8:1::1',
+    reach: 'public',
+  });
+});
+
+test('isMissingInterface detects deleted interfaces while allowing web mode and dynamic modem suffixes', () => {
+  const known = ['wan', 'wan6', 'lan', 'wan_usb'];
+  assert.equal(isMissingInterface({ ipSource: 'network', interfaceName: 'mfwan_lan1' }, known), true);
+  assert.equal(isMissingInterface({ ipSource: 'network', interfaceName: 'wan' }, known), false);
+  assert.equal(isMissingInterface({ ipSource: 'network', interfaceName: 'wan_usb_4' }, known), false);
+  assert.equal(isMissingInterface({ ipSource: 'web', interfaceName: 'mfwan_lan1' }, known), false);
+  assert.equal(isMissingInterface({ ipSource: 'network', interfaceName: 'mfwan_lan1' }, undefined), false);
+});
+
+test('connectionsOf supports custom LuCI mwan3 configs that omit globals.enabled', () => {
+  const customLuci: Config = {
+    network: network('dhcp'),
+    firewall: [uciSection('zone', 'outside', { name: 'wan', network: ['wan', 'wan2'] })],
+    mwan3: [
+      uciSection('globals', 'globals', { mmx_mask: '0x3F00' }),
+      uciSection('interface', 'wan', { enabled: '1', family: 'ipv4' }),
+      uciSection('interface', 'wan2', { enabled: '1', family: 'ipv4' }),
+      uciSection('member', 'wan_m1', { interface: 'wan', metric: '1' }),
+      uciSection('member', 'wan2_m2', { interface: 'wan2', metric: '2' }),
+      // Unused policy gives wan2 metric 1 — must NOT override the default policy
+      uciSection('member', 'wan2_unused', { interface: 'wan2', metric: '1' }),
+      uciSection('policy', 'failover', { use_member: ['wan_m1', 'wan2_m2'] }),
+      uciSection('policy', 'unused_policy', { use_member: ['wan2_unused'] }),
+      uciSection('rule', 'default_rule', { use_policy: 'failover' }),
+    ],
+    ports: ['lan1', 'lan2'].map((device) => ({ role: 'lan', device })),
+  };
+  const c = connectionsOf(customLuci);
+  assert.deepEqual(
+    c.links.map((l) => l.name),
+    ['wan', 'wan2'],
+  );
+  assert.deepEqual(c.shared, []);
 });

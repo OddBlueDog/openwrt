@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Small pieces the Firewall page's tabs and dialogs share.
 import { ChevronDownIcon, type LucideIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useId, useState } from 'react';
@@ -10,7 +11,7 @@ import { Switch } from '@/components/ui/switch';
 import { cn } from '@/lib/utils';
 import type { Device } from './api';
 import { deviceLabel, type ScheduleForm, scheduleError } from './forms';
-import { WEEKDAYS } from './model';
+import { shortDay, WEEKDAYS } from './model';
 import { ChoiceCards } from '@/components/page-kit';
 
 /** Cards to pick one of, each with a line on what it means: the shared ChoiceCards. */
@@ -65,7 +66,7 @@ function useWhy(why: ReactNode | undefined): { button: ReactNode; panel: ReactNo
           }}
           className="inline-flex cursor-pointer items-center gap-0.5 rounded-sm font-medium link"
         >
-          Why?
+          {tx('firewall', 'field.why')}
           <ChevronDownIcon className={cn('size-3 transition-transform duration-fast', open && 'rotate-180')} />
         </button>
       </>
@@ -141,7 +142,9 @@ export function DeviceSelect({
       return v === undefined ? [] : [{ value: v, label: deviceLabel(d), keywords: `${d.mac} ${d.ip ?? ''}` }];
     }),
   ];
-  return <SearchSelect id={id} options={options} value={value} onChange={onChange} placeholder="Choose a device" />;
+  return (
+    <SearchSelect id={id} options={options} value={value} onChange={onChange} placeholder={tx('firewall', 'device.choose')} />
+  );
 }
 
 /** From, to and days: what fw4's start_time, stop_time and weekdays hold. */
@@ -165,27 +168,28 @@ export function ScheduleFields({
   error?: string | undefined;
 }): ReactElement {
   const error = shown ?? scheduleError(value);
+  const overnight = value.stop !== '00:00' && value.stop < value.start;
   return (
-    <div className="grid gap-3 rounded-lg border border-dashed p-3">
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="grid gap-1.5">
-          <Label htmlFor={`${id}-start`}>From</Label>
+    <div className={nights ? 'grid gap-3 rounded-lg border border-dashed p-3' : 'grid min-w-0 gap-3'}>
+      <div className={cn('items-end gap-3', nights ? 'flex flex-wrap' : 'grid grid-cols-2')}>
+        <div className="grid min-w-0 gap-1.5">
+          <Label htmlFor={`${id}-start`}>{tx('firewall', 'schedule.field.from')}</Label>
           <Input
             id={`${id}-start`}
             type="time"
-            className="w-32 tabular"
+            className={cn('tabular', nights ? 'w-32' : 'h-10')}
             value={value.start}
             onChange={(e) => {
               onChange({ ...value, start: e.target.value });
             }}
           />
         </div>
-        <div className="grid gap-1.5">
-          <Label htmlFor={`${id}-stop`}>Until</Label>
+        <div className="grid min-w-0 gap-1.5">
+          <Label htmlFor={`${id}-stop`}>{tx('firewall', 'schedule.field.until')}</Label>
           <Input
             id={`${id}-stop`}
             type="time"
-            className="w-32 tabular"
+            className={cn('tabular', nights ? 'w-32' : 'h-10')}
             value={value.stop}
             onChange={(e) => {
               onChange({ ...value, stop: e.target.value });
@@ -193,7 +197,37 @@ export function ScheduleFields({
           />
         </div>
       </div>
-      <div className="flex flex-wrap gap-1" role="group" aria-label="Days">
+      {!nights && (
+        <div className="-mb-1.5 flex flex-wrap items-center justify-between gap-x-2">
+          <span className="text-sm font-medium">{tx('firewall', 'schedule.field.days')}</span>
+          <div className="flex flex-wrap gap-x-3">
+            {[
+              { label: tx('firewall', 'schedule.days.every'), days: WEEKDAYS },
+              {
+                label: tx('firewall', 'schedule.days.weekdays', { first: shortDay('Mon'), last: shortDay('Fri') }),
+                days: WEEKDAYS.slice(0, 5),
+              },
+              { label: tx('firewall', 'schedule.days.weekends'), days: WEEKDAYS.slice(5) },
+            ].map(({ label, days }) => (
+              <button
+                type="button"
+                key={label}
+                className="min-h-8 cursor-pointer text-xs font-medium link first-letter:uppercase"
+                onClick={() => {
+                  onChange({ ...value, days: [...days] });
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      <div
+        className={nights ? 'flex flex-wrap gap-1' : 'grid grid-cols-7 gap-1 sm:gap-2'}
+        role="group"
+        aria-label={tx('firewall', 'schedule.field.days')}
+      >
         {WEEKDAYS.map((d) => {
           const on = value.days.includes(d);
           return (
@@ -208,22 +242,23 @@ export function ScheduleFields({
                 });
               }}
               className={cn(
-                'h-8 w-11 rounded-md border text-xs transition-colors',
+                'cursor-pointer rounded-md border text-xs transition-colors duration-fast',
+                nights ? 'h-8 w-11' : 'min-h-10 min-w-0 wrap-anywhere',
                 on ? 'border-primary/40 bg-primary/10 font-medium text-primary' : 'text-muted-foreground hover:bg-accent',
               )}
             >
-              {d}
+              {shortDay(d)}
             </button>
           );
         })}
       </div>
       <p className={cn('text-xs', error === undefined ? 'text-muted-foreground' : 'text-destructive')}>
         {error ??
-          (nights
-            ? value.stop !== '00:00' && value.stop < value.start
-              ? 'By the router’s clock. Over midnight, the days are the nights it starts on: Sun is Sunday night into Monday morning.'
-              : 'By the router’s clock.'
-            : 'By the router’s clock. Over midnight (22:00 until 07:00) it covers both ends of each day ticked: its early morning and its evening.')}
+          (!overnight
+            ? tx('firewall', 'schedule.hint.clock')
+            : nights
+              ? tx('firewall', 'schedule.hint.nights')
+              : tx('firewall', 'schedule.hint.days', { start: value.start, stop: value.stop }))}
       </p>
     </div>
   );
@@ -261,7 +296,7 @@ export function ConfirmDialog({
         </DialogHeader>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('firewall', 'confirm.cancel')}
           </Button>
           <Button variant={destructive ? 'destructive' : 'default'} onClick={onConfirm}>
             {action}

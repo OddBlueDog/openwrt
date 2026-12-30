@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A member's latency probes, through every phase of a run: small HTTP
 // requests, one at a time, to the router's own web server (a 1-byte file)
 // and to an internet host on another address than the loads (so a probe
@@ -13,9 +14,24 @@ import { aborted } from './wan';
 
 /** The internet hosts the plan may name (Vultr's latency hosts, as Network Quality's routes). */
 export const latencyTargets = {
-  uk: { label: 'London', host: 'lon-gb-ping.vultr.com' },
-  eu: { label: 'Frankfurt', host: 'fra-de-ping.vultr.com' },
-  us: { label: 'New Jersey', host: 'nj-us-ping.vultr.com' },
+  uk: {
+    get label(): string {
+      return tx('test-bench', 'probe.target.uk');
+    },
+    host: 'lon-gb-ping.vultr.com',
+  },
+  eu: {
+    get label(): string {
+      return tx('test-bench', 'probe.target.eu');
+    },
+    host: 'fra-de-ping.vultr.com',
+  },
+  us: {
+    get label(): string {
+      return tx('test-bench', 'probe.target.us');
+    },
+    host: 'nj-us-ping.vultr.com',
+  },
 } as const;
 export type LatencyTarget = keyof typeof latencyTargets;
 

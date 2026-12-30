@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The router's tracked connections as a widget: the total as a tile, or the busiest devices in a table drawn
 // from the same model as the LAN & DHCP page's Connections tab.
 import { dashboardQueries } from './queries';
@@ -22,7 +23,7 @@ const CONNECTIONS = tabLink<LanTab>('lan', 'connections', 'settings');
 
 export function ConnectionsCard({ d, size }: { d: Dashboard; size: Size }): ReactElement {
   const { data, error } = useLive(dashboardQueries.connections((last) => pollDelay(10_000, last?.c.cost_ms)));
-  const link = <WidgetLink to={CONNECTIONS}>Details</WidgetLink>;
+  const link = <WidgetLink to={CONNECTIONS}>{tx('dashboard', 'sqm.details')}</WidgetLink>;
 
   if (size.w === 1 && size.h === 1) {
     const counts = d.history.map((s) => s.conntrack);
@@ -34,15 +35,24 @@ export function ConnectionsCard({ d, size }: { d: Dashboard; size: Size }): Reac
         to={CONNECTIONS}
         tone={undefined}
         value={total === undefined ? (error === undefined ? '…' : '–') : formatNumber(total)}
-        lines={data === undefined ? [] : [`IPv4 ${formatNumber(data.c.family.ipv4)} · IPv6 ${formatNumber(data.c.family.ipv6)}`]}
+        lines={
+          data === undefined
+            ? []
+            : [
+                tx('dashboard', 'connectionsCard.iPv4IPv6', {
+                  value: formatNumber(data.c.family.ipv4),
+                  value2: formatNumber(data.c.family.ipv6),
+                }),
+              ]
+        }
         spark={
           hasHistory
             ? {
                 values: counts,
                 max: headroom(counts),
                 color: 'var(--chart-1)',
-                label: 'Connections',
-                format: (n) => `${formatNumber(Math.round(n))} tracked`,
+                label: tx('dashboard', 'system.connections'),
+                format: (n) => tx('dashboard', 'connections.tracked', { count: Math.round(n) }),
               }
             : undefined
         }
@@ -54,9 +64,9 @@ export function ConnectionsCard({ d, size }: { d: Dashboard; size: Size }): Reac
     return (
       <Widget>
         {error === undefined ? (
-          <p className="px-5 text-sm text-muted-foreground">Loading…</p>
+          <p className="px-5 text-sm text-muted-foreground">{tx('dashboard', 'usage.loading')}</p>
         ) : (
-          <OffNote action={link}>The router didn’t say what it’s tracking.</OffNote>
+          <OffNote action={link}>{tx('dashboard', 'connectionsCard.theRouterDidntSayWhatItsTracking')}</OffNote>
         )}
       </Widget>
     );
@@ -65,18 +75,18 @@ export function ConnectionsCard({ d, size }: { d: Dashboard; size: Size }): Reac
   const shown = Math.min(limit, data.devices.length);
   const cut = cutText(shown, data.devices.length - shown);
   return (
-    <Widget status={`${formatNumber(data.c.total)} tracked`} aside={link}>
+    <Widget status={tx('dashboard', 'connections.tracked', { count: data.c.total })} aside={link}>
       <div className="px-5">
         <DataTable
-          label="Busiest devices"
+          label={tx('dashboard', 'tile.busiest.title')}
           columns={deviceColumns}
           rows={data.devices}
           rowKey={(d) => d.key}
           empty={
             <>
-              No connections are tracked.{' '}
+              {tx('dashboard', 'connectionsCard.noConnectionsAreTracked')}{' '}
               <Link className="link" {...pageLink('lan')}>
-                LAN & DHCP
+                {tx('dashboard', 'connectionsCard.lANDHCP')}
               </Link>
             </>
           }

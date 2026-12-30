@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { ShieldAlertIcon } from 'lucide-react';
 import { Link } from '@tanstack/react-router';
 import { pageLink } from '@/lib/router';
@@ -22,12 +23,12 @@ export function BanipNote(): ReactElement | null {
     return (
       <Alert variant="warning">
         <ShieldAlertIcon />
-        <AlertTitle>banIP isn’t blocking</AlertTitle>
+        <AlertTitle>{tx('banip', 'note.title')}</AlertTitle>
         <AlertDescription>
           {words.text}
           <div className="mt-2">
             <Button size="sm" variant="outline" asChild>
-              <Link {...pageLink('banip')}>banIP page</Link>
+              <Link {...pageLink('banip')}>{tx('banip', 'note.link')}</Link>
             </Button>
           </div>
         </AlertDescription>

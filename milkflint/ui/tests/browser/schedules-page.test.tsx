@@ -69,4 +69,15 @@ test('a save writes the file, has cron take it, and reads it back; the save bar 
   });
   expect(router.calls.filter((c) => c === 'file.exec')).toHaveLength(2);
   expect(router.calls.filter((c) => c === 'file.read').length).toBeGreaterThanOrEqual(3);
+  const saved = screen.getByText('Saved and applied');
+  await expect.element(saved).toBeVisible();
+  await screen.getByRole('button', { name: 'Dismiss' }).click();
+  await expect.element(saved).not.toBeInTheDocument();
+  await screen.getByRole('textbox', { name: 'The crontab, a job a line' }).fill('0 6 * * * /sbin/reboot');
+  await expect.element(screen.getByRole('button', { name: 'Save & apply' })).toBeEnabled();
+  expect(saved.elements()).toHaveLength(0);
+  // Dismissing the previous save mustn't hide the next one.
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  await expect.element(saved).toBeVisible();
+  expect(router.file).toBe('0 6 * * * /sbin/reboot\n');
 });

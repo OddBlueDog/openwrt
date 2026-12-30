@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { firstSeenText, type Seen } from '../src/lib/api/seen.ts';
+import { firstSeenText, lastSeenDay, type Seen } from '../src/lib/api/seen.ts';
+
+test('last seen uses the recorded day, with no invented time or date for unknown clients', () => {
+  const seen: Seen = { since: 1000, devices: { 'aa:bb': [1200, 1_794_000_000], 'cc:dd': [0, 0] } };
+  const day = lastSeenDay(seen, 'AA:BB');
+  assert.match(day ?? '', /^\d{1,2} \w{3} 2026$/);
+  assert.equal(lastSeenDay(seen, 'cc:dd'), undefined);
+  assert.equal(lastSeenDay(seen, 'ee:ff'), undefined);
+});
 
 function text(seen: Seen, mac: string): string {
   const out = firstSeenText(seen, mac);

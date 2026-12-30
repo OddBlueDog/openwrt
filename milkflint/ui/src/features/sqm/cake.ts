@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // CAKE's statistics (milkflint.sqm_status) grouped by shaping direction,
 // for Home's Smart Queue widget and the Smart Queue page's live view: the
 // internet line's two directions, and what else the router shapes with
@@ -115,12 +116,12 @@ export function directionsOf(qdiscs: readonly CakeQdisc[], wan: readonly string[
 export function othersText(o: OtherShapers): string | undefined {
   const count = (n: number, one: string, many: string): string[] => (n === 0 ? [] : [`${String(n)} ${n === 1 ? one : many}`]);
   const parts = [
-    ...count(o.devices, 'device speed limit', 'device speed limits'),
-    ...count(o.networks, 'network speed limit', 'network speed limits'),
-    ...count(o.tunnels, 'VPN tunnel queue', 'VPN tunnel queues'),
-    ...count(o.other, 'other CAKE queue', 'other CAKE queues'),
+    ...count(o.devices, tx('sqm', 'cake.deviceSpeedLimit'), tx('sqm', 'cake.deviceSpeedLimits')),
+    ...count(o.networks, tx('sqm', 'cake.networkSpeedLimit'), tx('sqm', 'cake.networkSpeedLimits')),
+    ...count(o.tunnels, tx('sqm', 'cake.vPNTunnelQueue'), tx('sqm', 'cake.vPNTunnelQueues')),
+    ...count(o.other, tx('sqm', 'cake.otherCAKEQueue'), tx('sqm', 'cake.otherCAKEQueues')),
   ];
-  return parts.length === 0 ? undefined : `Also: ${parts.join(' · ')}`;
+  return parts.length === 0 ? undefined : tx('sqm', 'cake.also', { value: parts.join(' · ') });
 }
 
 export function delayMs(us: number | undefined): string {

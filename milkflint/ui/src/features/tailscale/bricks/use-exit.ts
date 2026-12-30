@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Send home through an exit node: the chosen networks' internet traffic
 // leaves from another device of the tailnet. Tailscale sends everything
 // that isn't its own there; the rules here narrow that to what was chosen.
@@ -11,7 +12,7 @@ const PRIVATE = [TAILNET4, '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', TAIL
 
 /** The exit node's name as the page shows it. */
 export function exitLabel(form: Pick<TailscaleForm, 'exitNode' | 'exitName'>): string {
-  if (form.exitNode === AUTO) return 'the best exit node';
+  if (form.exitNode === AUTO) return tx('tailscale', 'useExit.theBestExitNode');
   return form.exitName === '' ? form.exitNode : form.exitName;
 }
 
@@ -19,22 +20,27 @@ export const useExit: Brick = {
   id: 'use-exit',
   side: 'out',
   key: 'useExit',
-  title: 'Use an exit node',
-  description: 'Send a home network’s internet through another device in your tailnet, such as a server abroad.',
+  get title(): string {
+    return tx('tailscale', 'useExit.useAnExitNode');
+  },
+  get description(): string {
+    return tx('tailscale', 'useExit.sendAHomeNetworksInternetThroughAnother');
+  },
   turnedOn: (f, ground) => ({
     offerExit: false,
     keepAddresses: false,
     exitNets: f.exitRouter ? f.exitNets : orFirst(f.exitNets, ground),
   }),
   adds: (f, ground) => {
-    const who = [networkNames(f.exitNets, ground), f.exitRouter ? 'the router itself' : undefined].filter((x) => x !== undefined);
+    const who = [networkNames(f.exitNets, ground), f.exitRouter ? tx('tailscale', 'useExit.theRouterItself') : undefined].filter(
+      (x) => x !== undefined,
+    );
     // none chosen yet: the block says so
-    if (who.length === 0 || f.exitNode === '')
-      return 'Sends a home network’s internet through an exit node, once both are chosen.';
+    if (who.length === 0 || f.exitNode === '') return tx('tailscale', 'useExit.sendsAHomeNetworksInternetThroughAn');
     const nets = chosen(f.exitNets, ground).length;
-    const cut = nets === 1 ? 'that network has' : 'those networks have';
-    const otherwise = f.killSwitch && nets > 0 ? ` While Tailscale isn’t connected, ${cut} no internet.` : '';
-    return `The internet for ${listText(who)} goes through ${exitLabel(f)}.${otherwise}`;
+    const cut = nets === 1 ? tx('tailscale', 'useExit.thatNetworkHas') : tx('tailscale', 'useExit.thoseNetworksHave');
+    const otherwise = f.killSwitch && nets > 0 ? tx('tailscale', 'useExit.whileTailscaleIsntConnectedNoInternet', { cut }) : '';
+    return tx('tailscale', 'useExit.theInternetForGoesThrough', { value: listText(who), value2: exitLabel(f), otherwise });
   },
   sections: (f, ground) => {
     const nets = chosen(f.exitNets, ground);
@@ -70,9 +76,9 @@ export const useExit: Brick = {
     const node = status.exit_node;
     if (node === null) {
       const meanwhile = f.killSwitch
-        ? 'The internet is stopped for what goes through it.'
-        : 'The internet goes out directly for now.';
-      return { tone: 'wait', text: `Waiting for ${exitLabel(f)}. ${meanwhile}` };
+        ? tx('tailscale', 'useExit.theInternetIsStoppedForWhatGoes')
+        : tx('tailscale', 'useExit.theInternetGoesOutDirectlyForNow');
+      return { tone: 'wait', text: tx('tailscale', 'useExit.waitingFor', { value: exitLabel(f), meanwhile }) };
     }
     const name = node.name ?? exitLabel(f);
     // Tailscale holds on to an exit node it can't use, kill switch or not
@@ -81,11 +87,11 @@ export const useExit: Brick = {
         tone: 'problem',
         text:
           f.exitNode === AUTO
-            ? 'Your tailnet has no exit node now, so nothing gets out this way.'
-            : `${name} is no exit node in your tailnet any more, so nothing gets out this way. Choose another.`,
+            ? tx('tailscale', 'useExit.yourTailnetHasNoExitNodeNow')
+            : tx('tailscale', 'useExit.isNoExitNodeInYourTailnet', { name }),
       };
     return node.online
-      ? { tone: 'ok', text: `Going out through ${name}.` }
-      : { tone: 'problem', text: `${name} is offline, so nothing gets out this way until it’s back.` };
+      ? { tone: 'ok', text: tx('tailscale', 'useExit.goingOutThrough', { name }) }
+      : { tone: 'problem', text: tx('tailscale', 'useExit.isOfflineSoNothingGetsOutThis', { name }) };
   },
 };

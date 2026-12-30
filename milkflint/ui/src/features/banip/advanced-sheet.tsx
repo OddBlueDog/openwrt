@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 // The banIP page's Advanced sheet: every option of banIP's the page doesn't
 // show elsewhere, as luci-app-banip has them, by what they're for: General
 // (finding the internet connection, starting), Firewall (banIP's chains,
@@ -49,13 +52,45 @@ import {
   type OptionValue,
 } from './options';
 
+const LOG_OPTION = 'ban_logterm';
+
 type TabId = 'general' | 'firewall' | 'logging' | 'downloads' | 'email';
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
-  { id: 'general', label: 'General', icon: CableIcon },
-  { id: 'firewall', label: 'Firewall', icon: ShieldIcon },
-  { id: 'logging', label: 'Logging', icon: ScrollTextIcon },
-  { id: 'downloads', label: 'Downloads', icon: DownloadIcon },
-  { id: 'email', label: 'Email', icon: MailIcon },
+  {
+    id: 'general',
+    get label(): string {
+      return tx('banip', 'advanced.tab.general');
+    },
+    icon: CableIcon,
+  },
+  {
+    id: 'firewall',
+    get label(): string {
+      return tx('banip', 'advanced.tab.firewall');
+    },
+    icon: ShieldIcon,
+  },
+  {
+    id: 'logging',
+    get label(): string {
+      return tx('banip', 'advanced.tab.logging');
+    },
+    icon: ScrollTextIcon,
+  },
+  {
+    id: 'downloads',
+    get label(): string {
+      return tx('banip', 'advanced.tab.downloads');
+    },
+    icon: DownloadIcon,
+  },
+  {
+    id: 'email',
+    get label(): string {
+      return tx('banip', 'advanced.tab.email');
+    },
+    icon: MailIcon,
+  },
 ];
 
 interface Def {
@@ -74,48 +109,95 @@ interface Def {
 const autoOff = (o: Options): boolean => effective(o, 'ban_autodetect') === '0';
 const nft = (k: string) => (c: BanipConfig) => c.runtime?.nft[k] ?? undefined;
 
-const FIELDS: Record<TabId, readonly { title: string; fields: readonly Def[] }[]> = {
+const FIELDS: Record<TabId, readonly { title: string; fields: readonly Def[]; logTerms?: true }[]> = {
   general: [
     {
-      title: 'The internet connection',
+      get title(): string {
+        return tx('banip', 'advanced.group.internet');
+      },
       fields: [
         {
           name: 'ban_autodetect',
-          label: 'Find it by itself',
-          hint: 'banIP finds the interfaces with the default route, their devices and addresses at each start. On by default.',
+          get label(): string {
+            return tx('banip', 'advanced.autodetect.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.autodetect.hint');
+          },
         },
-        { name: 'ban_protov4', label: 'IPv4', hint: 'Block over IPv4.', when: autoOff },
-        { name: 'ban_protov6', label: 'IPv6', hint: 'Block over IPv6.', when: autoOff },
+        {
+          name: 'ban_protov4',
+          label: 'IPv4',
+          get hint(): string {
+            return tx('banip', 'advanced.protov4.hint');
+          },
+          when: autoOff,
+        },
+        {
+          name: 'ban_protov6',
+          label: 'IPv6',
+          get hint(): string {
+            return tx('banip', 'advanced.protov6.hint');
+          },
+          when: autoOff,
+        },
         {
           name: 'ban_ifv4',
-          label: 'IPv4 interfaces',
-          hint: 'The network interfaces of the internet connection, e.g. wan.',
+          get label(): string {
+            return tx('banip', 'advanced.ifv4.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.ifv4.hint');
+          },
           when: autoOff,
           now: (c) => c.runtime?.interfaces.join(' '),
         },
-        { name: 'ban_ifv6', label: 'IPv6 interfaces', hint: 'e.g. wan6.', when: autoOff },
+        {
+          name: 'ban_ifv6',
+          get label(): string {
+            return tx('banip', 'advanced.ifv6.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.ifv6.hint');
+          },
+          when: autoOff,
+        },
         {
           name: 'ban_dev',
-          label: 'Devices',
-          hint: 'The ports or tunnels traffic to the internet goes through, e.g. eth1 or pppoe-wan. To filter devices sent through a VPN too, add its tunnel.',
+          get label(): string {
+            return tx('banip', 'advanced.dev.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.dev.hint');
+          },
           when: autoOff,
           now: (c) => c.runtime?.devices.join(' '),
         },
       ],
     },
     {
-      title: 'Starting',
+      get title(): string {
+        return tx('banip', 'advanced.group.starting');
+      },
       fields: [
         {
           name: 'ban_trigger',
-          label: 'Start when these come up',
-          hint: 'banIP starts (or refreshes its own addresses) when these interfaces come up. MilkFlint sets the internet zone’s.',
+          get label(): string {
+            return tx('banip', 'advanced.trigger.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.trigger.hint');
+          },
           now: (c) => c.runtime?.triggers.join(' '),
         },
         {
           name: 'ban_triggerdelay',
-          label: 'Wait before starting',
-          hint: 'At boot and after an interface event. 20 s by default.',
+          get label(): string {
+            return tx('banip', 'advanced.triggerdelay.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.triggerdelay.hint');
+          },
           unit: 's',
         },
       ],
@@ -123,174 +205,323 @@ const FIELDS: Record<TabId, readonly { title: string; fields: readonly Def[] }[]
   ],
   firewall: [
     {
-      title: 'Blocked packets',
+      get title(): string {
+        return tx('banip', 'advanced.group.blocked');
+      },
       fields: [
         {
           name: 'ban_blockpolicy',
-          label: 'Coming in',
-          hint: 'Drop says nothing back (banIP’s default, and what the router’s stealth mode expects). Reject answers, which tells a scanner something is there. Your devices’ blocked connections are always refused at once.',
+          get label(): string {
+            return tx('banip', 'activity.report.column.in');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.blockpolicy.hint');
+          },
           choices: [
-            { value: 'drop', label: 'Drop silently' },
-            { value: 'reject', label: 'Reject' },
+            {
+              value: 'drop',
+              get label(): string {
+                return tx('banip', 'advanced.blockpolicy.drop');
+              },
+            },
+            {
+              value: 'reject',
+              get label(): string {
+                return tx('banip', 'advanced.blockpolicy.reject');
+              },
+            },
           ],
         },
         {
           name: 'ban_nftpriority',
-          label: 'Chain priority',
-          hint: 'Where banIP’s chains run among the firewall’s: lower runs earlier. -100 by default, before the firewall’s own (0).',
+          get label(): string {
+            return tx('banip', 'advanced.nftpriority.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.nftpriority.hint');
+          },
           now: nft('priority'),
         },
         {
           name: 'ban_allowflag',
-          label: 'Always let through',
-          hint: 'Protocols and ports coming in that no list blocks, e.g. “tcp 22 443”. MilkFlint adds Remote access’s WireGuard port itself.',
+          get label(): string {
+            return tx('banip', 'advanced.allowflag.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.allowflag.hint');
+          },
           placeholder: 'tcp udp 443',
         },
         {
           name: 'ban_vlanallow',
-          label: 'Allow these networks out',
-          hint: 'Bridge or VLAN devices whose traffic out no list blocks, e.g. br-lan.20.',
+          get label(): string {
+            return tx('banip', 'advanced.vlanallow.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.vlanallow.hint');
+          },
         },
         {
           name: 'ban_vlanblock',
-          label: 'Block these networks out',
-          hint: 'Devices whose traffic to the internet is always refused.',
+          get label(): string {
+            return tx('banip', 'advanced.vlanblock.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.vlanblock.hint');
+          },
         },
         {
           name: 'ban_bcp38',
-          label: 'Drop spoofed sources (BCP38)',
-          hint: 'Drops packets whose source address can’t come from where they arrived. Off by default.',
+          get label(): string {
+            return tx('banip', 'advanced.bcp38.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.bcp38.hint');
+          },
         },
       ],
     },
     {
-      title: 'Flood limits',
+      get title(): string {
+        return tx('banip', 'advanced.group.floods');
+      },
       fields: [
         {
           name: 'ban_icmplimit',
           label: 'ICMP',
-          hint: 'Packets a second from the internet, all together; 0 is off. Off here: one allowance for the whole internet, so a flood would also drop your own ping replies and IPv6’s neighbour messages. banIP’s default is 25.',
+          get hint(): string {
+            return tx('banip', 'advanced.icmplimit.hint');
+          },
           unit: '/s',
         },
         {
           name: 'ban_synlimit',
-          label: 'New TCP connections',
-          hint: 'Off here: the firewall already limits them for each address (one allowance for all would let a flood shut out the rest). banIP’s default is 10.',
+          get label(): string {
+            return tx('banip', 'advanced.synlimit.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.synlimit.hint');
+          },
           unit: '/s',
         },
         {
           name: 'ban_udplimit',
-          label: 'New UDP flows',
-          hint: 'Off here: it would count Remote access, games and peer-to-peer traffic too. banIP’s default is 100.',
+          get label(): string {
+            return tx('banip', 'advanced.udplimit.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.udplimit.hint');
+          },
           unit: '/s',
         },
       ],
     },
     {
-      title: 'Sets',
+      get title(): string {
+        return tx('banip', 'advanced.group.sets');
+      },
       fields: [
         {
           name: 'ban_nftpolicy',
-          label: 'Set layout',
-          hint: 'Memory (banIP’s default) or speed. The lists are only checked for new connections.',
+          get label(): string {
+            return tx('banip', 'advanced.nftpolicy.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.nftpolicy.hint');
+          },
           choices: [
-            { value: 'memory', label: 'Less memory' },
-            { value: 'performance', label: 'Faster lookups' },
+            {
+              value: 'memory',
+              get label(): string {
+                return tx('banip', 'advanced.nftpolicy.memory');
+              },
+            },
+            {
+              value: 'performance',
+              get label(): string {
+                return tx('banip', 'advanced.nftpolicy.performance');
+              },
+            },
           ],
           now: nft('policy'),
         },
         {
           name: 'ban_splitsize',
-          label: 'Load in parts of',
-          hint: 'Entries at a time (512 at least, 0 for all at once): less memory while a big list loads, more time.',
-          unit: 'entries',
+          get label(): string {
+            return tx('banip', 'advanced.splitsize.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.splitsize.hint');
+          },
+          get unit(): string {
+            return tx('banip', 'advanced.splitsize.unit');
+          },
         },
         {
           name: 'ban_nftretry',
-          label: 'Load attempts',
-          hint: 'Tries to load a list into the firewall before giving up on it. 3 by default.',
+          get label(): string {
+            return tx('banip', 'advanced.nftretry.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.nftretry.hint');
+          },
         },
         {
           name: 'ban_cores',
-          label: 'Lists at once',
-          hint: 'How many lists banIP fetches and loads at the same time. By default one a CPU core, fewer when memory is short.',
+          get label(): string {
+            return tx('banip', 'advanced.cores.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.cores.hint');
+          },
         },
       ],
     },
   ],
   logging: [
     {
-      title: 'Counting and logging',
+      get title(): string {
+        return tx('banip', 'advanced.group.counting');
+      },
       fields: [
         {
           name: 'ban_nftcount',
-          label: 'Count hits',
-          hint: 'Each rule and each entry counts what it blocked: the Activity numbers and the drops over time. Costs a little memory an entry (in the estimate). On here; banIP’s default is off.',
+          get label(): string {
+            return tx('banip', 'advanced.nftcount.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.nftcount.hint');
+          },
         },
         {
           name: 'ban_logprerouting',
-          label: 'Log what the flood limits drop',
-          hint: 'Each packet dropped before the lists, in the system log.',
+          get label(): string {
+            return tx('banip', 'advanced.logprerouting.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.logprerouting.hint');
+          },
         },
         {
           name: 'ban_nftloglevel',
-          label: 'Log level',
-          hint: 'The system log level of banIP’s firewall lines. Warn by default.',
+          get label(): string {
+            return tx('banip', 'advanced.nftloglevel.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.nftloglevel.hint');
+          },
           choices: ['emerg', 'alert', 'crit', 'err', 'warn', 'notice', 'info', 'debug'].map((v) => ({ value: v, label: v })),
         },
         {
           name: 'ban_logratelimit',
-          label: 'Lines a second',
-          hint: 'At most this many firewall lines a second, for all of banIP’s rules together (0: no limit). 10 by default.',
+          get label(): string {
+            return tx('banip', 'advanced.logratelimit.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.logratelimit.hint');
+          },
         },
-        { name: 'ban_logburstlimit', label: 'Burst', hint: 'Lines let through at once above that. 5 by default.' },
-        { name: 'ban_debug', label: 'Debug log', hint: 'banIP says much more in its log, for chasing a problem.' },
+        {
+          name: 'ban_logburstlimit',
+          get label(): string {
+            return tx('banip', 'advanced.logburstlimit.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.logburstlimit.hint');
+          },
+        },
+        {
+          name: 'ban_debug',
+          get label(): string {
+            return tx('banip', 'advanced.debug.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.debug.hint');
+          },
+        },
       ],
     },
     {
-      title: 'The log monitor',
+      get title(): string {
+        return tx('banip', 'advanced.group.monitor');
+      },
+      logTerms: true,
       fields: [
         {
           name: 'ban_loglimit',
-          label: 'Log lines in mails',
-          hint: 'banIP watches the system log for failed sign-ins and blocks their source; 0 turns that off. Otherwise, the lines of its log a mail includes.',
+          get label(): string {
+            return tx('banip', 'advanced.loglimit.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.loglimit.hint');
+          },
         },
         {
           name: 'ban_logcount',
-          label: 'Failures before a block',
-          hint: 'Times the same address must fail before it’s blocked. 1 by default.',
+          get label(): string {
+            return tx('banip', 'advanced.logcount.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.logcount.hint');
+          },
         },
         {
           name: 'ban_nftexpiry',
-          label: 'Forget them after',
-          hint: 'e.g. 2h, 1d or 1h30m: blocked addresses expire (and aren’t written to the blocklist). Empty: kept for good.',
-          placeholder: 'kept for good',
+          get label(): string {
+            return tx('banip', 'advanced.nftexpiry.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.nftexpiry.hint');
+          },
+          get placeholder(): string {
+            return tx('banip', 'advanced.nftexpiry.placeholder');
+          },
         },
         {
           name: 'ban_autoblocklist',
-          label: 'Write them to the blocklist',
-          hint: 'Without an expiry, each one goes into the blocklist file too.',
+          get label(): string {
+            return tx('banip', 'advanced.autoblocklist.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.autoblocklist.hint');
+          },
         },
         {
           name: 'ban_autoblocksubnet',
-          label: 'Block their whole network',
-          hint: 'Asks the address’s registry (RDAP) for its network and blocks that. Off by default.',
+          get label(): string {
+            return tx('banip', 'advanced.autoblocksubnet.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.autoblocksubnet.hint');
+          },
         },
         {
           name: 'ban_logreadfile',
-          label: 'Read this file instead',
-          hint: 'A log file to watch rather than the system log (syslog-ng and the like).',
+          get label(): string {
+            return tx('banip', 'advanced.logreadfile.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.logreadfile.hint');
+          },
           placeholder: '/var/log/messages',
         },
         {
           name: 'ban_remotelog',
-          label: 'Take reports from other devices',
-          hint: 'Other devices at home can report an address to block through banIP’s page at /cgi-bin/banip, with the token below.',
+          get label(): string {
+            return tx('banip', 'advanced.remotelog.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.remotelog.hint');
+          },
         },
         {
           name: 'ban_remotetoken',
-          label: 'Token',
-          hint: '3 to 20 letters, digits, dots or colons: a request carries it as <token>=<address>.',
+          get label(): string {
+            return tx('banip', 'advanced.remotetoken.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.remotetoken.hint');
+          },
           when: (o) => effective(o, 'ban_remotelog') === '1',
         },
       ],
@@ -298,12 +529,18 @@ const FIELDS: Record<TabId, readonly { title: string; fields: readonly Def[] }[]
   ],
   downloads: [
     {
-      title: 'Fetching',
+      get title(): string {
+        return tx('banip', 'advanced.group.fetching');
+      },
       fields: [
         {
           name: 'ban_fetchcmd',
-          label: 'Download with',
-          hint: 'uclient-fetch is in the firmware. curl and wget download only lists that changed (ETag) and try again on errors, once installed.',
+          get label(): string {
+            return tx('banip', 'advanced.fetchcmd.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.fetchcmd.hint');
+          },
           choices: [
             { value: 'uclient-fetch', label: 'uclient-fetch' },
             { value: 'curl', label: 'curl' },
@@ -312,69 +549,159 @@ const FIELDS: Record<TabId, readonly { title: string; fields: readonly Def[] }[]
           now: (c) => c.runtime?.system.fetch ?? undefined,
         },
         {
-          name: 'ban_fetchparm',
-          label: 'Its options',
-          hint: 'Instead of banIP’s own for that tool; the output option (-o or -O) last.',
-        },
-        {
           name: 'ban_fetchretry',
-          label: 'Attempts',
-          hint: 'Downloads tried before a list counts as failed (not with uclient-fetch). 5 by default.',
+          get label(): string {
+            return tx('banip', 'advanced.fetchretry.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.fetchretry.hint');
+          },
         },
         {
           name: 'ban_fetchinsecure',
-          label: 'Skip certificate checks',
-          hint: 'Don’t check the lists’ servers are who they say: anyone between could change the lists. Off by default.',
+          get label(): string {
+            return tx('banip', 'advanced.fetchinsecure.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.fetchinsecure.hint');
+          },
         },
         {
           name: 'ban_resolver',
-          label: 'DNS server for names',
-          hint: 'For the domain names in your lists. The router’s own DNS by default.',
-          placeholder: 'the router’s',
+          get label(): string {
+            return tx('banip', 'advanced.resolver.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.resolver.hint');
+          },
+          get placeholder(): string {
+            return tx('banip', 'advanced.resolver.placeholder');
+          },
         },
       ],
     },
     {
-      title: 'Processing',
+      get title(): string {
+        return tx('banip', 'advanced.group.processing');
+      },
       fields: [
         {
           name: 'ban_deduplicate',
-          label: 'Remove duplicates',
-          hint: 'An address in two lists is kept in the first only: less memory. On by default.',
+          get label(): string {
+            return tx('banip', 'advanced.deduplicate.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.deduplicate.hint');
+          },
         },
         {
           name: 'ban_nicelimit',
-          label: 'CPU priority',
-          hint: 'From -20 (first) to 19 (last); 0 by default. Higher keeps banIP’s updates further out of the way.',
+          get label(): string {
+            return tx('banip', 'advanced.nicelimit.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.nicelimit.hint');
+          },
         },
         {
           name: 'ban_filelimit',
-          label: 'Open files',
-          hint: 'banIP’s limit; raise it for many lists loaded in parts. 1024 by default.',
+          get label(): string {
+            return tx('banip', 'advanced.filelimit.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.filelimit.hint');
+          },
         },
-        { name: 'ban_basedir', label: 'Working directory', hint: 'In memory (/tmp) by default.' },
+        {
+          name: 'ban_basedir',
+          get label(): string {
+            return tx('banip', 'advanced.basedir.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.basedir.hint');
+          },
+        },
         {
           name: 'ban_backupdir',
-          label: 'Backups',
-          hint: 'The last copy of each list, used when a download fails. /tmp/banIP-backup by default (in memory: gone at a restart).',
+          get label(): string {
+            return tx('banip', 'advanced.backupdir.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.backupdir.hint');
+          },
         },
-        { name: 'ban_reportdir', label: 'Reports', hint: '/tmp/banIP-report by default.' },
-        { name: 'ban_errordir', label: 'Errors', hint: 'What banIP couldn’t load, for a look. /tmp/banIP-error by default.' },
+        {
+          name: 'ban_reportdir',
+          get label(): string {
+            return tx('banip', 'advanced.reportdir.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.reportdir.hint');
+          },
+        },
+        {
+          name: 'ban_errordir',
+          get label(): string {
+            return tx('banip', 'advanced.errordir.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.errordir.hint');
+          },
+        },
       ],
     },
   ],
   email: [
     {
-      title: 'Mails',
+      get title(): string {
+        return tx('banip', 'advanced.group.mails');
+      },
       fields: [
-        { name: 'ban_mailnotification', label: 'Mail after every update', hint: 'Its status, report and log.' },
-        { name: 'ban_mailreceiver', label: 'To', hint: 'The address mails go to.', placeholder: 'you@example.com' },
-        { name: 'ban_mailsender', label: 'From', hint: 'no-reply@banIP by default.' },
-        { name: 'ban_mailtopic', label: 'Subject', hint: '“banIP notification” by default.' },
+        {
+          name: 'ban_mailnotification',
+          get label(): string {
+            return tx('banip', 'advanced.mailnotification.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.mailnotification.hint');
+          },
+        },
+        {
+          name: 'ban_mailreceiver',
+          get label(): string {
+            return tx('banip', 'advanced.mailreceiver.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.mailreceiver.hint');
+          },
+          placeholder: 'you@example.com',
+        },
+        {
+          name: 'ban_mailsender',
+          get label(): string {
+            return tx('banip', 'advanced.mailsender.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.mailsender.hint');
+          },
+        },
+        {
+          name: 'ban_mailtopic',
+          get label(): string {
+            return tx('banip', 'advanced.mailtopic.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.mailtopic.hint');
+          },
+        },
         {
           name: 'ban_mailprofile',
-          label: 'msmtp account',
-          hint: 'The account in msmtp’s settings: ban_notify by default (the one below).',
+          get label(): string {
+            return tx('banip', 'advanced.mailprofile.label');
+          },
+          get hint(): string {
+            return tx('banip', 'advanced.mailprofile.hint');
+          },
         },
       ],
     },
@@ -402,7 +729,7 @@ function ListInput({
       value={text}
       spellCheck={false}
       className="font-mono text-xs"
-      placeholder="none"
+      placeholder={tx('banip', 'advanced.list.none')}
       aria-invalid={invalid}
       onChange={(e) => {
         setText(e.target.value);
@@ -444,7 +771,7 @@ function Row({
           set(def.name, null);
         }}
       >
-        <RotateCcwIcon className="size-3" /> Default
+        <RotateCcwIcon className="size-3" /> {tx('banip', 'advanced.default')}
       </Button>
     ) : null;
   let control: ReactNode;
@@ -471,8 +798,16 @@ function Row({
         </SelectTrigger>
         <SelectContent>
           <SelectItem value={DEFAULT}>
-            Default
-            {spec.default !== undefined ? ` (${def.choices.find((x) => x.value === spec.default)?.label ?? spec.default})` : ''}
+            <T
+              ns="banip"
+              k="advancedSheet.default"
+              values={{
+                value:
+                  spec.default !== undefined
+                    ? ` (${def.choices.find((x) => x.value === spec.default)?.label ?? spec.default})`
+                    : '',
+              }}
+            />
           </SelectItem>
           {def.choices.map((x) => (
             <SelectItem key={x.value} value={x.value}>
@@ -520,7 +855,7 @@ function Row({
         {changed && (
           <span className="flex items-center gap-1 text-xs font-medium text-primary">
             <span className="size-1.5 rounded-full bg-primary" />
-            changed
+            {tx('banip', 'protection.feed.changed')}
           </span>
         )}
         {reset}
@@ -532,7 +867,7 @@ function Row({
         {now !== undefined && now !== '' && (
           <span>
             {' '}
-            Now: <span className="font-mono">{now}</span>.
+            {tx('banip', 'advancedSheet.now')} <span className="font-mono">{now}</span>.
           </span>
         )}
       </p>
@@ -541,36 +876,54 @@ function Row({
 }
 
 const ERR: Record<string, string> = {
-  range: 'Out of range.',
-  format: 'Not in the right form.',
-  value: 'Not one of the choices.',
-  item: 'An entry isn’t in the right form.',
-  feed: 'A list that isn’t in the catalogue.',
-  duplicate: 'An entry is there twice.',
-  regex: 'Not a valid pattern.',
-  path: 'A full path, from /.',
-  bool: 'On or off.',
+  get range(): string {
+    return tx('banip', 'advanced.error.range');
+  },
+  get format(): string {
+    return tx('banip', 'advanced.error.format');
+  },
+  get value(): string {
+    return tx('banip', 'advanced.error.value');
+  },
+  get item(): string {
+    return tx('banip', 'advanced.error.item');
+  },
+  get feed(): string {
+    return tx('banip', 'advanced.error.feed');
+  },
+  get duplicate(): string {
+    return tx('banip', 'advanced.error.duplicate');
+  },
+  get regex(): string {
+    return tx('banip', 'advanced.error.regex');
+  },
+  get path(): string {
+    return tx('banip', 'advanced.error.path');
+  },
+  get bool(): string {
+    return tx('banip', 'advanced.error.bool');
+  },
 };
 
 function LogTerms({ o, set }: { o: Options; set: (n: OptionName, v: OptionValue) => void }): ReactElement {
-  const terms = effective(o, 'ban_logterm') as readonly string[];
+  const terms = effective(o, LOG_OPTION) as readonly string[];
   const [t, setT] = useState('');
   const presets = [
-    { value: 'Exit before auth from', label: 'SSH (dropbear)' },
+    { value: 'Exit before auth from', label: tx('banip', 'advancedSheet.sSHDropbear') },
     { value: 'luci: failed login', label: 'LuCI' },
-    { value: 'error: maximum authentication attempts exceeded', label: 'SSH (OpenSSH)' },
-    { value: 'sshd.*Connection closed by.*\\[preauth\\]', label: 'SSH closed (OpenSSH)' },
-    { value: 'SecurityEvent=\\"InvalidAccountID\\".*RemoteAddress=', label: 'Asterisk' },
+    { value: 'error: maximum authentication attempts exceeded', label: tx('banip', 'advancedSheet.sSHOpenSSH') },
+    { value: 'sshd.*Connection closed by.*\\[preauth\\]', label: tx('banip', 'advanced.logterm.sshClosed') },
+    { value: 'SecurityEvent=\\"InvalidAccountID\\".*RemoteAddress=', label: tx('banip', 'advancedSheet.asterisk') },
     { value: 'TLS Error: could not determine wrapping from \\[AF_INET\\]', label: 'OpenVPN' },
     { value: 'AdGuardHome.*\\[error\\].*/control/login: from ip', label: 'AdGuard Home' },
-    { value: 'received a suspicious remote IP', label: 'Reports from other devices' },
+    { value: 'received a suspicious remote IP', label: tx('banip', 'advanced.logterm.remote') },
   ];
-  const err = checkValue('ban_logterm', [...terms, ...(t === '' ? [] : [t])]);
+  const err = checkValue(LOG_OPTION, [...terms, ...(t === '' ? [] : [t])]);
   return (
     <div className="grid gap-1.5">
       <div className="flex items-center gap-2 text-sm font-medium">
-        <span>What a failed sign-in looks like</span>
-        <Opt>ban_logterm</Opt>
+        <span>{tx('banip', 'advanced.logterm.label')}</span>
+        <Opt>{LOG_OPTION}</Opt>
       </div>
       <ul className="flex flex-col gap-1">
         {terms.map((x) => (
@@ -583,12 +936,12 @@ function LogTerms({ o, set }: { o: Options; set: (n: OptionName, v: OptionValue)
               className="h-6 px-2 text-xs"
               onClick={() => {
                 set(
-                  'ban_logterm',
+                  LOG_OPTION,
                   terms.filter((y) => y !== x),
                 );
               }}
             >
-              Remove
+              {tx('banip', 'feedSheet.remove')}
             </Button>
           </li>
         ))}
@@ -603,7 +956,7 @@ function LogTerms({ o, set }: { o: Options; set: (n: OptionName, v: OptionValue)
               variant="outline"
               className="h-7 text-xs"
               onClick={() => {
-                set('ban_logterm', [...terms, p.value]);
+                set(LOG_OPTION, [...terms, p.value]);
               }}
             >
               + {p.label}
@@ -615,28 +968,25 @@ function LogTerms({ o, set }: { o: Options; set: (n: OptionName, v: OptionValue)
         onSubmit={(e) => {
           e.preventDefault();
           if (t !== '' && err === null) {
-            set('ban_logterm', [...terms, t]);
+            set(LOG_OPTION, [...terms, t]);
             setT('');
           }
         }}
       >
         <Input
-          aria-label="A pattern of your own"
+          aria-label={tx('banip', 'advanced.logterm.own')}
           value={t}
-          placeholder="A pattern of your own"
+          placeholder={tx('banip', 'advanced.logterm.own')}
           className="font-mono text-xs"
           onChange={(e) => {
             setT(e.target.value);
           }}
         />
         <Button type="submit" variant="outline" disabled={t === '' || err !== null}>
-          Add
+          {tx('banip', 'protection.asns.add')}
         </Button>
       </form>
-      <p className="text-xs text-muted-foreground">
-        Patterns (regular expressions) for log lines; banIP takes the last address in the line, or the first with “first:” in
-        front (web server logs).
-      </p>
+      <p className="text-xs text-muted-foreground">{tx('banip', 'advanced.logterm.hint')}</p>
     </div>
   );
 }
@@ -683,15 +1033,20 @@ function CustomFile({ c, onChanged }: { c: BanipConfig; onChanged: () => void })
   };
   return (
     <section className="flex flex-col gap-3 border-t pt-5">
-      <h3 className="text-sm font-semibold">Your own lists’ file</h3>
+      <h3 className="text-sm font-semibold">{tx('banip', 'advanced.custom.title')}</h3>
       <p className="text-xs text-muted-foreground">
-        banIP reads /etc/banip/banip.custom.feeds instead of its own catalogue when it isn’t empty. MilkFlint keeps it as banIP’s
-        catalogue with your lists added, and again after an upgrade brings a new catalogue.{' '}
-        {c.custom?.state === 'edited'
-          ? 'It was changed outside this page (by hand or LuCI): take it over to edit your lists here, or go back to banIP’s.'
-          : own.length === 0
-            ? 'You have no lists of your own now.'
-            : `Yours: ${own.map((f) => f.name).join(', ')}.`}
+        <T
+          ns="banip"
+          k="advancedSheet.banIPReadsEtcBanipBanipCustomFeeds"
+          values={{
+            value:
+              c.custom?.state === 'edited'
+                ? tx('banip', 'advanced.custom.edited')
+                : own.length === 0
+                  ? tx('banip', 'advanced.custom.none')
+                  : tx('banip', 'advancedSheet.yours', { value: own.map((f) => f.name).join(', ') }),
+          }}
+        />
       </p>
       <div className="flex flex-wrap gap-2">
         {c.custom?.state === 'edited' && (
@@ -700,15 +1055,15 @@ function CustomFile({ c, onChanged }: { c: BanipConfig; onChanged: () => void })
             variant="outline"
             disabled={busy !== undefined}
             onClick={() => {
-              run('adopt', () => customFile('adopt'), 'Taken over: its lists that differ from banIP’s are yours now.');
+              run('adopt', () => customFile('adopt'), tx('banip', 'advanced.custom.adopted'));
             }}
           >
             {busy === 'adopt' && <LoaderCircleIcon className="animate-spin" />}
-            Take it over
+            {tx('banip', 'advanced.custom.adopt')}
           </Button>
         )}
         <Button size="sm" variant="outline" disabled={own.length === 0} onClick={exportOwn}>
-          <DownloadIcon /> Export your lists
+          <DownloadIcon /> {tx('banip', 'advanced.custom.export')}
         </Button>
         <Button
           size="sm"
@@ -716,7 +1071,7 @@ function CustomFile({ c, onChanged }: { c: BanipConfig; onChanged: () => void })
           disabled={busy !== undefined || c.custom?.state === 'edited'}
           onClick={() => file.current?.click()}
         >
-          <UploadIcon /> Import lists
+          <UploadIcon /> {tx('banip', 'advanced.custom.import')}
         </Button>
         <input
           ref={file}
@@ -727,7 +1082,7 @@ function CustomFile({ c, onChanged }: { c: BanipConfig; onChanged: () => void })
             const f = e.target.files?.[0];
             if (f !== undefined)
               void f.text().then((x) => {
-                run('import', () => importFeeds(x), 'Imported.');
+                run('import', () => importFeeds(x), tx('banip', 'advanced.custom.imported'));
               });
             e.target.value = '';
           }}
@@ -739,10 +1094,10 @@ function CustomFile({ c, onChanged }: { c: BanipConfig; onChanged: () => void })
             className="text-destructive"
             disabled={busy !== undefined}
             onClick={() => {
-              run('reset', () => customFile('reset'), 'Back to banIP’s own catalogue.');
+              run('reset', () => customFile('reset'), tx('banip', 'advanced.custom.resetDone'));
             }}
           >
-            Back to banIP’s catalogue
+            {tx('banip', 'advanced.custom.reset')}
           </Button>
         )}
       </div>
@@ -791,14 +1146,11 @@ function MailAccountForm({ c, onChanged }: { c: BanipConfig; onChanged: () => vo
   if (!installed) {
     return (
       <section className="flex flex-col gap-3 border-t pt-5">
-        <h3 className="text-sm font-semibold">Sending them</h3>
-        <p className="text-xs text-muted-foreground">
-          banIP sends mail with msmtp, which isn’t in the firmware. It’s a small package from OpenWrt’s feed (the router needs the
-          internet).
-        </p>
+        <h3 className="text-sm font-semibold">{tx('banip', 'advanced.mail.title')}</h3>
+        <p className="text-xs text-muted-foreground">{tx('banip', 'advanced.mail.missing')}</p>
         {install?.package === 'msmtp' && install.busy ? (
           <p className="flex items-center gap-2 text-sm text-muted-foreground">
-            <LoaderCircleIcon className="size-4 animate-spin" /> Installing msmtp…
+            <LoaderCircleIcon className="size-4 animate-spin" /> {tx('banip', 'advanced.mail.installing')}
           </p>
         ) : (
           <Button
@@ -807,14 +1159,20 @@ function MailAccountForm({ c, onChanged }: { c: BanipConfig; onChanged: () => vo
             className="w-fit"
             disabled={busy !== undefined}
             onClick={() => {
-              run('install', () => installPackage('msmtp'), 'Installing: this takes a moment.');
+              run('install', () => installPackage('msmtp'), tx('banip', 'advanced.mail.installStarted'));
             }}
           >
-            <DownloadIcon /> Install msmtp
+            <DownloadIcon /> {tx('banip', 'advanced.mail.install')}
           </Button>
         )}
         {install?.package === 'msmtp' && install.ok === false && (
-          <p className="text-xs text-destructive">The last install didn’t work: {install.log?.split('\n').slice(-2).join(' ')}</p>
+          <p className="text-xs text-destructive">
+            <T
+              ns="banip"
+              k="advancedSheet.theLastInstallDidntWork"
+              values={{ value: install.log?.split('\n').slice(-2).join(' ') }}
+            />
+          </p>
         )}
         {note !== undefined && <p className="text-xs text-muted-foreground">{note}</p>}
       </section>
@@ -844,17 +1202,18 @@ function MailAccountForm({ c, onChanged }: { c: BanipConfig; onChanged: () => vo
   );
   return (
     <section className="flex flex-col gap-3 border-t pt-5">
-      <h3 className="text-sm font-semibold">Sending them</h3>
+      <h3 className="text-sm font-semibold">{tx('banip', 'advanced.mail.title')}</h3>
       <p className="text-xs text-muted-foreground">
-        The mail server msmtp sends through, as the account {m?.profile ?? 'ban_notify'} in /etc/msmtprc (only root can read it).
-        {m?.elsewhere === true ? ' That file has an account of this name of its own too: the one here comes after it.' : ''}
+        {tx('banip', 'advancedSheet.theMailServerMsmtpSendsThroughAs')} {m?.profile ?? 'ban_notify'}
+        {carryOn(tx('banip', 'advancedSheet.inEtcMsmtprcOnlyRootCanRead'))}
+        {m?.elsewhere === true ? tx('banip', 'advancedSheet.thatFileHasAnAccountOfThis') : ''}
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
-        {input('host', 'Server', { placeholder: 'smtp.example.com', mono: true })}
-        {input('port', 'Port', { type: 'number' })}
+        {input('host', tx('banip', 'advanced.mail.server'), { placeholder: 'smtp.example.com', mono: true })}
+        {input('port', tx('banip', 'advanced.mail.port'), { type: 'number' })}
         <div className="grid gap-1 text-sm">
           <span id="banip-mail-tls" className="font-medium">
-            Encryption
+            {tx('banip', 'advanced.mail.tls')}
           </span>
           <Select
             value={f.tls}
@@ -866,36 +1225,40 @@ function MailAccountForm({ c, onChanged }: { c: BanipConfig; onChanged: () => vo
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="starttls">STARTTLS (port 587)</SelectItem>
-              <SelectItem value="tls">TLS (port 465)</SelectItem>
-              <SelectItem value="off">None</SelectItem>
+              <SelectItem value="starttls">{tx('banip', 'advanced.mail.tls.starttls')}</SelectItem>
+              <SelectItem value="tls">{tx('banip', 'advanced.mail.tls.tls')}</SelectItem>
+              <SelectItem value="off">{tx('banip', 'advanced.mail.tls.off')}</SelectItem>
             </SelectContent>
           </Select>
         </div>
-        {input('from', 'Sent as', { placeholder: 'router@example.com', mono: true })}
-        {input('user', 'User name')}
-        {input('password', m?.password === true ? 'Password (kept if empty)' : 'Password', { type: 'password' })}
+        {input('from', tx('banip', 'advanced.mail.from'), { placeholder: 'router@example.com', mono: true })}
+        {input('user', tx('banip', 'advanced.mail.user'))}
+        {input(
+          'password',
+          m?.password === true ? tx('banip', 'advanced.mail.passwordKept') : tx('banip', 'advanced.mail.password'),
+          { type: 'password' },
+        )}
       </div>
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
           disabled={busy !== undefined || bad}
           onClick={() => {
-            run('save', () => saveMail(f), 'Saved.');
+            run('save', () => saveMail(f), tx('banip', 'page.applied.saved'));
           }}
         >
           {busy === 'save' && <LoaderCircleIcon className="animate-spin" />}
-          Save the account
+          {tx('banip', 'advanced.mail.save')}
         </Button>
         <Button
           size="sm"
           variant="outline"
           disabled={busy !== undefined}
           onClick={() => {
-            run('test', testMail, 'Sent: it goes out with the next minute. msmtp’s answer is in the system log.');
+            run('test', testMail, tx('banip', 'advanced.mail.testSent'));
           }}
         >
-          Send a test mail
+          {tx('banip', 'advanced.mail.test')}
         </Button>
       </div>
       {note !== undefined && <p className="text-xs text-muted-foreground">{note}</p>}
@@ -906,7 +1269,7 @@ function MailAccountForm({ c, onChanged }: { c: BanipConfig; onChanged: () => vo
 const tabOf = (name: OptionName): TabId => {
   for (const [tab, groups] of Object.entries(FIELDS) as [TabId, (typeof FIELDS)[TabId]][])
     if (groups.some((g) => g.fields.some((f) => f.name === name))) return tab;
-  return name === 'ban_logterm' ? 'logging' : 'general';
+  return name === LOG_OPTION ? 'logging' : 'general';
 };
 
 export function AdvancedSheet({
@@ -921,7 +1284,10 @@ export function AdvancedSheet({
   onChanged: () => void;
 }): ReactElement {
   const id = useId();
-  const names = [...Object.values(FIELDS).flatMap((g) => g.flatMap((x) => x.fields.map((f) => f.name))), 'ban_logterm' as const];
+  const names: OptionName[] = [
+    ...Object.values(FIELDS).flatMap((g) => g.flatMap((x) => x.fields.map((f) => f.name))),
+    LOG_OPTION,
+  ];
   const saved: Options = {};
   for (const n of names) saved[n] = c.options?.[n] ?? null;
   const [o, setO] = useState<Options>(saved);
@@ -940,7 +1306,7 @@ export function AdvancedSheet({
     if (e !== null) errors[n] = zeros ?? ERR[e] ?? e;
   }
   const split = Number(effective(o, 'ban_splitsize'));
-  if (split > 0 && split < 512) errors.ban_splitsize = '0, or 512 and more.';
+  if (split > 0 && split < 512) errors.ban_splitsize = tx('banip', 'advanced.splitsize.error');
   const wrong = new Set(Object.keys(errors).map((k) => tabOf(k as OptionName)));
   const changes = optionChanges(saved, o);
   const count = Object.keys(changes).length;
@@ -955,13 +1321,13 @@ export function AdvancedSheet({
       <SheetContent aria-describedby={`${id}-desc`} className="sm:max-w-2xl">
         <div className="pt-4">
           <div className="px-6">
-            <SheetTitle className="pr-8">Advanced banIP settings</SheetTitle>
+            <SheetTitle className="pr-8">{tx('banip', 'advanced.title')}</SheetTitle>
             <SheetDescription id={`${id}-desc`} className="mt-0.5 text-xs">
-              Everything else banIP takes, as in LuCI. Only what you change is saved; most of it restarts banIP for a moment.
+              {tx('banip', 'advanced.description')}
             </SheetDescription>
           </div>
           <Tabs
-            label="Settings"
+            label={tx('banip', 'advanced.tabs')}
             prefix="banip-adv"
             value={tab}
             onChange={setTab}
@@ -975,7 +1341,7 @@ export function AdvancedSheet({
                   {wrong.has(t.id) && (
                     <>
                       <span className="size-1.5 rounded-full bg-destructive" aria-hidden="true" />
-                      <span className="sr-only">(has a problem)</span>
+                      <span className="sr-only">{tx('banip', 'advanced.tab.problem')}</span>
                     </>
                   )}
                 </span>
@@ -991,13 +1357,25 @@ export function AdvancedSheet({
                 <>
                   {t.id === 'general' && c.runtime !== null && c.runtime !== undefined && (
                     <p className="text-xs text-muted-foreground">
-                      banIP found: {c.runtime.devices.length > 0 ? c.runtime.devices.join(', ') : 'no device'} (
-                      {c.runtime.interfaces.length > 0 ? c.runtime.interfaces.join(', ') : 'no interface'})
-                      {c.runtime.uplink.length > 0 ? `, its own addresses ${c.runtime.uplink.join(', ')}` : ''}. Its table has{' '}
+                      {tx('banip', 'advancedSheet.banIPFound')}{' '}
+                      {c.runtime.devices.length > 0 ? c.runtime.devices.join(', ') : tx('banip', 'advanced.found.noDevice')} (
+                      {c.runtime.interfaces.length > 0
+                        ? c.runtime.interfaces.join(', ')
+                        : tx('banip', 'advanced.found.noInterface')}
+                      )
+                      {c.runtime.uplink.length > 0
+                        ? tx('banip', 'advancedSheet.itsOwnAddresses', { value: c.runtime.uplink.join(', ') })
+                        : ''}
+                      {tx('banip', 'advancedSheet.itsTableHas')}{' '}
                       {c.runtime.counts !== null && c.runtime.counts !== undefined
-                        ? `${String(c.runtime.counts.chains)} chains, ${String(c.runtime.counts.sets)} sets and ${String(c.runtime.counts.rules)} rules`
-                        : 'nothing loaded'}
-                      ; it uses {String(c.runtime.system.cores)} cores and {c.runtime.system.fetch ?? 'no download tool'}.
+                        ? tx('banip', 'advancedSheet.chainsSetsAndRules', {
+                            chains: String(c.runtime.counts.chains),
+                            sets: String(c.runtime.counts.sets),
+                            rules: String(c.runtime.counts.rules),
+                          })
+                        : tx('banip', 'advancedSheet.nothingLoaded')}
+                      {tx('banip', 'advancedSheet.itUses')} {String(c.runtime.system.cores)}{' '}
+                      {tx('banip', 'advancedSheet.coresAnd')} {c.runtime.system.fetch ?? tx('banip', 'advanced.found.noFetch')}.
                     </p>
                   )}
                   {FIELDS[t.id].map((g) => (
@@ -1006,13 +1384,16 @@ export function AdvancedSheet({
                       {g.fields.map((d) => (
                         <Row key={d.name} def={d} o={o} saved={saved} c={c} set={set} error={errors[d.name]} />
                       ))}
-                      {g.title === 'The log monitor' && <LogTerms o={o} set={set} />}
+                      {g.logTerms === true && <LogTerms o={o} set={set} />}
                     </section>
                   ))}
                   {t.id === 'firewall' && (c.managed?.wireguard.length ?? 0) > 0 && (
                     <p className="text-xs text-muted-foreground">
-                      Always let through by MilkFlint: UDP {c.managed?.wireguard.join(', ')} (WireGuard: Remote access), so
-                      devices away from home connect whatever the lists say.
+                      <T
+                        ns="banip"
+                        k="advancedSheet.alwaysLetThroughByMilkFlintUDPWireGuard"
+                        values={{ value: c.managed?.wireguard.join(', ') }}
+                      />
                     </p>
                   )}
                   {t.id === 'downloads' && <CustomFile c={c} onChanged={onChanged} />}
@@ -1025,14 +1406,14 @@ export function AdvancedSheet({
         <div className="flex items-center justify-between gap-3 border-t px-6 py-3">
           <p className="text-xs text-muted-foreground">
             {invalid
-              ? 'Fix what’s marked to save.'
+              ? tx('banip', 'advanced.footer.invalid')
               : count === 0
-                ? 'No changes yet.'
-                : `${String(count)} option${count === 1 ? '' : 's'} to change.`}
+                ? tx('banip', 'advanced.footer.none')
+                : tx('banip', 'advanced.footer.count', { count })}
           </p>
           <div className="flex gap-2">
             <Button variant="ghost" onClick={onClose}>
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
             <Button
               disabled={invalid || count === 0}
@@ -1040,7 +1421,7 @@ export function AdvancedSheet({
                 onSave(changes);
               }}
             >
-              Save &amp; apply
+              {tx('common', 'saveApply')}
             </Button>
           </div>
         </div>

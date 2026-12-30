@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // Router access: who can sign in to these pages, LuCI and SSH, and how;
 // LuCI's Administration pages in one (Router Password, SSH Access, SSH-Keys,
 // HTTP(S) Access, Repository Public Keys). It opens on the answer: is a
@@ -32,11 +34,26 @@ import { ServersTab } from './ssh/servers-tab';
 type Tab = 'password' | 'https' | 'ssh' | 'ssh-keys' | 'package-keys';
 
 const TABS: readonly { id: Tab; label: string }[] = [
-  { id: 'password', label: 'Password' },
+  {
+    id: 'password',
+    get label(): string {
+      return tx('admin-password', 'page.password');
+    },
+  },
   { id: 'https', label: 'HTTPS' },
   { id: 'ssh', label: 'SSH' },
-  { id: 'ssh-keys', label: 'SSH keys' },
-  { id: 'package-keys', label: 'Package keys' },
+  {
+    id: 'ssh-keys',
+    get label(): string {
+      return tx('admin-password', 'page.sSHKeys');
+    },
+  },
+  {
+    id: 'package-keys',
+    get label(): string {
+      return tx('admin-password', 'page.packageKeys');
+    },
+  },
 ];
 
 const tabTo = (tab: Tab): PageLink => tabLink('admin-password', tab, 'password');
@@ -62,7 +79,9 @@ function sshAnswerOf(data: SshState | undefined): SshAnswer | undefined {
 
 /** Where the password is asked for. */
 function whereOf(ssh: SshAnswer | undefined): string {
-  return ssh !== undefined && (!ssh.on || !ssh.passwords) ? 'here and in LuCI' : 'here, in LuCI and over SSH';
+  return ssh !== undefined && (!ssh.on || !ssh.passwords)
+    ? tx('admin-password', 'page.hereAndInLuCI')
+    : tx('admin-password', 'page.hereInLuCIAndOverSSH');
 }
 
 function passwordAnswer(
@@ -73,58 +92,75 @@ function passwordAnswer(
   switch (password) {
     case 'set':
       return {
-        badge: <Badge variant="success">Password set</Badge>,
-        text: `Signing in ${where} needs it.${ssh?.on === true && ssh.passwords ? ' An SSH key signs in without it.' : ''}`,
-        next: 'Change it',
+        badge: <Badge variant="success">{tx('admin-password', 'answer.set.badge')}</Badge>,
+        text: tx('admin-password', 'page.signingInNeedsIt', {
+          where,
+          value: ssh?.on === true && ssh.passwords ? tx('admin-password', 'page.anSSHKeySignsInWithoutIt') : '',
+        }),
+        next: tx('admin-password', 'answer.set.next'),
       };
     case 'none':
       return {
-        badge: <Badge variant="warning">No password</Badge>,
-        text: `Anyone on your network can sign in ${where}. A new or reset router starts without one, with Wi-Fi off, so only a device on a cable can get in until you set it.`,
-        next: 'Set one',
+        badge: <Badge variant="warning">{tx('admin-password', 'answer.none.badge')}</Badge>,
+        text: tx('admin-password', 'page.anyoneOnYourNetworkCanSignIn', { where }),
+        next: tx('admin-password', 'answer.none.next'),
       };
     case 'old-default':
       return {
-        badge: <Badge variant="warning">Default password</Badge>,
-        text: `It’s the old default password, so anyone on your network can sign in ${where}.`,
-        next: 'Change it',
+        badge: <Badge variant="warning">{tx('admin-password', 'answer.oldDefault.badge')}</Badge>,
+        text: tx('admin-password', 'page.itsTheOldDefaultPasswordSoAnyone', { where }),
+        next: tx('admin-password', 'answer.set.next'),
       };
   }
 }
-
-const plural = (n: number, one: string): string => `${String(n)} ${one}${n === 1 ? '' : 's'}`;
 
 function SshCell({ ssh, failed }: { ssh: SshAnswer | undefined; failed: boolean }): ReactElement {
   if (ssh === undefined) {
     return (
       <AnswerCell
         title="SSH"
-        value={failed ? <Badge variant="destructive">Couldn’t check</Badge> : <Skeleton className="h-6 w-24 rounded-full" />}
+        value={
+          failed ? (
+            <Badge variant="destructive">{tx('admin-password', 'summary.https.failed.badge')}</Badge>
+          ) : (
+            <Skeleton className="h-6 w-24 rounded-full" />
+          )
+        }
       >
-        {failed ? 'The router didn’t say how SSH is set: see the SSH tab.' : undefined}
+        {failed ? tx('admin-password', 'page.theRouterDidntSayHowSSHIs') : undefined}
       </AnswerCell>
     );
   }
   const badge = !ssh.on ? (
-    <Badge variant="secondary">Off</Badge>
+    <Badge variant="secondary">{tx('admin-password', 'page.off')}</Badge>
   ) : !ssh.passwords && ssh.keys === 0 ? (
-    <Badge variant="warning">Check your keys</Badge>
+    <Badge variant="warning">{tx('admin-password', 'page.checkYourKeys')}</Badge>
   ) : !ssh.passwords ? (
-    <Badge variant="success">Keys only</Badge>
+    <Badge variant="success">{tx('admin-password', 'page.keysOnly')}</Badge>
   ) : ssh.keys > 0 ? (
-    <Badge variant="success">Keys and password</Badge>
+    <Badge variant="success">{tx('admin-password', 'page.keysAndPassword')}</Badge>
   ) : (
-    <Badge variant="info">Password only</Badge>
+    <Badge variant="info">{tx('admin-password', 'page.passwordOnly')}</Badge>
   );
   return (
     <AnswerCell
       title="SSH"
       value={badge}
-      action={<GoLink to={tabTo(ssh.keys === 0 ? 'ssh-keys' : 'ssh')}>{ssh.keys === 0 ? 'Add a key' : 'SSH settings'}</GoLink>}
+      action={
+        <GoLink to={tabTo(ssh.keys === 0 ? 'ssh-keys' : 'ssh')}>
+          {ssh.keys === 0 ? tx('admin-password', 'page.addAKey') : tx('admin-password', 'page.sSHSettings')}
+        </GoLink>
+      }
     >
       {ssh.on
-        ? `On port ${ssh.ports.join(' and ')}, ${ssh.keys === 0 ? 'no confirmed sign-in keys' : `${plural(ssh.keys, 'key')} of a supported type`}.`
-        : 'Nothing answers SSH.'}
+        ? tx('admin-password', 'page.onPort', {
+            value: listFormat().format(ssh.ports),
+            value2:
+              ssh.keys === 0
+                ? tx('admin-password', 'page.noConfirmedSignInKeys')
+                : tx('admin-password', 'page.countPluralOneOtherOfASupported', { count: ssh.keys }),
+          })
+        : tx('admin-password', 'page.nothingAnswersSSH')}
     </AnswerCell>
   );
 }
@@ -176,29 +212,45 @@ export function RouterAccessPage(): ReactElement {
 
   return (
     <>
-      <PageHeader title="Router access" description="Who can sign in to these pages, LuCI and SSH, and how." />
+      <PageHeader
+        title={tx('admin-password', 'header.title')}
+        description={tx('admin-password', 'page.whoCanSignInToThesePages')}
+      />
       <div className="flex flex-col gap-4">
         {h.state.phase === 'moved' ? (
           <Moved url={h.state.url} fingerprint={h.fingerprint} />
         ) : (
           <ApplyStatus state={last === 'https' ? h.state : last === 'ssh' ? sshApply.state : status} />
         )}
-        <Answer columns={3} label="Router access now">
-          <AnswerCell title="Who can sign in" value={pa.badge} action={<GoLink to={tabTo('password')}>{pa.next}</GoLink>}>
+        <Answer columns={3} label={tx('admin-password', 'page.routerAccessNow')}>
+          <AnswerCell
+            title={tx('admin-password', 'summary.signIn.title')}
+            value={pa.badge}
+            action={<GoLink to={tabTo('password')}>{pa.next}</GoLink>}
+          >
             {pa.text}
           </AnswerCell>
           {httpsFailed ? (
-            <AnswerCell title="Encrypted connection (HTTPS)" value={<Badge variant="destructive">Couldn’t check</Badge>}>
-              The router didn’t say what its web server does: see the HTTPS tab.
+            <AnswerCell
+              title={tx('admin-password', 'summary.https.title')}
+              value={<Badge variant="destructive">{tx('admin-password', 'summary.https.failed.badge')}</Badge>}
+            >
+              {tx('admin-password', 'page.theRouterDidntSayWhatItsWeb')}
             </AnswerCell>
           ) : h.data === undefined ? (
-            <AnswerCell title="Encrypted connection (HTTPS)" value={<Skeleton className="h-6 w-20 rounded-full" />} />
+            <AnswerCell
+              title={tx('admin-password', 'summary.https.title')}
+              value={<Skeleton className="h-6 w-20 rounded-full" />}
+            />
           ) : (
             <AnswerCell
-              title="Encrypted connection (HTTPS)"
+              title={tx('admin-password', 'summary.https.title')}
               value={ha.badge}
               action={
-                ha.next ?? (h.form === undefined ? undefined : <GoLink to={tabTo('https')}>HTTPS and the certificate</GoLink>)
+                ha.next ??
+                (h.form === undefined ? undefined : (
+                  <GoLink to={tabTo('https')}>{tx('admin-password', 'summary.https.jump')}</GoLink>
+                ))
               }
             >
               {ha.text}
@@ -207,7 +259,7 @@ export function RouterAccessPage(): ReactElement {
           <SshCell ssh={sshAnswer} failed={sshFailed} />
         </Answer>
         <Tabs
-          label="Router access"
+          label={tx('admin-password', 'header.title')}
           prefix="ra"
           items={TABS}
           value={tab}

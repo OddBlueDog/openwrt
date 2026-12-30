@@ -1,3 +1,7 @@
+import { modeLabel } from './priority-labels';
+import { readStateLabel } from '../sqm/priority-readings';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { evaluate } from '@tanstack/react-form';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
@@ -35,16 +39,8 @@ import { modes, SWARM, trustProblem } from './priorities';
 import { MatchActivity, TransferActivity } from './priority-activity';
 import { Rules } from './priority-rules';
 import { DeviceTrust, PriorityAlerts } from './priority-trust';
-import { anyDevice, type PriorityDevice } from './priority-devices';
-import {
-  libraryProblem,
-  maxRules,
-  newRule,
-  type PriorityRule,
-  ruleProblem,
-  serviceProblem,
-  type Service,
-} from './priority-presets';
+import type { PriorityDevice } from './priority-devices';
+import { libraryProblem, maxRules, newRule, type PriorityRule, ruleProblem, ruleIssue, type Service } from './priority-presets';
 import { PrioritySheet } from './priority-sheet';
 import { backgroundRisk } from './background-risk';
 import { priorityQueries } from './queries';
@@ -74,34 +70,40 @@ function Arrival({ receive }: { receive: (entry: PriorityEntry | undefined) => v
 }
 
 type Form = SettingsFormApi<PriorityForm>;
-const title = (s: string): string => s.slice(0, 1).toUpperCase() + s.slice(1);
-const options = modes.map((value) => ({ value, label: title(value) }));
+const options = modes.map((value) => ({
+  value,
+  get label() {
+    return modeLabel(value);
+  },
+}));
 
 function SwarmSettings({ form, values, errors }: { form: Form; values: PriorityForm; errors: PriorityErrors }): ReactElement {
   const off = values.p2p === 'off';
   return (
     <MoreSettings
-      title="P2P detection thresholds"
-      summary={`${values.p2pPeers} peers · ${values.p2pMinMbit} Mbit/s`}
+      title={tx('priorities', 'prioritySettings.p2PDetectionThresholds')}
+      summary={tx('priorities', 'prioritySettings.peersMbitS', { p2pPeers: values.p2pPeers, p2pMinMbit: values.p2pMinMbit })}
       forceOpen={errors.p2pPeers !== undefined || errors.p2pMinMbit !== undefined}
     >
       {(
         [
           {
             id: 'p2pPeers',
-            label: 'Peers that make a swarm',
-            unit: 'peers',
+            label: tx('priorities', 'prioritySettings.peersThatMakeASwarm'),
+            unit: tx('priorities', 'prioritySettings.peers'),
             mode: 'numeric',
-            hint: `Remote IPs on one local port. Default ${String(SWARM.peers.usual)}.`,
-            why: 'Peers must send and receive data. Each IP counts once per protocol. Lower thresholds may include game lobbies.',
+            hint: tx('priorities', 'prioritySettings.remoteIPsOnOneLocalPortDefault', { usual: String(SWARM.peers.usual) }),
+            why: tx('priorities', 'prioritySettings.peersMustSendAndReceiveDataEach'),
           },
           {
             id: 'p2pMinMbit',
-            label: 'Slowest swarm to count',
-            unit: 'Mbit/s',
+            label: tx('priorities', 'prioritySettings.slowestSwarmToCount'),
+            unit: tx('units', 'label.mbit'),
             mode: 'decimal',
-            hint: `Sustained upload or download speed across active peers. Usually ${String(SWARM.kbit.usual / 1000)}.`,
-            why: 'Several peers must share the traffic for about ten seconds, or four at twice the speed. Background treatment continues down to a quarter of this speed.',
+            hint: tx('priorities', 'prioritySettings.sustainedUploadOrDownloadSpeedAcrossActive', {
+              value: String(SWARM.kbit.usual / 1000),
+            }),
+            why: tx('priorities', 'prioritySettings.severalPeersMustShareTheTrafficFor'),
           },
         ] as const
       ).map((box) => (
@@ -113,7 +115,7 @@ function SwarmSettings({ form, values, errors }: { form: Form; values: PriorityF
               label={box.label}
               hint={box.hint}
               why={box.why}
-              status={off ? 'Turn on P2P transfers to change this.' : undefined}
+              status={off ? tx('priorities', 'prioritySettings.turnOnP2PTransfersToChangeThis') : undefined}
             >
               {(control) => (
                 <div className="flex items-center gap-2">
@@ -152,10 +154,10 @@ function LineSpeed({ form, values }: { form: Form; values: PriorityForm }): Reac
           field={field}
           id="lineMbit"
           layout="stacked"
-          label="Your download speed"
-          hint="Large downloads are judged against this while Smart Queue is off. P2P transfers don’t need it."
-          why="A download counts as large when it holds much of the line for a while. While Smart Queue is on, its download limit is used instead."
-          status={values.lineMbit === '' ? 'Large downloads are left alone until you enter it.' : undefined}
+          label={tx('priorities', 'prioritySettings.yourDownloadSpeed')}
+          hint={tx('priorities', 'prioritySettings.largeDownloadsAreJudgedAgainstThisWhile')}
+          why={tx('priorities', 'prioritySettings.whyADownloadCounts')}
+          status={values.lineMbit === '' ? tx('priorities', 'prioritySettings.largeDownloadsAreLeftAloneUntilYou') : undefined}
         >
           {(control) => (
             <div className="flex max-w-52 items-center gap-2">
@@ -171,7 +173,7 @@ function LineSpeed({ form, values }: { form: Form; values: PriorityForm }): Reac
                 onBlur={field.handleBlur}
               />
               <span id="lineMbit-unit" className="shrink-0 text-sm text-muted-foreground">
-                Mbit/s
+                {tx('units', 'label.mbit')}
               </span>
             </div>
           )}
@@ -188,10 +190,15 @@ function QueueAdvice({ form, values, data }: Pick<PriorityProps, 'form' | 'value
     return (
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm" role="status">
         <span>
-          Downloads will use one queue after saving.{' '}
-          {uploadOverride
-            ? 'Upload multi-queue stays on. You can change it in Smart Queue’s Advanced → Queue.'
-            : 'You can change this later in Smart Queue’s Advanced settings.'}
+          <T
+            ns="priorities"
+            k="prioritySettings.downloadsWillUseOneQueueAfterSaving"
+            values={{
+              value: uploadOverride
+                ? tx('priorities', 'prioritySettings.uploadMultiQueueStaysOnYouCan')
+                : tx('priorities', 'prioritySettings.youCanChangeThisLaterInSmart'),
+            }}
+          />
         </span>
         <Button
           size="sm"
@@ -201,7 +208,7 @@ function QueueAdvice({ form, values, data }: Pick<PriorityProps, 'form' | 'value
             form.setFieldValue('multiQueue', data.form.multiQueue);
           }}
         >
-          Undo queue change
+          {tx('priorities', 'prioritySettings.undoQueueChange')}
         </Button>
       </div>
     );
@@ -209,12 +216,16 @@ function QueueAdvice({ form, values, data }: Pick<PriorityProps, 'form' | 'value
   if (!backgroundRisk(values, data.sqm, uploadOverride)) return null;
   const customBackground = values.custom && values.rules.some((r) => r.enabled && r.priority === 'background');
   return (
-    <Note tone="warning" icon={<TriangleAlertIcon />} title="Background transfers can delay games and calls">
+    <Note
+      tone="warning"
+      icon={<TriangleAlertIcon />}
+      title={tx('priorities', 'prioritySettings.backgroundTransfersCanDelayGamesAndCalls')}
+    >
       <div className="flex flex-col items-start gap-2">
         <p>
-          {downloadRisk && 'One download queue can cut delays on a busy line, but may reduce top speed. '}
-          {uploadOverride && 'Upload multi-queue is on separately. Check Smart Queue’s Advanced → Queue. '}
-          {!customBackground && 'Observe keeps multi-queue and leaves transfers at their usual priority.'}
+          {downloadRisk && tx('priorities', 'prioritySettings.oneDownloadQueueCanCutDelaysOn')}
+          {uploadOverride && tx('priorities', 'prioritySettings.uploadMultiQueueIsOnSeparatelyCheck')}
+          {!customBackground && tx('priorities', 'prioritySettings.observeKeepsMultiQueueAndLeavesTransfers')}
         </p>
         {(downloadRisk || !customBackground) && (
           <div className="flex flex-wrap gap-2">
@@ -227,7 +238,7 @@ function QueueAdvice({ form, values, data }: Pick<PriorityProps, 'form' | 'value
                   form.setFieldValue('multiQueue', 'off');
                 }}
               >
-                Use one download queue
+                {tx('priorities', 'prioritySettings.useOneDownloadQueue')}
               </Button>
             )}
             {!customBackground && (
@@ -240,7 +251,7 @@ function QueueAdvice({ form, values, data }: Pick<PriorityProps, 'form' | 'value
                   if (values.downloads === 'background') form.setFieldValue('downloads', 'observe');
                 }}
               >
-                Observe transfers
+                {tx('priorities', 'prioritySettings.observeTransfers')}
               </Button>
             )}
           </div>
@@ -310,11 +321,11 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
   const deviceRead = useQuery(priorityQueries.devices());
   const devices = deviceRead.data ?? noDevices;
   const mapIssue = mapRead.isError
-    ? 'Read failed'
+    ? tx('priorities', 'prioritySettings.readFailed')
     : !mapRead.data
-      ? 'Loading…'
+      ? tx('priorities', 'prioritySettings.loading')
       : mapRead.data.length === 0
-        ? 'No enabled networks'
+        ? tx('priorities', 'prioritySettings.noEnabledNetworks')
         : undefined;
   const aps = mapRead.isError ? undefined : mapRead.data;
   const mapping = useMemo(() => {
@@ -404,22 +415,7 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
         const index = values.rules.findIndex((rule) => ruleProblem(rule) !== undefined);
         const rule = values.rules[index];
         if (rule && values.custom) {
-          const problem = ruleProblem(rule) ?? '';
-          const portField =
-            (rule.sourcePorts ?? '') !== '' && serviceProblem({ ...rule, sourcePorts: '' }) === undefined
-              ? 'source-ports'
-              : (rule.ports6 ?? '') !== '' && serviceProblem({ ...rule, ports6: '' }) === undefined
-                ? 'ports6'
-                : 'ports';
-          const part =
-            problem.includes('device') && rule.device !== anyDevice
-              ? 'device'
-              : problem.includes('destination subnet') || problem.includes('IP version')
-                ? 'subnet'
-                : problem.includes('port')
-                  ? portField
-                  : 'name';
-          workspace.reveal(index, part);
+          workspace.reveal(index, ruleIssue(rule)?.field ?? 'name');
         } else if (libraryProblem(values.presets) !== undefined) {
           ruleList.show({ page: 'list' });
         } else {
@@ -449,7 +445,9 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
     workspace.list.show(undefined);
     const initial = readPrioritySnapshot(client, { rows: 100 }).then(
       (data) => ({ data, at: Date.now() }),
-      (error: unknown) => ({ error: error instanceof Error ? error.message : 'Could not read connections.' }),
+      (error: unknown) => ({
+        error: error instanceof Error ? error.message : tx('priorities', 'prioritySettings.couldNotReadConnections'),
+      }),
     );
     setFinder({ kind: 'find', initial, guide });
   };
@@ -468,7 +466,7 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
       {arriving && <Arrival receive={receive} />}
       {shaping && queues.state === 'Unavailable' && (
         <Note tone="warning" icon={<TriangleAlertIcon />}>
-          Unable to confirm queue state. Waiting for a new internet queue reading.
+          {tx('priorities', 'prioritySettings.unableToConfirmQueueStateWaitingFor')}
         </Note>
       )}
       {issue && (
@@ -491,20 +489,20 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
           )}
           {status?.classifier_state === 'uncertain' && (
             <Note tone="warning" icon={<TriangleAlertIcon />}>
-              The saved classifier could not be confirmed. Rule matches are paused.{' '}
+              {tx('priorities', 'prioritySettings.theSavedClassifierCouldNotBeConfirmed')}{' '}
               <Button variant="link" type="button" onClick={refresh}>
-                Refresh saved settings
+                {tx('priorities', 'priorityDashboard.refreshSavedSettings')}
               </Button>
             </Note>
           )}
           {(status?.warning ?? '') !== '' ? (
             <Note tone="warning" icon={<TriangleAlertIcon />}>
-              {status?.warning} Check Eligible networks.
+              <T ns="priorities" k="prioritySettings.checkEligibleNetworks" values={{ value: status?.warning }} />
             </Note>
           ) : (
-            data.context.hasMarkRules && (
+            data.context.routeSkips.length > 0 && (
               <Note tone="warning" icon={<TriangleAlertIcon />}>
-                A VPN or routing policy may leave some devices out, even for sites that go direct. Check Eligible networks.
+                {tx('priorities', 'prioritySettings.aVPNOrRoutingPolicyMayLeave')}
               </Note>
             )
           )}
@@ -515,14 +513,14 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
         (shaping && /\bfwmark\s+(?!0(?:x0+)?(?:\s|$))/.test([sqm.iqdiscOpts, sqm.eqdiscOpts].join(' ')))) && (
         <Note tone="warning" icon={<TriangleAlertIcon />}>
           {shaping
-            ? 'A firewall DSCP rule or a CAKE mark mask may change which class is used.'
-            : 'A firewall DSCP rule may change the marks after these rules.'}
+            ? tx('priorities', 'prioritySettings.aFirewallDSCPRuleOrACAKE')
+            : tx('priorities', 'prioritySettings.aFirewallDSCPRuleMayChangeThe')}
         </Note>
       )}
       <Card aria-labelledby="priority-title" className="@container/config gap-0 pb-1">
         <CardContent className="min-w-0 px-4 @min-[32rem]/config:px-5">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4">
-            <CardTitle id="priority-title">What to mark</CardTitle>
+            <CardTitle id="priority-title">{tx('priorities', 'prioritySettings.whatToMark')}</CardTitle>
             <div className="grid w-full grid-cols-2 gap-2 @min-[32rem]/config:flex @min-[32rem]/config:w-auto @min-[32rem]/config:flex-wrap @max-[32rem]/config:[&>button]:h-11 @max-[32rem]/config:[&>button]:px-2">
               <Button
                 type="button"
@@ -532,20 +530,20 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                   find();
                 }}
               >
-                <SearchIcon aria-hidden /> Find traffic
+                <SearchIcon aria-hidden /> {tx('priorities', 'presetMenu.findTraffic')}
               </Button>
               <Button
                 variant="outline"
                 type="button"
-                aria-label="Application presets"
+                aria-label={tx('priorities', 'page.applicationPresets')}
                 onClick={() => {
                   ask(undefined);
                   workspace.list.show({ page: 'list' });
                 }}
               >
                 <LayoutGridIcon aria-hidden />
-                <span className="@min-[32rem]/config:hidden">Presets</span>
-                <span className="hidden @min-[32rem]/config:inline">Application presets</span>
+                <span className="@min-[32rem]/config:hidden">{tx('priorities', 'prioritySettings.presets')}</span>
+                <span className="hidden @min-[32rem]/config:inline">{tx('priorities', 'page.applicationPresets')}</span>
               </Button>
               <Button
                 variant="outline"
@@ -555,18 +553,30 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                   openAction({ action: 'manual' });
                 }}
               >
-                <PlusIcon aria-hidden /> Add rule
+                <PlusIcon aria-hidden /> {tx('priorities', 'prioritySettings.addRule')}
               </Button>
             </div>
           </div>
           {intent && (
-            <Note tone="info" className="pb-4" icon={<InfoIcon />} title="Custom rules and presets are paused">
+            <Note
+              tone="info"
+              className="pb-4"
+              icon={<InfoIcon />}
+              title={tx('priorities', 'prioritySettings.customRulesAndPresetsArePaused')}
+            >
               <p>
                 {activeCount === 0 ? (
-                  'Turn on custom rules to add a rule to your draft.'
+                  tx('priorities', 'prioritySettings.turnOnCustomRulesToAddA')
                 ) : (
                   <>
-                    Saving will also resume {activeCount} enabled {activeCount === 1 ? 'rule' : 'rules'}.
+                    <T
+                      ns="priorities"
+                      k="prioritySettings.savingWillAlsoResumeEnabled"
+                      values={{
+                        activeCount,
+                        value: tx('priorities', 'presetDialog.ruleWord', { count: activeCount }),
+                      }}
+                    />
                   </>
                 )}
               </p>
@@ -578,7 +588,7 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                     openAction(intent, true);
                   }}
                 >
-                  Turn on custom rules
+                  {tx('priorities', 'prioritySettings.turnOnCustomRules')}
                 </Button>
                 <Button
                   variant="ghost"
@@ -587,7 +597,7 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                     ask(undefined);
                   }}
                 >
-                  Cancel
+                  {tx('common', 'cancel')}
                 </Button>
               </div>
             </Note>
@@ -601,16 +611,20 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                     field={field}
                     id={key}
                     layout="toggle"
-                    label={key === 'automatic' ? 'Automatic traffic priorities' : 'Custom rules and presets'}
+                    label={
+                      key === 'automatic'
+                        ? tx('priorities', 'prioritySettings.automaticTrafficPriorities')
+                        : tx('priorities', 'prioritySettings.customRulesAndPresets')
+                    }
                     status={
                       key === 'custom' && !values.custom && saved.custom && active && saved.rules.length > 0
-                        ? 'Saving pauses these rules and keeps them for later.'
+                        ? tx('priorities', 'prioritySettings.savingPausesTheseRulesAndKeepsThem')
                         : undefined
                     }
                     hint={
                       key === 'automatic'
-                        ? 'Prioritise Teams and Zoom calls and manage file transfers.'
-                        : 'Set priorities by device, game or service.'
+                        ? tx('priorities', 'prioritySettings.prioritiseTeamsAndZoomCallsAndManage')
+                        : tx('priorities', 'prioritySettings.setPrioritiesByDeviceGameOrService')
                     }
                   >
                     {(control) => (
@@ -642,14 +656,14 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                         field={field}
                         id={name}
                         layout="stacked"
-                        label={name === 'p2p' ? 'P2P transfers' : 'Large downloads'}
+                        label={name === 'p2p' ? tx('priorities', 'page.p2PTransfers') : tx('priorities', 'page.largeDownloads')}
                         options={options}
                         hint={
                           name === 'p2p'
-                            ? 'File sharing across several peers on one local port.'
+                            ? tx('priorities', 'prioritySettings.fileSharingAcrossSeveralPeersOnOne')
                             : queueHasSpeed(sqm)
-                              ? 'Only sustained TCP downloads can move to Background. They’re judged against Smart Queue’s download limit.'
-                              : 'Only sustained TCP downloads can move to Background.'
+                              ? tx('priorities', 'prioritySettings.onlySustainedTCPDownloadsCanMoveTo')
+                              : tx('priorities', 'prioritySettings.onlySustainedTCPDownloadsCanMoveTo2')
                         }
                       />
                     )}
@@ -659,10 +673,10 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
               <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs text-muted-foreground">
                 <p>
                   {shaping
-                    ? 'Observe counts matches. Background lets other traffic go first.'
+                    ? tx('priorities', 'prioritySettings.observeCountsMatchesBackgroundLetsOtherTraffic')
                     : status?.restored === 'nowhere' || status?.restored === 'retrying'
-                      ? 'Observe counts matches. Background marks what your devices send.'
-                      : 'Observe counts matches. Background marks them, so Wi-Fi sends other traffic first.'}
+                      ? tx('priorities', 'prioritySettings.observeCountsMatchesBackgroundMarksWhatYour')
+                      : tx('priorities', 'prioritySettings.observeCountsMatchesBackgroundMarksThemSo')}
                 </p>
                 {saved.automatic && (
                   <Button
@@ -674,7 +688,7 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                       focusAfterRender(() => document.getElementById('priority-transfers'));
                     }}
                   >
-                    Calls and transfers <ChevronRightIcon />
+                    {tx('priorities', 'prioritySettings.callsAndTransfers')} <ChevronRightIcon />
                   </Button>
                 )}
               </div>
@@ -687,12 +701,16 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
               <Note
                 tone="warning"
                 icon={<TriangleAlertIcon />}
-                title={wasActive ? 'Conflicting LuCI options' : 'Queue options set in LuCI will change'}
+                title={
+                  wasActive
+                    ? tx('priorities', 'prioritySettings.conflictingLuCIOptions')
+                    : tx('priorities', 'prioritySettings.queueOptionsSetInLuCIWillChange')
+                }
               >
                 {wasActive
-                  ? (status?.queue === 'unsorted' ? 'Smart Queue isn’t sorting by mark now. ' : '') +
-                    'Check the queue mode, Diffserv and download wash settings.'
-                  : 'This queue has its own Diffserv, wash or mark-clearing options. Saving replaces them, and turning traffic priorities off puts them back.'}
+                  ? (status?.queue === 'unsorted' ? tx('priorities', 'prioritySettings.smartQueueIsntSortingByMarkNow') : '') +
+                    tx('priorities', 'prioritySettings.checkTheQueueModeDiffservAndDownload')
+                  : tx('priorities', 'prioritySettings.thisQueueHasItsOwnDiffservWash')}
                 {wasActive && !values.repair && (
                   <Button
                     type="button"
@@ -701,30 +719,38 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                       form.setFieldValue('repair', true);
                     }}
                   >
-                    Use recommended settings
+                    {tx('priorities', 'prioritySettings.useRecommendedSettings')}
                   </Button>
                 )}
               </Note>
             )}
             {preview && (
-              <Note tone="info" icon={<InfoIcon />} title="Changes on save">
-                {shaping
-                  ? 'Smart Queue will use the same priorities for uploads and replies.'
-                  : 'Smart Queue is set up to sort by these marks once you turn it on.'}{' '}
-                Turn both switches off to restore your previous settings.
+              <Note tone="info" icon={<InfoIcon />} title={tx('priorities', 'prioritySettings.changesOnSave')}>
+                <T
+                  ns="priorities"
+                  k="prioritySettings.turnBothSwitchesOffToRestoreYour"
+                  values={{
+                    value: shaping
+                      ? tx('priorities', 'prioritySettings.smartQueueWillUseTheSamePriorities')
+                      : tx('priorities', 'prioritySettings.smartQueueIsSetUpToSort'),
+                  }}
+                />
               </Note>
             )}
             {wasActive && (
               <>
                 {lan.state === 'Unsaved changes' && (
-                  <p className="text-xs">{shaping && 'Showing saved queues. '}Save or discard to resume rule activity.</p>
+                  <p className="text-xs">
+                    {shaping && tx('priorities', 'prioritySettings.showingSavedQueues')}
+                    {tx('priorities', 'prioritySettings.saveOrDiscardToResumeRuleActivity')}
+                  </p>
                 )}
                 {lan.state === 'Unavailable' && (
-                  <p className="text-xs">Outgoing matches unavailable. Waiting for the next counter reading.</p>
+                  <p className="text-xs">{tx('priorities', 'prioritySettings.outgoingMatchesUnavailableWaitingForTheNext')}</p>
                 )}
                 {lan.state === 'Updates paused' && (
                   <p role="status" className="text-xs">
-                    Outgoing matches · Updates paused
+                    {tx('priorities', 'prioritySettings.outgoingMatchesUpdatesPaused')}
                   </p>
                 )}
               </>
@@ -733,8 +759,8 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
             {!active && wasActive && (
               <Note tone="info" icon={<InfoIcon />}>
                 {sqm.queue === undefined
-                  ? 'Saving pauses detection. Rules and presets stay saved.'
-                  : 'Saving pauses detection and restores unchanged queue settings. Rules and presets stay saved.'}
+                  ? tx('priorities', 'prioritySettings.savingPausesDetectionRulesAndPresetsStay')
+                  : tx('priorities', 'prioritySettings.savingPausesDetectionAndRestoresUnchangedQueue')}
               </Note>
             )}
             <QueueAdvice form={form} values={values} data={data} />
@@ -748,20 +774,24 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
             {workspace.addition && (
               <div role="status" className="flex flex-wrap items-center justify-between gap-2 text-sm">
                 <span>
-                  Added{' '}
                   {workspace.addition.count === 1
-                    ? 'rule #' + String(workspace.addition.start + 1)
-                    : String(workspace.addition.count) + ' rules'}{' '}
-                  to the draft.
+                    ? tx('priorities', 'prioritySettings.addedToTheDraft', {
+                        value: tx('priorities', 'prioritySettings.rule') + String(workspace.addition.start + 1),
+                      })
+                    : tx('priorities', 'prioritySettings.addedRules', { count: workspace.addition.count })}
                 </span>
                 <Button variant="link" type="button" onClick={workspace.undo}>
-                  Undo addition
+                  {tx('priorities', 'prioritySettings.undoAddition')}
                 </Button>
               </div>
             )}
             {last && checked === true && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-                <span>{['Saved rule #' + String(last.index + 1), last.rule.name?.trim()].filter(Boolean).join(' · ')}</span>
+                <span>
+                  {[tx('priorities', 'prioritySettings.savedRule') + String(last.index + 1), last.rule.name?.trim()]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
                 <Button
                   variant="link"
                   type="button"
@@ -770,7 +800,7 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
                     check(last.index, e.currentTarget, shadowedRules(saved.rules, savedIgnores).has(last.index));
                   }}
                 >
-                  Check saved rule
+                  {tx('priorities', 'prioritySettings.checkSavedRule')}
                 </Button>
               </div>
             )}
@@ -825,11 +855,13 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
             {lan.history ? (
               <MatchActivity current={lan.history} rules={saved.rules} devices={devices} filter={filter} choose={choose} />
             ) : (
-              <p role="status">Outgoing matches · {lan.state}</p>
+              <p role="status">
+                <T ns="priorities" k="prioritySettings.outgoingMatches" values={{ state: readStateLabel(lan.state) }} />
+              </p>
             )}
             {saved.automatic && (
               <section tabIndex={-1} id="priority-transfers" className="grid min-w-0 gap-3 border-t pt-4">
-                <h3 className="font-semibold">Calls and transfers</h3>
+                <h3 className="font-semibold">{tx('priorities', 'prioritySettings.callsAndTransfers')}</h3>
                 <TransferActivity
                   custom={values.custom}
                   saved={saved}
@@ -853,14 +885,14 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
           }}
         >
           <header className="grid gap-1">
-            <SheetTitle>Device trust and alerts</SheetTitle>
-            <SheetDescription>Changes stay in your draft until you save.</SheetDescription>
+            <SheetTitle>{tx('priorities', 'priorityOverview.deviceTrustAndAlerts')}</SheetTitle>
+            <SheetDescription>{tx('priorities', 'prioritySettings.changesStayInYourDraftUntilYou')}</SheetDescription>
           </header>
           <DeviceTrust form={form} values={values} devices={devices} />
         </PrioritySheet>
       )}
       {workspace.list.view && (
-        <Suspense fallback={<p role="status">Opening application presets…</p>}>
+        <Suspense fallback={<p role="status">{tx('priorities', 'prioritySettings.openingApplicationPresets')}</p>}>
           <PresetDialog
             view={workspace.list.view}
             show={workspace.list.show}
@@ -879,7 +911,7 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
         </Suspense>
       )}
       {selected && (
-        <Suspense fallback={<p role="status">Opening Check rule…</p>}>
+        <Suspense fallback={<p role="status">{tx('priorities', 'prioritySettings.openingCheckRule')}</p>}>
           <PriorityCheck
             data={data}
             readings={readings}
@@ -893,7 +925,7 @@ export function PriorityCard({ form, values, data, errors, readings, refresh, re
         </Suspense>
       )}
       {finder && (
-        <Suspense fallback={<p role="status">Opening Find traffic…</p>}>
+        <Suspense fallback={<p role="status">{tx('priorities', 'prioritySettings.openingFindTraffic')}</p>}>
           <PriorityFinder
             start={finder}
             releaseInitial={releaseInitial}

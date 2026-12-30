@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Airtime fairness: a router service (features/airtime) looks at every Wi-Fi
 // device's link once a second and, on the bands whose policy is on
 // (milkflint.wifi.airtime_<band> '1'; anything else, unset too, is off), gives
@@ -52,8 +53,9 @@ export function airtimeMeasuring(forms: readonly { airtime: boolean }[]): boolea
 }
 
 /** What having it on costs, said under the switches */
-export const AIRTIME_COST_NOTE =
-  'While it’s on for any band, the router measures every Wi-Fi device once a second, which uses some CPU. It’s off unless you turn it on.';
+export function airtimeCostNote(): string {
+  return tx('wifi', 'airtime.costNote');
+}
 
 /**
  * What the policy does on a band: applied; switched off, so only watched; or
@@ -68,16 +70,30 @@ export function airtimeState(on: boolean, weights: boolean): AirtimeState {
 }
 
 export const AIRTIME_STATE_LABELS: Record<AirtimeState, string> = {
-  on: 'Policy on',
-  watching: 'Watching only',
-  unsupported: 'Not possible on this radio',
+  get on(): string {
+    return tx('wifi', 'airtime.state.on');
+  },
+  get watching(): string {
+    return tx('wifi', 'airtime.state.watching');
+  },
+  get unsupported(): string {
+    return tx('wifi', 'airtime.state.unsupported');
+  },
 };
 
 export const AIRTIME_CLASS_LABELS: Record<AirtimeClass, string> = {
-  full: 'Good link',
-  slow: 'Slow link',
-  weak: 'Weak link',
-  lost: 'Not answering',
+  get full(): string {
+    return tx('wifi', 'airtime.class.full');
+  },
+  get slow(): string {
+    return tx('wifi', 'airtime.class.slow');
+  },
+  get weak(): string {
+    return tx('wifi', 'airtime.class.weak');
+  },
+  get lost(): string {
+    return tx('wifi', 'airtime.class.lost');
+  },
 };
 
 /**
@@ -85,14 +101,14 @@ export const AIRTIME_CLASS_LABELS: Record<AirtimeClass, string> = {
  * one: below the band's very slow rate, where the slow ones are held back too.
  */
 export function airtimeLabel(cls: AirtimeClass, paced = false): string {
-  return cls === 'slow' && paced ? 'Very slow link' : AIRTIME_CLASS_LABELS[cls];
+  return cls === 'slow' && paced ? tx('wifi', 'airtime.class.verySlow') : AIRTIME_CLASS_LABELS[cls];
 }
 
 // ---- a band's settings: the rates that part the classes, and each paced
 // class's airtime goal. milkflint.wifi's airtime_<band>_<key>; unset is the
 // service's default, and so is anything that makes no sense (the service
 // checks for itself: settings_of() in
-// rust/crates/milkflint-collectors/src/airtime/model.rs).
+// rust/crates/milkflint-collectors/src/airtime/policy.rs).
 
 /**
  * full, pace, weak: useful rates in Mbit/s, each where a class starts (a good
@@ -110,17 +126,25 @@ export type AirtimeBandKey = (typeof AIRTIME_BAND_KEYS)[number];
  * With auto, a held-back device's share is its weight over the sum of the
  * weights of the devices wanting the air at that moment, a weight being
  * (useful rate / good-link rate) to the power of the strength: gentle 0.5,
- * balanced 1, strict 1.5 (the service's auto_pace(), airtime/model.rs).
+ * balanced 1, strict 1.5 (the service's auto_pace(), airtime/policy.rs).
  */
 export const AIRTIME_AUTOS = ['manual', 'gentle', 'balanced', 'strict'] as const;
 export type AirtimeAuto = (typeof AIRTIME_AUTOS)[number];
 export type AirtimeStrength = Exclude<AirtimeAuto, 'manual'>;
 export const AIRTIME_STRENGTHS: Record<AirtimeStrength, number> = { gentle: 0.5, balanced: 1, strict: 1.5 };
 export const AIRTIME_AUTO_LABELS: Record<AirtimeAuto, string> = {
-  manual: 'Goals set by hand',
-  gentle: 'Auto: gentle',
-  balanced: 'Auto: balanced',
-  strict: 'Auto: strict',
+  get manual(): string {
+    return tx('wifi', 'airtime.auto.manual');
+  },
+  get gentle(): string {
+    return tx('wifi', 'airtime.auto.gentle');
+  },
+  get balanced(): string {
+    return tx('wifi', 'airtime.auto.balanced');
+  },
+  get strict(): string {
+    return tx('wifi', 'airtime.auto.strict');
+  },
 };
 
 /** A strength by name as the service reads it; undefined for anything else (the goals) */
@@ -143,7 +167,7 @@ const RATE_KEYS: readonly AirtimeBandKey[] = ['full', 'pace', 'weak'];
 /** What the service takes: a rate from 1 to 10000 Mbit/s, a goal from 1 to 100% */
 const RATE_MAX = 10000;
 
-/** The service's defaults for a band (airtime/model.rs's `Band::full`, `pace`, `weak` and the goals) */
+/** The service's defaults for a band (airtime/policy.rs's `Band::full`, `pace`, `weak` and the goals) */
 export function airtimeBandDefaults(band: string): AirtimeBands {
   const narrow = band === '2g';
   return {
@@ -196,9 +220,10 @@ export function airtimeBandsErrors(b: AirtimeBands): Partial<Record<AirtimeBandK
     if (auto && MANUAL_KEYS.includes(key)) continue;
     const v = n[key];
     if (RATE_KEYS.includes(key)) {
-      if (v === undefined || v < 1 || v > RATE_MAX) errors[key] = `Use a rate from 1 to ${String(RATE_MAX)} Mbit/s.`;
+      if (v === undefined || v < 1 || v > RATE_MAX)
+        errors[key] = tx('wifi', 'airtime.useARateFrom1ToMbit', { RATE_MAX: String(RATE_MAX) });
     } else if (v === undefined || v < 1 || v > 100) {
-      errors[key] = 'Use 1 to 100%.';
+      errors[key] = tx('wifi', 'airtime.error.goal');
     }
   }
   if (auto) {
@@ -209,15 +234,15 @@ export function airtimeBandsErrors(b: AirtimeBands): Partial<Record<AirtimeBandK
       n.full !== undefined &&
       n.weak > n.full
     ) {
-      errors.weak = 'A very slow link can’t start above a good one.';
+      errors.weak = tx('wifi', 'airtime.error.verySlowAboveGood');
     }
     return errors;
   }
   if (errors.pace === undefined && errors.full === undefined && n.pace !== undefined && n.full !== undefined && n.pace > n.full) {
-    errors.pace = 'A slow link can’t start above a good one.';
+    errors.pace = tx('wifi', 'airtime.error.slowAboveGood');
   }
   if (errors.weak === undefined && errors.pace === undefined && n.weak !== undefined && n.pace !== undefined && n.weak > n.pace) {
-    errors.weak = 'A very slow link can’t start above a slow one.';
+    errors.weak = tx('wifi', 'airtime.error.verySlowAboveSlow');
   }
   return errors;
 }
@@ -262,7 +287,7 @@ export function airtimeBandValues(band: string, b: AirtimeBands): Record<string,
  * With auto, the useful rate in Mbit/s below which a slow link is held back
  * too: where its share beside one good link would be under four fifths of an
  * even split, that is its weight under 2/3; to one place, and not below the
- * weak rate (the service's auto_pace_rate(), airtime/model.rs).
+ * weak rate (the service's auto_pace_rate(), airtime/policy.rs).
  */
 export function airtimeAutoPaceRate(full: number, weak: number, strength: AirtimeStrength): number {
   const rate = Math.round(full * (2 / 3) ** (1 / AIRTIME_STRENGTHS[strength]) * 10) / 10;
@@ -283,13 +308,19 @@ export function airtimeAutoShare(rate: number, full: number, strength: AirtimeSt
 export function airtimeClassHint(cls: AirtimeClass, pacing = false): string {
   switch (cls) {
     case 'full':
-      return 'A full share of the air. Nothing is changed.';
+      return tx('wifi', 'airtime.classHint.full');
     case 'slow':
-      return `A reduced share of the air, smaller the slower the link.${pacing ? ' The slowest are also held back while a device with a good link is waiting.' : ''}`;
+      return tx('wifi', 'airtime.aReducedShareOfTheAirSmaller', {
+        value: pacing ? tx('wifi', 'airtime.theSlowestAreAlsoHeldBackWhile') : '',
+      });
     case 'weak':
-      return `A small share of the air, and only a frame or two of its traffic queued in the radio at a time.${pacing ? ' Held back while a device with a good link is waiting.' : ''}`;
+      return tx('wifi', 'airtime.aSmallShareOfTheAirAnd', {
+        value: pacing ? tx('wifi', 'airtime.heldBackWhileADeviceWithA') : '',
+      });
     case 'lost':
-      return `Frames to it keep failing while it’s awake: the smallest share, one frame at a time, until one is answered.${pacing ? ' Held back while a device with a good link is waiting.' : ''}`;
+      return tx('wifi', 'airtime.framesToItKeepFailingWhileIts', {
+        value: pacing ? tx('wifi', 'airtime.heldBackWhileADeviceWithA') : '',
+      });
   }
 }
 
@@ -299,8 +330,8 @@ export function airtimeClassHint(cls: AirtimeClass, pacing = false): string {
  */
 function waitingWords(competing: number | undefined): string {
   return competing === undefined || competing <= 1
-    ? 'a device with a better link is waiting'
-    : `${String(competing)} devices with better links are waiting`;
+    ? tx('wifi', 'airtime.aDeviceWithABetterLinkIs')
+    : tx('wifi', 'airtime.devicesWithBetterLinksAreWaiting', { competing: String(competing) });
 }
 
 /**
@@ -311,7 +342,7 @@ function waitingWords(competing: number | undefined): string {
  */
 export function airtimeTrimWords(pace: number, aim: number): string | undefined {
   if (aim <= 0 || pace <= 0 || Math.abs(pace - aim) < 10) return undefined;
-  return `Paced at ${airtimePacePercent(pace)} of the time by the driver’s estimate, which leaves out frames sent again: measured, that comes to its share.`;
+  return tx('wifi', 'airtime.pacedAtOfTheTimeByThe', { value: airtimePacePercent(pace) });
 }
 
 /** A pacing share (thousandths of the time) as a whole percent: 238 is "24%" */
@@ -346,28 +377,33 @@ export function airtimeDoing(
     competing?: number | undefined;
   } = {},
 ): string | undefined {
-  const sends = applied && tries > 0 ? ` Each frame is sent ${tries === 1 ? 'once' : `at most ${String(tries)} times`}.` : '';
+  const sends =
+    applied && tries > 0
+      ? tx('wifi', 'airtime.eachFrameIsSent', {
+          value: tries === 1 ? tx('wifi', 'airtime.once') : tx('wifi', 'airtime.atMostTimes', { tries: String(tries) }),
+        })
+      : '';
   const held =
     applied && pace > 0
       ? aim > 0
-        ? `Held to about ${airtimePacePercent(aim)} of the air while ${waitingWords(competing)}.`
-        : `Held to ${airtimePacePercent(pace)} of the time while a device with a good link is waiting.`
+        ? tx('wifi', 'airtime.heldToAboutOfTheAirWhile', { value: airtimePacePercent(aim), value2: waitingWords(competing) })
+        : tx('wifi', 'airtime.heldToOfTheTimeWhileA', { value: airtimePacePercent(pace) })
       : '';
-  const would = wouldPace ? ', and held back while a device with a good link is waiting.' : '.';
+  const would = wouldPace ? tx('wifi', 'airtime.andHeldBackWhileADeviceWith') : '.';
   switch (cls) {
     case 'full':
       return undefined;
     case 'slow':
       if (applied) return held === '' ? undefined : held;
-      return `With the policy on: a reduced share${would}`;
+      return tx('wifi', 'airtime.withThePolicyOnAReducedShare', { would });
     case 'weak':
       return applied
-        ? `Kept to a frame or two in the radio at a time.${held === '' ? '' : ` ${held}`}${sends}`
-        : `With the policy on: a small share, kept to a frame or two in the radio at a time${would}`;
+        ? tx('wifi', 'airtime.keptToAFrameOrTwoIn', { value: held === '' ? '' : ` ${held}`, sends })
+        : tx('wifi', 'airtime.withThePolicyOnASmallShare', { would });
     case 'lost':
       return applied
-        ? `Kept to one frame in the radio at a time until it answers.${held === '' ? '' : ` ${held}`}${sends}`
-        : `With the policy on: the smallest share, one frame in the radio at a time until it answers${would}`;
+        ? tx('wifi', 'airtime.keptToOneFrameInTheRadio', { value: held === '' ? '' : ` ${held}`, sends })
+        : tx('wifi', 'airtime.withThePolicyOnTheSmallestShare', { would });
   }
 }
 
@@ -377,7 +413,7 @@ export function airtimeDoing(
  */
 export function airtimeHeldWords(held: number): string | undefined {
   if (!Number.isFinite(held) || held < 0.005) return undefined;
-  return `Held back for ${String(Math.round(Math.min(1, held) * 100))}% of the last second.`;
+  return tx('wifi', 'airtime.heldBackForOfTheLastSecond', { value: String(Math.round(Math.min(1, held) * 100)) });
 }
 
 /**
@@ -389,7 +425,7 @@ export function airtimeSignalWords(signal: number | null, noise: number | null):
   if (signal === null || !Number.isFinite(signal)) return undefined;
   const dbm = `${String(Math.round(signal))} dBm`;
   const snr = snrOf(signal, noise);
-  return snr === undefined ? dbm : `${dbm} · SNR ${String(snr)} dB`;
+  return snr === undefined ? dbm : tx('wifi', 'airtime.sNRDB', { dbm, snr: String(snr) });
 }
 
 /**
@@ -403,7 +439,7 @@ export function airtimeSignalLevel(signal: number): 0 | 1 | 2 | 3 | 4 {
 /** Each of the router's antennas' signal from a device, for the signal's tooltip; undefined with fewer than two */
 export function airtimeChainsWords(chains: readonly number[] | null): string | undefined {
   if (chains === null || chains.length < 2) return undefined;
-  return `By antenna: ${chains.map((c) => String(Math.round(c))).join(', ')} dBm`;
+  return tx('wifi', 'airtime.byAntennaDBm', { value: chains.map((c) => String(Math.round(c))).join(', ') });
 }
 
 /** A weight as the part of a full share it is, 0..1, for the meter */
@@ -417,12 +453,12 @@ export function airtimeWeightPart(weight: number): number {
  * a half and a quarter.
  */
 export function airtimeShareWords(weight: number): string {
-  if (weight >= AIRTIME_FULL_WEIGHT) return 'a full share';
-  if (weight <= AIRTIME_SMALLEST_WEIGHT) return 'the smallest share';
+  if (weight >= AIRTIME_FULL_WEIGHT) return tx('wifi', 'airtime.share.full');
+  if (weight <= AIRTIME_SMALLEST_WEIGHT) return tx('wifi', 'airtime.share.smallest');
   const part = weight / AIRTIME_FULL_WEIGHT;
-  if (part >= 0.625) return 'about three quarters of a share';
-  if (part >= 0.375) return 'about half a share';
-  return 'about a quarter of a share';
+  if (part >= 0.625) return tx('wifi', 'airtime.share.threeQuarters');
+  if (part >= 0.375) return tx('wifi', 'airtime.share.half');
+  return tx('wifi', 'airtime.share.quarter');
 }
 
 /** What the bar and the list need of a device (the router's reply has more) */
@@ -515,11 +551,11 @@ export function airtimeSegments<D extends AirtimeUse>(
     return { kind: 'device', key: airtimeKey(device), label: device.name ?? device.mac, share, width: share * scale, device };
   });
   if (busy !== null)
-    segments.push({ kind: 'other', key: 'other', label: 'Other networks and noise', share: other, width: other * scale });
+    segments.push({ kind: 'other', key: 'other', label: tx('wifi', 'airtime.other'), share: other, width: other * scale });
   segments.push({
     kind: 'free',
     key: 'free',
-    label: busy === null ? 'Not used by this band’s devices' : 'Free',
+    label: busy === null ? tx('wifi', 'airtime.unused') : tx('wifi', 'airtime.free'),
     share: free,
     width: free,
   });
@@ -541,11 +577,16 @@ export function airtimeChannelsLabel(
   const first = channels[0];
   const last = channels.at(-1);
   if (first !== undefined && last !== undefined && channels.length > 1) {
-    const primary = channel === null ? '' : ` (primary ${String(channel)})`;
-    return `Channels ${String(first)}–${String(last)}${primary}${width === null ? '' : ` · ${String(width)} MHz`}`;
+    const primary = channel === null ? '' : tx('wifi', 'airtime.primary', { channel: String(channel) });
+    return tx('wifi', 'airtime.channels2', {
+      first: String(first),
+      last: String(last),
+      primary,
+      value: width === null ? '' : tx('wifi', 'airtime.mHz', { width: String(width) }),
+    });
   }
   const only = first ?? channel;
-  return only === null ? undefined : `Channel ${String(only)}`;
+  return only === null ? undefined : tx('wifi', 'airtime.channel', { only: String(only) });
 }
 
 /**
@@ -605,7 +646,7 @@ export const AIRTIME_STRIP_MARKS = [1, 0.75, 0.5, 0.25] as const;
 
 /** How long ago a column's second was, for its breakdown: `ago` whole seconds, 0 the newest */
 export function airtimeAgo(ago: number): string {
-  return ago <= 0 ? 'The last second' : `${String(ago)} s ago`;
+  return ago <= 0 ? tx('wifi', 'airtime.ago.now') : tx('wifi', 'airtime.sAgo', { ago: String(ago) });
 }
 
 /** A line of a second's breakdown: a class's devices, other networks and noise, or what was free */
@@ -632,7 +673,7 @@ export function airtimeSecondParts(s: AirtimeSecond): AirtimeSecondPart[] {
   const other = s.other === undefined || s.other === null ? null : Math.max(0, Math.min(1, s.other));
   return [
     ...classes,
-    { key: 'other', label: 'Other networks and noise', share: other },
-    { key: 'free', label: 'Free', share: other === null ? null : Math.max(0, 1 - ours - other) },
+    { key: 'other', label: tx('wifi', 'airtime.other'), share: other },
+    { key: 'free', label: tx('wifi', 'airtime.free'), share: other === null ? null : Math.max(0, 1 - ours - other) },
   ];
 }

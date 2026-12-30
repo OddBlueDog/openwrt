@@ -1,7 +1,7 @@
 // What the DNS filter page reads and writes (see ARCHITECTURE.md). Every
 // action goes through useFilterWrite, which asks the status and the lists
 // again once it went through.
-import { keepPreviousData, useMutation, type UseMutationResult, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, type UseMutationResult, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { type LiveQuery, liveQuery, type RouterQuery, settingsQuery } from '@/lib/query/options';
 import { type Live, useLive } from '@/lib/query/use-live';
@@ -16,6 +16,7 @@ import {
   getStatus,
   getTop,
   type Hours,
+  loadHousehold,
   loadSettings,
   type LastLookups,
   type RulesCheck,
@@ -23,6 +24,7 @@ import {
   type TopRow,
 } from './api';
 import { type LookupsView, lookupsView, type Updating } from './model';
+import { everyone, type Household, type Who } from './who';
 
 /** The figures change by the minute: read that often while the page is open. */
 const FIGURES_MS = 60_000;
@@ -37,9 +39,10 @@ export const dnsFilterQueries = {
   statusEvery15s: (): LiveQuery<DnsFilterStatus> => liveQuery(['dnsfilter', 'status'], getStatus, 15_000),
   settings: (): RouterQuery<DnsFilterData> => settingsQuery(['dnsfilter', 'settings'], loadSettings),
   rules: (): RouterQuery<{ text: string; check: RulesCheck }> => settingsQuery(['dnsfilter', 'rules'], getRules),
+  household: (): RouterQuery<Household> => settingsQuery(['dnsfilter', 'household'], loadHousehold),
   /** A one-off lookup, refreshed if the user changes the rules. */
-  check: (name: string, kind: string): RouterQuery<Checked> =>
-    settingsQuery(['dnsfilter', 'check', name, kind], () => checkName(name, kind)),
+  check: (name: string, kind: string, who?: string): RouterQuery<Checked> =>
+    settingsQuery(['dnsfilter', 'check', name, kind, who ?? ''], () => checkName(name, kind, who)),
   hours: (): LiveQuery<Hours> => liveQuery(['dnsfilter', 'hours'], getHours, FIGURES_MS),
   top: (list: TopList): LiveQuery<TopRow[]> => liveQuery(['dnsfilter', 'top', list], () => getTop(list), FIGURES_MS),
   /** the newest `count` lookups kept, every 10 s (30 s for more than 50); the last answer stays while more are asked for */
@@ -48,6 +51,19 @@ export const dnsFilterQueries = {
     placeholderData: keepPreviousData,
   }),
 };
+
+const NO_HOUSEHOLD: Household = { networks: [], devices: [] };
+
+/**
+ * The household, and who in it has filtering of their own, by the settings
+ * given (the page's). The devices' names come with a second read: until
+ * then, and if it fails, their addresses stand in.
+ */
+export function useHousehold(): { household: Household; milkflint: DnsFilterData['sections']; who: Who[] } {
+  const milkflint = useQuery(dnsFilterQueries.settings()).data?.sections ?? [];
+  const household = useQuery(dnsFilterQueries.household()).data ?? NO_HOUSEHOLD;
+  return { household, milkflint, who: everyone(milkflint, household.devices) };
+}
 
 export type Lookups = Live<Hours> & {
   /** the chart, once there's an answer */
@@ -83,6 +99,12 @@ export function useAfterRound(updating: Updating | null | undefined, index: stri
     if (index !== undefined) serving.current = index;
     was.current = now;
   }, [updating, index, client]);
+}
+
+/** Whether the filter is answering the devices' lookups now; undefined until its status is read. */
+export function useFiltering(): boolean | undefined {
+  const { data } = useLive(dnsFilterQueries.statusEvery15s());
+  return data === undefined ? undefined : data.enabled && data.front !== null && data.state?.redirect === true;
 }
 
 /** An action (`mutateAsync(() => pause(600))`): the status and the lists are read again once it went through. */

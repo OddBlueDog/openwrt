@@ -1,3 +1,6 @@
+import { useQuery } from '@tanstack/react-query';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Home: the router's live state as widgets on a grid of four columns (fewer
 // on a narrower screen). Which widgets show, in what order and at what size
 // is the layout (layout.ts): the theme's, until the user arranges their own
@@ -39,6 +42,7 @@ import { addLoadPairs, lastPairedAt } from './load-store';
 import { pairPings } from './model';
 import { type Dashboard, POLL_MS, useDashboard } from './use-dashboard';
 import { useHomeLayout } from './use-home-layout';
+import { upsQueries } from '../ups/queries';
 import { definition, type HomeData, parseHome, type WidgetId } from './widgets';
 
 /** How often Home asks Network Quality for its newest pings. */
@@ -47,7 +51,7 @@ const QUALITY_POLL_MS = 5000;
 function Live({ stale }: { stale: boolean }): ReactElement {
   return stale ? (
     <Badge variant="warning">
-      <RefreshCwIcon className="animate-spin motion-reduce:animate-none" /> Reconnecting
+      <RefreshCwIcon className="animate-spin motion-reduce:animate-none" /> {tx('dashboard', 'page.reconnecting')}
     </Badge>
   ) : (
     <Badge variant="outline" className="gap-2 text-muted-foreground">
@@ -55,14 +59,14 @@ function Live({ stale }: { stale: boolean }): ReactElement {
         <span className="absolute inline-flex size-full animate-ping rounded-full bg-success opacity-60 motion-reduce:hidden" />
         <span className="relative inline-flex size-2 rounded-full bg-success" />
       </span>
-      Live · every {POLL_MS / 1000} s
+      {tx('dashboard', 'page.live', { seconds: POLL_MS / 1000 })}
     </Badge>
   );
 }
 
 function Loading({ layout }: { layout: Layout }): ReactElement {
   return (
-    <div className={GRID_CONTAINER_CLASS} aria-busy="true" aria-label="Loading the router’s status">
+    <div className={GRID_CONTAINER_CLASS} aria-busy="true" aria-label={tx('dashboard', 'page.loading')}>
       <div className={GRID_CLASS}>
         {layout.slice(0, 8).map((w) => (
           <Skeleton key={w.key} className={cn('min-h-44 rounded-xl', sizeClass(w.size))} />
@@ -111,6 +115,7 @@ export function DashboardPage(): ReactElement {
   const { theme } = useTheme();
   const onRequest = useOnRequest();
   const ap = useRouterMode() === 'ap';
+  const { data: ups } = useQuery(upsQueries.status());
   const home = useHomeLayout();
   usePairLoad(live.data, data);
 
@@ -124,7 +129,10 @@ export function DashboardPage(): ReactElement {
   const added = useRef<string | undefined>(undefined);
 
   const layout = draft?.layout ?? home.saved ?? themeLayout;
-  const props = useMemo((): HomeData | undefined => (data === undefined ? undefined : { d: data, live, ap }), [data, live, ap]);
+  const props = useMemo(
+    (): HomeData | undefined => (data === undefined ? undefined : { d: data, live, ap, ups }),
+    [data, live, ap, ups],
+  );
   const editingOn = draft !== undefined;
 
   const editing = useMemo((): Editing | undefined => {
@@ -179,7 +187,7 @@ export function DashboardPage(): ReactElement {
     const next = addWidget(draft.layout, id, definition(id).sizes[0]);
     added.current = next === draft.layout ? undefined : next[next.length - 1]?.key;
     setDraft({ layout: next, own: true });
-    setSaid(`${definition(id).title} added, at the end.`);
+    setSaid(tx('dashboard', 'page.addedAtTheEnd', { value: definition(id).title }));
     setAdding(false);
   };
   const openCatalogue = (): void => {
@@ -193,25 +201,25 @@ export function DashboardPage(): ReactElement {
     draft !== undefined ? (
       <>
         <Button variant="outline" data-home-add onClick={openCatalogue}>
-          <PlusIcon /> Add widget
+          <PlusIcon /> {tx('dashboard', 'page.addWidget')}
         </Button>
         <Button
           variant="outline"
-          aria-label="Reset to the theme’s layout"
-          title="Back to the theme’s layout"
+          aria-label={tx('dashboard', 'page.reset.label')}
+          title={tx('dashboard', 'page.reset.hint')}
           disabled={isThemes || saving}
           onClick={() => {
             setDraft({ layout: themeLayout, own: false });
-            setSaid('Back to the theme’s layout.');
+            setSaid(tx('dashboard', 'page.reset.said'));
           }}
         >
-          <RotateCcwIcon /> Reset
+          <RotateCcwIcon /> {tx('dashboard', 'page.reset')}
         </Button>
         <Button variant="outline" disabled={saving} onClick={cancel}>
-          Cancel
+          {tx('common', 'cancel')}
         </Button>
         <Button disabled={saving} onClick={() => void done()}>
-          {saving && <LoaderCircleIcon className="animate-spin motion-reduce:animate-none" />} Done
+          {saving && <LoaderCircleIcon className="animate-spin motion-reduce:animate-none" />} {tx('dashboard', 'page.done')}
         </Button>
       </>
     ) : (
@@ -223,11 +231,11 @@ export function DashboardPage(): ReactElement {
           {home.ready && home.editable && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" className="size-8" aria-label="Edit Home" onClick={start}>
+                <Button variant="ghost" size="icon" className="size-8" aria-label={tx('dashboard', 'page.edit')} onClick={start}>
                   <PencilIcon />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Edit Home</TooltipContent>
+              <TooltipContent>{tx('dashboard', 'page.edit')}</TooltipContent>
             </Tooltip>
           )}
         </>
@@ -237,11 +245,11 @@ export function DashboardPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Home"
-        description={data === undefined ? 'Everything at a glance, live.' : undefined}
+        title={tx('dashboard', 'page.home')}
+        description={data === undefined ? tx('dashboard', 'page.everythingAtAGlanceLive') : undefined}
         status={
           draft !== undefined
-            ? 'Editing. Done saves Home for every device.'
+            ? tx('dashboard', 'page.editing')
             : data === undefined
               ? undefined
               : [data.board.hostname, data.board.model, firmwareName(data.board.release)].filter(Boolean).join(' · ')
@@ -253,11 +261,11 @@ export function DashboardPage(): ReactElement {
       {data === undefined && error !== undefined && !loading ? (
         <Alert variant="destructive">
           <ActivityIcon />
-          <AlertTitle>Couldn&apos;t load the router&apos;s status</AlertTitle>
+          <AlertTitle>{tx('dashboard', 'page.error.load')}</AlertTitle>
           <AlertDescription>
             {errorMessage(error)}
             <Button variant="outline" size="sm" onClick={refresh} className="mt-2">
-              Try again
+              {tx('common', 'tryAgain')}
             </Button>
           </AlertDescription>
         </Alert>
@@ -268,8 +276,10 @@ export function DashboardPage(): ReactElement {
           {failed !== undefined && (
             <Alert variant="destructive">
               <ActivityIcon />
-              <AlertTitle>Home wasn’t saved</AlertTitle>
-              <AlertDescription>{failed} Your changes are still here: try Done again, or Cancel.</AlertDescription>
+              <AlertTitle>{tx('dashboard', 'page.error.notSaved')}</AlertTitle>
+              <AlertDescription>
+                <T ns="dashboard" k="page.yourChangesAreStillHereTryDone" values={{ failed }} />
+              </AlertDescription>
             </Alert>
           )}
           <div className="flex flex-col gap-2 empty:hidden">
@@ -280,10 +290,10 @@ export function DashboardPage(): ReactElement {
           {layout.length === 0 ? (
             <Card className="items-center gap-2 px-5 py-10 text-center">
               <LayoutGridIcon className="size-6 text-muted-foreground" aria-hidden="true" />
-              <h2 className="font-semibold">Home has no widgets</h2>
-              <p className="max-w-prose text-sm text-muted-foreground">Add the ones you want to see when you open the router.</p>
+              <h2 className="font-semibold">{tx('dashboard', 'page.empty.title')}</h2>
+              <p className="max-w-prose text-sm text-muted-foreground">{tx('dashboard', 'page.empty.body')}</p>
               <Button className="mt-2" onClick={openCatalogue}>
-                <PlusIcon /> Add widget
+                <PlusIcon /> {tx('dashboard', 'page.addWidget')}
               </Button>
             </Card>
           ) : (

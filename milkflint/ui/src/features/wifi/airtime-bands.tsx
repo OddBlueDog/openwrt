@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // A band's airtime policy settings as one small table, on the band's card
 // while its policy is on: how the shares of the devices held back are set
 // (goals by hand, or auto at a strength), then a row a link class, best
@@ -42,11 +44,48 @@ interface Row {
 }
 
 const ROWS: readonly Row[] = [
-  { name: 'Good link', cls: 'full', from: 'full', share: 'Full share' },
-  { name: 'Slow link', cls: 'slow', from: 'pace', share: 'Smaller share' },
-  { name: 'Very slow link', cls: 'slow', from: 'weak', goal: 'goal_slow' },
-  { name: 'Weak link', cls: 'weak', goal: 'goal_weak' },
-  { name: 'Not answering', cls: 'lost', goal: 'goal_lost' },
+  {
+    get name(): string {
+      return tx('wifi', 'airtime.class.full');
+    },
+    cls: 'full',
+    from: 'full',
+    get share(): string {
+      return tx('wifi', 'airtime.table.fullShare');
+    },
+  },
+  {
+    get name(): string {
+      return tx('wifi', 'airtime.class.slow');
+    },
+    cls: 'slow',
+    from: 'pace',
+    get share(): string {
+      return tx('wifi', 'airtime.table.smallerShare');
+    },
+  },
+  {
+    get name(): string {
+      return tx('wifi', 'airtime.class.verySlow');
+    },
+    cls: 'slow',
+    from: 'weak',
+    goal: 'goal_slow',
+  },
+  {
+    get name(): string {
+      return tx('wifi', 'airtime.class.weak');
+    },
+    cls: 'weak',
+    goal: 'goal_weak',
+  },
+  {
+    get name(): string {
+      return tx('wifi', 'airtime.class.lost');
+    },
+    cls: 'lost',
+    goal: 'goal_lost',
+  },
 ];
 
 /** A cell as tight as a narrow card needs, in line with the heading above the table; a heading wraps there. */
@@ -54,9 +93,15 @@ const CELL = 'py-1.5 pr-2 pl-0 whitespace-normal @min-[24rem]:pr-3';
 
 /** How each strength turns a slower link into a smaller share, in words */
 const STRENGTH_WORDS: Record<AirtimeStrength, string> = {
-  gentle: 'with the square root of its useful rate',
-  balanced: 'in proportion to its useful rate',
-  strict: 'with its useful rate to the power 1.5',
+  get gentle(): string {
+    return tx('wifi', 'airtimeBands.withTheSquareRootOfItsUseful');
+  },
+  get balanced(): string {
+    return tx('wifi', 'airtimeBands.inProportionToItsUsefulRate');
+  },
+  get strict(): string {
+    return tx('wifi', 'airtimeBands.withItsUsefulRateToThePower');
+  },
 };
 
 /** A share as a whole percent, at least 1 */
@@ -80,7 +125,7 @@ function autoExample(b: AirtimeBands, strength: AirtimeStrength, floor: number):
   const weak = Number(b.weak);
   const one = airtimeAutoShare(weak, full, strength, 1, floor);
   const three = airtimeAutoShare(weak, full, strength, 3, floor);
-  return `At ${rate(weak)} Mbit/s, a device gets ${pct(one)} beside one device with a good link that wants the air, ${pct(three)} beside three.`;
+  return tx('wifi', 'airtimeBands.atMbitSADeviceGetsBeside', { value: rate(weak), value2: pct(one), value3: pct(three) });
 }
 
 export function AirtimeBandsTable({
@@ -123,7 +168,7 @@ export function AirtimeBandsTable({
         <Input
           id={`${idPrefix}-${key}`}
           aria-label={label}
-          title={`Default: ${defaults[key]}${unit === '%' ? '%' : ` ${unit}`}`}
+          title={tx('wifi', 'airtimeBands.default', { value: defaults[key], value2: unit === '%' ? '%' : ` ${unit}` })}
           inputMode="decimal"
           className="h-8 w-12 px-1 text-center tabular @min-[24rem]:w-14 @min-[24rem]:px-1.5"
           value={value[key]}
@@ -141,7 +186,7 @@ export function AirtimeBandsTable({
     const below = value.weak.trim() === '' ? '…' : value.weak.trim();
     return [
       {
-        label: 'Link',
+        label: tx('wifi', 'airtime.table.link'),
         className: CELL,
         cell: (row) => (
           <span className="flex items-center gap-2">
@@ -151,10 +196,11 @@ export function AirtimeBandsTable({
         ),
       },
       {
-        label: 'Useful rate',
+        label: tx('wifi', 'airtimeBands.usefulRate'),
         header: (
           <>
-            Useful rate<span className="@min-[24rem]:hidden">, Mbit/s</span>
+            {tx('wifi', 'airtimeBands.usefulRate')}
+            <span className="@min-[24rem]:hidden">, Mbit/s</span>
           </>
         ),
         className: CELL,
@@ -163,18 +209,18 @@ export function AirtimeBandsTable({
           strength !== undefined && row.from === 'pace' ? (
             <span
               className="text-xs whitespace-nowrap text-muted-foreground tabular"
-              title="Worked out from the good-link rate and the strength: below it, a device’s share beside one good link would be under four fifths of an even split"
+              title={tx('wifi', 'airtime.table.workedOut')}
             >
-              {autoPace === undefined ? '…' : `from ${rate(autoPace)} Mbit/s`}
+              {autoPace === undefined ? '…' : tx('wifi', 'airtimeBands.fromMbitS', { value: rate(autoPace) })}
             </span>
           ) : row.from !== undefined ? (
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <span className="hidden text-xs text-muted-foreground @min-[24rem]:inline">from</span>
-              {input(row.from, `${row.name} from, in Mbit/s`, 'Mbit/s')}
+              <span className="hidden text-xs text-muted-foreground @min-[24rem]:inline">{tx('wifi', 'airtime.table.from')}</span>
+              {input(row.from, tx('wifi', 'airtime.table.fromLabel', { name: row.name }), 'Mbit/s')}
             </span>
           ) : (
             <span className="text-xs text-muted-foreground">
-              {row.cls === 'weak' ? `under ${below} Mbit/s` : 'frames keep failing'}
+              {row.cls === 'weak' ? tx('wifi', 'airtimeBands.underMbitS', { below }) : tx('wifi', 'airtime.table.failing')}
             </span>
           ),
       },
@@ -182,16 +228,17 @@ export function AirtimeBandsTable({
       ...(strength === undefined
         ? [
             {
-              label: 'Airtime goal',
+              label: tx('wifi', 'airtimeBands.airtimeGoal'),
               header: (
                 <>
-                  Airtime goal<span className="@min-[24rem]:hidden">, %</span>
+                  {tx('wifi', 'airtimeBands.airtimeGoal')}
+                  <span className="@min-[24rem]:hidden">, %</span>
                 </>
               ),
               className: 'py-1.5 pr-0 whitespace-normal',
               cell: (row: Row) =>
                 row.goal !== undefined ? (
-                  input(row.goal, `${row.name}: airtime goal, in percent`, '%')
+                  input(row.goal, tx('wifi', 'airtime.table.goalLabel', { name: row.name }), '%')
                 ) : (
                   <span className="text-xs text-muted-foreground">{row.share}</span>
                 ),
@@ -223,22 +270,28 @@ export function AirtimeBandsTable({
     <div className="flex flex-col gap-2 py-3.5">
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <h4 className="text-sm font-semibold">{strength === undefined ? 'Link classes and airtime goals' : 'Link classes'}</h4>
+          <h4 className="text-sm font-semibold">
+            {strength === undefined ? tx('wifi', 'airtime.table.titleGoals') : tx('wifi', 'airtime.table.title')}
+          </h4>
           <p className="text-xs text-muted-foreground">
-            A device’s class goes by its useful rate: the rate the router sends to it at, times the share of its frames that get
-            through.{' '}
-            {strength === undefined ? (
-              <>
-                A goal is the most of the time that class is sent to while a device with a good link is waiting. Alone, it gets
-                all of it.
-              </>
-            ) : (
-              <>
-                Held back, its share of the air goes {STRENGTH_WORDS[strength]}, against the devices wanting the air at that
-                moment (a good link counts as {rate(fullN)} Mbit/s), never under {rate(lost)}%, and its pacing is trimmed to what
-                it’s measured taking.
-              </>
-            )}
+            <T
+              ns="wifi"
+              k="airtimeBands.aDevicesClassGoesByItsUseful"
+              values={{
+                value:
+                  strength === undefined ? (
+                    <>{tx('wifi', 'airtime.table.goal')}</>
+                  ) : (
+                    <>
+                      <T
+                        ns="wifi"
+                        k="airtimeBands.heldBackItsShareOfTheAir"
+                        values={{ value: STRENGTH_WORDS[strength], value2: rate(fullN), value3: rate(lost) }}
+                      />
+                    </>
+                  ),
+              }}
+            />
           </p>
           {example !== undefined && <p className="text-xs text-muted-foreground tabular">{example}</p>}
         </div>
@@ -251,12 +304,12 @@ export function AirtimeBandsTable({
             onChange(airtimeBandsReset(band, value));
           }}
         >
-          Reset
+          {tx('wifi', 'airtime.table.reset')}
         </Button>
       </div>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <label htmlFor={`${idPrefix}-auto`} className="text-sm">
-          Shares
+          {tx('wifi', 'airtime.table.shares')}
         </label>
         <Select
           value={value.auto}
@@ -277,7 +330,7 @@ export function AirtimeBandsTable({
         </Select>
       </div>
       <DataTable
-        label={strength === undefined ? 'Link classes and airtime goals' : 'Link classes'}
+        label={strength === undefined ? tx('wifi', 'airtime.table.titleGoals') : tx('wifi', 'airtime.table.title')}
         columns={columns}
         rows={ROWS}
         rowKey={(row) => row.name}

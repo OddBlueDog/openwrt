@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // root's crontab on the router, read and written through rpcd's file object
 // as LuCI's Scheduled Tasks does (the feature's ACL allows that one file and
 // cron's enable and reload): the router's cron runs it, on its own clock.
@@ -18,7 +19,7 @@ async function cron(action: 'enable' | 'reload'): Promise<void> {
   const r = await call('file', 'exec', { command: '/etc/init.d/cron', params: [action] }, execResult);
   if (r.code === 0) return;
   const said = (r.stderr ?? r.stdout ?? '').trim();
-  throw new Error(`cron’s ${action} failed: ${said === '' ? `exit ${String(r.code)}` : said}`);
+  throw new Error(tx('schedules', 'api.cronFailed', { action, value: said === '' ? `exit ${String(r.code)}` : said }));
 }
 
 /**

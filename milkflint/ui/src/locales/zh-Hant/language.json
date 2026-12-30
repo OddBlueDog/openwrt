@@ -1,0 +1,18 @@
+{
+  "choose.title": "路由器的語言",
+  "choose.description": "所有開啟此介面的裝置都會使用這裡選擇的語言。選擇「自動」後，只要支援該裝置的瀏覽器語言，就會以該語言顯示。",
+  "choose.label": "語言",
+  "auto.label": "自動",
+  "auto.hint": "跟隨每台裝置的瀏覽器語言。目前裝置：{name}。",
+  "partial": "已翻譯 {share, number, percent}，其餘內容以英文顯示。",
+  "luci.title": "LuCI",
+  "luci.description": "如果 LuCI 已安裝對應的語言套件，進階設定也會使用此語言。請透過套件管理員安裝語言套件。",
+  "luci.following": "LuCI 目前為{name}。",
+  "luci.auto": "LuCI 根據每個瀏覽器的語言顯示，可用的語言套件：{list}。",
+  "luci.autoNone": "LuCI 沒有語言套件，因此顯示英文。",
+  "luci.missing": "LuCI 沒有{name}語言套件，因此顯示英文。如要新增，請在路由器上執行 <code>apk update && apk add luci-i18n-base-{pack}</code>，然後在此處重新選擇{name}。",
+  "luci.none": "LuCI 沒有{name}翻譯，因此顯示英文。",
+  "about.title": "關於翻譯",
+  "about.body": "介面原文為英文，其他語言版本透過人工智慧和機器翻譯協助完成。如有錯誤，歡迎指正。尚未翻譯的內容以英文顯示。",
+  "error.notSaved": "路由器未能儲存語言（{error}）。"
+}

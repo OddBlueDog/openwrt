@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the Firewall page reads. The settings are OpenWrt's own (UCI through
 // rpcd, as LuCI's firewall pages use them); the live figures come from the
 // running ruleset, `nft --json list ruleset`, which LuCI's status page also
@@ -13,7 +14,7 @@ import {
   type Lease,
   type NetworkInterface,
 } from '@/lib/api/network';
-import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { bool, emptyIfMissing, getConfig, list, type Section, str } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
 import type { Network as HomeNetwork } from '../clients/api';
 import { fixedAddresses, fixedOnNetworkOf, givenName, localPool, networkOf, reservedBy } from '../clients/reservations';
@@ -67,10 +68,10 @@ export async function loadFirewall(): Promise<FirewallData> {
   const [sections, milkflint, network, dhcp, upnpd, interfaces, leases, hints] = await Promise.all([
     getConfig('firewall'),
     // the guest networks' labels, for their zones' titles
-    getConfig('milkflint').catch((): Section[] => []),
+    getConfig('milkflint').catch(emptyIfMissing),
     getConfig('network'),
-    getConfig('dhcp').catch((): Section[] => []),
-    getConfig('upnpd').catch((): Section[] => []),
+    getConfig('dhcp').catch(emptyIfMissing),
+    getConfig('upnpd').catch(emptyIfMissing),
     getInterfaces().catch((): NetworkInterface[] => []),
     getLeases().catch(() => []),
     getHostHints().catch(() => ({})),
@@ -94,7 +95,7 @@ export async function loadFirewall(): Promise<FirewallData> {
   const lanSection = network.find((s) => s['.name'] === 'lan');
   const routerIp = lan?.ipv4?.address ?? str(lanSection, 'ipaddr')?.split('/')[0] ?? '192.168.1.1';
 
-  const wanNets = cfg.zones.filter(isInternetZone).flatMap((z) => z.networks);
+  const wanNets = cfg.zones.filter((z) => z.enabled && isInternetZone(z)).flatMap((z) => z.networks);
   const homeNets = homeNetworks(networks, wanNets);
   const sorted = firewallDevices(hints, leases, dhcp, homeNets).sort((a, b) =>
     (a.name ?? a.ip ?? a.mac).localeCompare(b.name ?? b.ip ?? b.mac),
@@ -107,7 +108,7 @@ export async function loadFirewall(): Promise<FirewallData> {
     // each of its addresses: the one it has now and each fixed one
     for (const ip of [d.ip, d.now, ...d.reserved]) if (ip !== undefined && !byIp.has(ip)) byIp.set(ip, d.name);
   }
-  byIp.set(routerIp, 'the router');
+  byIp.set(routerIp, tx('firewall', 'names.router'));
 
   const wanAddress = networks.find((n) => wanNets.includes(n.name) && n.ipv4 !== undefined)?.ipv4?.address;
   // the devices a forward or block can be for: on the home side, not the router itself
@@ -188,7 +189,7 @@ function homeNetworks(networks: readonly Network[], wanNets: readonly string[]):
 export function homeNetworksOf(data: Pick<FirewallData, 'networks' | 'cfg'>): HomeNetwork[] {
   return homeNetworks(
     data.networks,
-    data.cfg.zones.filter(isInternetZone).flatMap((z) => z.networks),
+    data.cfg.zones.filter((z) => z.enabled && isInternetZone(z)).flatMap((z) => z.networks),
   );
 }
 
@@ -211,7 +212,7 @@ export function forwardTargets(data: FirewallData): Device[] {
 export function zoneForIp(data: FirewallData, ip: string): string | undefined {
   const net = data.networks.find((n) => n.ipv4 !== undefined && inSubnet(ip, n.ipv4.address, n.ipv4.prefix));
   if (net === undefined) return undefined;
-  return data.cfg.zones.find((z) => z.networks.includes(net.name))?.name;
+  return data.cfg.zones.find((z) => z.enabled && z.networks.includes(net.name))?.name;
 }
 
 /**

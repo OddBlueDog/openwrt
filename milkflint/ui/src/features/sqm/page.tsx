@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { Link, useBlocker, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronRightIcon, SlidersHorizontalIcon, TriangleAlertIcon } from 'lucide-react';
@@ -26,42 +28,96 @@ import type { TabId } from './advanced-sheet';
 import { ShapingNow } from './answer';
 import { loadSqm } from './api';
 import { useSqmLive } from './live';
-import { SEVERAL_QUEUES } from './managed';
+import { severalQueuesText } from './managed';
 import { type SqmData, type SqmForm, type SqmErrors, sqmFormSchema, toChanges } from './model';
 import { multiQueueThresholdKbit, usesMultiQueue } from './multi-queue';
 import { sqmQueries } from './queries';
+import { useVarying } from './use-varying';
 import { QueuesCard } from './queues';
 import { SettingsCard } from './settings';
 
 const AdvancedSheet = lazy(async () => ({ default: (await import('./advanced-sheet')).AdvancedSheet }));
-const TITLE = 'Smart Queue';
-const DESCRIPTION = 'Keep calls and games responsive when someone else is downloading or uploading.';
+const titleText = (): string => tx('sqm', 'page.title');
+const descriptionText = (): string => tx('sqm', 'page.keepCallsAndGamesResponsiveWhenSomeone');
 
 const labels: Record<keyof SqmForm, string> = {
-  enabled: 'Smart Queue',
-  section: 'Queue section',
-  device: 'Internet device',
-  downloadMbit: 'Download limit',
-  uploadMbit: 'Upload limit',
-  prioritise: 'Queue mode',
-  link: 'Connection type',
-  latency: 'Latency target',
-  uploadMemory: 'Upload memory',
-  ackFilter: 'ACK filter',
-  perDevice: 'Fair share per device',
-  multiQueue: 'Multi-queue',
-  restoreDscp: 'Reply restoration',
-  offloadOff: 'Turn off hardware offloading',
-  rttTrack: 'Round-trip measurement',
-  rwndClamp: 'Download allowance',
+  get enabled(): string {
+    return tx('sqm', 'page.title');
+  },
+  get section(): string {
+    return tx('sqm', 'page.queueSection');
+  },
+  get device(): string {
+    return tx('sqm', 'page.internetDevice');
+  },
+  get downloadMbit(): string {
+    return tx('sqm', 'page.downloadLimit');
+  },
+  get uploadMbit(): string {
+    return tx('sqm', 'page.uploadLimit');
+  },
+  get speedMode(): string {
+    return tx('sqm', 'varying.mode');
+  },
+  get downloadMinMbit(): string {
+    return tx('sqm', 'varying.downloadMin');
+  },
+  get downloadMaxMbit(): string {
+    return tx('sqm', 'varying.downloadMax');
+  },
+  get uploadMinMbit(): string {
+    return tx('sqm', 'varying.uploadMin');
+  },
+  get uploadMaxMbit(): string {
+    return tx('sqm', 'varying.uploadMax');
+  },
+  get delayMs(): string {
+    return tx('sqm', 'varying.delay');
+  },
+  get reflectors(): string {
+    return tx('sqm', 'varying.servers');
+  },
+  get prioritise(): string {
+    return tx('sqm', 'page.queueMode');
+  },
+  get link(): string {
+    return tx('sqm', 'link.label');
+  },
+  get latency(): string {
+    return tx('sqm', 'latency.label');
+  },
+  get uploadMemory(): string {
+    return tx('sqm', 'page.uploadMemory');
+  },
+  get ackFilter(): string {
+    return tx('sqm', 'sheet.chip.ackFilter');
+  },
+  get perDevice(): string {
+    return tx('sqm', 'more.perDevice');
+  },
+  get multiQueue(): string {
+    return tx('sqm', 'sheet.mq.label');
+  },
+  get restoreDscp(): string {
+    return tx('sqm', 'page.replyRestoration');
+  },
+  get offloadOff(): string {
+    return tx('sqm', 'page.turnOffHardwareOffloading');
+  },
+  get rttTrack(): string {
+    return tx('sqm', 'page.roundTripMeasurement');
+  },
+  get rwndClamp(): string {
+    return tx('sqm', 'page.downloadAllowance');
+  },
 };
 
 /** What keeps a draft from being saved, besides its fields' own errors. */
 function savedProblem({ loadIssue, priorities, installed }: SqmData, enabled: boolean): string | undefined {
   if (loadIssue !== undefined) return loadIssue;
   if (priorities.issue !== undefined) return priorities.issue;
-  if (!installed) return 'Install SQM before saving.';
-  return priorities.on && priorities.several && (enabled || priorities.othersShape) ? SEVERAL_QUEUES : undefined;
+  if (!installed) return tx('sqm', 'page.installSQMBeforeSaving');
+  return priorities.on && priorities.several && (enabled || priorities.othersShape) ? severalQueuesText() : undefined;
 }
 
 // The header's way into the advanced sheet; why it can't open, when it can't
@@ -77,7 +133,7 @@ function AdvancedButton({ why, onClick }: { why: string | undefined; onClick: ()
       }}
     >
       <SlidersHorizontalIcon />
-      Advanced
+      {tx('sqm', 'page.advanced')}
     </Button>
   );
   if (why === undefined) return button;
@@ -114,7 +170,11 @@ function SmartQueue(): ReactElement {
     );
   return (
     <>
-      <PageHeader title={TITLE} description={DESCRIPTION} actions={<AdvancedButton why="Loading…" onClick={() => undefined} />} />
+      <PageHeader
+        title={titleText()}
+        description={descriptionText()}
+        actions={<AdvancedButton why={tx('sqm', 'page.advancedWhy.loading')} onClick={() => undefined} />}
+      />
       {error === null ? (
         <FormSkeleton />
       ) : (
@@ -152,8 +212,8 @@ function SqmSettings({
   ];
   const problemWith = (now: SqmData, draft: SqmForm): string | undefined =>
     failed
-      ? 'Saved settings could not be refreshed. Reload before saving.'
-      : (savedProblem(now, draft.enabled) ?? (wed.known ? undefined : 'Waiting for hardware offloading settings.'));
+      ? tx('sqm', 'page.savedSettingsCouldNotBeRefreshedReload')
+      : (savedProblem(now, draft.enabled) ?? (wed.known ? undefined : tx('sqm', 'page.waitingForHardwareOffloadingSettings')));
   const settings = useSettingsForm({
     schema,
     saved: data.form,
@@ -182,6 +242,7 @@ function SqmSettings({
   // the advanced sheet, open at a tab
   const [advanced, setAdvanced] = useState<TabId>();
   const live = useSqmLive(data, version, state.phase === 'applying');
+  const varying = useVarying(data.form.enabled && data.form.speedMode === 'varying');
   // the checks as they stand: the multi-queue note and the save bar's
   const errors: SqmErrors = useMemo(() => formErrors(schema, values), [schema, values]);
   // what tc runs against what's saved, once it has lasted past a restart
@@ -194,11 +255,11 @@ function SqmSettings({
   const advancedWhy =
     unavailable ??
     (data.queue === undefined
-      ? 'Turn Smart Queue on and save first.'
+      ? tx('sqm', 'page.advancedWhy.noQueue')
       : settings.dirty
-        ? 'Save or revert the changes on this page first.'
+        ? tx('sqm', 'page.advancedWhy.dirty')
         : state.phase === 'applying'
-          ? 'Saving…'
+          ? tx('sqm', 'page.advancedWhy.saving')
           : undefined);
   // Links from Traffic priorities to a part of this page.
   const canOpen = advancedWhy === undefined;
@@ -231,21 +292,27 @@ function SqmSettings({
   // multi-queue as saved, and why its queues don't spread over the CPUs now
   const saved = data.form;
   const pppoeLine = data.pppoe !== undefined;
-  const mqOn = usesMultiQueue(Math.round(Number(saved.downloadMbit) * 1000), saved.multiQueue, pppoeLine);
+  const mqOn = usesMultiQueue(Math.round(Number(saved.downloadMbit) * 1000), saved.multiQueue, pppoeLine, data.priority);
   const net = live.data?.net;
   // a download queue per CPU: by the RSS rings, or by packet steering (a PPPoE
   // line's, or an Ethernet line's with RSS off: sqm-scripts' XPS)
   const perCpu = live.data?.directions.some((d) => d.download && d.cpus.some((cpu) => cpu !== undefined)) === true;
-  const spreadBy = !mqOn || !perCpu ? undefined : net?.rss?.spreading === true ? 'RSS' : 'packet steering';
+  const spreadBy = !mqOn || !perCpu ? undefined : net?.rss?.spreading === true ? 'RSS' : tx('sqm', 'page.packetSteering');
   const multiQueueText =
     (saved.multiQueue === 'auto'
-      ? `Automatic, ${mqOn ? 'on' : 'off'} at this speed (from ${String(multiQueueThresholdKbit(pppoeLine) / 1000)} Mbit/s${pppoeLine ? ' on PPPoE' : ''})`
+      ? tx('sqm', 'page.automaticAtThisSpeedFromMbitS', {
+          value: mqOn ? tx('common', 'on') : tx('common', 'off'),
+          value2: String(multiQueueThresholdKbit(pppoeLine, data.priority) / 1000),
+          value3: pppoeLine ? tx('sqm', 'page.onPppoe') : '',
+        })
       : saved.multiQueue === 'on'
-        ? 'On'
-        : 'Off') + (spreadBy === undefined ? '' : `, a queue per CPU by ${spreadBy}`);
+        ? tx('common', 'enabled')
+        : tx('sqm', 'page.multiQueue.off')) + (spreadBy === undefined ? '' : tx('sqm', 'page.aQueuePerCPUBy', { spreadBy }));
   const rssNote =
     net !== undefined && net.rss?.spreading !== true && !perCpu
-      ? `RSS isn’t spreading downloads now, so they all use one queue${net.rps.length > 0 ? `, and packet steering spreads the rest over ${cpuText(net.rps)}` : ''}.`
+      ? tx('sqm', 'page.rSSIsntSpreadingDownloadsNowSoThey', {
+          value: net.rps.length > 0 ? tx('sqm', 'page.andPacketSteeringSpreadsTheRestOver', { value: cpuText(net.rps) }) : '',
+        })
       : undefined;
   const sheetData = useMemo(
     () =>
@@ -265,8 +332,8 @@ function SqmSettings({
   return (
     <>
       <PageHeader
-        title={TITLE}
-        description={DESCRIPTION}
+        title={titleText()}
+        description={descriptionText()}
         actions={
           <>
             <PowerSwitch
@@ -288,16 +355,16 @@ function SqmSettings({
       />
       {blocker.status === 'blocked' && (
         <ConfirmDialog
-          title="Discard your changes?"
-          action="Discard and continue"
+          title={tx('sqm', 'page.discardYourChanges')}
+          action={tx('sqm', 'action.DiscardAndContinue')}
           onClose={blocker.reset}
           onConfirm={blocker.proceed}
         >
-          <p>Leaving Smart Queue discards your edits. Cancel to keep editing.</p>
+          <p>{tx('sqm', 'page.leavingSmartQueueDiscardsYourEditsCancel')}</p>
         </ConfirmDialog>
       )}
       {advanced !== undefined && sheetData !== undefined && unavailable === undefined && (
-        <Suspense fallback={<p role="status">Opening advanced settings…</p>}>
+        <Suspense fallback={<p role="status">{tx('sqm', 'page.openingAdvancedSettings')}</p>}>
           <AdvancedSheet
             data={sheetData}
             tab={advanced}
@@ -314,7 +381,7 @@ function SqmSettings({
         {data.installed && unavailable !== undefined && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Check saved settings</AlertTitle>
+            <AlertTitle>{tx('sqm', 'page.checkSavedSettings')}</AlertTitle>
             <AlertDescription>
               {unavailable}{' '}
               <Button
@@ -325,7 +392,7 @@ function SqmSettings({
                   wed.reload();
                 }}
               >
-                Retry
+                {tx('sqm', 'page.retry')}
               </Button>
             </AlertDescription>
           </Alert>
@@ -333,27 +400,21 @@ function SqmSettings({
         {!data.installed && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>SQM isn&apos;t installed</AlertTitle>
-            <AlertDescription>
-              The sqm-scripts package is missing from this firmware image: install it with apk or in LuCI, or upgrade to a
-              MilkFlint image.
-            </AlertDescription>
+            <AlertTitle>{tx('sqm', 'page.notInstalled.title')}</AlertTitle>
+            <AlertDescription>{tx('sqm', 'page.notInstalled.body')}</AlertDescription>
           </Alert>
         )}
         {wed.on && (
-          <WedNotice title="Smart Queue is off: hardware offloading (WED) is on" turningOff={values.enabled}>
-            {values.enabled
-              ? 'Smart Queue and WED can’t both run: the connections WED forwards in hardware never reach a queue.'
-              : 'The router’s chip forwards established connections by itself, and they never reach a queue, so Smart Queue was turned off for it. Its settings are kept, and it comes back when WED is turned off; turning it on here turns WED off instead.'}
+          <WedNotice title={tx('sqm', 'page.wed.title')} turningOff={values.enabled}>
+            {values.enabled ? tx('sqm', 'page.wed.turningOff') : tx('sqm', 'page.wed.off')}
           </WedNotice>
         )}
         {!wed.on && offloadOn && values.enabled && !values.offloadOff && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Hardware flow offloading bypasses Smart Queue</AlertTitle>
+            <AlertTitle>{tx('sqm', 'page.hwOffload.title')}</AlertTitle>
             <AlertDescription>
-              Once a connection is offloaded, the Ethernet forwards its packets itself and CAKE never sees them, so shaping
-              won&apos;t work. Software offloading is fine with Smart Queue.
+              {tx('sqm', 'page.hwOffload.body')}
               <Button
                 size="sm"
                 variant="outline"
@@ -362,7 +423,7 @@ function SqmSettings({
                   form.setFieldValue('offloadOff', true);
                 }}
               >
-                Turn hardware offloading off when I save
+                {tx('sqm', 'page.hwOffload.turnOff')}
               </Button>
             </AlertDescription>
           </Alert>
@@ -370,11 +431,11 @@ function SqmSettings({
         {values.enabled && data.pppoe !== undefined && values.device !== data.pppoe && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Smart Queue shapes the port under PPPoE</AlertTitle>
+            <AlertTitle>{tx('sqm', 'page.pppoePort.title')}</AlertTitle>
             <AlertDescription>
-              Your internet connection is PPPoE, but Smart Queue shapes {values.device}, where CAKE sees only PPPoE frames and
-              can&apos;t read the packets inside them: Fair share per device, ECN marks, the upload ACK filter and priorities
-              don&apos;t work there. The session&apos;s own device, {data.pppoe}, carries the same traffic as plain IP packets.
+              {tx('sqm', 'page.yourInternetConnectionIsPPPoEButSmart')} {values.device}
+              {tx('sqm', 'page.whereCAKESeesOnlyPPPoEFramesAnd')} {data.pppoe}
+              {tx('sqm', 'page.carriesTheSameTrafficAsPlainIP')}
               <Button
                 size="sm"
                 variant="outline"
@@ -383,7 +444,7 @@ function SqmSettings({
                   if (data.pppoe !== undefined) form.setFieldValue('device', data.pppoe);
                 }}
               >
-                Shape {data.pppoe} instead
+                <T ns="sqm" k="page.pppoePort.shapeSession" values={{ pppoe: data.pppoe }} />
               </Button>
             </AlertDescription>
           </Alert>
@@ -397,6 +458,7 @@ function SqmSettings({
               : undefined
           }
           live={live}
+          varying={varying}
           problems={problems}
           savedOn={data.form.enabled}
           enabled={values.enabled}
@@ -406,17 +468,17 @@ function SqmSettings({
           <span>
             {data.priorities.on
               ? values.enabled
-                ? 'Traffic priorities is on. Calls, games and your own rules go through this queue by their marks.'
-                : 'Traffic priorities is on, and keeps marking traffic without Smart Queue.'
-              : 'To choose what goes first on a busy line, turn on Traffic priorities.'}
+                ? tx('sqm', 'page.trafficPrioritiesIsOnCallsGamesAnd')
+                : tx('sqm', 'page.trafficPrioritiesIsOnAndKeepsMarking')
+              : tx('sqm', 'page.toChooseWhatGoesFirstOnA')}
           </span>
           <Link {...pageLink('priorities')} className="inline-flex items-center gap-0.5 font-medium link">
-            Traffic priorities <ChevronRightIcon aria-hidden className="size-4" />
+            {tx('sqm', 'page.trafficPriorities')} <ChevronRightIcon aria-hidden className="size-4" />
           </Link>
         </div>
         {changed && (
           <p role="status" className="text-sm">
-            The selected queue is no longer shown. Check the current queues below.
+            {tx('sqm', 'page.theSelectedQueueIsNoLongerShown')}
           </p>
         )}
         {live.data !== undefined && (live.data.directions.length > 0 || live.queues.state === 'Unavailable') && (
@@ -443,18 +505,8 @@ function SqmSettings({
         problem={unavailable}
         effects={
           <>
-            {data.priorities.on && !data.priorities.attached && (
-              <p>
-                Traffic priorities is on, so the queue sorts both directions by its marks and puts them back on replies. Turning
-                Traffic priorities off undoes that.
-              </p>
-            )}
-            {wed.on && values.enabled && (
-              <p>
-                Turning off WED also restores previously enabled queues and remembered firewall offload settings. Device limits
-                apply again. Restart the router for the Wi-Fi driver change.
-              </p>
-            )}
+            {data.priorities.on && !data.priorities.attached && <p>{tx('sqm', 'page.trafficPrioritiesIsOnSoTheQueue')}</p>}
+            {wed.on && values.enabled && <p>{tx('sqm', 'page.turningOffWEDAlsoRestoresPreviouslyEnabled')}</p>}
           </>
         }
         changes={() => changes(schema.parse(values))}

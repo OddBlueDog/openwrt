@@ -1,3 +1,4 @@
+import { tx } from '@/i18n';
 // What the Wi-Fi pages share about a network's Wi-Fi: the radios, a band's
 // name, security and password, the QR code that joins it, a new password.
 // The guest networks themselves are subnets now, read and written by
@@ -24,7 +25,8 @@ export interface Creds {
 }
 
 export function bandLabel(band: string): string {
-  return band === '2g' ? '2.4 GHz' : band === '5g' ? '5 GHz' : band === '6g' ? '6 GHz' : band;
+  const ghz = band === '2g' ? 2.4 : band === '5g' ? 5 : band === '6g' ? 6 : undefined;
+  return ghz === undefined ? band : tx('wifi-guest', 'band.label', { ghz });
 }
 
 /** Easy to read out and type on a phone: three groups of four, no look-alike characters. */

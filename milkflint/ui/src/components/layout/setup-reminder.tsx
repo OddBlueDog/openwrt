@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // First setup lives above Home's widgets. Elsewhere keep the unfinished
 // actions in reach without asking people to open the form they're already on.
 import { Link } from '@tanstack/react-router';
@@ -31,18 +32,18 @@ export function SetupReminder({ route, className }: { route: Route; className?: 
     const none = session.adminPassword === 'none';
     steps.push({
       to: pageLink('admin-password', 'password'),
-      title: none ? 'No admin password' : 'Default admin password still in use',
-      reason: 'Anyone on your network can sign in and change your settings.',
-      action: none ? 'Set admin password' : 'Change admin password',
+      title: none ? tx('shell', 'setupReminder.noAdminPassword') : tx('shell', 'setupReminder.defaultAdminPasswordStillInUse'),
+      reason: tx('shell', 'setupReminder.anyoneOnYourNetworkCanSignIn'),
+      action: none ? tx('shell', 'setupReminder.setAdminPassword') : tx('shell', 'setupReminder.changeAdminPassword'),
       icon: KeyRoundIcon,
     });
   }
   if (chosen === false && route !== 'time') {
     steps.push({
       to: pageLink('time', 'zone'),
-      title: 'Time zone not set',
-      reason: 'Schedules and logs use UTC until you choose your time zone.',
-      action: 'Set time zone',
+      title: tx('shell', 'setupReminder.timeZoneNotSet'),
+      reason: tx('shell', 'setupReminder.schedulesAndLogsUseUTCUntilYou'),
+      action: tx('shell', 'setupReminder.setTimeZone'),
       icon: ClockIcon,
     });
   }
@@ -61,7 +62,7 @@ export function SetupReminder({ route, className }: { route: Route; className?: 
     >
       <h2 id="setup-title" className="flex items-center gap-2 text-lg font-semibold tracking-tight">
         <TriangleAlertIcon className="size-5 shrink-0 text-warning" aria-hidden="true" />
-        Finish setting up your router
+        {tx('shell', 'setupReminder.finishSettingUpYourRouter')}
       </h2>
       <div className="divide-y divide-warning/25">
         {steps.map(({ to, title, reason, action, icon: Icon }, i) => (
@@ -96,7 +97,7 @@ function SetupBar({
   return (
     <section
       ref={bar}
-      aria-label="Router setup"
+      aria-label={tx('shell', 'setupReminder.routerSetup')}
       className={cn(
         'fixed inset-x-0 bottom-0 z-20 border-t border-warning/50 bg-warning-subtle pb-[env(safe-area-inset-bottom)]',
         className,

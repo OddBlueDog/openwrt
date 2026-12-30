@@ -50,6 +50,7 @@ export const featureIds = [
   'logs',
   'backup-reset',
   'themes',
+  'language',
 ] as const;
 
 export type FeatureId = (typeof featureIds)[number];

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The banIP page's Protection tab: how much to block (the presets, each with
 // what it costs), every list in banIP's catalogue by what it holds, the
 // countries and networks (ASNs) to block, and when the lists are updated.
@@ -65,20 +67,54 @@ const KEYS: readonly OptionName[] = [
   'ban_countrysplit',
   'ban_asn',
   'ban_asnsplit',
-  // set in a list's row (urlhaus): the lists that need one
+  // set in a list's row (threatfox): the lists that need one
   'ban_authkey',
 ];
 
 const DIRECTIONS: readonly { value: Direction; label: string; title: string }[] = [
-  { value: 'in', label: 'In', title: 'Blocks connections coming in from these addresses' },
-  { value: 'out', label: 'Out', title: 'Blocks your devices reaching these addresses' },
-  { value: 'inout', label: 'Both', title: 'Both ways' },
+  {
+    value: 'in',
+    get label(): string {
+      return tx('banip', 'protection.direction.in');
+    },
+    get title(): string {
+      return tx('banip', 'protection.direction.in.title');
+    },
+  },
+  {
+    value: 'out',
+    get label(): string {
+      return tx('banip', 'protection.direction.out');
+    },
+    get title(): string {
+      return tx('banip', 'protection.direction.out.title');
+    },
+  },
+  {
+    value: 'inout',
+    get label(): string {
+      return tx('banip', 'protection.direction.both');
+    },
+    get title(): string {
+      return tx('banip', 'protection.direction.both.title');
+    },
+  },
 ];
 
 const RISK: Record<Risk, { label: string; variant: 'secondary' | 'warning' | 'destructive' } | null> = {
   low: null,
-  some: { label: 'Some false positives', variant: 'warning' },
-  high: { label: 'Many false positives', variant: 'destructive' },
+  some: {
+    get label(): string {
+      return tx('banip', 'protection.risk.some');
+    },
+    variant: 'warning',
+  },
+  high: {
+    get label(): string {
+      return tx('banip', 'protection.risk.high');
+    },
+    variant: 'destructive',
+  },
 };
 
 const RISK_ORDER: Record<Risk, number> = { low: 0, some: 1, high: 2 };
@@ -116,7 +152,12 @@ function MemoryMeter({ c, opts }: { c: BanipConfig; opts: Options }): ReactEleme
       <div
         className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
         role="img"
-        aria-label={`Memory: ${mb(est.keptKb)} kept for the lists, ${mb(est.loadKb)} more while loading, ${mb(check.leftKb)} left of ${mb(total)}`}
+        aria-label={tx('banip', 'protection.memoryKeptForTheListsMoreWhile', {
+          value: mb(est.keptKb),
+          value2: mb(est.loadKb),
+          value3: mb(check.leftKb),
+          value4: mb(total),
+        })}
       >
         <div className="h-full bg-muted-foreground/35" style={{ width: w(used) }} />
         <div className={cn('h-full', check.ok ? 'bg-primary' : 'bg-destructive')} style={{ width: w(est.keptKb) }} />
@@ -124,11 +165,19 @@ function MemoryMeter({ c, opts }: { c: BanipConfig; opts: Options }): ReactEleme
       </div>
       <p className={cn('text-xs', check.ok ? 'text-muted-foreground' : 'text-destructive')}>
         {est.entries === 0
-          ? 'No lists chosen.'
-          : `About ${formatNumber(Math.round(est.entries / 100) * 100)} addresses: ${mb(est.keptKb)} kept, and ${mb(est.loadKb)} more while banIP loads them. `}
+          ? tx('banip', 'protection.memory.none')
+          : tx('banip', 'protection.aboutAddressesKeptAndMoreWhileBanIP', {
+              value: formatNumber(Math.round(est.entries / 100) * 100),
+              value2: mb(est.keptKb),
+              value3: mb(est.loadKb),
+            })}
         {check.ok
-          ? `${mb(check.leftKb)} of the router’s ${mb(total)} stays free while it loads; each update downloads about ${mb(est.downloadKb)}.`
-          : `That would leave the router short: only ${mb(check.leftKb)} free while loading, under the ${mb(check.reserveKb)} it keeps for everything else. Choose fewer lists, or a split size (Advanced, Firewall).`}
+          ? tx('banip', 'protection.ofTheRoutersStaysFreeWhileIt', {
+              value: mb(check.leftKb),
+              value2: mb(total),
+              value3: mb(est.downloadKb),
+            })
+          : tx('banip', 'protection.thatWouldLeaveTheRouterShortOnly', { value: mb(check.leftKb), value2: mb(check.reserveKb) })}
       </p>
     </div>
   );
@@ -148,7 +197,7 @@ function PresetPicker({
   return (
     <div role="radiogroup" aria-labelledby={`${id}-label`} className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
       <span id={`${id}-label`} className="sr-only">
-        How much to block
+        {tx('banip', 'protection.preset.label')}
       </span>
       {PRESETS.map((p) => {
         const on = p.id === value;
@@ -190,8 +239,16 @@ function PresetPicker({
             <span className="text-xs text-muted-foreground">{p.text}</span>
             {cost !== null && (
               <span className="mt-auto pt-1 text-xs tabular">
-                {p.feeds.length} lists, about {formatNumber(Math.round(cost.entries / 1000))} thousand addresses:{' '}
-                {mb(cost.keptKb)} of memory, {mb(cost.downloadKb)} to download at each update
+                <T
+                  ns="banip"
+                  k="protection.listsAboutThousandAddressesOfMemoryTo"
+                  values={{
+                    length: p.feeds.length,
+                    value: formatNumber(Math.round(cost.entries / 1000)),
+                    value2: mb(cost.keptKb),
+                    value3: mb(cost.downloadKb),
+                  }}
+                />
               </span>
             )}
           </button>
@@ -245,50 +302,75 @@ function FeedRow({
             {f.name}
           </label>
           {risk !== null && <Badge variant={risk.variant}>{risk.label}</Badge>}
-          {f.own && <Badge variant="secondary">yours</Badge>}
-          {f.changed && !f.own && <Badge variant="outline">changed</Badge>}
+          {f.own && <Badge variant="secondary">{tx('banip', 'protection.feed.yours')}</Badge>}
+          {f.changed && !f.own && <Badge variant="outline">{tx('banip', 'protection.feed.changed')}</Badge>}
         </div>
         <p id={`${id}-text`} className="text-sm text-muted-foreground">
           {info?.text ?? f.descr ?? ''}
           {info?.riskText !== undefined && <span className="text-xs"> {info.riskText}</span>}
           {authKey !== undefined && (
             <span className="text-xs">
-              {' '}
-              It needs an Auth-Key
-              {info?.keyFrom === undefined ? (
-                ' from the list’s provider'
-              ) : (
-                <>
-                  , free from{' '}
-                  <a href={info.keyFrom.url} target="_blank" rel="noreferrer" className="underline underline-offset-2">
-                    {info.keyFrom.name}
-                  </a>
-                </>
-              )}
-              : banIP skips it until one is set.
+              <T
+                ns="banip"
+                k="protection.itNeedsAnAuthKeyBanIPSkips"
+                values={{
+                  value:
+                    info?.keyFrom === undefined ? (
+                      tx('banip', 'protection.fromTheListsProvider')
+                    ) : (
+                      <>
+                        {tx('banip', 'protection.freeFrom')}{' '}
+                        <a href={info.keyFrom.url} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+                          {info.keyFrom.name}
+                        </a>
+                      </>
+                    ),
+                }}
+              />
             </span>
           )}
         </p>
         <p className="text-xs text-muted-foreground tabular">
           {entries !== undefined && entries > 0
-            ? `${known ? '' : 'about '}${formatNumber(entries)} addresses`
-            : 'size unknown until it’s loaded'}
-          {limit !== null && !reset ? `, on ${limitText(limit)} only` : ''}
-          {on && loaded && result === undefined ? ', loaded' : ''}
-          {result !== undefined && <span className="text-warning">, last update: {RESULTS[result] ?? result}</span>}
+            ? tx('banip', known ? 'protection.feed.size' : 'protection.feed.sizeAbout', { count: entries })
+            : tx('banip', 'protection.feed.sizeUnknown')}
+          {limit !== null && !reset ? tx('banip', 'protection.onOnly', { value: limitText(limit) }) : ''}
+          {on && loaded && result === undefined ? tx('banip', 'protection.feed.loaded') : ''}
+          {result !== undefined && (
+            <span className="text-warning">
+              {tx('banip', 'protection.lastUpdate')} {RESULTS[result] ?? result}
+            </span>
+          )}
         </p>
         {authKey !== undefined && on && <AuthKeyField name={f.name} {...authKey} />}
         {limit !== null && on && (
           <label className="flex w-fit items-center gap-2 text-xs text-muted-foreground">
-            <Switch checked={reset} onCheckedChange={onReset} className="scale-90" aria-label={`${f.name}: every port`} />
-            Every port, not only {limit.ports.join(', ')}
+            <Switch
+              checked={reset}
+              onCheckedChange={onReset}
+              className="scale-90"
+              aria-label={tx('banip', 'protection.feed.everyPort.label', { name: f.name })}
+            />
+            {tx('banip', 'protection.everyPortNotOnly')} {limit.ports.join(', ')}
           </label>
         )}
       </div>
       <div className="col-start-2 flex items-center gap-2 sm:col-start-3 sm:row-start-1">
-        <Segmented label={`${f.name}: direction`} value={dir} options={DIRECTIONS} onChange={onDirection} disabled={!on} />
+        <Segmented
+          label={tx('banip', 'protection.feed.direction', { name: f.name })}
+          value={dir}
+          options={DIRECTIONS}
+          onChange={onDirection}
+          disabled={!on}
+        />
         {onEdit !== undefined && (
-          <Button variant="ghost" size="icon" className="size-8" aria-label={`Edit ${f.name}`} onClick={onEdit}>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            aria-label={tx('banip', 'protection.feed.edit', { name: f.name })}
+            onClick={onEdit}
+          >
             <PencilIcon />
           </Button>
         )}
@@ -306,7 +388,12 @@ function AuthKeyField({ name, value, onChange }: { name: string; value: string; 
   return (
     <div className="flex max-w-sm flex-col gap-1">
       <label htmlFor={id} className="text-xs text-muted-foreground">
-        Auth-Key {value === '' && <span className="text-warning">(not set: {name} is skipped)</span>}
+        {tx('banip', 'protection.authKey.label')}{' '}
+        {value === '' && (
+          <span className="text-warning">
+            <T ns="banip" k="protection.authKey.notSet" values={{ name }} />
+          </span>
+        )}
       </label>
       <Input
         id={id}
@@ -320,7 +407,7 @@ function AuthKeyField({ name, value, onChange }: { name: string; value: string; 
           onChange(e.target.value.trim());
         }}
       />
-      {bad && <p className="text-xs text-destructive">Letters, digits, - and _ only.</p>}
+      {bad && <p className="text-xs text-destructive">{tx('banip', 'protection.authKey.invalid')}</p>}
     </div>
   );
 }
@@ -370,8 +457,8 @@ function Catalogue({
     <Card>
       <CardHeading
         icon={ListIcon}
-        title="Lists"
-        description="Each list is a set of addresses banIP downloads and keeps up to date. In blocks what they send you; Out blocks your devices reaching them."
+        title={tx('banip', 'status.lists.label')}
+        description={tx('banip', 'protection.catalogue.description')}
         action={
           <Button
             size="sm"
@@ -380,7 +467,7 @@ function Catalogue({
               setEditing('new');
             }}
           >
-            <PlusIcon /> Add a list
+            <PlusIcon /> {tx('banip', 'protection.catalogue.add')}
           </Button>
         }
       />
@@ -389,8 +476,8 @@ function Catalogue({
           <div className="relative min-w-0 flex-1 sm:max-w-xs">
             <SearchIcon className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground" />
             <Input
-              aria-label="Find a list"
-              placeholder="Find a list"
+              aria-label={tx('banip', 'protection.catalogue.find')}
+              placeholder={tx('banip', 'protection.catalogue.find')}
               className="pl-8"
               value={q}
               onChange={(e) => {
@@ -399,8 +486,8 @@ function Catalogue({
             />
           </div>
           <label className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Switch checked={onlyOn} onCheckedChange={setOnlyOn} aria-label="Only the lists that are on" />
-            Only the ones on ({feeds.filter((f) => f !== 'country' && f !== 'asn').length})
+            <Switch checked={onlyOn} onCheckedChange={setOnlyOn} aria-label={tx('banip', 'protection.catalogue.onlyOn.label')} />
+            {tx('banip', 'protection.onlyTheOnesOn', { count: feeds.filter((f) => f !== 'country' && f !== 'asn').length })}
           </label>
         </div>
         {CATEGORIES.map((cat) => {
@@ -421,7 +508,9 @@ function Catalogue({
                   <h3 className="text-sm font-semibold">
                     {cat.title}
                     <span className="ml-2 text-xs font-normal text-muted-foreground tabular">
-                      {chosen > 0 ? `${String(chosen)} of ${String(rows.length)} on` : `${String(rows.length)} lists`}
+                      {chosen > 0
+                        ? tx('banip', 'protection.ofOn', { chosen: String(chosen), length: String(rows.length) })
+                        : tx('banip', 'protection.lists', { length: String(rows.length) })}
                     </span>
                   </h3>
                   <p className="text-xs text-muted-foreground">{cat.text}</p>
@@ -486,12 +575,13 @@ function Catalogue({
           );
         })}
         {shown.filter(match).length === 0 && (
-          <p className="py-6 text-center text-sm text-muted-foreground">No list matches “{q}”.</p>
+          <p className="py-6 text-center text-sm text-muted-foreground">
+            <T ns="banip" k="protection.noListMatches" values={{ q }} />
+          </p>
         )}
         {c.custom?.state === 'edited' && (
           <p className="flex items-start gap-2 text-sm text-warning">
-            <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" /> banIP’s custom feed file was changed outside this page, so
-            lists can’t be added here until it’s taken over or reset (Advanced, Downloads).
+            <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" /> {tx('banip', 'protection.catalogue.edited')}
           </p>
         )}
       </CardContent>
@@ -535,12 +625,12 @@ function Countries({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpt
     <Card>
       <CardHeading
         icon={GlobeIcon}
-        title="Countries"
-        description="Addresses given to a country or a whole region (ipdeny.com’s lists, by registry). Coming in by default: for a server at home; Out stops your devices reaching them."
+        title={tx('banip', 'protection.countries.title')}
+        description={tx('banip', 'protection.countries.description')}
         action={
           countryFeed !== undefined && (
             <Segmented
-              label="Countries: direction"
+              label={tx('banip', 'protection.countries.direction')}
               value={feedDirection('country', countryFeed, opts)}
               options={DIRECTIONS}
               disabled={blocked.size === 0}
@@ -559,7 +649,7 @@ function Countries({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpt
                 {REGIONS.find((x) => x.id === r)?.title ?? r}
                 <button
                   type="button"
-                  aria-label={`Stop blocking ${r}`}
+                  aria-label={tx('banip', 'protection.stopBlocking', { r })}
                   className="-mr-0.5 flex size-6 items-center justify-center rounded-full hover:bg-foreground/10"
                   onClick={() => {
                     set(
@@ -577,7 +667,7 @@ function Countries({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpt
                 {byCode.get(code)?.name ?? code}
                 <button
                   type="button"
-                  aria-label={`Stop blocking ${byCode.get(code)?.name ?? code}`}
+                  aria-label={tx('banip', 'protection.stopBlocking2', { value: byCode.get(code)?.name ?? code })}
                   className="-mr-0.5 flex size-6 items-center justify-center rounded-full hover:bg-foreground/10"
                   onClick={() => {
                     set(
@@ -595,13 +685,12 @@ function Countries({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpt
         {warn.length > 0 && (
           <p className="flex items-start gap-2 text-sm text-warning">
             <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" />
-            {byCode.get(warn[0] ?? '')?.name ?? warn[0]} is where this router is (its Wi-Fi country): blocking it blocks your own
-            provider’s other customers, and, outbound, most local sites.
+            {byCode.get(warn[0] ?? '')?.name ?? warn[0]} {tx('banip', 'protection.isWhereThisRouterIsItsWi')}
           </p>
         )}
         <Input
-          aria-label="Find a country"
-          placeholder="Find a country"
+          aria-label={tx('banip', 'protection.countries.find')}
+          placeholder={tx('banip', 'protection.countries.find')}
           value={q}
           onChange={(e) => {
             setQ(e.target.value);
@@ -626,20 +715,24 @@ function Countries({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpt
                     <span className="min-w-0 flex-1 font-medium">{r.title}</span>
                     <span className="shrink-0 text-xs text-muted-foreground tabular">
                       {whole
-                        ? 'all blocked'
-                        : `${String(members.filter((x) => blocked.has(x.code)).length)} of ${String(members.length)}`}
+                        ? tx('banip', 'protection.countries.allBlocked')
+                        : tx('banip', 'protection.of', {
+                            value: String(members.filter((x) => blocked.has(x.code)).length),
+                            length: String(members.length),
+                          })}
                     </span>
                   </summary>
                   <div className="flex flex-col gap-3 pb-3 pl-6">
                     <label className="flex w-fit items-center gap-2 text-sm text-muted-foreground">
                       <Switch
                         checked={whole}
-                        aria-label={`The whole region: ${r.title}`}
+                        aria-label={tx('banip', 'protection.theWholeRegion', { title: r.title })}
                         onCheckedChange={(v) => {
                           set(chosen, v ? [...regions, r.id] : regions.filter((x) => x !== r.id));
                         }}
                       />
-                      The whole region ({r.id})
+                      {tx('banip', 'protection.theWholeRegion2')}
+                      {r.id})
                     </label>
                     <div className="flex flex-wrap gap-1.5">
                       {members.map((x) => {
@@ -675,12 +768,12 @@ function Countries({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpt
         <div className="flex w-fit items-center gap-2 text-sm text-muted-foreground">
           <Switch
             checked={effective(opts, 'ban_countrysplit') === '1'}
-            aria-label="A set per country"
+            aria-label={tx('banip', 'protection.countries.split.label')}
             onCheckedChange={(v) => {
               setOpts({ ...opts, ban_countrysplit: v ? '1' : '0' });
             }}
           />
-          A set per country (each counted on its own in Activity)
+          {tx('banip', 'protection.countries.split')}
         </div>
       </CardContent>
     </Card>
@@ -705,12 +798,12 @@ function Asns({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpts: (o
     <Card>
       <CardHeading
         icon={BuildingIcon}
-        title="Networks by number (ASN)"
-        description="Every address of a provider or company, by its autonomous system number (ipinfo.app’s lists). Find one with Who is it? in a lookup."
+        title={tx('banip', 'protection.asns.title')}
+        description={tx('banip', 'protection.asns.description')}
         action={
           asnFeed !== undefined && (
             <Segmented
-              label="Networks: direction"
+              label={tx('banip', 'protection.asns.direction')}
               value={feedDirection('asn', asnFeed, opts)}
               options={DIRECTIONS}
               disabled={asns.length === 0}
@@ -731,8 +824,8 @@ function Asns({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpts: (o
           }}
         >
           <Input
-            aria-label="An AS number"
-            placeholder="AS number, e.g. 64496"
+            aria-label={tx('banip', 'protection.asns.label')}
+            placeholder={tx('banip', 'protection.asns.placeholder')}
             className="tabular sm:max-w-xs"
             value={v}
             aria-invalid={bad}
@@ -741,18 +834,19 @@ function Asns({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpts: (o
             }}
           />
           <Button type="submit" variant="outline" disabled={n === '' || bad}>
-            <PlusIcon /> Add
+            <PlusIcon /> {tx('banip', 'protection.asns.add')}
           </Button>
         </form>
-        {bad && <p className="text-xs text-destructive">A number from 1 to 4294967295.</p>}
+        {bad && <p className="text-xs text-destructive">{tx('banip', 'protection.asns.invalid')}</p>}
         {asns.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             {asns.map((a) => (
               <Badge key={a} variant="secondary" className="gap-1 pr-1 tabular">
-                AS{a}
+                {tx('banip', 'protection.aS')}
+                {a}
                 <button
                   type="button"
-                  aria-label={`Remove AS${a}`}
+                  aria-label={tx('banip', 'protection.removeAS', { a })}
                   className="-mr-0.5 flex size-6 items-center justify-center rounded-full hover:bg-foreground/10"
                   onClick={() => {
                     set(asns.filter((x) => x !== a));
@@ -767,12 +861,12 @@ function Asns({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpts: (o
         <div className="flex w-fit items-center gap-2 text-sm text-muted-foreground">
           <Switch
             checked={effective(opts, 'ban_asnsplit') === '1'}
-            aria-label="A set per network"
+            aria-label={tx('banip', 'protection.asns.split.label')}
             onCheckedChange={(x) => {
               setOpts({ ...opts, ban_asnsplit: x ? '1' : '0' });
             }}
           />
-          A set per network (each counted on its own)
+          {tx('banip', 'protection.asns.split')}
         </div>
       </CardContent>
     </Card>
@@ -780,13 +874,46 @@ function Asns({ c, opts, setOpts }: { c: BanipConfig; opts: Options; setOpts: (o
 }
 
 const SCHEDULES = [
-  { value: 'daily', label: 'Every day' },
-  { value: '12h', label: 'Twice a day' },
-  { value: '6h', label: 'Every 6 hours' },
-  { value: 'weekly', label: 'Once a week' },
-  { value: 'off', label: 'Only when I ask' },
+  {
+    value: 'daily',
+    get label(): string {
+      return tx('banip', 'protection.updates.daily');
+    },
+  },
+  {
+    value: '12h',
+    get label(): string {
+      return tx('banip', 'protection.updates.twelveHours');
+    },
+  },
+  {
+    value: '6h',
+    get label(): string {
+      return tx('banip', 'protection.updates.sixHours');
+    },
+  },
+  {
+    value: 'weekly',
+    get label(): string {
+      return tx('banip', 'protection.updates.weekly');
+    },
+  },
+  {
+    value: 'off',
+    get label(): string {
+      return tx('banip', 'protection.updates.off');
+    },
+  },
 ];
-const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const dayNames = () => [
+  tx('banip', 'model.sunday'),
+  tx('banip', 'model.monday'),
+  tx('banip', 'model.tuesday'),
+  tx('banip', 'model.wednesday'),
+  tx('banip', 'model.thursday'),
+  tx('banip', 'model.friday'),
+  tx('banip', 'model.saturday'),
+];
 
 function Updates({ m, setM }: { m: Record<string, string>; setM: (m: Record<string, string>) => void }): ReactElement {
   const schedule = m['schedule'] ?? 'daily';
@@ -796,11 +923,11 @@ function Updates({ m, setM }: { m: Record<string, string>; setM: (m: Record<stri
     <Card>
       <CardHeading
         icon={CalendarClockIcon}
-        title="Updates"
-        description="The lists change by the hour. banIP downloads them again on this schedule; a failed download keeps the last copy."
+        title={tx('banip', 'protection.updates.title')}
+        description={tx('banip', 'protection.updates.description')}
       />
       <CardContent className="divide-y">
-        <Field id="banip-schedule" label="Update the lists">
+        <Field id="banip-schedule" label={tx('banip', 'protection.updates.schedule')}>
           <Select
             value={schedule}
             onValueChange={(v) => {
@@ -822,9 +949,13 @@ function Updates({ m, setM }: { m: Record<string, string>; setM: (m: Record<stri
         {schedule !== 'off' && (
           <Field
             id="banip-time"
-            label={schedule === '6h' || schedule === '12h' ? 'Starting at' : 'At'}
-            hint="The router’s time. Early morning keeps it out of the way."
-            error={timeOk ? undefined : 'A time as 04:30.'}
+            label={
+              schedule === '6h' || schedule === '12h'
+                ? tx('banip', 'protection.updates.startingAt')
+                : tx('banip', 'protection.updates.at')
+            }
+            hint={tx('banip', 'protection.updates.time.hint')}
+            error={timeOk ? undefined : tx('banip', 'protection.updates.time.invalid')}
           >
             <Input
               id="banip-time"
@@ -838,7 +969,7 @@ function Updates({ m, setM }: { m: Record<string, string>; setM: (m: Record<stri
           </Field>
         )}
         {schedule === 'weekly' && (
-          <Field id="banip-day" label="On">
+          <Field id="banip-day" label={tx('banip', 'status.on')}>
             <Select
               value={m['day'] ?? '0'}
               onValueChange={(v) => {
@@ -849,7 +980,7 @@ function Updates({ m, setM }: { m: Record<string, string>; setM: (m: Record<stri
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {DAYS.map((d, i) => (
+                {dayNames().map((d, i) => (
                   <SelectItem key={d} value={String(i)}>
                     {d}
                   </SelectItem>
@@ -933,13 +1064,13 @@ export function ProtectionTab({
             phase: 'done',
             nothingChanged: false,
             note: turnOn
-              ? 'banIP is on: it’s downloading and loading the lists now.'
+              ? tx('banip', 'protection.applied.on')
               : turnOff
-                ? 'banIP is off: nothing is blocked.'
+                ? tx('banip', 'protection.applied.off')
                 : enabled && Object.keys(changes).length > 0
-                  ? 'banIP is loading the lists again: the ones it has stay as they are, new ones are downloaded.'
+                  ? tx('banip', 'protection.applied.reloading')
                   : !enabled && Object.keys(changes).length > 0
-                    ? 'Saved. banIP is off: choose a preset or turn it on at the top to start blocking.'
+                    ? tx('banip', 'protection.applied.savedOff')
                     : undefined,
           });
           setPicked(undefined);
@@ -956,17 +1087,13 @@ export function ProtectionTab({
       <Card>
         <CardHeading
           icon={GaugeIcon}
-          title="How much to block"
-          description="A starting point: the lists stay yours to change below."
+          title={tx('banip', 'protection.preset.label')}
+          description={tx('banip', 'protection.block.description')}
         />
         <CardContent className="flex flex-col gap-4">
           <PresetPicker value={ap ? 'off' : preset} onChange={choosePreset} c={c} />
           {!ap && preset !== 'off' && <MemoryMeter c={c} opts={draft.options} />}
-          {ap && (
-            <p className="text-sm text-muted-foreground">
-              In access point mode banIP stays off: the main router faces the internet.
-            </p>
-          )}
+          {ap && <p className="text-sm text-muted-foreground">{tx('banip', 'protection.block.ap')}</p>}
         </CardContent>
       </Card>
       <Catalogue

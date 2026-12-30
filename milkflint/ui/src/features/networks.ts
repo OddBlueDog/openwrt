@@ -6,6 +6,7 @@
 // it", the Wi-Fi pages leaving their access points out) ask here, so a new
 // kind of network is added in one place. Device control's rules match every
 // zone already; its "Guest Wi-Fi's internet off" switch is for guest networks.
+import { tx } from '@/i18n/core';
 import { list, type Section, str } from '@/lib/api/uci';
 import { defaultGuestLabel, GUEST_IDS, type GuestId, guestLabels, isGuestNetwork } from './wifi-guest/guest';
 import { defaultVnetLabel, isVnet, VNET_IDS, VNET_META_TYPE, type VnetId } from './vlans/ids';
@@ -25,7 +26,19 @@ export function extraBridge(id: ExtraId): string {
 
 /** The page that sets a network up and keeps it. */
 export function extraPage(id: ExtraId): { page: 'wifi-guest' | 'subnets'; title: string } {
-  return isGuestNetwork(id) ? { page: 'wifi-guest', title: 'Guest Wi-Fi' } : { page: 'subnets', title: 'Subnets & VLANs' };
+  return isGuestNetwork(id)
+    ? {
+        page: 'wifi-guest',
+        get title() {
+          return tx('menu', 'page.wifi-guest.title');
+        },
+      }
+    : {
+        page: 'subnets',
+        get title() {
+          return tx('menu', 'page.subnets.title');
+        },
+      };
 }
 
 /** A network's name when it has none of its own: "Guests", "Network 2"… */
@@ -45,6 +58,12 @@ export function extraLabels(milkflint: readonly Section[]): Record<ExtraId, stri
     }),
   ) as Record<VnetId, string>;
   return { ...guestLabels(milkflint), ...vnets };
+}
+
+/** What the pages call a network: the main one, a guest network or subnet by its label, else its interface's name. */
+export function networkLabel(name: string, labels: Readonly<Record<string, string>>): string {
+  if (name === 'lan') return tx('clients', 'api.mainNetwork');
+  return isExtraNetwork(name) ? (labels[name] ?? name) : name;
 }
 
 /** The extra networks that have a firewall zone, in EXTRA_IDS order. */
@@ -80,5 +99,6 @@ export function extraFirewallSections(id: ExtraId): string[] {
     `${id}_dhcpv6`,
     `${id}_icmpv6`,
     `${id}_upstream`,
+    `${id}_mdns`,
   ];
 }

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The keys apk trusts: one PEM public key a file in /etc/apk/keys. A
 // package list signed by one of them installs. OpenWrt's release keys and
 // MilkFlint's own (public-key.pem, which signs its packages and kernel
@@ -21,13 +22,11 @@ const normalised = (text: string): string => text.replace(/\s+/g, '');
 
 /** What's wrong with a key pasted in; undefined when it can be added. */
 export function checkRepoKey(text: string, existing: readonly RepoKey[]): string | undefined {
-  if (/-BEGIN [A-Z ]*PRIVATE KEY-/.test(text))
-    return 'That’s a private key: it stays with whoever signs the packages. Add their public key.';
-  if (!/-BEGIN ([A-Z]+ )?PUBLIC KEY-/.test(text))
-    return 'That isn’t a package key: apk wants a public key in PEM form, starting -----BEGIN PUBLIC KEY-----.';
-  if (text.length > MAX_LENGTH) return 'That’s too long for a key: check it’s the key file itself.';
+  if (/-BEGIN [A-Z ]*PRIVATE KEY-/.test(text)) return tx('admin-password', 'model.thatsAPrivateKeyItStaysWith');
+  if (!/-BEGIN ([A-Z]+ )?PUBLIC KEY-/.test(text)) return tx('admin-password', 'model.thatIsntAPackageKeyApkWants');
+  if (text.length > MAX_LENGTH) return tx('admin-password', 'model.thatsTooLongForAKeyCheck');
   const same = existing.find((k) => normalised(k.text) === normalised(text));
-  return same === undefined ? undefined : `That key is already here, as ${same.name}.`;
+  return same === undefined ? undefined : tx('admin-password', 'model.thatKeyIsAlreadyHereAs', { name: same.name });
 }
 
 /** The file to write a key as: the name it came with (a file's, or a link's last part), made safe, ending .pem. */

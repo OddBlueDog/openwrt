@@ -12,8 +12,10 @@ import type { RouterMode } from '@/lib/router-mode';
 import { cn } from '@/lib/utils';
 import { type ChoiceOption, ChoiceCards } from '@/components/page-kit';
 import { explain } from '@/components/explain';
+import { tx, useT } from '@/i18n';
 
 interface Step {
+  id: string;
   icon?: LucideIcon;
   label: string;
   self?: boolean;
@@ -24,7 +26,7 @@ function Path({ steps }: { steps: readonly Step[] }): ReactElement {
   return (
     <span className="flex flex-wrap items-center gap-1.5" aria-hidden="true">
       {steps.map((s, i) => (
-        <span key={s.label} className="flex items-center gap-1.5">
+        <span key={s.id} className="flex items-center gap-1.5">
           {i > 0 && <ArrowRightIcon className="size-3.5 text-muted-foreground" />}
           <span
             className={cn(
@@ -41,28 +43,28 @@ function Path({ steps }: { steps: readonly Step[] }): ReactElement {
   );
 }
 
-const modes: readonly { mode: RouterMode; icon: LucideIcon; title: string; text: string; path: readonly Step[] }[] = [
+const modes = (): readonly { mode: RouterMode; icon: LucideIcon; title: string; text: string; path: readonly Step[] }[] => [
   {
     mode: 'router',
     icon: RouterIcon,
-    title: 'Router',
-    text: 'MilkFlint connects to the internet and runs your network: addresses, firewall, Smart Queue, DNS and guest Wi-Fi.',
+    title: tx('mode', 'choice.router.title'),
+    text: tx('mode', 'choice.router.text'),
     path: [
-      { icon: GlobeIcon, label: 'Internet' },
-      { label: 'MilkFlint', self: true },
-      { icon: LaptopIcon, label: 'Your devices' },
+      { id: 'internet', icon: GlobeIcon, label: tx('mode', 'choice.path.internet') },
+      { id: 'self', label: 'MilkFlint', self: true },
+      { id: 'devices', icon: LaptopIcon, label: tx('mode', 'choice.path.devices') },
     ],
   },
   {
     mode: 'ap',
     icon: RadioTowerIcon,
-    title: 'Access point',
-    text: 'Another router runs your network. MilkFlint joins it: its Wi-Fi and every port become part of that network.',
+    title: tx('mode', 'choice.ap.title'),
+    text: tx('mode', 'choice.ap.text'),
     path: [
-      { icon: GlobeIcon, label: 'Internet' },
-      { icon: RouterIcon, label: 'Main router' },
-      { label: 'MilkFlint', self: true },
-      { icon: LaptopIcon, label: 'Your devices' },
+      { id: 'internet', icon: GlobeIcon, label: tx('mode', 'choice.path.internet') },
+      { id: 'main', icon: RouterIcon, label: tx('mode', 'choice.path.mainRouter') },
+      { id: 'self', label: 'MilkFlint', self: true },
+      { id: 'devices', icon: LaptopIcon, label: tx('mode', 'choice.path.devices') },
     ],
   },
 ];
@@ -79,7 +81,8 @@ export function ModeChoice({
   disabled: boolean;
   onChange: (m: RouterMode) => void;
 }): ReactElement {
-  const options: ChoiceOption<RouterMode>[] = modes.map((m) => ({
+  const t = useT('mode');
+  const options: ChoiceOption<RouterMode>[] = modes().map((m) => ({
     value: m.mode,
     label: m.title,
     icon: m.icon,
@@ -87,14 +90,14 @@ export function ModeChoice({
     badge:
       m.mode === current ? (
         <Badge variant="secondary" className="h-5 px-2 font-normal">
-          Now
+          {t('choice.now')}
         </Badge>
       ) : undefined,
     extra: <Path steps={m.path} />,
   }));
   return (
     <ChoiceCards
-      label="Operating mode"
+      label={t('choice.label')}
       columns={2}
       size="lg"
       value={value}
@@ -127,21 +130,19 @@ export function BridgeField({
   disabled: boolean;
   onChange: (on: boolean) => void;
 }): ReactElement {
+  const t = useT('mode');
   return (
     <Field
       id="bridge-offload"
-      label="Faster bridging"
+      label={t('bridge.label')}
       {...(available
-        ? explain(
-            'Connections between devices on this network take a shorter way through MilkFlint. Wi-Fi to wired, or to your main router: meant to save processor time. It doesn’t change what’s allowed through: only connections the bridge passes anyway take it, and every frame is checked. Router mode turns it off.',
-            ['firewall.@defaults[0].flow_offloading_bridge'],
-          )
-        : { status: 'This image has no bridge fast path.' })}
+        ? explain(t('bridge.explain'), ['firewall.@defaults[0].flow_offloading_bridge'])
+        : { status: t('bridge.unavailable') })}
     >
       <span className="flex items-center gap-3">
         <Switch id="bridge-offload" checked={checked && available} disabled={disabled || !available} onCheckedChange={onChange} />
         <Badge variant="outline" className="font-normal">
-          Experimental
+          {t('bridge.experimental')}
         </Badge>
       </span>
     </Field>

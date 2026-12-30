@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import { call, UnreachableError } from '@/lib/ubus';
 
@@ -158,6 +159,8 @@ const runSchema = z.object({
   ended: z.object({ reason: z.string(), at: z.number(), by: z.string().nullish() }).nullish(),
   /** only when the poll asked for it (a run it hadn't seen) */
   schedule: scheduleSchema.nullish(),
+  /** with the schedule: the number this member's next report takes (not 0 when its page was opened again) */
+  next_seq: z.number().nullish(),
   /** while it runs: the router's last second, and its pings' */
   live: z
     .object({
@@ -373,9 +376,14 @@ export async function deleteRun(run: string): Promise<void> {
 
 // ---- A member's (with its own session) ----
 
+// A stalled request must leave time to poll again and send any remaining
+// reports during the router's 30 s collection period.
+const MEMBER_TIMEOUT_MS = 5000;
+const memberCall = (session: string) => ({ session, signal: AbortSignal.timeout(MEMBER_TIMEOUT_MS) });
+
 /** The router's clock now. */
 export async function sync(session: string): Promise<number> {
-  return ok(await call('milkflint.bench.member', 'sync', {}, orError(z.object({ now: z.number() })), { session })).now;
+  return ok(await call('milkflint.bench.member', 'sync', {}, orError(z.object({ now: z.number() })), memberCall(session))).now;
 }
 
 export interface PollArgs {
@@ -401,7 +409,7 @@ export async function poll(session: string, a: PollArgs): Promise<Poll> {
     note: a.note,
     live: a.live,
   };
-  return ok(await call('milkflint.bench.member', 'poll', args, orError(pollSchema), { session }));
+  return ok(await call('milkflint.bench.member', 'poll', args, orError(pollSchema), memberCall(session)));
 }
 
 /** `member`: another member's (the coordinator can rename anyone). */
@@ -413,9 +421,13 @@ export async function rename(session: string, name: string, member?: string): Pr
 /** One report of results (at most 32 KB of JSON); false: a repeat the router already has. */
 export async function report(session: string, run: string, seq: number, records: unknown[]): Promise<boolean> {
   return ok(
-    await call('milkflint.bench.member', 'report', { run, seq, records }, orError(z.object({ stored: z.boolean() })), {
-      session,
-    }),
+    await call(
+      'milkflint.bench.member',
+      'report',
+      { run, seq, records },
+      orError(z.object({ stored: z.boolean() })),
+      memberCall(session),
+    ),
   ).stored;
 }
 
@@ -486,8 +498,10 @@ export async function join(how: JoinWith, name?: string, platform?: string): Pro
   if (name !== undefined) body['name'] = name;
   if (platform !== undefined) body['platform'] = platform;
   let res: Response;
+  const signal = AbortSignal.timeout(MEMBER_TIMEOUT_MS);
   try {
     res = await fetch(JOIN_URL, {
+      signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -499,8 +513,9 @@ export async function join(how: JoinWith, name?: string, platform?: string): Pro
   let data: unknown;
   try {
     data = await res.json();
-  } catch {
-    throw new BenchError(`the router answered ${String(res.status)}`);
+  } catch (err) {
+    if (signal.aborted) throw new UnreachableError(err);
+    throw new BenchError(tx('test-bench', 'error.routerAnswered', { status: String(res.status) }));
   }
   return ok(orError(joinedSchema).parse(data));
 }

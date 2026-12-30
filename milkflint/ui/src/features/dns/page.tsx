@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { midSentence } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 // The DNS page: how the router looks names up for your devices. It opens on
 // the answer (who your devices ask, where the router sends their lookups,
 // what the cache and protection do), from the saved settings; then the
@@ -60,6 +63,7 @@ import {
   isAddress,
   isEncryptedUrl,
   localServers,
+  localNameSection,
   mainPick,
   type Mode,
   type OtherServer,
@@ -97,18 +101,30 @@ const DNSMASQ = 'dhcp.@dnsmasq[0]';
 // (the stock firmware's name for it, kept in milkflint.dns.mode).
 const modes: Record<Mode, { label: string; hint: string; icon: LucideIcon }> = {
   auto: {
-    label: 'Automatic',
-    hint: 'Your internet provider’s DNS servers. Nothing to set up, but your provider sees every lookup.',
+    get label(): string {
+      return tx('dns', 'mode.auto.label');
+    },
+    get hint(): string {
+      return tx('dns', 'mode.auto.hint');
+    },
     icon: WandSparklesIcon,
   },
   static: {
-    label: 'Plain DNS',
-    hint: 'Servers you choose, unencrypted: your internet provider can still see and change lookups.',
+    get label(): string {
+      return tx('dns', 'mode.static.label');
+    },
+    get hint(): string {
+      return tx('dns', 'mode.static.hint');
+    },
     icon: LockOpenIcon,
   },
   encrypted: {
-    label: 'Encrypted DNS',
-    hint: 'Servers you choose, encrypted: your internet provider can’t see or change lookups.',
+    get label(): string {
+      return tx('dns', 'mode.encrypted.label');
+    },
+    get hint(): string {
+      return tx('dns', 'mode.encrypted.hint');
+    },
     icon: LockIcon,
   },
 };
@@ -116,18 +132,26 @@ const modes: Record<Mode, { label: string; hint: string; icon: LucideIcon }> = {
 // One server or several (up to MAX_SERVERS), and how several work together:
 // under the type, for plain and encrypted DNS alike.
 const pairs: Record<Pair, { label: string; hint: (mode: Mode) => string }> = {
-  one: { label: 'One server', hint: () => 'Every lookup goes to one provider.' },
+  one: {
+    get label(): string {
+      return tx('dns', 'pair.one.label');
+    },
+    hint: () => tx('dns', 'pair.one.hint'),
+  },
   parallel: {
-    label: 'Fastest',
-    hint: () =>
-      `Each lookup goes to every server at once and the first answer is used. Nothing waits when one is slow or down, but every provider sees your lookups. Add up to ${String(MAX_SERVERS)} servers.`,
+    get label(): string {
+      return tx('dns', 'page.fastest');
+    },
+    hint: () => tx('dns', 'page.eachLookupGoesToEveryServerAt', { MAX_SERVERS: String(MAX_SERVERS) }),
   },
   fallback: {
-    label: 'Main + backup',
+    get label(): string {
+      return tx('dns', 'pair.fallback.label');
+    },
     hint: (mode) =>
       mode === 'encrypted'
-        ? `Lookups go to the main server, and to the backups only when the main one fails or is slow. Slow means no answer in ${String(TIMEOUT_S)} seconds. Several backups are asked at once. Backups see few lookups, but during an outage each one waits those seconds first.`
-        : 'Lookups go to the main server, and to the backups, in order, only when the main one doesn’t answer. Backups see few lookups, but during an outage each one waits first.',
+        ? tx('dns', 'page.lookupsGoToTheMainServerAnd', { TIMEOUT_S: String(TIMEOUT_S) })
+        : tx('dns', 'page.lookupsGoToTheMainServerAnd2'),
   },
 };
 
@@ -135,34 +159,42 @@ const pairs: Record<Pair, { label: string; hint: (mode: Mode) => string }> = {
 // the rest behind "Why?". Each keeps lookups private; they differ in how
 // easily a network can block them.
 const protoHints: Record<Proto, string> = {
-  doh: 'Looks like ordinary web traffic, so it works on almost any network. It goes as HTTPS over TCP port 443, the way websites do.',
-  doh3: 'DNS over HTTPS on the newer HTTP/3, which a few networks block. HTTP/3 runs over QUIC (UDP port 443) instead of TCP, so a lost packet holds up only its own lookup, not the ones behind it. The router doesn’t fall back to HTTP/2: if your connection blocks HTTP/3, the servers using it stop answering, so choose DNS over HTTPS instead.',
-  dot: 'Has a port of its own (853), so a network can spot it and block it. It goes over TLS, as DNS over HTTPS does, without the web part.',
-  doq: 'Has a port of its own (853), so a network can spot it and block it. It goes over QUIC (UDP), so a lost packet holds up only its own lookup.',
+  get doh(): string {
+    return tx('dns', 'page.looksLikeOrdinaryWebTrafficSoIt');
+  },
+  get doh3(): string {
+    return tx('dns', 'page.dNSOverHTTPSOnTheNewerHTTP');
+  },
+  get dot(): string {
+    return tx('dns', 'page.hasAPortOfItsOwn853');
+  },
+  get doq(): string {
+    return tx('dns', 'page.hasAPortOfItsOwn8532');
+  },
 };
 
 /** What server `i` of `count` is called. */
 function slotTitle(pair: Pair, i: number, count: number): string {
-  if (pair === 'one') return 'Server';
-  if (pair === 'parallel') return `Server ${String(i + 1)}`;
-  if (i === 0) return 'Main server';
-  return count === 2 ? 'Backup server' : `Backup server ${String(i)}`;
+  if (pair === 'one') return tx('dns', 'slot.one.title');
+  if (pair === 'parallel') return tx('dns', 'page.server', { value: String(i + 1) });
+  if (i === 0) return tx('dns', 'slot.fallback.mainTitle');
+  return count === 2 ? tx('dns', 'slot.fallback.backupTitle') : tx('dns', 'page.backupServer', { i: String(i) });
 }
 
 /** The line under server `i` of `count`; `main`, the main server's name. */
 function slotHint(pair: Pair, i: number, count: number, mode: Mode, main: string): string {
-  if (pair === 'one') return 'Every lookup goes here.';
+  if (pair === 'one') return tx('dns', 'slot.one.hint');
   if (pair === 'parallel') {
-    if (count > 2) return 'Asked at the same time as the others.';
-    return i === 0 ? 'Asked at the same time as server 2.' : `Asked at the same time as ${main}.`;
+    if (count > 2) return tx('dns', 'page.askedAtTheSameTimeAsThe');
+    return i === 0 ? tx('dns', 'slot.parallel.mainHint') : tx('dns', 'slot.parallel.backupHint', { main });
   }
-  if (i === 0) return 'Every lookup goes here first.';
+  if (i === 0) return tx('dns', 'slot.fallback.mainHint');
   // dnsproxy asks its fallbacks all at once; dnsmasq's strictorder one after another
   if (mode === 'encrypted')
     return count === 2
-      ? `Asked only if ${main} fails or is slow.`
-      : `Asked with the other backups, only if ${main} fails or is slow.`;
-  return i === 1 ? `Asked only if ${main} doesn’t answer.` : 'Asked only if the servers above don’t answer.';
+      ? tx('dns', 'slot.fallback.backupHintEncrypted', { main })
+      : tx('dns', 'page.askedWithTheOtherBackupsOnlyIf', { main });
+  return i === 1 ? tx('dns', 'slot.fallback.backupHint', { main }) : tx('dns', 'page.askedOnlyIfTheServersAboveDont');
 }
 
 let nextKey = 0;
@@ -227,13 +259,15 @@ function ServerSlot({
                   {providers[p].label}
                 </SelectItem>
               ))}
-              <SelectItem value="custom">Custom</SelectItem>
+              <SelectItem value="custom">{tx('dns', 'slot.custom')}</SelectItem>
             </SelectContent>
           </Select>
           {custom ? (
             <Input
               id={`${id}-custom`}
-              aria-label={`${title}: ${mode === 'static' ? 'addresses' : 'address'}`}
+              aria-label={
+                mode === 'static' ? tx('dns', 'slot.customAddresses', { title }) : tx('dns', 'slot.customAddress', { title })
+              }
               className="font-mono"
               autoComplete="off"
               spellCheck={false}
@@ -247,7 +281,7 @@ function ServerSlot({
             />
           ) : (
             <Select value={server?.name ?? ''} onValueChange={onServer}>
-              <SelectTrigger id={`${id}-server`} aria-label={`${title}: filtering`}>
+              <SelectTrigger id={`${id}-server`} aria-label={tx('dns', 'slot.filtering', { title })}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -265,7 +299,7 @@ function ServerSlot({
             variant="ghost"
             size="icon"
             className="text-muted-foreground hover:text-foreground"
-            aria-label={`Remove ${title.toLowerCase()}`}
+            aria-label={tx('dns', 'page.remove', { value: midSentence(title) })}
             onClick={onRemove}
           >
             <Trash2Icon />
@@ -276,8 +310,8 @@ function ServerSlot({
       <p className="text-xs text-muted-foreground">
         {custom
           ? mode === 'static'
-            ? 'IPv4 or IPv6 addresses, separated by commas.'
-            : 'DoH (https://), DoH3 (h3://), DoT (tls://), DoQ (quic://), or a DNS stamp (sdns://) for DNSCrypt.'
+            ? tx('dns', 'slot.custom.hintPlain')
+            : tx('dns', 'page.doHHttpsDoH3H3DoTTlsDoQ')
           : server === undefined
             ? ''
             : serverHint(server)}
@@ -338,14 +372,14 @@ function PasteList({
     bad.length > 0
       ? zeros.every((z) => z !== undefined)
         ? zeros[0]
-        : `${bad.length === 1 ? 'Not a server address' : 'Not server addresses'}: ${bad.slice(0, 3).join(', ')}${bad.length > 3 ? '…' : ''}`
+        : `${bad.length === 1 ? tx('dns', 'page.notAServerAddress') : tx('dns', 'page.notServerAddresses')}: ${bad.slice(0, 3).join(', ')}${bad.length > 3 ? '…' : ''}`
       : items.length > MAX_SERVERS
-        ? `Up to ${String(MAX_SERVERS)} servers: this list has ${String(items.length)}.`
+        ? tx('dns', 'page.upToServersThisListHas', { MAX_SERVERS: String(MAX_SERVERS), length: String(items.length) })
         : undefined;
   return (
     <div className="flex flex-col gap-2 py-3.5">
       <label htmlFor="dns-paste" className="text-sm font-medium">
-        Paste a list
+        {tx('dns', 'page.pasteAList')}
       </label>
       <Textarea
         id="dns-paste"
@@ -363,10 +397,14 @@ function PasteList({
         }}
       />
       <p id="dns-paste-note" className="text-xs text-muted-foreground">
-        One a line, up to {MAX_SERVERS}. Each becomes a custom server, in this order, in place of the servers above.{' '}
-        {mode === 'static'
-          ? 'IPv4 or IPv6 addresses.'
-          : 'DoH (https://), DoH3 (h3://), DoT (tls://), DoQ (quic://) or DNS stamps (sdns://).'}
+        <T
+          ns="dns"
+          k="page.oneALineUpToEachBecomes"
+          values={{
+            MAX_SERVERS,
+            value: mode === 'static' ? tx('dns', 'page.iPv4OrIPv6Addresses') : tx('dns', 'page.doHHttpsDoH3H3DoTTlsDoQ2'),
+          }}
+        />
       </p>
       {problem !== undefined && <p className="text-xs font-medium text-destructive">{problem}</p>}
       <div className="flex flex-wrap gap-2">
@@ -377,10 +415,10 @@ function PasteList({
             onUse(items);
           }}
         >
-          Use {items.length > 1 ? `these ${String(items.length)}` : 'it'}
+          <T ns="dns" k="page.useServers" values={{ count: items.length }} />
         </Button>
         <Button size="sm" variant="ghost" onClick={onCancel}>
-          Cancel
+          {tx('common', 'cancel')}
         </Button>
       </div>
     </div>
@@ -390,7 +428,7 @@ function PasteList({
 export function DnsPage(): ReactElement {
   return (
     <>
-      <PageHeader title="DNS" description="How your devices look up names, protection, and names on your network." />
+      <PageHeader title="DNS" description={tx('dns', 'page.description')} />
       <PageBoundary>
         <DnsSettings />
       </PageBoundary>
@@ -530,48 +568,46 @@ function DnsSettings(): ReactElement {
           const foldErrors = errors.form.domain !== undefined || Object.keys(errors.records).length > 0;
           return (
             <>
-              <Answer columns={3} label="DNS now">
+              <Answer columns={3} label={tx('dns', 'answer.label')}>
                 <AnswerCell
-                  title="Your devices ask"
+                  title={tx('dns', 'answer.devices.title')}
                   value={<Figure>{now.devices.value}</Figure>}
                   action={now.devices.who === 'adguard' ? <GoLink to={pageLink('adguardhome')}>AdGuard Home</GoLink> : undefined}
                 >
                   {now.devices.text}
                 </AnswerCell>
                 <AnswerCell
-                  title="The router sends lookups to"
+                  title={tx('dns', 'answer.upstream.title')}
                   value={
                     <>
                       <Figure>{now.upstream.value}</Figure>
                       {now.upstream.outside === true ? (
-                        <Badge variant="outline">Set up outside MilkFlint</Badge>
+                        <Badge variant="outline">{tx('dns', 'answer.upstream.badge.outside')}</Badge>
                       ) : notRunning ? (
-                        <Badge variant="warning">Not running</Badge>
+                        <Badge variant="warning">{tx('dns', 'answer.upstream.badge.notRunning')}</Badge>
                       ) : now.upstream.encrypted ? (
-                        <Badge variant="success">Encrypted</Badge>
+                        <Badge variant="success">{tx('dns', 'answer.upstream.badge.encrypted')}</Badge>
                       ) : (
-                        <Badge variant="outline">Not encrypted</Badge>
+                        <Badge variant="outline">{tx('dns', 'answer.upstream.badge.plain')}</Badge>
                       )}
                     </>
                   }
                   action={
                     notRunning && now.upstream.outside !== true ? (
-                      <GoLink to={pageLink('logs')}>The system log</GoLink>
+                      <GoLink to={pageLink('logs')}>{tx('dns', 'answer.upstream.log')}</GoLink>
                     ) : undefined
                   }
                 >
-                  {notRunning && now.upstream.outside !== true
-                    ? 'Encrypted DNS is set up, but its service (dnsproxy) isn’t running.'
-                    : now.upstream.text}
+                  {notRunning && now.upstream.outside !== true ? tx('dns', 'answer.upstream.notRunning') : now.upstream.text}
                 </AnswerCell>
-                <AnswerCell title="Cache and protection" value={<Figure>{now.protection.value}</Figure>}>
+                <AnswerCell title={tx('dns', 'answer.protection.title')} value={<Figure>{now.protection.value}</Figure>}>
                   {now.protection.text}
                 </AnswerCell>
               </Answer>
 
               <Card>
                 <CardHeading
-                  title="DNS servers"
+                  title={tx('dns', 'servers.title')}
                   status={outsideWarning?.status ?? describe(form.mode, picks, form.pair, form.proto)}
                 />
                 <CardContent className="flex flex-col gap-5">
@@ -583,9 +619,9 @@ function DnsSettings(): ReactElement {
                   {filterOn && (
                     <Note tone="info" icon={<ShieldBanIcon />}>
                       <Link {...pageLink('dnsfilter')} className="font-medium link underline-offset-4">
-                        Filtered Milk
+                        {tx('dns', 'page.filteredMilk')}
                       </Link>{' '}
-                      is on: your devices’ lookups go through it first, and what it doesn’t block comes here.
+                      {tx('dns', 'page.isOnYourDevicesLookupsGoThrough')}
                     </Note>
                   )}
                   {aghOn && (
@@ -593,28 +629,24 @@ function DnsSettings(): ReactElement {
                       <Link {...pageLink('adguardhome')} className="font-medium link underline-offset-4">
                         AdGuard Home
                       </Link>{' '}
-                      filters your devices’ lookups first; what it doesn’t block comes here. These servers, the cache and the
-                      protection below are set here, not in AdGuard Home.
+                      {tx('dns', 'page.filtersYourDevicesLookupsFirstWhatIt')}
                     </Note>
                   )}
                   <section aria-labelledby="dns-how" className="flex flex-col gap-3">
                     <h3 id="dns-how" className="text-sm font-medium">
-                      How lookups are sent
+                      {tx('dns', 'mode.title')}
                     </h3>
                     <ChoiceCards
-                      label="How lookups are sent"
+                      label={tx('dns', 'mode.title')}
                       columns={3}
                       value={form.mode}
                       options={(Object.keys(modes) as Mode[]).map((m) => ({
                         value: m,
                         label: modes[m].label,
                         icon: modes[m].icon,
-                        hint:
-                          m === 'encrypted' && !data.proxyInstalled
-                            ? 'Needs the dnsproxy package, which isn’t in this firmware.'
-                            : modes[m].hint,
+                        hint: m === 'encrypted' && !data.proxyInstalled ? tx('dns', 'mode.encrypted.missing') : modes[m].hint,
                         ...(m === 'encrypted' && data.proxyInstalled
-                          ? { badge: <Badge variant="secondary">Recommended</Badge> }
+                          ? { badge: <Badge variant="secondary">{tx('dns', 'mode.encrypted.recommended')}</Badge> }
                           : {}),
                         disabled: m === 'encrypted' && !data.proxyInstalled,
                       }))}
@@ -625,11 +657,11 @@ function DnsSettings(): ReactElement {
                   </section>
 
                   {chosen && (
-                    <section aria-label="Servers" className="flex flex-col gap-4">
+                    <section aria-label={tx('dns', 'pair.label')} className="flex flex-col gap-4">
                       <div className="divide-y border-t">
                         <Field
                           id="dns-pair"
-                          label="Servers"
+                          label={tx('dns', 'pair.label')}
                           {...explain(pairs[form.pair].hint(form.mode), [
                             'milkflint.dns.backup',
                             'milkflint.dns.backup_use',
@@ -640,7 +672,7 @@ function DnsSettings(): ReactElement {
                           ])}
                         >
                           <Segmented
-                            label="Servers"
+                            label={tx('dns', 'pair.label')}
                             value={form.pair}
                             options={(Object.keys(pairs) as Pair[]).map((p) => ({ value: p, label: pairs[p].label }))}
                             onChange={(p) => {
@@ -732,7 +764,7 @@ function DnsSettings(): ReactElement {
                           <div className="flex flex-wrap items-center gap-2 py-3.5">
                             {form.pair !== 'one' && count < MAX_SERVERS && (
                               <Button variant="outline" size="sm" onClick={addServer}>
-                                <PlusIcon /> Add a server
+                                <PlusIcon /> {tx('dns', 'page.addAServer')}
                               </Button>
                             )}
                             <Button
@@ -742,11 +774,11 @@ function DnsSettings(): ReactElement {
                                 setPasting(true);
                               }}
                             >
-                              <ClipboardPasteIcon /> Paste a list
+                              <ClipboardPasteIcon /> {tx('dns', 'page.pasteAList')}
                             </Button>
                             {form.pair !== 'one' && (
                               <span className="text-xs text-muted-foreground">
-                                {count} of {MAX_SERVERS} servers
+                                <T ns="dns" k="page.ofServers" values={{ count, MAX_SERVERS }} />
                               </span>
                             )}
                             {errors.form.others !== undefined && (
@@ -757,7 +789,7 @@ function DnsSettings(): ReactElement {
                         {form.mode === 'encrypted' && form.provider !== 'custom' && (
                           <Field
                             id="dns-proto"
-                            label="Encryption"
+                            label={tx('dns', 'proto.label')}
                             {...explain(protoHints[form.proto], [
                               'milkflint.dns.proto',
                               'dnsproxy.servers.upstream',
@@ -785,19 +817,21 @@ function DnsSettings(): ReactElement {
                             {(protoFallback !== undefined || others.length > 0) && (
                               <p className="text-xs text-muted-foreground">
                                 {protoFallback ??
-                                  (count === 2 ? 'Used for both servers.' : `Used for all ${String(count)} servers.`)}
+                                  (count === 2
+                                    ? tx('dns', 'page.usedForBothServers')
+                                    : tx('dns', 'page.usedForAllServers', { count: String(count) }))}
                               </p>
                             )}
                           </Field>
                         )}
                       </div>
                       {filter !== undefined && (
-                        <Note tone="warning" icon={warn} title="They don’t filter the same">
+                        <Note tone="warning" icon={warn} title={tx('dns', 'filter.title')}>
                           {filter}
                         </Note>
                       )}
                       {dnssec !== undefined && (
-                        <Note tone="warning" icon={warn} title="Doesn’t check DNSSEC">
+                        <Note tone="warning" icon={warn} title={tx('dns', 'dnssec.title')}>
                           {dnssec}
                         </Note>
                       )}
@@ -805,7 +839,7 @@ function DnsSettings(): ReactElement {
                         <Note
                           tone="warning"
                           icon={warn}
-                          title={count === 2 ? 'The second server doesn’t check DNSSEC' : 'Not every server checks DNSSEC'}
+                          title={count === 2 ? tx('dns', 'dnssec.backupTitle') : tx('dns', 'page.notEveryServerChecksDNSSEC')}
                         >
                           {backupDnssec}
                         </Note>
@@ -814,7 +848,8 @@ function DnsSettings(): ReactElement {
                         Object.keys(errors.others).length === 0 &&
                         Object.keys(errors.form).every((k) => k === 'domain' || k === 'cacheSize' || k.startsWith('own')) && (
                           <p className="text-xs text-muted-foreground">
-                            Sends to <span className="font-mono break-all text-foreground">{sends.join(', ')}</span>
+                            {tx('dns', 'page.sendsTo')}{' '}
+                            <span className="font-mono break-all text-foreground">{sends.join(', ')}</span>
                           </p>
                         )}
                     </section>
@@ -824,27 +859,25 @@ function DnsSettings(): ReactElement {
 
               <Card>
                 <CardHeading
-                  title="Your devices’ DNS server"
-                  status={
-                    form.devices.own ? 'Devices on your home network ask another server directly.' : 'Devices ask the router.'
-                  }
+                  title={tx('dns', 'devices.title')}
+                  status={form.devices.own ? tx('dns', 'devices.statusOwn') : tx('dns', 'devices.statusRouter')}
                 />
                 <CardContent className="flex flex-col gap-4">
                   <ChoiceCards
-                    label="Your devices’ DNS server"
+                    label={tx('dns', 'devices.title')}
                     columns={2}
                     value={form.devices.own ? 'own' : 'router'}
                     options={[
                       {
                         value: 'router',
-                        label: 'This router',
-                        hint: 'Devices ask the router, which uses the DNS servers above and answers names on your network.',
+                        label: tx('dns', 'answer.devices.router.value'),
+                        hint: tx('dns', 'devices.router.hint'),
                         icon: RouterIcon,
                       },
                       {
                         value: 'own',
-                        label: 'Another server on your network',
-                        hint: 'Such as a Pi-hole or AdGuard Home: devices ask it directly, so it sees and filters each device’s lookups.',
+                        label: tx('dns', 'devices.own.label'),
+                        hint: tx('dns', 'devices.own.hint'),
                         icon: ServerCogIcon,
                       },
                     ]}
@@ -857,11 +890,8 @@ function DnsSettings(): ReactElement {
                       <div className="divide-y">
                         <Field
                           id="dns-own-ipv4"
-                          label="IPv4 address"
-                          {...explain(
-                            'Give the server an address that doesn’t change (a reservation). Two addresses for two servers.',
-                            [`dhcp.${lan}.dhcp_option (6,…)`],
-                          )}
+                          label={tx('dns', 'devices.ipv4.label')}
+                          {...explain(tx('dns', 'devices.ipv4.explain'), [`dhcp.${lan}.dhcp_option (6,…)`])}
                           error={errors.form.ownIpv4}
                         >
                           <Input
@@ -880,11 +910,8 @@ function DnsSettings(): ReactElement {
                         </Field>
                         <Field
                           id="dns-own-ipv6"
-                          label="IPv6 address (optional)"
-                          {...explain(
-                            'If it has one that doesn’t change. Without one, the router stops offering itself for DNS over IPv6, so devices can’t skip your server that way.',
-                            [`dhcp.${lan}.dns`, `dhcp.${lan}.dns_service`],
-                          )}
+                          label={tx('dns', 'devices.ipv6.label')}
+                          {...explain(tx('dns', 'devices.ipv6.explain'), [`dhcp.${lan}.dns`, `dhcp.${lan}.dns_service`])}
                           error={errors.form.ownIpv6}
                         >
                           <Input
@@ -892,7 +919,7 @@ function DnsSettings(): ReactElement {
                             className="font-mono"
                             autoComplete="off"
                             spellCheck={false}
-                            placeholder="fd00::53"
+                            placeholder={tx('dns', 'page.fd0053')}
                             value={form.devices.ipv6}
                             aria-invalid={errors.form.ownIpv6 !== undefined}
                             onChange={(e) => {
@@ -904,23 +931,26 @@ function DnsSettings(): ReactElement {
                       </div>
                       <ul className="flex max-w-3xl list-disc flex-col gap-1 pl-4 text-xs text-muted-foreground">
                         <li>
-                          For its own lookups, your server can use the router (
-                          <span className="font-mono text-foreground">{data.routerIp}</span>): it then gets the DNS servers above,
-                          and names on your network (name.{form.domain}).
+                          <T
+                            ns="dns"
+                            k="page.localResolver"
+                            values={{
+                              ip: <span className="font-mono text-foreground">{data.routerIp}</span>,
+                              example: <code className="font-mono">{`name.${form.domain}`}</code>,
+                            }}
+                          />
                         </li>
-                        <li>Devices switch when they next renew their address; reconnecting one switches it at once.</li>
-                        <li>Guest networks keep using the router.</li>
+                        <li>{tx('dns', 'devices.note.renew')}</li>
+                        <li>{tx('dns', 'devices.note.guests')}</li>
                       </ul>
                       {aghOn && (
                         <Note tone="warning" icon={warn}>
-                          AdGuard Home on the router doesn’t filter your home network’s devices then: they ask your server
-                          directly. Only the guest networks’ and Remote access’s lookups go through it.
+                          {tx('dns', 'devices.adguard')}
                         </Note>
                       )}
                       {form.mode === 'static' && loops(form.devices, planned.dnsmasq) && (
-                        <Note tone="warning" icon={warn} title="Lookups could go round in circles">
-                          The router sends its own lookups to your server. If your server sends its lookups to the router too,
-                          none get answered: give one of them a server on the internet.
+                        <Note tone="warning" icon={warn} title={tx('dns', 'devices.loop.title')}>
+                          {tx('dns', 'devices.loop.text')}
                         </Note>
                       )}
                     </>
@@ -928,9 +958,11 @@ function DnsSettings(): ReactElement {
                   <MoreSettings summary={moreSummary(form, { uncovered, invalid: foldErrors })}>
                     <Field
                       id="dns-intercept"
-                      label="Catch devices with their own DNS"
+                      label={tx('dns', 'intercept.label')}
                       {...explain(
-                        `The router answers devices set to use another DNS server. That covers your home and guest networks${aghOn ? ', through AdGuard Home' : ''}. Apps that encrypt DNS themselves get past it. It’s one firewall redirect per network.`,
+                        tx('dns', 'page.theRouterAnswersDevicesSetToUse', {
+                          value: aghOn ? tx('dns', 'page.throughAdGuardHome') : '',
+                        }),
                         [`firewall.${INTERCEPT}`, `firewall.${INTERCEPT}_<zone>`],
                       )}
                     >
@@ -942,22 +974,13 @@ function DnsSettings(): ReactElement {
                           set('intercept', v);
                         }}
                       />
-                      {form.devices.own && (
-                        <p className="text-xs text-muted-foreground">
-                          Off while devices use another DNS server: it would catch that server’s own lookups too.
-                        </p>
-                      )}
-                      {uncovered && (
-                        <p className="text-xs text-muted-foreground">Not on every guest network yet: save to add it there.</p>
-                      )}
+                      {form.devices.own && <p className="text-xs text-muted-foreground">{tx('dns', 'intercept.offOwn')}</p>}
+                      {uncovered && <p className="text-xs text-muted-foreground">{tx('dns', 'intercept.uncovered')}</p>}
                     </Field>
                     <Field
                       id="dns-block-dot"
-                      label="Block encrypted DNS that skips the router"
-                      {...explain(
-                        'Devices sending DNS over TLS or QUIC (port 853) to a server of their own are refused, so most go back to asking the router. DNS over HTTPS, which browsers use, looks like web traffic and gets past it: AdGuard Home’s blocklists and banIP’s list of encrypted DNS servers can block that. Devices sent through a VPN tunnel aren’t covered. It’s one firewall rule.',
-                        [`firewall.${BLOCK_DOT}`],
-                      )}
+                      label={tx('dns', 'page.blockEncryptedDNSThatSkipsTheRouter')}
+                      {...explain(tx('dns', 'page.devicesSendingDNSOverTLSOrQUIC'), [`firewall.${BLOCK_DOT}`])}
                     >
                       <Switch
                         id="dns-block-dot"
@@ -968,35 +991,26 @@ function DnsSettings(): ReactElement {
                         }}
                       />
                       {form.devices.own ? (
-                        <p className="text-xs text-muted-foreground">
-                          Off while devices use another DNS server: it would block that server’s own encrypted lookups.
-                        </p>
+                        <p className="text-xs text-muted-foreground">{tx('dns', 'page.offWhileDevicesUseAnotherDNSServer')}</p>
                       ) : (
                         localServers(form).length > 0 && (
                           <p className="text-xs text-muted-foreground">
-                            Off while the router asks a DNS server on your network ({localServers(form).join(', ')}): it would
-                            block that server’s own encrypted lookups, and so everyone’s.
+                            <T ns="dns" k="page.offWhileTheRouterAsksADNS" values={{ value: localServers(form).join(', ') }} />
                           </p>
                         )
                       )}
                     </Field>
                     {blockDotOn(form) && (
                       <div className="py-3.5">
-                        <Note tone="warning" icon={warn} title="Devices set to one encrypted DNS server lose DNS">
-                          A device told to use one encrypted DNS server, and nothing else, can’t look anything up on this network
-                          until that setting changes. For example: an Android phone with Private DNS set to a provider’s hostname,
-                          an iPhone, iPad or Mac with a DNS profile that uses TLS or QUIC, or a Linux computer set to require DNS
-                          over TLS. Android’s Automatic setting and browsers’ secure DNS keep working.
+                        <Note tone="warning" icon={warn} title={tx('dns', 'page.devicesSetToOneEncryptedDNSServer')}>
+                          {tx('dns', 'page.aDeviceToldToUseOneEncrypted')}
                         </Note>
                       </div>
                     )}
                     <Field
                       id="dns-rebind"
-                      label="Rebinding protection"
-                      {...explain(
-                        'Stops websites pointing names at addresses inside your network. That’s what DNS rebinding attacks do.',
-                        [`${DNSMASQ}.rebind_protection`],
-                      )}
+                      label={tx('dns', 'rebind.label')}
+                      {...explain(tx('dns', 'rebind.explain'), [`${DNSMASQ}.rebind_protection`])}
                     >
                       <Switch
                         id="dns-rebind"
@@ -1008,8 +1022,11 @@ function DnsSettings(): ReactElement {
                     </Field>
                     <Field
                       id="dns-domain"
-                      label="Local domain"
-                      {...explain(`Devices are reachable as name.${form.domain}.`, [`${DNSMASQ}.domain`, `${DNSMASQ}.local`])}
+                      label={tx('dns', 'domain.label')}
+                      {...explain(tx('dns', 'domain.explain', { domain: form.domain }), [
+                        `${DNSMASQ}.domain`,
+                        `${DNSMASQ}.local`,
+                      ])}
                       error={errors.form.domain}
                     >
                       <Input
@@ -1028,11 +1045,17 @@ function DnsSettings(): ReactElement {
                           <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
                             <div className="flex min-w-0 flex-col gap-1">
                               <h3 id="dns-names" className="text-sm font-medium">
-                                Custom names
+                                {tx('dns', 'names.title')}
                               </h3>
                               <p className="text-xs text-muted-foreground">
-                                Names the router answers itself, for every device on your network. Each is a{' '}
-                                <code className="font-mono">domain</code> section in dhcp.
+                                <T
+                                  ns="dns"
+                                  k="page.customNameDescription"
+                                  values={{
+                                    section: <code className="font-mono">{localNameSection.type}</code>,
+                                    config: <code className="font-mono">{localNameSection.config}</code>,
+                                  }}
+                                />
                               </p>
                             </div>
                             <Button
@@ -1042,15 +1065,15 @@ function DnsSettings(): ReactElement {
                                 list.pushValue({ key: `new-${String(nextKey++)}`, section: undefined, name: '', ip: '' });
                               }}
                             >
-                              <PlusIcon /> Add
+                              <PlusIcon /> {tx('dns', 'names.add')}
                             </Button>
                           </div>
                           {list.state.value.length === 0 ? (
-                            <p className="text-sm text-muted-foreground">None yet. For example: nas, at 192.168.1.20.</p>
+                            <p className="text-sm text-muted-foreground">{tx('dns', 'names.empty')}</p>
                           ) : (
                             <ul className="flex max-w-2xl flex-col gap-3">
                               {list.state.value.map((r, i) => {
-                                const which = r.name === '' ? `custom name ${String(i + 1)}` : r.name;
+                                const which = r.name === '' ? tx('dns', 'page.customName', { value: String(i + 1) }) : r.name;
                                 const rowError = errors.records[r.key];
                                 return (
                                   <li key={r.key} className="flex flex-col gap-1">
@@ -1059,8 +1082,8 @@ function DnsSettings(): ReactElement {
                                         <formApi.Field name={`records[${i}].name`}>
                                           {(field) => (
                                             <Input
-                                              aria-label={`Name, ${which}`}
-                                              placeholder="nas"
+                                              aria-label={tx('dns', 'names.name', { which })}
+                                              placeholder={tx('dns', 'names.placeholder')}
                                               className="font-mono"
                                               value={field.state.value}
                                               aria-invalid={rowError !== undefined}
@@ -1078,7 +1101,7 @@ function DnsSettings(): ReactElement {
                                         <formApi.Field name={`records[${i}].ip`}>
                                           {(field) => (
                                             <Input
-                                              aria-label={`IP address, ${which}`}
+                                              aria-label={tx('dns', 'names.ip', { which })}
                                               placeholder="192.168.1.20"
                                               className="font-mono"
                                               value={field.state.value}
@@ -1095,7 +1118,7 @@ function DnsSettings(): ReactElement {
                                         variant="ghost"
                                         size="icon"
                                         className="text-muted-foreground hover:text-foreground"
-                                        aria-label={`Remove ${which}`}
+                                        aria-label={tx('dns', 'names.remove', { which })}
                                         onClick={() => {
                                           list.removeValue(i);
                                         }}

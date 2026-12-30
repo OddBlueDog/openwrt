@@ -6,19 +6,31 @@ import { z } from 'zod';
 import { FakeRouter } from '@/demo/fake-router';
 import { recordingSchema } from '@/demo/recording';
 import { loadClients } from '@/features/clients/api';
-import { getSensorHistory, getHomeHistory } from '@/features/dashboard/api';
+import {
+  getHomeHistory,
+  getHomeLayout,
+  getLineSpeed,
+  getSensorHistory,
+  setHomeLayout,
+  setLineSpeed,
+} from '@/features/dashboard/api';
+import { entries } from '@/features/dashboard/layout';
+import { parseHome } from '@/features/dashboard/widgets';
 import { getUsage } from '@/features/data-statistics/api';
 import { totals } from '@/features/data-statistics/model';
 import { getHistory as trafficHistory } from '@/features/data-statistics/history';
 import { getLastLookups, getStatus, getCatalog, getHours } from '@/features/dnsfilter/api';
+import { getConnections } from '@/features/lan/connections-api';
 import { getHistory as qualityHistory } from '@/features/network-quality/api';
 import { getCakeRtt } from '@/features/sqm/api';
 import { getExitNodes, getStatus as tailscaleStatus, loadTailscale, login } from '@/features/tailscale/api';
 import { toChanges } from '@/features/tailscale/build';
 import { getTuningStatus } from '@/features/tuning/api';
 import { getBoard } from '@/lib/api/system';
+import { getLanguage, saveLanguage } from '@/lib/api/language';
 import { getStats } from '@/lib/api/stats';
 import { applyChanges } from '@/lib/api/uci';
+import { honeyMilk } from '@/theme/themes/honey-milk';
 
 const recording = recordingSchema.parse(JSON.parse(readFileSync(new URL('../demo/recording.json', import.meta.url), 'utf8')));
 const calls = z.array(
@@ -42,9 +54,58 @@ function demoRouter(t: TestContext): void {
   });
 }
 
+test('the demo remembers the selected language and reports the LuCI setting after each save', async (t) => {
+  demoRouter(t);
+  assert.equal((await getLanguage()).language, 'auto');
+  for (const [language, code, lang] of [
+    ['en', 'en', 'en'],
+    ['pt-BR', 'pt_br', 'auto'],
+    ['zh-Hans', 'zh_cn', 'auto'],
+    ['zh-Hant', 'zh_tw', 'auto'],
+    ['ru', 'ru', 'auto'],
+    ['it', 'it', 'auto'],
+  ] as const) {
+    assert.equal(await saveLanguage(language, [code]), lang);
+    assert.deepEqual(await getLanguage(), { language, luci: { lang, languages: [] } });
+  }
+});
+
+test('demo Home starts with the traffic map and keeps the default widgets and demo extras', async (t) => {
+  demoRouter(t);
+  const widgets = entries(parseHome(await getHomeLayout()));
+  assert.deepEqual(widgets[0], { id: 'traffic-map', size: { w: 4, h: 2 } });
+  const extras = ['dnsfilter-insights', 'device-control', 'dnsfilter', 'banip'];
+  assert.deepEqual(
+    widgets.filter((w) => !extras.includes(w.id)),
+    // the demo's router has no UPS
+    honeyMilk.dashboard.widgets.filter((w) => w.id !== 'ups'),
+  );
+  assert.deepEqual(
+    widgets.filter((w) => extras.includes(w.id)).map((w) => w.id),
+    extras,
+  );
+
+  const withoutMap = widgets.slice(1);
+  await setHomeLayout(withoutMap);
+  assert.deepEqual(await getHomeLayout(), withoutMap);
+  await setHomeLayout(undefined);
+  assert.equal(await getHomeLayout(), undefined);
+});
+
+test('the demo traffic map follows Smart Queue until a line speed is saved', async (t) => {
+  demoRouter(t);
+  const automatic = { down: undefined, up: undefined };
+  assert.deepEqual(await getLineSpeed(), automatic);
+  const typed = { down: 500000, up: 50000 };
+  await setLineSpeed(typed);
+  assert.deepEqual(await getLineSpeed(), typed);
+  await setLineSpeed({});
+  assert.deepEqual(await getLineSpeed(), automatic);
+});
+
 test('the published demo supplies the main pages without contacting a router', async (t) => {
   demoRouter(t);
-  assert.equal((await getBoard()).release?.version, '1.0.0b9');
+  assert.equal((await getBoard()).release?.version, '1.0.0b11');
   assert.ok((await getHomeHistory()).samples.length > 1);
   const stats = await getStats();
   const history = await getSensorHistory();
@@ -93,6 +154,22 @@ test('the demo’s wired devices are each on a port, and its Wi-Fi devices on no
   assert.ok(wired.length > 1 && wired.length < online.length);
   for (const d of online) assert.equal(d.wired !== undefined, d.wifi === undefined, d.name);
   assert.deepEqual(new Set(wired.map((d) => d.wired?.shared)), new Set([true, false]));
+});
+
+test('the traffic map sees wired traffic by its second reading', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  demoRouter(t);
+  const before = await getConnections({ rows: 0 });
+  now += 2000;
+  const after = await getConnections({ rows: 0 });
+  const tv = '192.168.1.198';
+  const start = before.devices.find((d) => d.addr === tv);
+  const end = after.devices.find((d) => d.addr === tv);
+  assert.ok(start && end && end.in > start.in && end.out > start.out);
+  const details = await getConnections({ rows: 500, addrs: [tv] });
+  const received = details.rows.reduce((total, row) => total + row.in_bytes, 0);
+  assert.ok(Math.abs(received - end.in) <= details.rows.length);
 });
 
 test('the demo’s Tailscale is set up, signed in and shared as on a router', async (t) => {

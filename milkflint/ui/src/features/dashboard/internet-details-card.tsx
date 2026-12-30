@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The internet connection in detail: what it carries now (against Smart
 // Queue's limits while it shapes), the router's addresses on it, how long
 // it's been connected and how. In access point mode, the link to the main
@@ -11,6 +13,7 @@ import { formatBitrate, formatDuration } from '@/lib/format';
 import { pageLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
 import { wanBehindNat } from '../firewall/api';
+import { useUsbLine } from '../usb-internet/use-usb-line';
 import type { Dashboard } from './use-dashboard';
 import { StateBadge, Way, Widget, WidgetLink } from './widget';
 import { useWidgetInfo } from './widget-info';
@@ -35,17 +38,24 @@ function Rate({ dir, rate, limit }: { dir: 'down' | 'up'; rate: number | undefin
       {/* in one column the figures go under the label, each whole */}
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
         <span className="whitespace-nowrap text-muted-foreground">
-          <Way dir={dir} /> {dir === 'down' ? 'Download' : 'Upload'} now
+          <Way dir={dir} /> {dir === 'down' ? tx('dashboard', 'tile.internet.spark') : tx('dashboard', 'sqm.upload')}{' '}
+          {tx('dashboard', 'internetDetailsCard.now')}
         </span>
         <span className="ml-auto font-medium whitespace-nowrap tabular narrow:ml-0">
           {rate === undefined ? '—' : formatBitrate(rate)}
-          {limit !== undefined && <span className="font-normal text-muted-foreground"> of {formatBitrate(limit)}</span>}
+          {limit !== undefined && (
+            <span className="font-normal text-muted-foreground">
+              <T ns="dashboard" k="internetDetailsCard.of" values={{ value: formatBitrate(limit) }} />
+            </span>
+          )}
         </span>
       </div>
       {limit !== undefined && (
         <Progress
           value={rate === undefined ? 0 : (rate / limit) * 100}
-          aria-label={`${dir === 'down' ? 'Download' : 'Upload'}, share of Smart Queue’s limit`}
+          aria-label={tx('dashboard', 'internetDetailsCard.shareOfSmartQueuesLimit', {
+            value: dir === 'down' ? tx('dashboard', 'tile.internet.spark') : tx('dashboard', 'sqm.upload'),
+          })}
           indicatorClassName={dir === 'down' ? 'bg-chart-2' : 'bg-chart-1'}
         />
       )}
@@ -56,11 +66,29 @@ function Rate({ dir, rate, limit }: { dir: 'down' | 'up'; rate: number | undefin
 /** A line between the rows that show (a row that doesn't fit is hidden, and takes no line with it). */
 const ROWS = 'flex flex-col [&>*:not(:first-child)]:border-t';
 
-const protoName: Record<string, string> = { dhcp: 'Automatic (DHCP)', pppoe: 'PPPoE', static: 'Static IP' };
+const protoName: Record<string, string> = {
+  get dhcp(): string {
+    return tx('dashboard', 'details.proto.dhcp');
+  },
+  get dhcpv6(): string {
+    return tx('dashboard', 'details.proto.dhcp');
+  },
+  pppoe: 'PPPoE',
+  get static(): string {
+    return tx('dashboard', 'details.proto.static');
+  },
+  get qmi(): string {
+    return tx('usb-internet', 'kind.modem');
+  },
+  get mbim(): string {
+    return tx('usb-internet', 'kind.modem');
+  },
+};
 
 export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement {
   const latest = d.history[d.history.length - 1];
   const tall = useWidgetInfo().size.h === 2;
+  const usb = useUsbLine(d.wan, d.wanUsb);
 
   if (ap) {
     const gateway = d.lan?.route?.find((r) => r.target === '0.0.0.0' && r.mask === 0)?.nexthop;
@@ -68,36 +96,40 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
     const online = d.lan?.up === true && gateway !== undefined;
     return (
       <Widget
-        title="Main router"
+        title={tx('dashboard', 'glance.mainRouter')}
         aside={
           <>
-            <StateBadge tone={online ? 'success' : 'destructive'}>{online ? 'Connected' : 'Not connected'}</StateBadge>
-            <WidgetLink to={pageLink('mode')}>Operating mode</WidgetLink>
+            <StateBadge tone={online ? 'success' : 'destructive'}>
+              {online ? tx('dashboard', 'state.connected') : tx('dashboard', 'state.notConnected')}
+            </StateBadge>
+            <WidgetLink to={pageLink('mode')}>{tx('dashboard', 'details.mode')}</WidgetLink>
           </>
         }
       >
         <dl className={cn(ROWS, 'px-5')}>
-          <Row label="Main router">
+          <Row label={tx('dashboard', 'glance.mainRouter')}>
             {gateway === undefined ? (
               '—'
             ) : (
               <span className="inline-flex max-w-full items-center justify-end gap-1 narrow:justify-start">
                 <span>{gateway}</span>
-                <CopyButton value={gateway} label="main router address" />
+                <CopyButton value={gateway} label={tx('dashboard', 'internetDetailsCard.mainRouterAddress')} />
               </span>
             )}
           </Row>
-          <Row label="This router">
+          <Row label={tx('dashboard', 'details.thisRouter')}>
             {lanIp === undefined ? (
-              'No IPv4 address'
+              tx('dashboard', 'details.noIpv4')
             ) : (
               <span className="inline-flex max-w-full items-center justify-end gap-1 narrow:justify-start">
                 <span>{lanIp}</span>
-                <CopyButton value={lanIp} label="this router address" />
+                <CopyButton value={lanIp} label={tx('dashboard', 'internetDetailsCard.thisRouterAddress')} />
               </span>
             )}
           </Row>
-          {d.lan?.uptime !== undefined && <Row label="Connected for">{formatDuration(d.lan.uptime)}</Row>}
+          {d.lan?.uptime !== undefined && (
+            <Row label={tx('dashboard', 'details.connectedFor')}>{formatDuration(d.lan.uptime)}</Row>
+          )}
         </dl>
       </Widget>
     );
@@ -121,9 +153,13 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
       aside={
         <>
           <StateBadge tone={wan === undefined ? 'off' : online ? 'success' : 'destructive'}>
-            {wan === undefined ? 'Not set up' : online ? 'Online' : 'Offline'}
+            {wan === undefined
+              ? tx('dashboard', 'state.notSetUp')
+              : online
+                ? tx('dashboard', 'state.online')
+                : tx('dashboard', 'state.offline')}
           </StateBadge>
-          <WidgetLink to={pageLink('internet')}>Internet</WidgetLink>
+          <WidgetLink to={pageLink('internet')}>{tx('dashboard', 'glance.internet')}</WidgetLink>
         </>
       }
     >
@@ -136,20 +172,25 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
         )}
         {/* the details at the foot, under the rates, however tall its cell */}
         <dl className={cn(ROWS, rates && 'mt-auto')}>
-          <Row label={behind === undefined ? 'Public address' : 'WAN address'}>
+          <Row label={behind === undefined ? tx('dashboard', 'details.publicAddress') : tx('dashboard', 'details.wanAddress')}>
             {v4 === undefined ? (
-              'No IPv4 address'
+              tx('dashboard', 'details.noIpv4')
             ) : (
               <span className="inline-flex max-w-full items-center justify-end gap-1 narrow:justify-start">
                 <span>{v4}</span>
-                <CopyButton value={v4} label={behind === undefined ? 'public address' : 'WAN address'} />
+                <CopyButton
+                  value={v4}
+                  label={
+                    behind === undefined
+                      ? tx('dashboard', 'internetDetailsCard.publicAddress')
+                      : tx('dashboard', 'details.wanAddress')
+                  }
+                />
               </span>
             )}
             {behind !== undefined && (
               <span className="block text-xs font-normal text-muted-foreground">
-                {behind === 'cgnat'
-                  ? 'Shared by your provider between customers (CGNAT)'
-                  : 'Private: behind another router, like your provider’s'}
+                {behind === 'cgnat' ? tx('dashboard', 'details.cgnat') : tx('dashboard', 'details.private')}
               </span>
             )}
           </Row>
@@ -157,42 +198,53 @@ export function InternetDetailsCard({ d, ap }: { d: Dashboard; ap: boolean }): R
           {(v6Addr !== undefined || v6.range === undefined) && (
             <Row label="IPv6">
               {v6Addr === undefined ? (
-                'None'
+                tx('dashboard', 'tile.temperature.none')
               ) : (
                 <span className="inline-flex max-w-full items-start justify-end gap-1 narrow:justify-start">
                   <span className="min-w-0 break-all">{v6Addr}</span>
-                  <CopyButton value={v6Addr} label="IPv6 address" className="mt-0.5" />
+                  <CopyButton value={v6Addr} label={tx('dashboard', 'clientsCard.iPv6Address')} className="mt-0.5" />
                 </span>
               )}
             </Row>
           )}
           {v6.range !== undefined && (
-            <Row label="IPv6 range">
+            <Row label={tx('dashboard', 'details.ipv6Range')}>
               <span className="inline-flex max-w-full items-start justify-end gap-1 narrow:justify-start">
                 <span className="min-w-0 break-all">{v6.range}</span>
-                <CopyButton value={v6.range} label="IPv6 range" className="mt-0.5" />
+                <CopyButton value={v6.range} label={tx('dashboard', 'details.ipv6Range')} className="mt-0.5" />
               </span>
             </Row>
           )}
-          {online && wan.uptime !== undefined && <Row label="Connected for">{formatDuration(wan.uptime)}</Row>}
-          {wan !== undefined && <Row label="Connection">{protoName[wan.proto] ?? wan.proto}</Row>}
+          {online && wan.uptime !== undefined && (
+            <Row label={tx('dashboard', 'details.connectedFor')}>{formatDuration(wan.uptime)}</Row>
+          )}
+          {wan !== undefined && <Row label={tx('dashboard', 'details.connection')}>{protoName[wan.proto] ?? wan.proto}</Row>}
+          {usb !== undefined && <Row label={tx('usb-internet', 'home.mobile')}>{usb}</Row>}
           {gateway !== undefined && (
-            <Row label="Gateway">
+            <Row label={tx('dashboard', 'details.gateway')}>
               <span className="inline-flex max-w-full items-center justify-end gap-1 narrow:justify-start">
                 <span>{gateway}</span>
-                <CopyButton value={gateway} label="gateway address" />
+                <CopyButton value={gateway} label={tx('dashboard', 'internetDetailsCard.gatewayAddress')} />
               </span>
             </Row>
           )}
-          <Row label="Smart Queue">
+          <Row label={tx('dashboard', 'path.sqm.name')}>
             {d.cake.length === 0 ? (
               <Link {...pageLink('sqm')} className="link">
-                {d.queuesOk ? 'Off: set it up' : 'Unable to confirm queue state'}
+                {d.queuesOk
+                  ? tx('dashboard', 'details.sqmOff')
+                  : tx('dashboard', 'internetDetailsCard.unableToConfirmQueueState')}
               </Link>
             ) : (
               <>
-                {down?.bandwidth === undefined ? 'no limit' : formatBitrate(down.bandwidth)} down,{' '}
-                {up?.bandwidth === undefined ? 'no limit' : formatBitrate(up.bandwidth)} up
+                <T
+                  ns="dashboard"
+                  k="internetDetailsCard.downUp"
+                  values={{
+                    value: down?.bandwidth === undefined ? tx('dashboard', 'path.sqm.noLimit') : formatBitrate(down.bandwidth),
+                    value2: up?.bandwidth === undefined ? tx('dashboard', 'path.sqm.noLimit') : formatBitrate(up.bandwidth),
+                  }}
+                />
               </>
             )}
           </Row>

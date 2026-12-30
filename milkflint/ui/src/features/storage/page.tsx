@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // USB storage: the drives plugged into the router (each mounts by itself),
 // file sharing (Samba 4) and the media server (minidlna). Both services are
 // off until switched on here, and reach only the main network. The switches,
@@ -51,7 +52,10 @@ import { ShareSheet } from './share-sheet';
 export function StoragePage(): ReactElement {
   return (
     <>
-      <PageHeader title="USB storage" description="Drives plugged into the router, shared with the computers and TVs at home." />
+      <PageHeader
+        title={tx('storage', 'page.uSBStorage')}
+        description={tx('storage', 'page.drivesPluggedIntoTheRouterSharedWith')}
+      />
       <PageBoundary>
         <StorageBody />
       </PageBoundary>
@@ -66,8 +70,8 @@ function StorageBody(): ReactElement {
     return (
       <Alert variant="warning">
         <ShieldAlertIcon />
-        <AlertTitle>Not in this firmware</AlertTitle>
-        <AlertDescription>Samba and minidlna aren’t installed, so the router can’t share its drives.</AlertDescription>
+        <AlertTitle>{tx('storage', 'page.notInThisFirmware')}</AlertTitle>
+        <AlertDescription>{tx('storage', 'page.sambaAndMinidlnaArentInstalledSoThe')}</AlertDescription>
       </Alert>
     );
   }
@@ -81,11 +85,11 @@ function StorageBody(): ReactElement {
 
 const running = (s: { on: boolean; running: boolean } | undefined): ReactElement | undefined =>
   s === undefined ? undefined : s.running ? (
-    <Badge variant="success">Running</Badge>
+    <Badge variant="success">{tx('storage', 'page.running')}</Badge>
   ) : s.on ? (
-    <Badge variant="warning">Starting</Badge>
+    <Badge variant="warning">{tx('storage', 'page.starting')}</Badge>
   ) : (
-    <Badge variant="secondary">Off</Badge>
+    <Badge variant="secondary">{tx('storage', 'page.off')}</Badge>
   );
 
 /** The sheet: a share's section, or a new share. */
@@ -95,7 +99,8 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
   const id = useId();
   const { settings: saved, config } = data;
   const drives = useMemo(() => status?.drives ?? [], [status]);
-  const { state, apply } = useApply();
+  const { state, apply, reset } = useApply();
+  const [passwordStatus, setPasswordStatus] = useState<ApplyState>({ phase: 'idle' });
   const setPassword = useSetSharePassword();
   // undefined until the router says (and while it doesn't answer): sharing can't go on then
   const passwordSet = status?.account.password_set;
@@ -108,14 +113,30 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
     schema,
     saved: savedForm,
     onSave: async (f): Promise<ApplyState> => {
+      const changes = toChanges(f, saved, config, drives);
       if (f.password !== '') {
+        // The password goes straight to Samba and is never staged in UCI.
+        reset();
+        setPasswordStatus({ phase: 'applying' });
         try {
           await setPassword.mutateAsync({ password: f.password, account: f.account });
         } catch (err) {
-          return { phase: 'failed', message: `Couldn’t set the password: ${errorMessage(err)}` };
+          const failure: ApplyState = {
+            phase: 'failed',
+            message: tx('storage', 'page.couldntSetThePassword', { value: errorMessage(err) }),
+          };
+          setPasswordStatus(failure);
+          return failure;
+        } finally {
+          setPassword.reset();
+        }
+        if (changes.length === 0) {
+          setPasswordStatus({ phase: 'done', nothingChanged: false });
+          // No new settings will arrive to reset the form. Clear the password now.
+          return { phase: 'done', nothingChanged: true };
         }
       }
-      return apply(toChanges(f, saved, config, drives));
+      return apply(changes);
     },
   });
   const { form } = settings;
@@ -123,7 +144,7 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
   const [open, setOpen] = useState<Open>();
   const [deleting, setDeleting] = useState<Share>();
   const [adding, setAdding] = useState(false);
-  const applying = state.phase === 'applying';
+  const applying = settings.saving || state.phase === 'applying';
   const asking = needsPassword(f, { passwordSet, savedAccount: saved.account });
 
   const submit = async (changes: Change[]): Promise<string | undefined> => {
@@ -135,36 +156,44 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
 
   const shareColumns = useMemo(
     (): Column<Share>[] => [
-      { label: 'Name', cell: (s) => <span className="font-medium">{s.name}</span>, sort: (s) => s.name },
+      { label: tx('storage', 'page.name'), cell: (s) => <span className="font-medium">{s.name}</span>, sort: (s) => s.name },
       {
-        label: 'Folder',
+        label: tx('storage', 'page.folder'),
         cell: (s) =>
           shareState(s, drives) === 'connected' ? (
             folderLabel(s.path, drives)
           ) : (
             <span className="flex flex-col">
               <span className="font-mono text-xs break-all">{s.path}</span>
-              <Badge variant="outline">Drive not connected</Badge>
+              <Badge variant="outline">{tx('storage', 'page.driveNotConnected')}</Badge>
             </span>
           ),
         sort: (s) => folderLabel(s.path, drives),
       },
-      { label: 'Who', cell: (s) => (s.who === 'anyone' ? 'Anyone on my network' : 'Password'), sort: (s) => s.who },
-      { label: 'Can change files', cell: (s) => (s.write ? 'Yes' : 'No: read-only'), sort: (s) => (s.write ? 1 : 0) },
+      {
+        label: tx('storage', 'page.who'),
+        cell: (s) => (s.who === 'anyone' ? tx('storage', 'page.anyoneOnMyNetwork') : tx('storage', 'page.password')),
+        sort: (s) => s.who,
+      },
+      {
+        label: tx('storage', 'page.canChangeFiles'),
+        cell: (s) => (s.write ? tx('storage', 'page.yes') : tx('storage', 'page.noReadOnly')),
+        sort: (s) => (s.write ? 1 : 0),
+      },
     ],
     [drives],
   );
 
-  const first = saved.shares[0]?.name ?? 'Name';
+  const first = saved.shares[0]?.name ?? tx('storage', 'page.name');
   const addresses = status?.addresses ?? { ipv4: null, hostname: 'router' };
 
   return (
     <>
-      <ApplyStatus state={state} />
+      <ApplyStatus state={state.phase === 'idle' ? passwordStatus : state} />
       <Card>
         <CardHeading
-          title="File sharing"
-          description="Open the drives from Windows, Mac, Linux and phones’ file apps."
+          title={tx('storage', 'page.fileSharing')}
+          description={tx('storage', 'page.openTheDrivesFromWindowsMacLinux')}
           status={saved.sharing ? running(status?.sharing) : undefined}
         />
         <CardContent className="flex flex-col">
@@ -174,15 +203,9 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                 <SwitchField
                   field={field}
                   id="storage-sharing"
-                  label="Share the drives"
-                  hint="Only devices on your main network, never the internet."
-                  why={
-                    <>
-                      Samba 4 (SMB2 and newer; no SMB1 or NetBIOS), with Windows’ Network view through WS-Discovery. Guest Wi-Fi
-                      and other subnets can’t reach it. From outside home, connect with Remote access first (with the router
-                      allowed). Off, nothing runs and no port is open.
-                    </>
-                  }
+                  label={tx('storage', 'page.shareTheDrives')}
+                  hint={tx('storage', 'page.onlyDevicesOnYourMainNetworkNever')}
+                  why={<>{tx('storage', 'page.samba4SMB2AndNewerNoSMB1')}</>}
                 />
               )}
             </form.Field>
@@ -192,10 +215,10 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                   <TextField
                     field={field}
                     id="storage-password"
-                    label="Password"
+                    label={tx('storage', 'page.password')}
                     type="password"
                     autoComplete="new-password"
-                    hint={`For the sharing account, ${f.account}: computers ask for it once.`}
+                    hint={tx('storage', 'page.forTheSharingAccountComputersAskFor', { account: f.account })}
                   />
                 )}
               </form.Field>
@@ -203,7 +226,7 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
           </div>
           {f.sharing && (
             <MoreSettings
-              summary={f.account === 'share' ? undefined : `account ${f.account}`}
+              summary={f.account === 'share' ? undefined : tx('storage', 'page.account', { account: f.account })}
               forceOpen={f.account !== saved.account}
             >
               <form.Field name="account">
@@ -211,10 +234,10 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                   <TextField
                     field={field}
                     id="storage-account"
-                    label="Account name"
+                    label={tx('storage', 'page.accountName')}
                     trim
                     className="font-mono"
-                    hint="The user name computers ask for with the password."
+                    hint={tx('storage', 'page.theUserNameComputersAskForWith')}
                   />
                 )}
               </form.Field>
@@ -224,10 +247,10 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                     <TextField
                       field={field}
                       id="storage-new-password"
-                      label="New password"
+                      label={tx('storage', 'page.newPassword')}
                       type="password"
                       autoComplete="new-password"
-                      hint="Empty keeps the one set."
+                      hint={tx('storage', 'page.emptyKeepsTheOneSet')}
                     />
                   )}
                 </form.Field>
@@ -240,13 +263,13 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
       {f.sharing && (
         <Card className="pb-0">
           <CardHeading
-            title="Shared folders"
+            title={tx('storage', 'page.sharedFolders')}
             description={
               saved.sharing
-                ? 'A drive as a whole, or a folder on one. Each saves on its own.'
+                ? tx('storage', 'page.aDriveAsAWholeOrA')
                 : saved.shares.length === 0
-                  ? 'Saving with sharing on shares each drive as a whole; change them after.'
-                  : 'A drive as a whole, or a folder on one.'
+                  ? tx('storage', 'page.savingWithSharingOnSharesEachDrive')
+                  : tx('storage', 'page.aDriveAsAWholeOrA2')
             }
             action={
               <Button
@@ -256,18 +279,20 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                   setOpen({ share: undefined });
                 }}
               >
-                <PlusIcon /> Share a folder
+                <PlusIcon /> {tx('storage', 'page.shareAFolder')}
               </Button>
             }
           />
           <DataTable
-            label="Shared folders"
+            label={tx('storage', 'page.sharedFolders')}
             columns={shareColumns}
             rows={saved.shares}
             rowKey={(s) => s.section}
             empty={
               <p className="mx-auto max-w-md py-6 text-center text-sm text-muted-foreground">
-                {mountedDrives(drives).length === 0 ? 'Plug a USB drive in to share it.' : 'Nothing shared yet.'}
+                {mountedDrives(drives).length === 0
+                  ? tx('storage', 'page.plugAUSBDriveInToShare')
+                  : tx('storage', 'page.nothingSharedYet')}
               </p>
             }
             framed={false}
@@ -282,24 +307,23 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
           />
           {saved.sharing && saved.shares.length > 0 && (
             <div className="flex flex-col gap-2 border-t px-5 py-4 text-sm">
-              <h3 className="font-medium">How to connect</h3>
+              <h3 className="font-medium">{tx('storage', 'page.howToConnect')}</h3>
               <ul className="flex flex-col gap-1.5">
                 {connectLines(first, addresses)
                   .filter((l) => l.system !== 'Linux')
                   .map((l) => (
                     <li key={l.system} className="flex flex-wrap items-center gap-x-2">
                       <span className="w-40 text-muted-foreground">
-                        {l.system === 'Windows' ? 'Windows (File Explorer)' : 'Mac (Finder → Go → Connect to Server)'}
+                        {l.system === 'Windows'
+                          ? tx('storage', 'page.windowsFileExplorer')
+                          : tx('storage', 'page.macFinderGoConnectToServer')}
                       </span>
                       <span className="font-mono text-xs">{l.text}</span>
-                      <CopyButton value={l.text} label={`Copy the ${l.system} address`} />
+                      <CopyButton value={l.text} label={tx('storage', 'page.copyTheAddress', { system: l.system })} />
                     </li>
                   ))}
               </ul>
-              <p className="text-xs text-muted-foreground">
-                Each shared folder by its own name. Windows’ Network view lists the router too. Linux and phones: smb:// as on a
-                Mac (SMB).
-              </p>
+              <p className="text-xs text-muted-foreground">{tx('storage', 'page.eachSharedFolderByItsOwnName')}</p>
             </div>
           )}
         </Card>
@@ -307,8 +331,8 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
 
       <Card>
         <CardHeading
-          title="Media server"
-          description="Smart TVs, games consoles and VLC play what’s on the drives."
+          title={tx('storage', 'page.mediaServer')}
+          description={tx('storage', 'page.smartTVsGamesConsolesAndVLCPlay')}
           status={saved.media ? running(status?.media) : undefined}
           action={saved.media ? <RescanButton disabled={status?.media.running !== true} /> : undefined}
         />
@@ -319,14 +343,9 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                 <SwitchField
                   field={field}
                   id="storage-media"
-                  label="Serve the drives"
-                  hint={`TVs list it as ${addresses.hostname}. Main network only.`}
-                  why={
-                    <>
-                      minidlna (DLNA and UPnP AV). New files show up by themselves; Rescan reads every folder again. Off, nothing
-                      runs and no port is open.
-                    </>
-                  }
+                  label={tx('storage', 'page.serveTheDrives')}
+                  hint={tx('storage', 'page.tVsListItAsMainNetworkOnly', { hostname: addresses.hostname })}
+                  why={<>{tx('storage', 'page.minidlnaDLNAAndUPnPAVNewFiles')}</>}
                 />
               )}
             </form.Field>
@@ -336,10 +355,10 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                   <SegmentedField
                     field={field}
                     id="storage-media-scope"
-                    label="What it serves"
+                    label={tx('storage', 'page.whatItServes')}
                     options={[
-                      { value: 'all', label: 'All drives' },
-                      { value: 'chosen', label: 'Chosen folders' },
+                      { value: 'all', label: tx('storage', 'page.allDrives') },
+                      { value: 'chosen', label: tx('storage', 'page.chosenFolders') },
                     ]}
                   />
                 )}
@@ -348,7 +367,12 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
             {f.media && f.mediaScope === 'chosen' && (
               <form.Field name="mediaDirs" mode="array">
                 {(field) => (
-                  <FormField field={field} id={`${id}-dirs`} label="Folders" hint="Each one with all the folders in it.">
+                  <FormField
+                    field={field}
+                    id={`${id}-dirs`}
+                    label={tx('storage', 'page.folders')}
+                    hint={tx('storage', 'page.eachOneWithAllTheFoldersIn')}
+                  >
                     {() => (
                       <div className="flex flex-col gap-2">
                         <ul className="flex flex-col gap-1">
@@ -358,7 +382,7 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                               <Button
                                 variant="ghost"
                                 size="sm"
-                                aria-label={`Stop serving ${folderLabel(mediaPath(d), drives)}`}
+                                aria-label={tx('storage', 'page.stopServing', { value: folderLabel(mediaPath(d), drives) })}
                                 onClick={() => {
                                   field.removeValue(i);
                                 }}
@@ -377,7 +401,7 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
                             setAdding(true);
                           }}
                         >
-                          <FolderPlusIcon /> Add a folder
+                          <FolderPlusIcon /> {tx('storage', 'page.addAFolder')}
                         </Button>
                         {adding && (
                           <MediaFolderSheet
@@ -400,9 +424,9 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
             )}
           </div>
           <Note tone="info" icon={<InfoIcon />} className="pt-3">
-            Both are for your main network only. To reach them from outside home, use{' '}
+            {tx('storage', 'page.bothAreForYourMainNetworkOnly')}{' '}
             <GoLink to={pageLink('remote-access')} className="inline-flex">
-              Remote access
+              {tx('storage', 'page.remoteAccess')}
             </GoLink>
           </Note>
         </CardContent>
@@ -428,8 +452,8 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
       )}
       {deleting !== undefined && (
         <ConfirmDialog
-          title={`Stop sharing ${deleting.name}?`}
-          action="Stop sharing"
+          title={tx('storage', 'page.stopSharing', { name: deleting.name })}
+          action={tx('storage', 'shareSheet.stopSharing')}
           onClose={() => {
             setDeleting(undefined);
           }}
@@ -439,7 +463,7 @@ function StorageSettings({ data, status }: { data: StorageData; status: StorageS
             void apply(deleteShareChanges(deleting));
           }}
         >
-          <p>The files stay on the drive; only the shared folder goes.</p>
+          <p>{tx('storage', 'page.theFilesStayOnTheDriveOnly')}</p>
         </ConfirmDialog>
       )}
       <FormSaveBar settings={settings} busy={applying || setPassword.isPending} />
@@ -452,7 +476,7 @@ function RescanButton({ disabled }: { disabled: boolean }): ReactElement {
   return (
     <span className="flex items-center gap-2">
       {rescan.error !== null && <span className="text-xs text-destructive">{rescan.error.message}</span>}
-      {rescan.isSuccess && <span className="text-xs text-muted-foreground">Reading the folders again…</span>}
+      {rescan.isSuccess && <span className="text-xs text-muted-foreground">{tx('storage', 'page.readingTheFoldersAgain')}</span>}
       <Button
         variant="outline"
         size="sm"
@@ -461,7 +485,7 @@ function RescanButton({ disabled }: { disabled: boolean }): ReactElement {
           rescan.mutate();
         }}
       >
-        <RefreshCwIcon /> Rescan
+        <RefreshCwIcon /> {tx('storage', 'page.rescan')}
       </Button>
     </span>
   );
@@ -484,14 +508,14 @@ function MediaFolderSheet({
   const already = taken.includes(path);
   return (
     <EditorSheet
-      title="Add a folder"
-      description="The media server serves it, with every folder in it."
+      title={tx('storage', 'page.addAFolder')}
+      description={tx('storage', 'page.theMediaServerServesItWithEvery')}
       onClose={onClose}
-      status={already ? <p className="text-xs text-muted-foreground">It’s in the list already.</p> : undefined}
+      status={already ? <p className="text-xs text-muted-foreground">{tx('storage', 'page.itsInTheListAlready')}</p> : undefined}
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button
             disabled={path === '' || already}
@@ -499,14 +523,14 @@ function MediaFolderSheet({
               onAdd(path);
             }}
           >
-            Add it
+            {tx('storage', 'page.addIt')}
           </Button>
         </>
       }
     >
       <div className="flex flex-col gap-2 px-6 py-5">
         <label htmlFor={id} className="text-sm font-medium">
-          Folder
+          {tx('storage', 'page.folder')}
         </label>
         <FolderPicker id={id} drives={drives} value={path} onChange={setPath} />
       </div>

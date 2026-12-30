@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Wi-Fi roaming model: 802.11r (Fast Transition), 802.11k (neighbour reports),
 // 802.11v (BSS transition) on home AP interfaces in /etc/config/wireless, plus
 // OpenWrt's usteer daemon (/etc/config/usteer, option enabled).
@@ -128,7 +129,7 @@ export const roamingFormSchema = z
       ctx.addIssue({
         code: 'custom',
         path: ['mobilityDomain'],
-        message: 'Use 4 hex characters (0–9, a–f), e.g. 4f57.',
+        message: tx('wifi-roaming', 'model.use4HexCharacters09A'),
       });
     }
     const anyStandard = f.ieee80211r || f.ieee80211k || f.bssTransition;
@@ -136,7 +137,7 @@ export const roamingFormSchema = z
       ctx.addIssue({
         code: 'custom',
         path: ['applyAll'],
-        message: 'Choose at least one network, or apply to all home networks.',
+        message: tx('wifi-roaming', 'model.chooseAtLeastOneNetworkOrApply'),
       });
     }
   });
@@ -292,17 +293,17 @@ export function enabledStandards(form: Pick<RoamingForm, 'ieee80211r' | 'ieee802
 
 export function moreSettingsSummary(form: RoamingForm, apCount: number): string {
   const parts: string[] = [];
-  if (form.ieee80211r && form.ftOverDs) parts.push('FT over LAN');
+  if (form.ieee80211r && form.ftOverDs) parts.push(tx('wifi-roaming', 'model.fTOverLAN'));
   if (!form.applyAll) {
-    parts.push(`${String(form.selected.length)} of ${String(apCount)} networks`);
+    parts.push(tx('wifi-roaming', 'model.ofNetworks', { length: String(form.selected.length), apCount: String(apCount) }));
   }
-  return parts.length > 0 ? parts.join(' · ') : 'Over the air · All home networks';
+  return parts.length > 0 ? parts.join(' · ') : tx('wifi-roaming', 'model.overTheAirAllHomeNetworks');
 }
 
 export function formatFreq(freq: number | null): string {
   if (freq === null || freq <= 0) return '—';
-  if (freq >= 5925) return `6 GHz (${String(freq)} MHz)`;
-  if (freq >= 4900) return `5 GHz (${String(freq)} MHz)`;
-  if (freq >= 2400) return `2.4 GHz (${String(freq)} MHz)`;
+  if (freq >= 5925) return tx('wifi-roaming', 'model.6GHzMHz', { freq: String(freq) });
+  if (freq >= 4900) return tx('wifi-roaming', 'model.5GHzMHz', { freq: String(freq) });
+  if (freq >= 2400) return tx('wifi-roaming', 'model.24GHzMHz', { freq: String(freq) });
   return `${String(freq)} MHz`;
 }

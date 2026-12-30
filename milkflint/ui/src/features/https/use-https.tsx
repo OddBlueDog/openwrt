@@ -1,3 +1,4 @@
+import { T, tx } from '@/i18n';
 // What the HTTPS part of Router access reads and does: uhttpd's settings
 // and what the running web server does, the form, the save and a new
 // certificate; and the answer it gives at the top of the page.
@@ -25,9 +26,7 @@ export type Renew =
 
 /** Why this firmware can't serve HTTPS. */
 export function cantServeText(s: HttpsStatus): string {
-  return s.tls
-    ? 'This firmware has no certificate and nothing to make one with: px5g, from the luci-ssl package, isn’t installed.'
-    : 'This firmware lacks uhttpd’s TLS library (libustream-mbedtls, from the luci-ssl package).';
+  return s.tls ? tx('https', 'serve.noGenerator') : tx('https', 'serve.noTls');
 }
 
 /** HTTPS works with this firmware: the TLS library, and a certificate or a way to make one. */
@@ -133,14 +132,18 @@ function siteOf(status: HttpsStatus): string {
 export function httpsAnswer(h: Https): { badge: ReactElement; text: ReactNode; next?: ReactNode } {
   const status = h.data?.status;
   const config = h.data?.config;
-  if (status === undefined) return { badge: <Badge variant="secondary">Checking</Badge>, text: 'Asking the web server…' };
+  if (status === undefined)
+    return {
+      badge: <Badge variant="secondary">{tx('https', 'answer.checking.badge')}</Badge>,
+      text: tx('https', 'answer.checking.text'),
+    };
   if (config === undefined) {
     return {
-      badge: <Badge variant="warning">No settings</Badge>,
-      text: 'uhttpd, the router’s web server, has no settings: its main section is missing from /etc/config/uhttpd. Put it back by hand, or restore a backup.',
+      badge: <Badge variant="warning">{tx('https', 'answer.noSettings.badge')}</Badge>,
+      text: tx('https', 'answer.noSettings.text'),
       next: (
         <Link {...pageLink('backup-reset')} className={link}>
-          Backup &amp; reset
+          {tx('https', 'answer.noSettings.next')}
           <ChevronRightIcon className="size-4" />
         </Link>
       ),
@@ -148,48 +151,48 @@ export function httpsAnswer(h: Https): { badge: ReactElement; text: ReactNode; n
   }
   if (!canServe(status)) {
     return {
-      badge: <Badge variant="warning">Can’t serve HTTPS</Badge>,
-      text: `${cantServeText(status)} MilkFlint’s releases include it.`,
+      badge: <Badge variant="warning">{tx('https', 'answer.cantServe.badge')}</Badge>,
+      text: tx('https', 'answer.cantServe.text', { reason: cantServeText(status) }),
       next: (
         <Link {...pageLink('upgrade')} className={link}>
-          Upgrade
+          {tx('https', 'answer.cantServe.next')}
           <ChevronRightIcon className="size-4" />
         </Link>
       ),
     };
   }
   if (!formOf(config).https)
-    return { badge: <Badge variant="secondary">Off</Badge>, text: 'This page and LuCI answer over HTTP only.' };
+    return {
+      badge: <Badge variant="secondary">{tx('https', 'answer.off.badge')}</Badge>,
+      text: tx('https', 'answer.off.text'),
+    };
   if (status.https.length === 0) {
     return {
-      badge: <Badge variant="warning">Not answering yet</Badge>,
-      text: 'The web server makes its certificate as it starts, so a restart of the router (or of uhttpd) brings HTTPS up.',
+      badge: <Badge variant="warning">{tx('https', 'answer.notAnswering.badge')}</Badge>,
+      text: tx('https', 'answer.notAnswering.text'),
       next: (
         <Link {...pageLink('backup-reset')} className={link}>
-          Restart the router
+          {tx('https', 'answer.notAnswering.next')}
           <ChevronRightIcon className="size-4" />
         </Link>
       ),
     };
   }
   const site = siteOf(status);
+  const shown =
+    window.location.protocol === 'https:' ? (
+      <span className="font-mono text-foreground">{site}</span>
+    ) : (
+      <a href={pageUrl('https', window.location.hostname, status.https)} className="font-mono font-medium text-primary underline">
+        {site}
+      </a>
+    );
   return {
-    badge: <Badge variant="success">On</Badge>,
-    text: (
-      <>
-        This page and LuCI answer at{' '}
-        {window.location.protocol === 'https:' ? (
-          <span className="font-mono text-foreground">{site}</span>
-        ) : (
-          <a
-            href={pageUrl('https', window.location.hostname, status.https)}
-            className="font-mono font-medium text-primary underline"
-          >
-            {site}
-          </a>
-        )}
-        {status.redirect ? ', and HTTP sends people there.' : ' as well as over HTTP.'}
-      </>
+    badge: <Badge variant="success">{tx('https', 'answer.on.badge')}</Badge>,
+    text: status.redirect ? (
+      <T ns="https" k="answer.on.redirect" values={{ site: shown }} />
+    ) : (
+      <T ns="https" k="answer.on.alsoHttp" values={{ site: shown }} />
     ),
   };
 }

@@ -4,6 +4,7 @@
 // it opens below; never on hover. Live state, errors and warnings are not
 // explanations: they go in a component's `status`, which always shows.
 import type { ReactElement, ReactNode } from 'react';
+import { useT } from '@/i18n';
 import { cn } from '@/lib/utils';
 
 /** The "?": at least 24 px square (WCAG 2.5.8) whatever the theme's spacing, named after what it explains. */
@@ -20,10 +21,11 @@ export function AskButton({
   controls: string;
   className?: string;
 }): ReactElement {
+  const t = useT('components');
   return (
     <button
       type="button"
-      aria-label={`About ${about}`}
+      aria-label={t('onRequest.about', { about })}
       aria-expanded={open}
       aria-controls={controls}
       onClick={onToggle}

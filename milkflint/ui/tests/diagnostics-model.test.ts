@@ -18,6 +18,8 @@ import {
   validateHost,
 } from '@/features/diagnostics/model';
 import type { NetworkInterface } from '@/lib/api/network';
+import { resolveUplinks } from '@/lib/api/uplinks';
+import { invertedDualWan, softFailoverDualWan } from './uplink-fixture.ts';
 
 test('host and DNS server validation accepts valid targets and rejects option/shell injection', () => {
   assert.equal(validateHost('openwrt.org'), undefined);
@@ -239,8 +241,28 @@ test('parseArpScanOutput parses tab-separated hosts, ignores headers and dedupli
     '2 packets received by filter, 0 packets dropped by kernel',
   ].join('\n');
   assert.deepEqual(parseArpScanOutput(raw), [
-    { ip: '192.168.1.20', mac: '11:22:33:44:55:66', vendor: 'Apple, Inc.' },
-    { ip: '192.168.1.21', mac: 'aa:bb:cc:11:22:33', vendor: undefined },
+    { ip: '192.168.1.20', mac: '11:22:33:44:55:66', vendor: 'Apple, Inc.', replies: 2 },
+    { ip: '192.168.1.21', mac: 'aa:bb:cc:11:22:33', vendor: undefined, replies: 1 },
+  ]);
+});
+
+test('ARP first reply time, VLAN tags and a different MAC answering for the same IP', () => {
+  const rows = parseArpScanOutput(
+    [
+      '192.168.1.6\t00:1B:63:01:02:03 (00:10:20:30:40:50)\tExample Ltd (802.1Q VLAN=30)\tRTT=0.071 ms',
+      '192.168.1.6\t00:1b:63:01:02:03\tExample Ltd (DUP: 2)\tRTT=0.831 ms',
+      '192.168.1.6\taa:bb:cc:dd:ee:ff\t(Unknown: locally administered) (DUP: 3)\tRTT=4.600 ms',
+      '192.168.1.7\t00:1b:63:01:02:03\t(Unknown)\tRTT=bad ms',
+      '192.168.1.9\tb8:27:eb:01:02:03\t(Unknown) (802.2 LLC/SNAP) (802.1Q VLAN=40) (ARP Proto=0x1000)\tRTT=0.034 ms',
+      '192.168.300.7\t00:1b:63:01:02:03\tbad IP',
+      '192.168.1.8\t:::::::::::::::::\tbad MAC',
+    ].join('\r\n'),
+  );
+  assert.deepEqual(rows, [
+    { ip: '192.168.1.6', mac: '00:1b:63:01:02:03', vendor: 'Example Ltd', replies: 2, rttMs: 0.071, vlan: 30, sharedIp: true },
+    { ip: '192.168.1.6', mac: 'aa:bb:cc:dd:ee:ff', vendor: undefined, replies: 1, rttMs: 4.6, sharedIp: true },
+    { ip: '192.168.1.7', mac: '00:1b:63:01:02:03', vendor: undefined, replies: 1 },
+    { ip: '192.168.1.9', mac: 'b8:27:eb:01:02:03', vendor: undefined, replies: 1, vlan: 40, rttMs: 0.034 },
   ]);
 });
 
@@ -281,4 +303,27 @@ test('validateHost: four numbers are an address, and one with leading zeros says
   assert.equal(validateHost('192.168.1.256'), 'Enter a valid IPv4 address.');
   assert.equal(validateHost('192.168.1.10'), undefined);
   assert.equal(validateHost('010.example.com'), undefined);
+});
+
+test('diagnostics quickTargets, sourceDevices, and localScanDevices follow resolved Multi-WAN uplinks', () => {
+  const inv = invertedDualWan();
+  const uplinks = resolveUplinks(inv.interfaces, inv.config, inv.health);
+  const defaults = { ping: 'openwrt.org', route: 'openwrt.org', dns: 'openwrt.org' };
+
+  const targets = quickTargets(inv.interfaces, defaults, false, uplinks);
+  assert.equal(targets[0]?.host, '203.0.113.1', 'uses primary mfwan_lan1 gateway, not secondary wan');
+  assert.equal(targets[1]?.host, '9.9.9.9', 'uses primary mfwan_lan1 DNS, not secondary wan');
+
+  const sources = sourceDevices(inv.interfaces, uplinks);
+  assert.equal(sources[0]?.iface, 'mfwan_lan1');
+  assert.equal(sources[0].device, 'lan1.35');
+
+  const scans = localScanDevices(inv.interfaces, uplinks);
+  assert.equal(scans[0]?.iface, 'lan');
+
+  const soft = softFailoverDualWan();
+  const softUplinks = resolveUplinks(soft.interfaces, soft.config, soft.health);
+  const softTargets = quickTargets(soft.interfaces, defaults, false, softUplinks);
+  assert.equal(softTargets[0]?.host, '198.51.100.1');
+  assert.equal(softTargets[1]?.host, '1.1.1.1');
 });

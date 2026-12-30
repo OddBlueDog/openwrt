@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // How quickly the internet answers, and Network Quality's view of it in one
 // card: the latest ping and the score, at rest against under load (paired
 // with the line's traffic while Home is open, load-store.ts), the hour's
@@ -39,7 +40,7 @@ const quietly = (text: string): ReactElement => <span className="text-sm font-no
 
 export function ResponsivenessCard({ live }: { live: Polled<Live> }): ReactElement {
   const pairs = useLoadPairs();
-  const link = <WidgetLink to={pageLink('network-quality')}>Network quality</WidgetLink>;
+  const link = <WidgetLink to={pageLink('network-quality')}>{tx('dashboard', 'resp.link')}</WidgetLink>;
 
   if (live.data === undefined) {
     return (
@@ -50,7 +51,7 @@ export function ResponsivenessCard({ live }: { live: Polled<Live> }): ReactEleme
             <Skeleton className="h-28 w-full" />
           </div>
         ) : (
-          <OffNote action={link}>Network Quality didn’t answer, so there are no pings to show.</OffNote>
+          <OffNote action={link}>{tx('dashboard', 'resp.noAnswer')}</OffNote>
         )}
       </Widget>
     );
@@ -59,9 +60,9 @@ export function ResponsivenessCard({ live }: { live: Polled<Live> }): ReactEleme
   const { status, samples } = live.data;
   if (!status.enabled) {
     return (
-      <Widget aside={<StateBadge tone="off">Not measured</StateBadge>}>
-        <OffNote action={<WidgetLink to={pageLink('network-quality')}>Turn on Network Quality</WidgetLink>}>
-          Network Quality pings the internet every few seconds to show how quickly it answers.
+      <Widget aside={<StateBadge tone="off">{tx('dashboard', 'resp.notMeasured')}</StateBadge>}>
+        <OffNote action={<WidgetLink to={pageLink('network-quality')}>{tx('dashboard', 'resp.turnOn')}</WidgetLink>}>
+          {tx('dashboard', 'resp.intro')}
         </OffNote>
       </Widget>
     );
@@ -93,7 +94,7 @@ export function ResponsivenessCard({ live }: { live: Polled<Live> }): ReactEleme
 
   return (
     <Widget
-      status={target === undefined ? undefined : `Ping to ${target}`}
+      status={target === undefined ? undefined : tx('dashboard', 'resp.target', { target })}
       aside={
         <>
           <StateBadge tone={r.state.tone}>{r.state.label}</StateBadge>
@@ -105,12 +106,12 @@ export function ResponsivenessCard({ live }: { live: Polled<Live> }): ReactEleme
       <div className="grid flex-1 grid-rows-[auto_1fr] gap-x-6 gap-y-4 px-5 @lg:grid-cols-[13rem_minmax(0,1fr)] @lg:grid-rows-1">
         <dl className="grid grid-cols-3 content-start gap-x-4 gap-y-3 @lg:grid-cols-2">
           <div className="col-span-2 flex flex-col @lg:col-span-1">
-            <dt className="text-xs text-muted-foreground">Ping now</dt>
+            <dt className="text-xs text-muted-foreground">{tx('dashboard', 'resp.pingNow')}</dt>
             <dd className="text-3xl font-semibold tracking-tight tabular">
               {r.now === undefined ? (
                 '—'
               ) : r.now === null ? (
-                <span className="text-destructive">Lost</span>
+                <span className="text-destructive">{tx('dashboard', 'resp.pingLost')}</span>
               ) : (
                 formatNumber(r.now, r.now < 10 ? 1 : 0)
               )}
@@ -120,38 +121,65 @@ export function ResponsivenessCard({ live }: { live: Polled<Live> }): ReactEleme
             </dd>
           </div>
           <div className="flex min-w-0 flex-col">
-            <dt className="text-xs text-muted-foreground">Score</dt>
+            <dt className="text-xs text-muted-foreground">{tx('dashboard', 'resp.score')}</dt>
             <dd className="flex flex-col items-start gap-1">
               <span className="text-xl font-semibold tabular">
                 {score ?? '—'}
                 <span className="ml-0.5 text-xs font-normal text-muted-foreground">/100</span>
               </span>
-              {scored === undefined ? quietly('Measuring…') : <StateBadge tone={scored.tone}>{scored.label}</StateBadge>}
+              {scored === undefined ? (
+                quietly(tx('dashboard', 'resp.measuring'))
+              ) : (
+                <StateBadge tone={scored.tone}>{scored.label}</StateBadge>
+              )}
             </dd>
           </div>
-          <Reading label="At rest">
-            {load.paired === 0 ? quietly('Measuring…') : load.atRest === undefined ? quietly('Not seen') : ms(load.atRest)}
+          <Reading label={tx('dashboard', 'resp.atRest')}>
+            {load.paired === 0
+              ? quietly(tx('dashboard', 'resp.measuring'))
+              : load.atRest === undefined
+                ? quietly(tx('dashboard', 'resp.notSeen'))
+                : ms(load.atRest)}
           </Reading>
           <Reading
-            label="Under load"
-            note={delta === undefined ? undefined : `${delta >= 0 ? '+' : '−'}${ms(Math.abs(delta))} on rest`}
+            label={tx('dashboard', 'resp.underLoad')}
+            note={
+              delta === undefined
+                ? undefined
+                : tx('dashboard', 'responsivenessCard.onRest', { value: delta >= 0 ? '+' : '−', value2: ms(Math.abs(delta)) })
+            }
           >
-            {load.paired === 0 ? quietly('Measuring…') : load.underLoad === undefined ? quietly('None seen') : ms(load.underLoad)}
+            {load.paired === 0
+              ? quietly(tx('dashboard', 'resp.measuring'))
+              : load.underLoad === undefined
+                ? quietly(tx('dashboard', 'resp.noneSeen'))
+                : ms(load.underLoad)}
           </Reading>
-          <Figure label="Typical" value={r.hour.typical === undefined ? '—' : ms(r.hour.typical)} />
-          <Figure label="Slowest 5%" value={r.hour.worst === undefined ? '—' : ms(r.hour.worst)} />
-          <Figure label="Peak" value={r.hour.peak === undefined ? '—' : ms(r.hour.peak)} />
-          <Figure label="Lost" value={formatPercent(r.hour.loss)} tone={r.hour.loss > 0.02 ? 'warning' : undefined} />
+          <Figure label={tx('dashboard', 'resp.typical')} value={r.hour.typical === undefined ? '—' : ms(r.hour.typical)} />
+          <Figure label={tx('dashboard', 'resp.slowest')} value={r.hour.worst === undefined ? '—' : ms(r.hour.worst)} />
+          <Figure label={tx('dashboard', 'resp.peak')} value={r.hour.peak === undefined ? '—' : ms(r.hour.peak)} />
+          <Figure
+            label={tx('dashboard', 'resp.pingLost')}
+            value={formatPercent(r.hour.loss)}
+            tone={r.hour.loss > 0.02 ? 'warning' : undefined}
+          />
           {/* these go before the graph does, when the widget is short of room */}
-          <Figure fit={1} label="Jitter" value={time(hourly.jitter)} />
-          <Figure fit={1} label="DNS lookup" value={time(hourly.probes.dns.typical)} />
-          {!hourly.gatewaySilent && <Figure fit={1} label="Gateway" value={time(hourly.probes.gateway.typical)} />}
+          <Figure fit={1} label={tx('dashboard', 'resp.jitter')} value={time(hourly.jitter)} />
+          <Figure fit={1} label={tx('dashboard', 'resp.dns')} value={time(hourly.probes.dns.typical)} />
+          {!hourly.gatewaySilent && (
+            <Figure fit={1} label={tx('dashboard', 'details.gateway')} value={time(hourly.probes.gateway.typical)} />
+          )}
         </dl>
         <div className="flex min-w-0 flex-col gap-1">
           <TimeChart
             fill
             lines={[
-              { label: 'Ping', color: 'var(--chart-1)', points: hourSamples.map((s) => [s.t, s.internet] as const), area: true },
+              {
+                label: tx('dashboard', 'tile.responsiveness.spark'),
+                color: 'var(--chart-1)',
+                points: hourSamples.map((s) => [s.t, s.internet] as const),
+                area: true,
+              },
             ]}
             from={from}
             to={status.now}
@@ -159,30 +187,36 @@ export function ResponsivenessCard({ live }: { live: Polled<Live> }): ReactEleme
             step={step}
             format={(v) => `${String(Math.round(v))} ms`}
             hoverFormat={ms}
-            label={`Ping over the last hour: typically ${r.hour.typical === undefined ? 'unknown' : ms(r.hour.typical)}, ${formatPercent(r.hour.loss)} lost`}
+            label={tx('dashboard', 'responsivenessCard.pingOverTheLastHourTypicallyLost', {
+              value: r.hour.typical === undefined ? tx('dashboard', 'responsivenessCard.unknown') : ms(r.hour.typical),
+              value2: formatPercent(r.hour.loss),
+            })}
             xLabels={[
-              { t: from, label: '1 h ago' },
+              { t: from, label: tx('dashboard', 'resp.chart.hourAgo') },
               ...ticks.filter((t) => t.t - from > 900 && status.now - t.t > 900),
-              { t: status.now, label: 'Now' },
+              { t: status.now, label: tx('dashboard', 'chart.now') },
             ]}
-            marks={[{ label: 'Lost', color: 'var(--destructive)', times: lost }]}
+            marks={[{ label: tx('dashboard', 'resp.pingLost'), color: 'var(--destructive)', times: lost }]}
             bands={load.stretches.map((b, i) => ({
               ...b,
               // the newest stretch is labelled; older ones would crowd it
-              label: i === load.stretches.length - 1 ? `Busy line ${hhmm(b.from)}` : undefined,
+              label:
+                i === load.stretches.length - 1
+                  ? tx('dashboard', 'responsivenessCard.busyLine', { value: hhmm(b.from) })
+                  : undefined,
             }))}
             className="min-h-24"
           />
           <p data-fit className="text-xs text-muted-foreground">
             {since === undefined
-              ? 'At rest and under load: measuring while Home is open.'
+              ? tx('dashboard', 'resp.foot.measuring')
               : load.busy === 0
-                ? `No load seen since you opened Home (${hhmm(since)}).`
-                : `At rest and under load: since ${hhmm(since)}, while Home is open; shaded where the line was busy.`}{' '}
-            Typical (the median), slowest 5% (95% of pings were quicker), peak (the single slowest ping), lost, jitter, DNS lookup
-            and gateway: the last hour; the score, as on Network quality: the last 5 minutes.
-            {lost.length > 0 && ' Ticks along the foot are pings that got no answer.'}
-            {cut !== undefined && ` The scale stops at ${String(top)} ms; the highest was ${ms(cut)}.`}
+                ? tx('dashboard', 'responsivenessCard.noLoadSeenSinceYouOpenedHome', { value: hhmm(since) })
+                : tx('dashboard', 'responsivenessCard.atRestAndUnderLoadSinceWhile', { value: hhmm(since) })}{' '}
+            {tx('dashboard', 'resp.foot.explain')}
+            {lost.length > 0 && tx('dashboard', 'resp.foot.ticks')}
+            {cut !== undefined &&
+              tx('dashboard', 'responsivenessCard.theScaleStopsAtMsTheHighest', { top: String(top), value: ms(cut) })}
           </p>
         </div>
       </div>

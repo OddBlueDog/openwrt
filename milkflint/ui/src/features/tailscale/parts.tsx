@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Pieces the page's cards share: a block's mark, a line of state, networks
 // to pick, and a link to the tailnet's admin console.
 import { CheckIcon, CircleCheckIcon, ClockIcon, ExternalLinkIcon, type LucideIcon, TriangleAlertIcon } from 'lucide-react';
@@ -58,7 +59,7 @@ export function OutLink({ href, children }: { href: string; children: ReactNode 
     >
       {children}
       <ExternalLinkIcon className="size-3.5 shrink-0" aria-hidden="true" />
-      <span className="sr-only">(opens in a new tab)</span>
+      <span className="sr-only">{tx('tailscale', 'parts.opensInANewTab')}</span>
     </a>
   );
 }

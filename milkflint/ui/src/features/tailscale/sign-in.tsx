@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Putting the router in a tailnet: a page to open (a link and its QR code),
 // or a key made beforehand, with Tailscale's control server or one's own.
 import { ExternalLinkIcon, InfoIcon, KeyRoundIcon, LoaderCircleIcon, LogInIcon, TriangleAlertIcon } from 'lucide-react';
@@ -18,6 +20,8 @@ import { byHandText, madeByHand } from './by-hand';
 import { formSchema } from './model';
 import { Copyable, OutLink } from './parts';
 import { consoleLink } from './view';
+
+const examples = { authKey: 'tskey-auth-…', headscale: 'https://headscale.example.com' } as const;
 
 function TextRow({
   label,
@@ -98,11 +102,13 @@ export function ConnectCard({
   return (
     <Card>
       <CardHeading
-        title={byHand ? 'Bring your Tailscale onto this page' : 'Put this router in your tailnet'}
+        title={
+          byHand ? tx('tailscale', 'signIn.bringYourTailscaleOntoThisPage') : tx('tailscale', 'signIn.putThisRouterInYourTailnet')
+        }
         description={
           byHand
-            ? 'Tailscale already runs here, set up in a terminal. Connect, and this page’s settings take the place of the ones you gave it there.'
-            : 'Sign the router in once. Then choose what your devices may reach at home, and what home may reach.'
+            ? tx('tailscale', 'signIn.tailscaleAlreadyRunsHereSetUpIn')
+            : tx('tailscale', 'signIn.signTheRouterInOnceThenChoose')
         }
       />
       <CardContent>
@@ -116,7 +122,7 @@ export function ConnectCard({
           }}
         >
           <ChoiceCards
-            label="How to sign in"
+            label={tx('tailscale', 'signIn.howToSignIn')}
             columns={2}
             value={how}
             onChange={setHow}
@@ -124,71 +130,85 @@ export function ConnectCard({
             options={[
               {
                 value: 'page',
-                label: 'Open a sign-in page',
-                hint: 'On this device, or on your phone with a QR code.',
+                label: tx('tailscale', 'signIn.openASignInPage'),
+                hint: tx('tailscale', 'signIn.onThisDeviceOrOnYourPhone'),
                 icon: LogInIcon,
               },
               {
                 value: 'key',
-                label: 'Use an auth key',
-                hint: 'A key you made before, with no page to open.',
+                label: tx('tailscale', 'signIn.useAnAuthKey'),
+                hint: tx('tailscale', 'signIn.aKeyYouMadeBeforeWithNo'),
                 icon: KeyRoundIcon,
               },
             ]}
           />
           {how === 'key' && (
             <TextRow
-              label="Auth key"
+              label={tx('tailscale', 'signIn.authKey')}
               type="password"
-              placeholder="tskey-auth-…"
+              placeholder={examples.authKey}
               value={authKey}
               onChange={setAuthKey}
               error={undefined}
               hint={
                 <>
-                  Used once and not kept on the router.{' '}
-                  {keys === undefined ? 'Make one on your control server.' : <OutLink href={keys}>Make a key</OutLink>}
+                  <T
+                    ns="tailscale"
+                    k="signIn.usedOnceAndNotKeptOnThe"
+                    values={{
+                      value:
+                        keys === undefined ? (
+                          tx('tailscale', 'signIn.makeOneOnYourControlServer')
+                        ) : (
+                          <OutLink href={keys}>{tx('tailscale', 'signIn.makeAKey')}</OutLink>
+                        ),
+                    }}
+                  />
                 </>
               }
             />
           )}
           <MoreSettings
-            title="Name and control server"
+            title={tx('tailscale', 'signIn.nameAndControlServer')}
             layout="stacked"
             summary={loginServer === '' ? undefined : loginServer}
             forceOpen={wrong !== undefined}
           >
             <TextRow
-              label="Name in your tailnet"
+              label={tx('tailscale', 'more.nameInYourTailnet')}
               placeholder={data.routerName}
               value={hostname}
               onChange={setHostname}
               error={errors['hostname']}
-              hint="Empty: the router’s own name."
+              hint={tx('tailscale', 'signIn.emptyTheRoutersOwnName')}
             />
             <TextRow
-              label="Control server"
-              placeholder="https://headscale.example.com"
+              label={tx('tailscale', 'signIn.controlServer')}
+              placeholder={examples.headscale}
               value={loginServer}
               onChange={setLoginServer}
               error={errors['loginServer']}
-              hint="Only if you run your own, such as Headscale. Empty: Tailscale’s."
+              hint={tx('tailscale', 'signIn.onlyIfYouRunYourOwnSuch')}
             />
           </MoreSettings>
           <OtherVpnsNote others={data.otherVpns} kind="wireguard" />
           {replaced.length > 0 && (
-            <Note tone="warning" icon={<TriangleAlertIcon />} title="This replaces firewall settings you have">
-              {replaced.join(' ')} This page then says what your tailnet may reach.
+            <Note
+              tone="warning"
+              icon={<TriangleAlertIcon />}
+              title={tx('tailscale', 'signIn.thisReplacesFirewallSettingsYouHave')}
+            >
+              <T ns="tailscale" k="signIn.thisPageThenSaysWhatYourTailnet" values={{ value: replaced.join(' ') }} />
             </Note>
           )}
           {onOff !== undefined && (
-            <Note tone="info" icon={<InfoIcon />} title="Tailscale is on, but not signed in">
-              Until it is, it keeps asking, and its port stays open. Your blocks are kept if you turn it off.
+            <Note tone="info" icon={<InfoIcon />} title={tx('tailscale', 'signIn.tailscaleIsOnButNotSignedIn')}>
+              {tx('tailscale', 'signIn.untilItIsItKeepsAskingAnd')}
             </Note>
           )}
           {error !== undefined && (
             <div role="alert">
-              <Note tone="destructive" icon={<TriangleAlertIcon />} title="The router isn’t signed in">
+              <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('tailscale', 'page.theRouterIsntSignedIn')}>
                 {error}
               </Note>
             </div>
@@ -200,11 +220,11 @@ export function ConnectCard({
               disabled={busy !== undefined || wrong !== undefined || (how === 'key' && authKey === '')}
             >
               {busy !== undefined && <LoaderCircleIcon className="animate-spin" />}
-              Connect
+              {tx('tailscale', 'signIn.connect')}
             </Button>
             {onOff !== undefined && (
               <Button type="button" variant="outline" size="lg" disabled={busy !== undefined} onClick={onOff}>
-                Turn Tailscale off
+                {tx('tailscale', 'signIn.turnTailscaleOff')}
               </Button>
             )}
             <p role="status" className="text-sm text-muted-foreground">
@@ -240,32 +260,36 @@ export function SignInCard({
   return (
     <Card>
       <CardHeading
-        title="Sign in to finish"
-        description="Open the page here, or scan the code with your phone, and add this router."
+        title={tx('tailscale', 'signIn.signInToFinish')}
+        description={tx('tailscale', 'signIn.openThePageHereOrScanThe')}
       />
       <CardContent className="flex flex-col gap-6 sm:flex-row sm:items-center">
-        <QrCode text={url} label="QR code of the sign-in page" className="size-44 shrink-0 rounded-md border" />
+        <QrCode
+          text={url}
+          label={tx('tailscale', 'signIn.qRCodeOfTheSignInPage')}
+          className="size-44 shrink-0 rounded-md border"
+        />
         <div className="flex min-w-0 flex-col items-start gap-4">
           <Button asChild size="lg">
             <a href={url} target="_blank" rel="noreferrer noopener">
-              Open the sign-in page
+              {tx('tailscale', 'signIn.openTheSignInPage')}
               <ExternalLinkIcon />
             </a>
           </Button>
-          <Copyable value={url} label="the sign-in link" />
+          <Copyable value={url} label={tx('tailscale', 'signIn.theSignInLink')} />
           <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
             <LoaderCircleIcon className="size-4 shrink-0 animate-spin" aria-hidden="true" />
-            Waiting for you to sign in. This page carries on by itself.
+            {tx('tailscale', 'signIn.waitingForYouToSignInThis')}
           </p>
           <div className="-ml-3 flex flex-wrap">
             <Button variant="ghost" size="sm" disabled={renewing} onClick={onNewLink}>
-              Make a new link
+              {tx('tailscale', 'signIn.makeANewLink')}
             </Button>
             <Button variant="ghost" size="sm" onClick={onAside}>
-              {known ? 'Not now' : 'Sign in another way'}
+              {known ? tx('tailscale', 'signIn.notNow') : tx('tailscale', 'signIn.signInAnotherWay')}
             </Button>
             <Button variant="ghost" size="sm" disabled={turningOff} onClick={onOff}>
-              Turn Tailscale off
+              {tx('tailscale', 'signIn.turnTailscaleOff')}
             </Button>
           </div>
         </div>

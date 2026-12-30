@@ -2,6 +2,7 @@ import { TriangleAlertIcon } from 'lucide-react';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { tx } from '@/i18n';
 import { errorMessage } from '@/lib/utils';
 
 interface State {
@@ -42,7 +43,7 @@ export class ErrorBoundary extends Component<Props, State> {
     return (
       <Alert variant="destructive">
         <TriangleAlertIcon />
-        <AlertTitle>This page couldn&apos;t be shown</AlertTitle>
+        <AlertTitle>{tx('common', 'error.pageCrashed')}</AlertTitle>
         <AlertDescription>
           {errorMessage(this.state.error)}
           <Button
@@ -53,7 +54,7 @@ export class ErrorBoundary extends Component<Props, State> {
               window.location.reload();
             }}
           >
-            Reload
+            {tx('common', 'reload')}
           </Button>
         </AlertDescription>
       </Alert>

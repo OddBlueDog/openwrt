@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A speed limit as its boxes take it, the same for a subnet (Subnets & VLANs,
 // Guest Wi-Fi) and a device (All devices): '' for none that way, or Mbit/s to
 // a tenth; and a device's limit's queue, by its name. No imports, so any page
@@ -9,7 +10,7 @@ export function speedOk(v: string): boolean {
 }
 
 /** What a box that isn't one says. */
-export const SPEED_ERROR = 'Use 0.5 to 10,000 Mbit/s, or leave it empty for no limit.';
+export const speedErrorText = (): string => tx('api', 'speedLimit.use05To10000Mbit');
 
 /**
  * A device's speed limit's own CAKE (/usr/libexec/milkflint/speed-limits):

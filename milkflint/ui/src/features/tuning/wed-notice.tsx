@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the pages whose settings hardware offloading with Wireless Ethernet
 // Dispatch (./wed.ts) turns off or passes by show while it's on (./use-wed.ts
 // tells them, and gives them what turns it off again with their own save).
@@ -24,15 +25,15 @@ export function WedNotice({
   return (
     <Alert variant={turningOff ? 'warning' : 'info'}>
       <ZapIcon />
-      <AlertTitle>{turningOff ? 'Saving turns hardware offloading (WED) off' : title}</AlertTitle>
+      <AlertTitle>{turningOff ? tx('tuning', 'wedNotice.turningOff.title') : title}</AlertTitle>
       <AlertDescription>
         <span>
           {children}{' '}
           {turningOff ? (
-            'What it had turned off comes back as it was. The Wi-Fi driver lets go of WED when the router next restarts.'
+            tx('tuning', 'wedNotice.turningOff.body')
           ) : (
             <Link {...pageLink('tuning')} className="font-medium text-primary underline">
-              Performance tuning
+              {tx('tuning', 'header.title')}
             </Link>
           )}
         </span>

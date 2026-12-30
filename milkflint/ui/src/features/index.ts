@@ -13,12 +13,13 @@ import { feature as deviceControl } from './device-control/feature';
 import { feature as diagnostics } from './diagnostics/feature';
 import { feature as dns } from './dns/feature';
 import { feature as firewall } from './firewall/feature';
-import { groups } from './groups';
+import { groups as groupDefs } from './groups';
 import { feature as https } from './https/feature';
 import type { FeatureId } from './ids';
 import { feature as interfaces } from './interfaces/feature';
 import { feature as internet } from './internet/feature';
 import { feature as ipv6 } from './ipv6/feature';
+import { feature as language } from './language/feature';
 import { feature as lan } from './lan/feature';
 import { feature as logs } from './logs/feature';
 import { feature as mesh } from './mesh/feature';
@@ -42,8 +43,9 @@ import { feature as testBench } from './test-bench/feature';
 import { feature as themes } from './themes/feature';
 import { feature as time } from './time/feature';
 import { feature as tuning } from './tuning/feature';
+import { hasText, type Key, searchWords, tx } from '@/i18n';
 import type { RouterMode } from '@/lib/router-mode';
-import type { Band, Feature, Group } from './types';
+import type { Band, Feature, FeatureDef, Group } from './types';
 import { feature as upgrade } from './upgrade/feature';
 import { feature as upnp } from './upnp/feature';
 import { feature as subnets } from './vlans/feature';
@@ -54,7 +56,7 @@ import { feature as wifiRoaming } from './wifi-roaming/feature';
 import { feature as wifiScan } from './wifi-scan/feature';
 import { feature as wifi } from './wifi/feature';
 
-const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
+const defs: { readonly [K in FeatureId]: FeatureDef & { id: K } } = {
   dashboard,
   internet,
   dns,
@@ -104,7 +106,31 @@ const byId: { readonly [K in FeatureId]: Feature & { id: K } } = {
   logs,
   'backup-reset': backupReset,
   themes,
+  language,
 };
+
+/** A page with its texts (menu.json's page.<id>.*), read in the language shown each time they're asked for. */
+function withTexts(def: FeatureDef): Feature {
+  const id = def.id;
+  return {
+    ...def,
+    get title() {
+      return tx('menu', `page.${id}.title`);
+    },
+    get description() {
+      return tx('menu', `page.${id}.description`);
+    },
+    // its other words, and its title in English where English isn't shown
+    get keywords() {
+      const other = hasText('menu', `page.${id}.keywords`) ? searchWords('menu', `page.${id}.keywords` as MenuKey) : '';
+      return `${other} ${searchWords('menu', `page.${id}.title`)}`;
+    },
+  };
+}
+
+const byId = Object.fromEntries(Object.entries(defs).map(([id, def]) => [id, withTexts(def)])) as Readonly<
+  Record<FeatureId, Feature>
+>;
 
 export function featureById(id: FeatureId): Feature {
   return byId[id];
@@ -117,9 +143,38 @@ const listed = all.filter((f) => f.inMenu !== false);
 
 export const topLevel: readonly Feature[] = listed.filter((f) => f.group === undefined).sort((a, b) => a.order - b.order);
 
+type MenuKey = Key<'menu'>;
+
+/** A group with its pages; its title still read when asked for (a spread would copy it once, in English). */
+function withPages(g: Group, features: readonly Feature[]): Group & { features: readonly Feature[] } {
+  return {
+    id: g.id,
+    icon: g.icon,
+    order: g.order,
+    band: g.band,
+    features,
+    get title() {
+      return g.title;
+    },
+  };
+}
+
+/** The menu's groups, with their titles in the language shown. */
+export const groups: readonly Group[] = groupDefs.map((g) => ({
+  ...g,
+  get title() {
+    return tx('menu', `group.${g.id}`);
+  },
+}));
+
 /** Groups that have pages, each with its pages in menu order. */
 export const menuGroups: readonly (Group & { features: readonly Feature[] })[] = groups
-  .map((g) => ({ ...g, features: listed.filter((f) => f.group === g.id).sort((a, b) => a.order - b.order) }))
+  .map((g) =>
+    withPages(
+      g,
+      listed.filter((f) => f.group === g.id).sort((a, b) => a.order - b.order),
+    ),
+  )
   .filter((g) => g.features.length > 0)
   .sort((a, b) => a.order - b.order);
 
@@ -136,7 +191,7 @@ export const menu: readonly MenuEntry[] = [
 const accessPointMenu: readonly MenuEntry[] = menu.flatMap((entry): MenuEntry[] => {
   if (entry.kind === 'page') return entry.feature.routerOnly === true ? [] : [entry];
   const features = entry.group.features.filter((f) => f.routerOnly !== true);
-  return features.length === 0 ? [] : [{ kind: 'group', group: { ...entry.group, features } }];
+  return features.length === 0 ? [] : [{ kind: 'group', group: withPages(entry.group, features) }];
 });
 
 export function menuFor(routerMode: RouterMode | undefined): readonly MenuEntry[] {

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A member's internet loads: downloads and uploads that fill the line
 // through Smart Queue, from and to Cloudflare's speed test (it allows
 // other pages to use it, CORS and timing both, and is near everyone), or
@@ -64,7 +65,7 @@ export const STALL_MS = 5000;
 /** A stream given up for moving nothing; its error names how long. */
 class Stalled extends Error {
   constructor(what: string, ms: number) {
-    super(`${what}: nothing moved for ${String(ms / 1000)} s; a new stream opened`);
+    super(tx('test-bench', 'wan.nothingMovedForSANewStream', { what, value: String(ms / 1000) }));
   }
 }
 
@@ -197,7 +198,8 @@ export async function download(
       const res = await fetch(url, { signal: chunk.signal, cache: 'no-store', credentials: 'omit' });
       if (!res.ok || res.body === null) {
         const t = clock.router();
-        if (t !== undefined) record(['err', Math.round(t), `download: the server answered ${String(res.status)}`]);
+        if (t !== undefined)
+          record(['err', Math.round(t), tx('test-bench', 'wan.downloadTheServerAnswered', { status: String(res.status) })]);
         await pause(1000, signal);
         continue;
       }
@@ -263,7 +265,7 @@ function uploadOnce(url: string, meter: Meter, signal: AbortSignal, stallMs: num
     };
     xhr.onerror = () => {
       done();
-      reject(new Error('the upload failed'));
+      reject(new Error(tx('test-bench', 'wan.theUploadFailed')));
     };
     xhr.onabort = () => {
       done();
@@ -291,7 +293,8 @@ export async function upload(
       if (aborted(signal)) return;
       if (status < 200 || status >= 300) {
         const t = clock.router();
-        if (t !== undefined) record(['err', Math.round(t), `upload: the server answered ${String(status)}`]);
+        if (t !== undefined)
+          record(['err', Math.round(t), tx('test-bench', 'wan.uploadTheServerAnswered', { status: String(status) })]);
         await pause(1000, signal);
         continue;
       }

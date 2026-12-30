@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The blocks: two stacks, what the tailnet may use here and what home may
 // use there, and kits that put several on at once.
 import {
@@ -82,9 +83,9 @@ function BrickRow({ brick, ...part }: PartProps & { brick: Brick }): ReactElemen
           <StateLine state={state}>
             {approve &&
               (link === undefined ? (
-                'Approve it on your control server.'
+                tx('tailscale', 'board.approveItOnYourControlServer')
               ) : (
-                <OutLink href={link}>Approve it in the admin console</OutLink>
+                <OutLink href={link}>{tx('tailscale', 'board.approveItInTheAdminConsole')}</OutLink>
               ))}
           </StateLine>
         )}
@@ -120,7 +121,7 @@ function Kits({ form, data, set }: PartProps): ReactElement {
   return (
     <section aria-labelledby="tailscale-kits" className="flex flex-col gap-2">
       <h2 id="tailscale-kits" className="text-sm font-medium">
-        Start with a kit, or pick your own blocks
+        {tx('tailscale', 'board.startWithAKitOrPickYour')}
       </h2>
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {kits.map((k) => {
@@ -140,7 +141,7 @@ function Kits({ form, data, set }: PartProps): ReactElement {
             >
               <span className="flex items-center gap-1.5 text-sm font-semibold">
                 {k.title}
-                {has && <CheckIcon className="size-4 text-success" aria-label="In place" />}
+                {has && <CheckIcon className="size-4 text-success" aria-label={tx('tailscale', 'board.inPlace')} />}
               </span>
               <span className="text-xs text-muted-foreground">{k.description}</span>
             </button>
@@ -156,8 +157,18 @@ export function Board(part: PartProps): ReactElement {
     <>
       <Kits {...part} />
       <div className="grid items-start gap-4 xl:grid-cols-2">
-        <Stack {...part} side="in" title="Let my tailnet in" description="What your devices elsewhere can use here." />
-        <Stack {...part} side="out" title="Let my home out" description="What your devices here can use elsewhere." />
+        <Stack
+          {...part}
+          side="in"
+          title={tx('tailscale', 'board.letMyTailnetIn')}
+          description={tx('tailscale', 'board.whatYourDevicesElsewhereCanUseHere')}
+        />
+        <Stack
+          {...part}
+          side="out"
+          title={tx('tailscale', 'board.letMyHomeOut')}
+          description={tx('tailscale', 'board.whatYourDevicesHereCanUseElsewhere')}
+        />
       </div>
     </>
   );

@@ -1,0 +1,18 @@
+{
+  "choose.title": "Iaith y llwybrydd hwn",
+  "choose.description": "Bydd pob dyfais sy’n agor y tudalennau hyn yn defnyddio’r iaith rydych chi’n ei dewis yma. Gyda ‘Awtomatig’, bydd pob dyfais yn defnyddio iaith ei phorwr os yw’r iaith honno ar y rhestr.",
+  "choose.label": "Iaith",
+  "auto.label": "Awtomatig",
+  "auto.hint": "Iaith porwr pob dyfais. Ar y ddyfais hon: {name}.",
+  "partial": "{share, number, percent} wedi’i gyfieithu. Mae’r gweddill yn Saesneg.",
+  "luci.title": "LuCI",
+  "luci.description": "Mae gosodiadau uwch LuCI yn defnyddio’r iaith hon os yw ar gael yn LuCI. Gallwch chi ychwanegu pecynnau iaith LuCI drwy’r rheolwr pecynnau.",
+  "luci.following": "Iaith LuCI: {name}.",
+  "luci.auto": "Mae LuCI yn dangos iaith pob porwr, o’r pecynnau sydd ganddo: {list}.",
+  "luci.autoNone": "Does gan LuCI ddim pecynnau iaith, felly mae’n dangos Saesneg.",
+  "luci.missing": "Does gan LuCI ddim pecyn ar gyfer {name}, felly mae’n dangos Saesneg. I ychwanegu un, rhedwch <code>apk update && apk add luci-i18n-base-{pack}</code> ar y llwybrydd, yna dewiswch yr iaith hon yma eto.",
+  "luci.none": "Does gan LuCI ddim cyfieithiad ar gyfer {name}, felly mae’n dangos Saesneg.",
+  "about.title": "Am y cyfieithiadau",
+  "about.body": "Saesneg yw iaith wreiddiol y rhyngwyneb. Defnyddiwyd deallusrwydd artiffisial a chyfieithu peirianyddol ar gyfer yr ieithoedd eraill. Mae croeso i chi awgrymu cywiriadau. Bydd unrhyw destun sydd heb ei gyfieithu eto yn ymddangos yn Saesneg.",
+  "error.notSaved": "Wnaeth y llwybrydd ddim cadw’r iaith ({error})."
+}

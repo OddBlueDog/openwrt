@@ -35,6 +35,11 @@ const text = (s: Section, option: string): string | undefined => {
   return typeof v === 'string' ? v : Array.isArray(v) ? v[0] : undefined;
 };
 
+export function pppSession(s: Section): string {
+  const name = text(s, 'pppname');
+  return name !== undefined && name !== '' ? name : `pppoe-${s['.name']}`.slice(0, 15);
+}
+
 /** netifd's view: every interface with a static address is up with it, on its device. */
 function interfaces(network: readonly Section[]): unknown[] {
   return network
@@ -47,10 +52,27 @@ function interfaces(network: readonly Section[]): unknown[] {
         up: true,
         proto: text(s, 'proto') ?? 'none',
         device,
-        l3_device: device,
+        l3_device: text(s, 'proto') === 'pppoe' ? pppSession(s) : device,
         ...(a === undefined ? {} : { 'ipv4-address': [{ address: a.ip, mask: a.prefix }] }),
       };
     });
+}
+
+/** netifd's device list: enough for Smart Queue and Interfaces loaders to see physical, bridge, VLAN and tunnel devices. */
+function devices(network: readonly Section[]): Record<string, { up: boolean }> {
+  const names = new Set<string>(['lo', 'eth1', 'br-lan', ...PORTS]);
+  for (const s of network) {
+    if (s['.type'] === 'device') {
+      const name = text(s, 'name');
+      if (name !== undefined && name !== '') names.add(name);
+    } else if (s['.type'] === 'interface') {
+      const dev = text(s, 'device');
+      if (dev !== undefined && dev !== '' && !dev.startsWith('@')) names.add(dev);
+      if (text(s, 'proto') === 'pppoe') names.add(pppSession(s));
+      if (text(s, 'proto') === 'wireguard') names.add(s['.name']);
+    }
+  }
+  return Object.fromEntries([...names].map((n) => [n, { up: true }]));
 }
 
 export function fakeRouter(
@@ -83,6 +105,8 @@ export function fakeRouter(
       }
       case 'network.interface.dump':
         return [OK, { interface: interfaces(router.configs['network'] ?? []) }];
+      case 'network.device.status':
+        return [OK, devices(router.configs['network'] ?? [])];
       case 'luci.getBuiltinEthernetPorts':
         return [OK, { result: [...PORTS.map((device) => ({ role: 'lan', device })), { role: 'wan', device: 'eth1' }] }];
       default:

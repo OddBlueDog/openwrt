@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { getConfig, type Section } from '@/lib/api/uci';
+import { getConfig, emptyIfMissing } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
 import { type TuningData, tuningData } from './model';
 import type { WedConfig } from './wed';
@@ -34,14 +34,14 @@ const statusSchema = z.object({
   ),
   steering: z.object({
     cpus: z.number(),
-    /** where the Ethernet receive (NAPI) threads may run */
+    /** where the Ethernet's work runs: its NAPI threads' CPUs, or with none (softirq) its interrupts' */
     ethernet: z.array(z.number()),
     /** where the Wi-Fi driver's threads may run */
     wifi: z.array(z.number()),
     /** what the wired ports receive is spread over (RPS); empty when it stays where it arrives */
     rps: z.array(z.number()),
-    /** an Ethernet receive thread runs at real-time priority */
-    realtime: z.boolean().default(false),
+    /** the Ethernet's packets are handled in the interrupt that brings them, by no thread; false on an older router */
+    softirq: z.boolean().default(false),
   }),
   /** the internet port's GRO (empty without one, or on an older router) */
   gro: z.array(groPortSchema).default([]),
@@ -68,28 +68,20 @@ const statusSchema = z.object({
       rx_dim_per_ring: z.boolean().nullable().default(null),
       /** experimental: send-complete interrupts follow sending's moderation (mtk_eth's qdma_tx_dim); null without it */
       qdma_tx_dim: z.boolean().nullable().default(null),
-      /** the CPUs what the LAN ports receive is handed on to (RPS): the switch port's first receive queue's, or with dsa_gro on the LAN ports'; null without a switch port */
-      lan_rps: z.array(z.number()).nullable().default(null),
       /** experimental: the frame engine reads the switch's tag (CDMP special tag), so RSS may spread the LAN ports (mtk_eth's pdma_stag); null without it */
       pdma_stag: z.boolean().nullable().default(null),
-      /** experimental: the Ethernet driver hands what the LAN ports receive straight to GRO on its port (mtk_eth's dsa_gro); null without it */
-      dsa_gro: z.boolean().nullable().default(null),
       /** sch_cake's ecn_fail_count: 0 always marks */
       cake_ecn: z.number().nullable(),
       /** sch_cake's l4s_ramp: where L4S traffic starts to be marked, in percent of its target; 0 not at all */
       cake_l4s: z.number().nullable().default(null),
       /** whether sch_cake is loaded: Smart Queue has run since boot */
       cake_loaded: z.boolean().default(false),
-      /** experimental: sch_cake drops one packet of a group it takes whole (drop_one_segment) */
-      cake_drop_one_segment: z.boolean().nullable().default(null),
       /** experimental: how far ahead of the shaper a new flow's packet may go on a download, µs; 0 off (sparse_ahead_us) */
       cake_sparse_ahead: z.number().nullable().default(null),
-      /** experimental: packets sch_cake dropped one of a group since it loaded (one_segment_drops); null without the counter */
-      cake_one_segment_drops: z.number().nullable().default(null),
-      /** experimental: ifb hands a shaped download back straight from CAKE's dequeue (ifb's direct_xmit); null without it, or with ifb not loaded */
+      /** how late CAKE's shaper may send, so that packets leave together, µs; 0 on time (wake_slack_us) */
+      cake_wake_slack: z.number().nullable().default(null),
+      /** whether ifb hands a shaped download back straight from CAKE's dequeue (its direct_xmit) */
       ifb_direct: z.boolean().nullable().default(null),
-      /** whether ifb is loaded: sqm loads it for a download it shapes; false on an older router */
-      ifb_loaded: z.boolean().default(false),
       /** the Wi-Fi driver's sends of a data frame */
       wifi_retries: z.number().nullable(),
       /** whether the Wi-Fi driver aggregates the voice queue; null without the setting, or on an older router */
@@ -106,17 +98,13 @@ const statusSchema = z.object({
       rx_delay: null,
       rx_dim_per_ring: null,
       qdma_tx_dim: null,
-      lan_rps: null,
       pdma_stag: null,
-      dsa_gro: null,
       cake_ecn: null,
       cake_l4s: null,
       cake_loaded: false,
-      cake_drop_one_segment: null,
       cake_sparse_ahead: null,
-      cake_one_segment_drops: null,
+      cake_wake_slack: null,
       ifb_direct: null,
-      ifb_loaded: false,
       wifi_retries: null,
       wifi_vo_aggr: null,
       wifi_indexed_tokens: null,
@@ -147,21 +135,22 @@ export function getTuningStatus(): Promise<TuningStatus> {
 
 /** The page's settings as saved: milkflint's, the network's packet steering, Smart Queue's queue, the firewall's offloading. */
 export async function loadTuning(): Promise<TuningData> {
-  const [milkflint, network, sqm, firewall] = await Promise.all([
-    getConfig('milkflint').catch((): Section[] => []),
+  const [milkflint, network, sqm, firewall, wireless] = await Promise.all([
+    getConfig('milkflint').catch(emptyIfMissing),
     getConfig('network'),
-    getConfig('sqm').catch((): Section[] => []),
-    getConfig('firewall').catch((): Section[] => []),
+    getConfig('sqm').catch(emptyIfMissing),
+    getConfig('firewall').catch(emptyIfMissing),
+    getConfig('wireless').catch(emptyIfMissing),
   ]);
-  return tuningData({ milkflint, network, sqm, firewall });
+  return tuningData({ milkflint, network, sqm, firewall, wireless });
 }
 
 /** What hardware offloading with WED (./wed.ts) reads: milkflint's, Smart Queue's and the firewall's sections. */
 export async function loadWed(): Promise<WedConfig> {
   const [milkflint, sqm, firewall] = await Promise.all([
-    getConfig('milkflint').catch((): Section[] => []),
-    getConfig('sqm').catch((): Section[] => []),
-    getConfig('firewall').catch((): Section[] => []),
+    getConfig('milkflint').catch(emptyIfMissing),
+    getConfig('sqm').catch(emptyIfMissing),
+    getConfig('firewall').catch(emptyIfMissing),
   ]);
   return { milkflint, sqm, firewall };
 }

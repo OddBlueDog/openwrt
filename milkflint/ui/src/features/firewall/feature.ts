@@ -1,12 +1,10 @@
 import { BrickWallIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 import { firewallQueries } from './queries';
 
 export const feature = {
   id: 'firewall',
-  title: 'Firewall',
-  description: 'What can reach your network from the internet, and what your devices can reach.',
   icon: BrickWallIcon,
   group: 'security',
   order: 10,
@@ -18,4 +16,4 @@ export const feature = {
   prefetch: (client) => {
     client.query(firewallQueries.config()).catch(() => undefined);
   },
-} satisfies Feature;
+} satisfies FeatureDef;

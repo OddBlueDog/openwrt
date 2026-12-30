@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { tx } from '@/i18n/core';
+import { clientMac } from '@/lib/api/network';
 import { snrOf } from '@/lib/snr';
 import { call } from '@/lib/ubus';
 
@@ -37,6 +39,18 @@ const radioStatus = z.object({
             network: z.array(z.string()).optional(),
           })
           .loose()
+          .optional(),
+        // its extra passwords' interfaces (wifi-vlan), each in a network of its own
+        vlans: z
+          .array(
+            z.object({
+              ifname: z.string().optional(),
+              config: z
+                .object({ network: z.array(z.string()).optional() })
+                .loose()
+                .optional(),
+            }),
+          )
           .optional(),
       }),
     )
@@ -125,10 +139,10 @@ export function generationOf(r: z.output<typeof rate> | undefined): number | und
 export function describeRate(r: z.output<typeof rate> | undefined): string | undefined {
   const g = generationOf(r);
   if (r === undefined || g === undefined) return undefined;
-  const parts = [g === 0 ? 'legacy' : `Wi-Fi ${String(g)}`];
-  if (r.mcs !== undefined) parts.push(`MCS ${String(r.mcs)}`);
-  if (r.nss !== undefined) parts.push(`${String(r.nss)}×${String(r.nss)}`);
-  if (r.mhz !== undefined) parts.push(`${String(r.mhz)} MHz`);
+  const parts = [g === 0 ? tx('api', 'rate.legacy') : tx('api', 'rate.generation', { generation: String(g) })];
+  if (r.mcs !== undefined) parts.push(tx('api', 'rate.mcs', { mcs: String(r.mcs) }));
+  if (r.nss !== undefined) parts.push(tx('api', 'rate.streams', { nss: String(r.nss) }));
+  if (r.mhz !== undefined) parts.push(tx('api', 'rate.width', { mhz: String(r.mhz) }));
   return parts.join(' · ');
 }
 
@@ -167,29 +181,99 @@ export interface AccessPoint {
   ssid: string | undefined;
   /** The networks (interfaces) it bridges into, e.g. lan or guest. */
   networks: string[];
+  /**
+   * Its network devices: its own, and one per VLAN of its extra passwords. A
+   * VLAN's devices and traffic show only on that one.
+   */
+  netdevs: string[];
   info: IwinfoInfo | undefined;
-  stations: Station[];
+  /** Everyone connected to it; one on a VLAN says which network that's in. */
+  stations: (Station & { network?: string | undefined })[];
+  /** At least one station list failed. The other lists are still useful. */
+  incomplete?: boolean;
+}
+
+/** While roaming, the same MAC can be in two station lists for a poll.
+ * The shorter association is the one the device just joined. */
+export function latestStations<T extends { mac: string; network?: string | undefined }>(
+  stations: readonly T[],
+  seconds: (station: T) => number | undefined,
+): T[] {
+  const byMac = new Map<string, T>();
+  for (const station of stations) {
+    const mac = clientMac(station.mac);
+    const old = byMac.get(mac);
+    const age = seconds(station);
+    const before = old === undefined ? undefined : seconds(old);
+    // The parent AP and its VLAN can report the same association. Only
+    // the VLAN record tells us which subnet its password selected.
+    if (
+      old === undefined ||
+      (age ?? Infinity) < (before ?? Infinity) ||
+      (age === before && station.network !== undefined && old.network === undefined)
+    ) {
+      byMac.set(mac, station);
+    }
+  }
+  return [...byMac.values()];
+}
+
+/** An access point as netifd reports it, its VLANs' interfaces and their networks with it. */
+export function apInterfaces(status: Record<string, RadioStatus>): {
+  radio: string;
+  ifname: string;
+  ssid: string | undefined;
+  networks: string[];
+  vlans: { ifname: string; network: string | undefined }[];
+}[] {
+  return Object.entries(status).flatMap(([radio, r]) =>
+    (r.interfaces ?? []).flatMap((i) =>
+      r.disabled !== true && i.config?.disabled !== true && i.ifname !== undefined && (i.config?.mode ?? 'ap') === 'ap'
+        ? [
+            {
+              radio,
+              ifname: i.ifname,
+              ssid: i.config?.ssid,
+              networks: i.config?.network ?? [],
+              vlans: (i.vlans ?? []).flatMap((v) =>
+                v.ifname === undefined ? [] : [{ ifname: v.ifname, network: v.config?.network?.[0] }],
+              ),
+            },
+          ]
+        : [],
+    ),
+  );
 }
 
 /** Every access point that's up, with its live details and connected stations. */
 export async function getAccessPoints(status?: Record<string, RadioStatus>): Promise<AccessPoint[]> {
   const wireless = status ?? (await getWirelessStatus());
-  const aps = Object.entries(wireless).flatMap(([radio, r]) =>
-    (r.interfaces ?? []).flatMap((i) =>
-      i.ifname !== undefined && (i.config?.mode ?? 'ap') === 'ap'
-        ? [{ radio, ifname: i.ifname, ssid: i.config?.ssid, networks: i.config?.network ?? [] }]
-        : [],
-    ),
-  );
-  return Promise.all(
-    aps.map(async (ap) => {
-      const [info, stations] = await Promise.all([
+  const aps = await Promise.all(
+    apInterfaces(wireless).map(async ({ vlans, ...ap }) => {
+      const stations = (name: string) => getStations(name).catch(() => undefined);
+      const [info, own, ...others] = await Promise.all([
         getIwinfo(ap.ifname).catch(() => undefined),
-        getStations(ap.ifname).catch(() => []),
+        stations(ap.ifname),
+        ...vlans.map(async (v) => (await stations(v.ifname))?.map((s) => ({ ...s, network: v.network }))),
       ]);
-      return { ...ap, info, stations };
+      const netdevs = [ap.ifname, ...vlans.map((v) => v.ifname)];
+      const incomplete = own === undefined || others.includes(undefined);
+      return {
+        ...ap,
+        netdevs,
+        info,
+        stations: [...(own ?? []), ...others.flatMap((s) => s ?? [])],
+        ...(incomplete ? { incomplete: true } : {}),
+      };
     }),
   );
+  const current = new Set(
+    latestStations(
+      aps.flatMap((ap) => ap.stations),
+      (s) => s.connected_time,
+    ),
+  );
+  return aps.map((ap) => ({ ...ap, stations: ap.stations.filter((s) => current.has(s)) }));
 }
 
 /** The radio's channels (MHz) that need radar detection (DFS) under its country's rules; by interface or phy. */

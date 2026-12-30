@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { useT } from '@/i18n';
 // Signing in: MilkFlint's mark and name, the admin password, and what a new
 // or reset router asks for (nothing: it has no password until one is set,
 // so anyone on a cable can sign in meanwhile).
@@ -21,14 +23,14 @@ import { DEMO } from '@/components/layout/demo-bar';
 function loginError(err: unknown): string {
   // a wrong password is rpcd's answer; uhttpd's own error means rpcd
   // (its session object) isn't there to ask
-  if (err instanceof UbusError && err.rpcError !== undefined)
-    return "The router's login service isn't answering. Restart the router, then try again.";
-  if (err instanceof UbusError && err.code === UbusStatus.permissionDenied) return 'Wrong password.';
-  if (err instanceof UnreachableError) return 'The router is not responding. Check the connection.';
+  if (err instanceof UbusError && err.rpcError !== undefined) return tx('login', 'error.service');
+  if (err instanceof UbusError && err.code === UbusStatus.permissionDenied) return tx('login', 'error.wrongPassword');
+  if (err instanceof UnreachableError) return tx('login', 'error.unreachable');
   return errorMessage(err);
 }
 
 export function LoginPage({ reason }: { reason: 'expired' | 'logged-out' | undefined }): ReactElement {
+  const t = useT('login');
   const signIn = useLogin();
   const settings = useSettingsForm({
     schema: loginFormSchema,
@@ -49,7 +51,7 @@ export function LoginPage({ reason }: { reason: 'expired' | 'logged-out' | undef
           <Logo className="size-10 shrink-0" />
           <div className="flex min-w-0 flex-col gap-1">
             <Wordmark className="text-xl" />
-            <span className="text-sm leading-none text-muted-foreground">Smooth under load.</span>
+            <span className="text-sm leading-none text-muted-foreground">{t('tagline')}</span>
           </div>
         </div>
         <form
@@ -60,16 +62,16 @@ export function LoginPage({ reason }: { reason: 'expired' | 'logged-out' | undef
           className="flex flex-col gap-5 rounded-xl border bg-card p-6 text-card-foreground shadow-xs"
         >
           <div className="flex flex-col gap-1">
-            <h1 className="text-xl font-semibold tracking-tight">Sign in</h1>
+            <h1 className="text-xl font-semibold tracking-tight">{t('title')}</h1>
             {reason === 'expired' && (
               <p role="status" className="text-sm text-muted-foreground">
-                Your session ended. Sign in again to carry on.
+                {t('expired')}
               </p>
             )}
-            {reason === 'logged-out' && <p className="text-sm text-muted-foreground">You’ve signed out.</p>}
+            {reason === 'logged-out' && <p className="text-sm text-muted-foreground">{t('loggedOut')}</p>}
           </div>
           <div className="flex flex-col gap-2">
-            <Label htmlFor="password">Admin password</Label>
+            <Label htmlFor="password">{tx('login', 'password')}</Label>
             <form.Field name="password">
               {(field) => (
                 <Input
@@ -87,7 +89,7 @@ export function LoginPage({ reason }: { reason: 'expired' | 'logged-out' | undef
               )}
             </form.Field>
             <p id="password-hint" className="text-xs text-muted-foreground">
-              {DEMO ? 'This is the demo: any password works.' : 'The router’s root password, the same one LuCI asks for.'}
+              {DEMO ? tx('login', 'login.thisIsTheDemoAnyPasswordWorks') : tx('login', 'passwordHint')}
             </p>
             {error !== undefined && (
               <p id="login-error" role="alert" className="text-sm font-medium text-destructive">
@@ -96,13 +98,12 @@ export function LoginPage({ reason }: { reason: 'expired' | 'logged-out' | undef
             )}
           </div>
           <Button type="submit" disabled={busy}>
-            {busy ? <LoaderCircleIcon className="animate-spin" /> : <ArrowRightIcon />}
-            Sign in
+            {busy ? <LoaderCircleIcon className="animate-spin" /> : <ArrowRightIcon className="rtl:-scale-x-100" />}
+            {t('submit')}
           </Button>
           <div className="border-t pt-4">
-            <Note tone="info" icon={<KeyRoundIcon />} title="New or just reset?">
-              It has no password yet: leave the box empty and sign in. Until you set one, anyone with a cable to the router can do
-              the same, so set one first, on Router access under Security.
+            <Note tone="info" icon={<KeyRoundIcon />} title={t('new.title')}>
+              {t('new.body')}
             </Note>
           </div>
         </form>
@@ -113,13 +114,13 @@ export function LoginPage({ reason }: { reason: 'expired' | 'logged-out' | undef
               params={{ _splat: '' }}
               className="inline-flex min-h-6 items-center text-muted-foreground hover:text-foreground hover:underline"
             >
-              Join a test bench
+              {tx('login', 'joinBench')}
             </Link>
             <a
               href="/cgi-bin/luci/"
               className="inline-flex min-h-6 items-center text-muted-foreground hover:text-foreground hover:underline"
             >
-              Advanced (LuCI)
+              {t('luci')}
             </a>
           </span>
           <ThemeToggle className="w-28" />

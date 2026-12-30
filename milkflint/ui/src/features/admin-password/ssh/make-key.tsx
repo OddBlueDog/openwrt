@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useState } from 'react';
 import { CardHeading } from '@/components/card-heading';
@@ -44,87 +46,88 @@ export function MakeKeyCard({
   return (
     <Card>
       <CardHeading
-        title="Make a key"
+        title={tx('admin-password', 'makeKey.makeAKey')}
         action={
           <Segmented
-            label="Your computer"
+            label={tx('admin-password', 'makeKey.yourComputer')}
             value={os}
             onChange={setOs}
             options={[
-              { value: 'mac', label: 'Mac' },
-              { value: 'linux', label: 'Linux' },
-              { value: 'windows', label: 'Windows' },
+              { value: 'mac', label: tx('admin-password', 'makeKey.mac') },
+              { value: 'linux', label: tx('admin-password', 'makeKey.linux') },
+              { value: 'windows', label: tx('admin-password', 'makeKey.windows') },
             ]}
           />
         }
       />
       <CardContent className="flex flex-col gap-4 text-sm">
         <div className="flex flex-col gap-2">
-          <Segmented label="Key type" value={choice} onChange={onChange} options={options} />
+          <Segmented label={tx('admin-password', 'makeKey.keyType')} value={choice} onChange={onChange} options={options} />
           <div aria-live="polite" className="text-muted-foreground">
             {choice === '384' && (
               <p>
-                ECDSA P-384 is the default in Dropbear 2026.95. It’s a good choice for everyday sign-ins.
-                {!options.some((o) => o.value === '521') && ' P-521 needs a firmware build that supports it.'}
+                {tx('admin-password', 'makeKey.eCDSAP384IsTheDefaultIn')}
+                {!options.some((o) => o.value === '521') && tx('admin-password', 'makeKey.p521NeedsAFirmwareBuildThat')}
               </p>
             )}
-            {choice === '521' && (
-              <p>
-                ECDSA P-521 offers a larger security margin than P-384. It takes more work at sign-in and won’t slow file
-                transfers.
-              </p>
-            )}
-            {choice === 'security' && (
-              <p>
-                Use a FIDO2 security key that supports Ed25519 and an OpenSSH client with FIDO support. Touch the key when
-                prompted.
-              </p>
-            )}
+            {choice === '521' && <p>{tx('admin-password', 'makeKey.eCDSAP521OffersALargerSecurity')}</p>}
+            {choice === 'security' && <p>{tx('admin-password', 'makeKey.useAFIDO2SecurityKeyThatSupports')}</p>}
             {choice === 'rsa' && (
               <Note tone="warning" icon={<TriangleAlertIcon />}>
-                {verified ? 'This build lacks P-384 and P-521.' : 'Couldn’t check which ECDSA curves this router accepts.'} RSA
-                4096 is a compatible alternative.
+                <T
+                  ns="admin-password"
+                  k="makeKey.rSA4096IsACompatibleAlternative"
+                  values={{
+                    value: verified
+                      ? tx('admin-password', 'makeKey.thisBuildLacksP384AndP')
+                      : tx('admin-password', 'makeKey.couldntCheckWhichECDSACurvesThisRouter'),
+                  }}
+                />
               </Note>
             )}
           </div>
         </div>
         <ol className="flex flex-col gap-4">
-          <Step n={1} title={os === 'windows' ? 'In PowerShell, make the key' : 'In Terminal, make the key'}>
-            <Command label="key generation command">{guide.make}</Command>
-            <p>Use a passphrase. If the file exists, decline to overwrite it and use a different name in all three steps.</p>
+          <Step
+            n={1}
+            title={
+              os === 'windows'
+                ? tx('admin-password', 'makeKey.inPowerShellMakeTheKey')
+                : tx('admin-password', 'makeKey.inTerminalMakeTheKey')
+            }
+          >
+            <Command label={tx('admin-password', 'makeKey.keyGenerationCommand')}>{guide.make}</Command>
+            <p>{tx('admin-password', 'makeKey.useAPassphraseIfTheFileExists')}</p>
           </Step>
-          <Step n={2} title={os === 'linux' ? 'Show the public key' : 'Copy the public key'}>
-            <Command label="public key command">{guide.copy}</Command>
+          <Step
+            n={2}
+            title={
+              os === 'linux' ? tx('admin-password', 'makeKey.showThePublicKey') : tx('admin-password', 'makeKey.copyThePublicKey')
+            }
+          >
+            <Command label={tx('admin-password', 'makeKey.publicKeyCommand')}>{guide.copy}</Command>
             <p>
-              Paste the full line from the .pub file. Check that the fingerprint matches the one shown by ssh-keygen, then select{' '}
-              <strong>Add key</strong>.
+              {tx('admin-password', 'makeKey.pasteTheFullLineFromThePub')} <strong>{tx('admin-password', 'tab.addKey')}</strong>.
             </p>
           </Step>
-          <Step n={3} title="Test the new key in a second terminal">
+          <Step n={3} title={tx('admin-password', 'makeKey.testTheNewKeyInASecond')}>
             {guide.test === undefined ? (
-              <p>Check that an SSH server is on and has a valid address and port in SSH settings.</p>
+              <p>{tx('admin-password', 'makeKey.checkThatAnSSHServerIsOn')}</p>
             ) : (
-              <Command label="sign-in test command">{guide.test}</Command>
+              <Command label={tx('admin-password', 'makeKey.signInTestCommand')}>{guide.test}</Command>
             )}
-            <p>
-              Keep your current session open until the new key works. Then you can remove an old key or turn off password logins.
-            </p>
+            <p>{tx('admin-password', 'makeKey.keepYourCurrentSessionOpenUntilThe')}</p>
           </Step>
         </ol>
-        <MoreSettings title="Check OpenSSH support" summary={undefined} layout="stacked">
+        <MoreSettings title={tx('admin-password', 'makeKey.checkOpenSSHSupport')} summary={undefined} layout="stacked">
           <div className="flex flex-col gap-2 text-muted-foreground">
             <p>
-              On macOS, Linux or Windows, look for <code className="break-all">{guide.type}</code> in your client’s list.
+              <T ns="admin-password" k="makeKey.supportList" values={{ type: <code className="break-all">{guide.type}</code> }} />
             </p>
-            <Command label="client support command">ssh -Q key</Command>
-            {choice === 'security' && <p>The client also needs a working FIDO provider. On macOS, try Homebrew’s OpenSSH.</p>}
-            {choice === 'rsa' && (
-              <p>Use a current client with RSA SHA-2 signatures. The public key file still starts with ssh-rsa.</p>
-            )}
-            <p>
-              P-384 and P-521 are classical signing keys. Dropbear doesn’t yet accept ML-DSA for sign-in. It can negotiate a
-              hybrid post-quantum exchange for the session separately.
-            </p>
+            <Command label={tx('admin-password', 'makeKey.clientSupportCommand')}>ssh -Q key</Command>
+            {choice === 'security' && <p>{tx('admin-password', 'makeKey.theClientAlsoNeedsAWorkingFIDO')}</p>}
+            {choice === 'rsa' && <p>{tx('admin-password', 'makeKey.useACurrentClientWithRSASHA')}</p>}
+            <p>{tx('admin-password', 'makeKey.p384AndP521AreClassical')}</p>
           </div>
         </MoreSettings>
       </CardContent>

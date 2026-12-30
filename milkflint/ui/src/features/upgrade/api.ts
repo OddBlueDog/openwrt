@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { call, getSessionId } from '@/lib/ubus';
 import { type Problem, RefusedError, type Releases, type Status } from './model';
 
@@ -6,6 +7,7 @@ const IMAGE_PATH = '/tmp/firmware.bin';
 /** Upload the image to the router's RAM through cgi-io (as LuCI does), reporting progress 0..1. */
 export function uploadImage(file: File, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const form = new FormData();
     form.append('sessionid', getSessionId());
     form.append('filename', IMAGE_PATH);
@@ -18,13 +20,13 @@ export function uploadImage(file: File, onProgress: (fraction: number) => void, 
     };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
-      else reject(new Error(`The upload failed (${String(xhr.status)}). Try again.`));
+      else reject(new Error(tx('upgrade', 'api.theUploadFailedTryAgain', { status: String(xhr.status) })));
     };
     xhr.onerror = () => {
-      reject(new Error('The upload failed: the router stopped responding. Try again.'));
+      reject(new Error(tx('upgrade', 'api.theUploadFailedTheRouterStoppedResponding')));
     };
     xhr.onabort = () => {
-      reject(new DOMException('Stopped', 'AbortError'));
+      reject(new DOMException(tx('upgrade', 'api.stopped'), 'AbortError'));
     };
     signal?.addEventListener('abort', () => {
       xhr.abort();
@@ -91,5 +93,5 @@ export async function discardImage(): Promise<void> {
 /** How the last upgrade went has been seen. */
 export async function dismissLast(): Promise<void> {
   const { done } = await call('milkflint.upgrade', 'dismiss', {});
-  if (!done) throw new Error('The router couldn’t note that. Check its free space, then try again.');
+  if (!done) throw new Error(tx('upgrade', 'api.theRouterCouldntNoteThatCheckIts'));
 }

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Rarely changed settings, folded away under "More settings".
 import { ChevronDownIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useId, useState } from 'react';
@@ -13,7 +14,7 @@ export type Disclosure = readonly [open: boolean, setOpen: (open: boolean) => vo
  * sheet (`layout="stacked"`) its fields are spaced like the sheet's others.
  */
 export function MoreSettings({
-  title = 'More settings',
+  title = tx('components', 'moreSettings.title'),
   summary,
   forceOpen = false,
   disclosure,

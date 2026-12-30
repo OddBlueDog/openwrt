@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The temperature sensors as Home shows them (the Temperatures widget and
 // its tile): what each measures, in words, and the history the router
 // records (every 10 s, kept in RAM), so it's there when the page opens.
@@ -16,13 +17,16 @@ type Sensor = Stats['temperatures'][number];
 /** "WAN port", "LAN 1 port", "Wi-Fi 5 GHz", "CPU": what the sensor measures, rather than its driver's name. */
 export function sensorLabel(t: Sensor, d: Pick<Dashboard, 'wan' | 'radios'>): string {
   if (typeof t.port === 'string') {
-    if (t.port === d.wan?.device || t.port === d.wan?.l3_device) return 'WAN port';
+    if (t.port === d.wan?.device?.split('.')[0] || t.port === d.wan?.l3_device?.split('.')[0])
+      return tx('dashboard', 'sensor.wanPort');
     const lan = /^lan(\d+)$/.exec(t.port);
-    return lan === null ? `Port ${t.port}` : `LAN ${lan[1] ?? ''} port`;
+    return lan === null
+      ? tx('dashboard', 'sensor.port', { port: t.port })
+      : tx('dashboard', 'sensors.lANPort', { value: lan[1] ?? '' });
   }
   if (typeof t.wiphy === 'string') {
     const band = d.radios.find((r) => r.phy === t.wiphy)?.band;
-    return band === undefined ? `Wi-Fi (${t.wiphy})` : `Wi-Fi ${band}`;
+    return band === undefined ? tx('dashboard', 'sensors.wiFi', { wiphy: t.wiphy }) : `Wi-Fi ${band}`;
   }
   return /cpu/i.test(t.name) ? 'CPU' : t.name;
 }

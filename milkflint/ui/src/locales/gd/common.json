@@ -1,0 +1,20 @@
+{
+  "save": "Sàbhail",
+  "cancel": "Sguir dheth",
+  "close": "Dùin",
+  "discard": "Tilg air falbh",
+  "reload": "Ath-luchdaich",
+  "tryAgain": "Feuch ris a-rithist",
+  "saveApply": "Sàbhail is cuir an sàs",
+  "unsaved.region": "Atharraichean gun sàbhaladh",
+  "unsaved.invalid": "Càraich na raointean a tha comharraichte gus sàbhaladh.",
+  "unsaved.applying": "A’ cur nan atharraichean agad an sàs…",
+  "unsaved.pending": "Tha atharraichean agad gun sàbhaladh.",
+  "saveArea.warningTitle": "Ma shàbhaileas tu, thèid uidheaman a dhì-cheangal",
+  "error.pageCrashed": "Cha b’ urrainn dhuinn an duilleag seo a shealltainn",
+  "error.loadSettings": "Cha b’ urrainn dhuinn na roghainnean a luchdadh",
+  "error.unreachable": "Chan eil an rùtar a’ freagairt.",
+  "error.sessionExpired": "Thàinig an seisean agad gu crìoch. Clàraich a-steach a-rithist gus leantainn air adhart.",
+  "routerOnly.title": "Chan ann am modh puing-inntrigidh",
+  "routerOnly.body": "Tha am prìomh rùtar agad a’ dèanamh seo a-nis, agus ’s ann air duilleag nan roghainnean aige fhèin a dh’atharraicheas tu e. Gus am bi MilkFlint ’ga dhèanamh a-rithist, till e gu modh an rùtair air an duilleag <link>Modh obrachaidh</link>."
+}

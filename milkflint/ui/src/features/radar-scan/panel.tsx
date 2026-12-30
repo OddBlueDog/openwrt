@@ -1,3 +1,5 @@
+import { dateTimeFormat, listFormat } from '@/i18n/intl';
+import { T, tx, useT } from '@/i18n';
 // The radar scan, the second tab of Nearby networks: listen for radar on the
 // 5 GHz radar channels for as long as you like, block by block, and see what
 // the chip makes of what it hears. The router only listens (a monitor
@@ -52,23 +54,24 @@ import {
 } from './model';
 
 function time(unixS: number): string {
-  return new Date(unixS * 1000).toLocaleString(undefined, {
+  return dateTimeFormat({
     day: 'numeric',
     month: 'short',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-  });
+  }).format(unixS * 1000);
 }
 
 function StateBadge({ state }: { state: ChannelState }): ReactElement {
+  const t = useT('radar-scan');
   switch (state.kind) {
     case 'off-limits':
-      return <Badge variant="warning">Off limits, {state.minutesLeft} min left</Badge>;
+      return <Badge variant="warning">{t('state.offLimits', { minutes: state.minutesLeft })}</Badge>;
     case 'checked':
-      return <Badge variant="success">No radar heard</Badge>;
+      return <Badge variant="success">{t('state.clear')}</Badge>;
     case 'unchecked':
-      return <Badge variant="secondary">Not checked yet</Badge>;
+      return <Badge variant="secondary">{t('state.unchecked')}</Badge>;
   }
 }
 
@@ -76,58 +79,84 @@ type Pulse = ChipReport['pulses'][number] & { key: string };
 const pulseCell = 'py-1 text-xs tabular';
 /** The chip's pulses in its own order, in its own units. */
 const pulseColumns: readonly Column<Pulse>[] = [
-  { label: 'List', cell: (p) => p.kind, className: pulseCell },
-  { label: 'Start', cell: (p) => String(p.start), className: pulseCell },
-  { label: 'Width', cell: (p) => String(p.width), className: pulseCell },
-  { label: 'Power', cell: (p) => String(p.power), className: pulseCell },
+  {
+    get label(): string {
+      return tx('radar-scan', 'report.table.list');
+    },
+    cell: (p) => p.kind,
+    className: pulseCell,
+  },
+  {
+    get label(): string {
+      return tx('radar-scan', 'report.table.start');
+    },
+    cell: (p) => String(p.start),
+    className: pulseCell,
+  },
+  {
+    get label(): string {
+      return tx('radar-scan', 'report.table.width');
+    },
+    cell: (p) => String(p.width),
+    className: pulseCell,
+  },
+  {
+    get label(): string {
+      return tx('radar-scan', 'report.table.power');
+    },
+    cell: (p) => String(p.power),
+    className: pulseCell,
+  },
 ];
 
 /** One of the chip's radar reports: the pattern it matched and the pulses it measured, in its own units. */
 function ReportDetails({ report }: { report: ChipReport }): ReactElement {
+  const t = useT('radar-scan');
   const [open, setOpen] = useState(false);
-  const pattern = [
-    report.long === 1 && 'long pulses',
-    report.constant === 1 && 'a fixed rate',
-    report.staggered === 1 && 'staggered rates',
-  ]
-    .filter((p): p is string => typeof p === 'string')
-    .join(', ');
+  const pattern = listFormat({ type: 'unit', style: 'short' }).format(
+    [
+      report.long === 1 && t('report.long'),
+      report.constant === 1 && t('report.constant'),
+      report.staggered === 1 && t('report.staggered'),
+    ].filter((p): p is string => typeof p === 'string'),
+  );
   const pulses = (report.periodic_pulses ?? 0) + (report.long_pulses ?? 0);
   const powers = report.pulses.map((p) => p.power);
   const widths = report.pulses.map((p) => p.width);
   return (
     <div className="flex flex-col gap-2 text-sm">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span className="font-medium">Radar pattern {String(report.type ?? '?')}</span>
+        <span className="font-medium">{t('report.title', { type: String(report.type ?? '?') })}</span>
         {report.time !== undefined && <span className="text-xs text-muted-foreground tabular">{time(report.time)}</span>}
         {report.freq !== undefined && report.width !== undefined && report.center !== undefined && (
           <span className="text-muted-foreground">
-            on {String((report.freq - 5000) / 5)} ({String(report.width)} MHz)
+            {t('report.on', { channel: String((report.freq - 5000) / 5), width: String(report.width) })}
           </span>
         )}
       </div>
       <dl className="grid gap-x-6 gap-y-1 sm:grid-cols-[auto_1fr]">
-        <dt className="text-muted-foreground">Pulses</dt>
+        <dt className="text-muted-foreground">{t('report.pulses')}</dt>
         <dd>
-          {String(pulses)} counted{pattern === '' ? '' : `, ${pattern}`}
-          {(report.hw_pulses ?? 0) > 0 ? ` (${String(report.hw_pulses)} raw)` : ''}
+          {t('report.counted', {
+            n: String(pulses),
+            hasPattern: pattern === '' ? 'no' : 'yes',
+            pattern,
+            hasRaw: (report.hw_pulses ?? 0) > 0 ? 'yes' : 'no',
+            raw: String(report.hw_pulses ?? 0),
+          })}
         </dd>
         {(report.pri_const ?? 0) > 0 && (
           <>
-            <dt className="text-muted-foreground">Interval between pulses</dt>
-            <dd>{String(report.pri_const)} (chip units)</dd>
+            <dt className="text-muted-foreground">{t('report.interval')}</dt>
+            <dd>{t('report.chipUnits', { value: String(report.pri_const) })}</dd>
           </>
         )}
         {powers.length > 0 && (
           <>
-            <dt className="text-muted-foreground">Strength (pulse power)</dt>
-            <dd>
-              {String(Math.min(...powers))} to {String(Math.max(...powers))} (chip units, not calibrated)
-            </dd>
-            <dt className="text-muted-foreground">Pulse width</dt>
-            <dd>
-              {String(Math.min(...widths))} to {String(Math.max(...widths))} (chip units)
-            </dd>
+            <dt className="text-muted-foreground">{t('report.power')}</dt>
+            <dd>{t('report.powerRange', { min: String(Math.min(...powers)), max: String(Math.max(...powers)) })}</dd>
+            <dt className="text-muted-foreground">{t('report.width')}</dt>
+            <dd>{t('report.widthRange', { min: String(Math.min(...widths)), max: String(Math.max(...widths)) })}</dd>
           </>
         )}
       </dl>
@@ -141,16 +170,16 @@ function ReportDetails({ report }: { report: ChipReport }): ReactElement {
             setOpen((o) => !o);
           }}
         >
-          {open ? 'Hide the pulses' : `Show the ${String(report.pulses.length)} pulses`}
+          {open ? t('report.hide') : t('report.show', { n: report.pulses.length })}
         </Button>
       )}
       {open && (
         <DataTable
-          label="Pulses"
+          label={tx('radar-scan', 'report.pulses')}
           columns={pulseColumns}
           rows={report.pulses.map((p, i) => ({ ...p, key: String(i) }))}
           rowKey={(p) => p.key}
-          empty="No pulses."
+          empty={tx('radar-scan', 'empty.NoPulses')}
           framed={false}
           cards={false}
           className="max-w-md"
@@ -160,47 +189,72 @@ function ReportDetails({ report }: { report: ChipReport }): ReactElement {
   );
 }
 
-const statusBadge: Record<
-  ScanBlock['status'],
-  { label: string; variant: 'secondary' | 'outline' | 'info' | 'success' | 'warning' | 'destructive' }
-> = {
-  waiting: { label: 'Waiting', variant: 'outline' },
-  listening: { label: 'Listening', variant: 'info' },
-  clear: { label: 'No radar heard', variant: 'success' },
-  radar: { label: 'Radar heard', variant: 'warning' },
-  stopped: { label: 'Stopped', variant: 'outline' },
-  skipped: { label: 'Skipped', variant: 'outline' },
-  failed: { label: 'Failed', variant: 'destructive' },
+const statusVariant: Record<ScanBlock['status'], 'secondary' | 'outline' | 'info' | 'success' | 'warning' | 'destructive'> = {
+  waiting: 'outline',
+  listening: 'info',
+  clear: 'success',
+  radar: 'warning',
+  stopped: 'outline',
+  skipped: 'outline',
+  failed: 'destructive',
 };
 
+function statusLabel(status: ScanBlock['status']): string {
+  switch (status) {
+    case 'waiting':
+      return tx('radar-scan', 'status.waiting');
+    case 'listening':
+      return tx('radar-scan', 'status.listening');
+    case 'clear':
+      return tx('radar-scan', 'state.clear');
+    case 'radar':
+      return tx('radar-scan', 'status.radar');
+    case 'stopped':
+      return tx('radar-scan', 'status.stopped');
+    case 'skipped':
+      return tx('radar-scan', 'status.skipped');
+    case 'failed':
+      return tx('radar-scan', 'status.failed');
+  }
+}
+
 function BlockRow({ block, seconds }: { block: ScanBlock; seconds: number }): ReactElement {
-  const badge = statusBadge[block.status];
+  const t = useT('radar-scan');
   const elapsed = block.elapsed ?? 0;
+  const offLimits = block.off_limits ?? [];
   const text =
     block.status === 'clear'
-      ? `Listened for ${minutes(elapsed)}: nothing the chip took for radar.`
+      ? t('block.clear', { time: minutes(elapsed) })
       : block.heard_after !== undefined
-        ? `Radar heard ${String(block.heard_after)} s in${
-            (block.off_limits ?? []).length > 0 ? `: ${describeChannels(block.off_limits ?? [])} off limits for 30 minutes` : ''
-          }. Listened for ${minutes(elapsed)} in all.`
+        ? offLimits.length > 0
+          ? t('block.radarOffLimits', {
+              after: String(block.heard_after),
+              channels: describeChannels(offLimits),
+              time: minutes(elapsed),
+            })
+          : t('block.radar', { after: String(block.heard_after), time: minutes(elapsed) })
         : block.status === 'stopped'
-          ? `Stopped after ${minutes(elapsed)}, no radar heard by then.`
+          ? t('block.stopped', { time: minutes(elapsed) })
           : block.status === 'skipped'
-            ? 'Not listened to: the scan ended first.'
+            ? t('block.skipped')
             : block.status === 'failed'
-              ? `The radio couldn’t be tuned there (${block.error ?? 'unknown'}).`
+              ? t('block.failed', { error: block.error ?? t('block.unknownError') })
               : undefined;
   return (
     <li className="flex flex-col gap-2 px-5 py-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-sm font-medium">{blockLabel(block)}</span>
-        <Badge variant={badge.variant}>{badge.label}</Badge>
+        <Badge variant={statusVariant[block.status]}>{statusLabel(block.status)}</Badge>
       </div>
       {block.status === 'listening' && (
         <div className="flex items-center gap-3">
-          <Progress value={(100 * elapsed) / seconds} className="flex-1" aria-label={`${blockLabel(block)}: listened so far`} />
+          <Progress
+            value={(100 * elapsed) / seconds}
+            className="flex-1"
+            aria-label={t('block.progressLabel', { block: blockLabel(block) })}
+          />
           <span className="text-xs text-muted-foreground tabular">
-            {String(elapsed)} / {String(seconds)} s
+            {t('block.progress', { elapsed: String(elapsed), seconds: String(seconds) })}
           </span>
         </div>
       )}
@@ -269,15 +323,13 @@ export function RadarScanPanel(): ReactElement {
   const scanCard = blocks.length > 0 && s !== undefined && (
     <Card className="gap-0 pb-0">
       <CardHeading
-        title={active ? 'Scanning' : 'Last scan'}
-        status={
-          <>
-            {s.started === undefined ? '' : `Started ${time(s.started)}`}
-            {s.seconds === undefined ? '' : `, ${minutes(s.seconds)} per block`}
-            {s.ended === undefined ? '' : `; ended ${time(s.ended)}`}
-            {active ? '. The 5 GHz network is off until it ends.' : '.'}
-          </>
-        }
+        title={active ? tx('radar-scan', 'scan.scanning') : tx('radar-scan', 'scan.last')}
+        status={tx('radar-scan', 'scan.status', {
+          started: s.started === undefined ? 'none' : time(s.started),
+          perBlock: s.seconds === undefined ? 'none' : minutes(s.seconds),
+          ended: s.ended === undefined ? 'none' : time(s.ended),
+          active: active ? 'yes' : 'no',
+        })}
         {...(active
           ? {
               action: (
@@ -289,7 +341,7 @@ export function RadarScanPanel(): ReactElement {
                   }}
                 >
                   <CircleStopIcon />
-                  Stop and bring 5 GHz back
+                  {tx('radar-scan', 'scan.stop')}
                 </Button>
               ),
             }
@@ -297,7 +349,7 @@ export function RadarScanPanel(): ReactElement {
       />
       {stopMutation.error !== null && (
         <div className="px-5 pt-3">
-          <Note tone="destructive" icon={<TriangleAlertIcon />} title="The scan didn’t stop">
+          <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('radar-scan', 'panel.theScanDidntStop')}>
             {errorMessage(stopMutation.error)}
           </Note>
         </div>
@@ -323,10 +375,10 @@ export function RadarScanPanel(): ReactElement {
       {radio === null && (
         <Alert>
           <WifiOffIcon />
-          <AlertTitle>No 5 GHz radio</AlertTitle>
+          <AlertTitle>{tx('radar-scan', 'noRadio.title')}</AlertTitle>
           <AlertDescription>
             <p>
-              Radar channels are on 5 GHz, so the scan needs the 5 GHz radio. <LinkOn>Networks &amp; radios</LinkOn>
+              <T ns="radar-scan" k="noRadio.body" values={{ link: (c) => <LinkOn>{c}</LinkOn> }} />
             </p>
           </AlertDescription>
         </Alert>
@@ -334,11 +386,8 @@ export function RadarScanPanel(): ReactElement {
       {unreachable && (
         <Alert variant="warning" role="status">
           <WifiOffIcon />
-          <AlertTitle>Can’t reach the router right now</AlertTitle>
-          <AlertDescription>
-            If you’re on its 5 GHz network, that’s the scan: it’s off until the scan ends. The scan carries on by itself and this
-            page catches up when the router is back.
-          </AlertDescription>
+          <AlertTitle>{tx('radar-scan', 'unreachable.title')}</AlertTitle>
+          <AlertDescription>{tx('radar-scan', 'unreachable.body')}</AlertDescription>
         </Alert>
       )}
 
@@ -348,8 +397,8 @@ export function RadarScanPanel(): ReactElement {
       {radio !== null && !active && (
         <Card className="gap-0">
           <CardHeading
-            title="5 GHz radar channels"
-            status={radio === undefined ? 'Reading the radio…' : radarSummary(radio.radar, options)}
+            title={tx('radar-scan', 'channels.title')}
+            status={radio === undefined ? tx('radar-scan', 'channels.reading') : radarSummary(radio.radar, options)}
           />
           {radio === undefined ? (
             <div className="px-5 pt-4">
@@ -358,12 +407,12 @@ export function RadarScanPanel(): ReactElement {
           ) : (
             <>
               {options.length > 0 && (
-                <ul className="mt-4 divide-y border-y" aria-label="Blocks to listen on">
+                <ul className="mt-4 divide-y border-y" aria-label={tx('radar-scan', 'channels.blocks')}>
                   {options.map((o) => (
                     <li key={o.key} className="flex items-center gap-3 px-5 py-3">
                       <Switch
                         id={`block-${o.key}`}
-                        aria-label={`Listen on ${blockLabel(o)}`}
+                        aria-label={tx('radar-scan', 'channels.listenOn', { block: blockLabel(o) })}
                         checked={picked.has(o.key)}
                         onCheckedChange={(on) => {
                           setPicked((p) => {
@@ -387,7 +436,7 @@ export function RadarScanPanel(): ReactElement {
               )}
               <CardContent className="flex flex-col">
                 <div className="divide-y">
-                  <Field id="scan-duration" label="Listen on each for">
+                  <Field id="scan-duration" label={tx('radar-scan', 'duration.label')}>
                     <Select value={duration} onValueChange={setDuration}>
                       <SelectTrigger id="scan-duration">
                         <SelectValue />
@@ -402,7 +451,11 @@ export function RadarScanPanel(): ReactElement {
                     </Select>
                   </Field>
                   {duration === 'custom' && (
-                    <Field id="scan-seconds" label="Seconds" hint={`${String(MIN_S)} to ${String(MAX_S)}.`}>
+                    <Field
+                      id="scan-seconds"
+                      label={tx('radar-scan', 'duration.secondsLabel')}
+                      hint={tx('radar-scan', 'duration.secondsHint', { min: String(MIN_S), max: String(MAX_S) })}
+                    >
                       <Input
                         id="scan-seconds"
                         type="number"
@@ -421,14 +474,13 @@ export function RadarScanPanel(): ReactElement {
                 <div className="flex flex-col gap-3 border-t pt-4">
                   {plan.ok ? (
                     <Note tone="warning" icon={<WifiOffIcon />} title={plan.text}>
-                      Its devices lose it until the scan ends, then reconnect (or use 2.4 GHz meanwhile). The router only listens
-                      there, sending nothing, so it keeps to the radar rules.
+                      {tx('radar-scan', 'plan.note')}
                     </Note>
                   ) : (
                     <p className={cn('text-sm', chosen.length > 0 ? 'text-destructive' : 'text-muted-foreground')}>{plan.text}</p>
                   )}
                   {startError !== undefined && (
-                    <Note tone="destructive" icon={<TriangleAlertIcon />} title="The scan didn’t start">
+                    <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('radar-scan', 'start.failed')}>
                       {startError}
                     </Note>
                   )}
@@ -440,12 +492,9 @@ export function RadarScanPanel(): ReactElement {
                       }}
                     >
                       {busy ? <LoaderCircleIcon className="motion-safe:animate-spin" /> : <SatelliteDishIcon />}
-                      Start scan
+                      {tx('radar-scan', 'start.button')}
                     </Button>
-                    <p className="text-xs text-muted-foreground">
-                      Radar near homes is rare, and Wi-Fi radar detectors sometimes take noise for radar: the chip’s reports help
-                      tell.
-                    </p>
+                    <p className="text-xs text-muted-foreground">{tx('radar-scan', 'start.note')}</p>
                   </div>
                 </div>
               </CardContent>
@@ -457,20 +506,14 @@ export function RadarScanPanel(): ReactElement {
       {!active && scanCard}
 
       <Card className="gap-0">
-        <CardHeading
-          title="The chip’s radar reports"
-          description="Each time the Wi-Fi chip heard radar, in scans and in normal use: which of its radar patterns matched, and the pulses it measured, in its own units."
-        />
+        <CardHeading title={tx('radar-scan', 'reports.title')} description={tx('radar-scan', 'reports.description')} />
         <CardContent className="flex flex-col gap-3 pt-4">
           {reports.data === undefined ? (
-            <p className="text-sm text-muted-foreground">Reading them…</p>
+            <p className="text-sm text-muted-foreground">{tx('radar-scan', 'reports.reading')}</p>
           ) : reports.data === null ? (
-            <p className="text-sm text-muted-foreground">
-              This Wi-Fi driver doesn’t keep them (MilkFlint’s own driver does): radar is still detected and logged, without the
-              details.
-            </p>
+            <p className="text-sm text-muted-foreground">{tx('radar-scan', 'reports.unsupported')}</p>
           ) : reports.data.length === 0 ? (
-            <p className="text-sm text-muted-foreground">None since the driver last started.</p>
+            <p className="text-sm text-muted-foreground">{tx('radar-scan', 'reports.none')}</p>
           ) : (
             <ul className="flex flex-col divide-y">
               {[...reports.data].reverse().map((r) => (
@@ -481,7 +524,7 @@ export function RadarScanPanel(): ReactElement {
             </ul>
           )}
           <p className="text-sm text-muted-foreground">
-            The log of radar events is on <LinkOn>Networks &amp; radios</LinkOn>
+            <T ns="radar-scan" k="reports.log" values={{ link: (c) => <LinkOn>{c}</LinkOn> }} />
           </p>
         </CardContent>
       </Card>
@@ -489,11 +532,9 @@ export function RadarScanPanel(): ReactElement {
       <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Turn 5 GHz off for about {minutes(plan.total)}?</DialogTitle>
+            <DialogTitle>{tx('radar-scan', 'confirm.title', { time: minutes(plan.total) })}</DialogTitle>
             <DialogDescription>
-              The router listens for radar on {chosen.length === 1 ? 'one block' : `${String(chosen.length)} blocks`},{' '}
-              {minutes(plan.ok ? seconds : 0)} each, with the 5 GHz network off. Devices on it lose it until the scan ends; if
-              this browser is one of them, the page catches up afterwards. You can stop the scan early.
+              {tx('radar-scan', 'confirm.description', { blocks: chosen.length, each: minutes(plan.ok ? seconds : 0) })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -503,9 +544,9 @@ export function RadarScanPanel(): ReactElement {
                 setConfirming(false);
               }}
             >
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
-            <Button onClick={start}>Start scan</Button>
+            <Button onClick={start}>{tx('radar-scan', 'start.button')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

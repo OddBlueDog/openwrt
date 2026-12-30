@@ -2,18 +2,20 @@
 // place of ↓ and ↑ characters.
 import { ArrowDownIcon, ArrowLeftRightIcon, ArrowRightIcon, ArrowUpIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
+import { useT } from '@/i18n';
 import { cn } from '@/lib/utils';
 
 const icons = { down: ArrowDownIcon, up: ArrowUpIcon, to: ArrowRightIcon, between: ArrowLeftRightIcon } as const;
-const words = { down: 'download', up: 'upload', to: 'to', between: 'and' } as const;
+const words = { down: 'dir.down', up: 'dir.up', to: 'dir.to', between: 'dir.between' } as const;
 
 /** An arrow at text size, read out as its word. */
 export function Dir({ d, className }: { d: keyof typeof icons; className?: string | undefined }): ReactElement {
+  const t = useT('test-bench');
   const Icon = icons[d];
   return (
     <>
       <Icon className={cn('inline size-3.5 shrink-0 align-[-0.125em] text-muted-foreground', className)} aria-hidden="true" />
-      <span className="sr-only">{words[d]}</span>
+      <span className="sr-only">{t(words[d])}</span>
     </>
   );
 }

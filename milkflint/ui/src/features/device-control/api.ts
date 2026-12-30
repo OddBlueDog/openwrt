@@ -5,16 +5,20 @@
 // and when it was last seen come from milkflint.devicecontrol; pause, extra
 // time and resume go there too, applied at once without a firewall reload.
 import { z } from 'zod';
+import { LocalizedError, type Message, msg } from '@/i18n';
 import { getNeighbors, isPrivateMac, isReachable } from '@/lib/api/network';
 import { getConfig, type Section } from '@/lib/api/uci';
 import { parseFirewall } from '../firewall/model';
 import { getAccessPoints } from '@/lib/api/wireless';
 import { call } from '@/lib/ubus';
-import { interceptOn } from '../dns/intercept';
+import { dotBlocked, interceptOn } from '../dns/intercept';
 import { type FirewallData, loadFirewall, zoneForIp } from '../firewall/api';
 import { isInternetZone } from '../firewall/model';
 import { GUEST_IDS } from '../wifi-guest/guest';
-import { type Clock, deviceRules, deviceState, nextText, type Overrides, parsePeople, type Person, stateText } from './model';
+import { stateNow } from './limits-model';
+import { type Clock, deviceRules, nextText, type Overrides, parsePeople, type Person, stateText } from './model';
+
+const overrideSchema = z.object({ apps: z.array(z.string()), until: z.number() });
 
 const statusSchema = z.object({
   now: z.number(),
@@ -43,6 +47,30 @@ const statusSchema = z.object({
     uptime: z.number(),
   }),
   adguard: z.object({ installed: z.boolean(), enabled: z.boolean(), state: z.string().nullable() }),
+  /** target → the apps it is kept from now */
+  blockedApps: z.record(z.string(), z.array(z.string())).default({}),
+  /** target → its time limit, when there is one now; seconds */
+  limits: z
+    .record(
+      z.string(),
+      z.object({
+        limit: z.number(),
+        used: z.number(),
+        left: z.number(),
+        /** what the limit takes away is taken now */
+        out: z.boolean(),
+        /** when the running session ends; 0 for none */
+        session: z.number(),
+        /** time is counted by sessions */
+        sessions: z.boolean(),
+        /** what goes is the internet, not apps */
+        internet: z.boolean(),
+      }),
+    )
+    .default({}),
+  /** the card's block and allow, by target */
+  blockNow: z.record(z.string(), overrideSchema).default({}),
+  allow: z.record(z.string(), overrideSchema).default({}),
 });
 export type DcStatus = z.output<typeof statusSchema>;
 
@@ -54,6 +82,14 @@ export function clockOf(s: DcStatus): Clock {
   return { now: s.now, offset: s.offset };
 }
 
+/** AdGuard Home, which has the DNS in Filtered Milk's place while it's turned on. */
+export type AdGuard = 'on' | 'off' | 'none';
+
+export function adguardOf(s: DcStatus | undefined): AdGuard {
+  if (s?.adguard.enabled === true) return 'on';
+  return s?.adguard.installed === true ? 'off' : 'none';
+}
+
 export function overridesOf(s: DcStatus): Overrides {
   return {
     paused: new Map(Object.entries(s.paused).map(([m, u]) => [m, u === 0 ? null : u])),
@@ -63,16 +99,31 @@ export function overridesOf(s: DcStatus): Overrides {
 
 const resultSchema = z.object({ ok: z.boolean().optional(), error: z.string().optional() });
 
-const errors: Record<string, string> = {
-  devices: 'Those devices’ addresses weren’t right.',
-  until: 'That time isn’t in the next week.',
-  write: 'The router couldn’t save it.',
-  nft: 'The firewall didn’t take it: is it running?',
-};
+/** The router's error codes, in words. */
+function errorText(error: string): Message {
+  switch (error) {
+    case 'apps':
+      return msg('device-control', 'error.apps');
+    case 'limit':
+      return msg('device-control', 'error.limit');
+    case 'devices':
+      return msg('device-control', 'error.devices');
+    case 'until':
+      return msg('device-control', 'error.until');
+    case 'write':
+      return msg('device-control', 'error.write');
+    case 'nft':
+      return msg('device-control', 'error.nft');
+    default:
+      return msg('device-control', 'error.other', { error });
+  }
+}
 
-async function act(method: 'pause' | 'extra' | 'resume', params: Record<string, unknown>): Promise<void> {
+type Method = 'pause' | 'extra' | 'resume' | 'block_apps' | 'allow_apps' | 'end_override' | 'bonus' | 'reset' | 'session';
+
+async function act(method: Method, params: Record<string, unknown>): Promise<void> {
   const r = await call('milkflint.devicecontrol', method, params, resultSchema);
-  if (r.error !== undefined) throw new Error(errors[r.error] ?? `The router couldn’t: ${r.error}.`);
+  if (r.error !== undefined) throw new LocalizedError(errorText(r.error));
 }
 
 /** Their internet off until then (null: until resumed); open connections end. */
@@ -88,6 +139,45 @@ export function giveExtra(macs: readonly string[], until: number): Promise<void>
 /** Pause and extra time over. */
 export function resume(macs: readonly string[]): Promise<void> {
   return act('resume', { macs });
+}
+
+/** Apps blocked from now until then (null: until ended). */
+export function blockApps(target: string, apps: readonly string[], until: number | null): Promise<void> {
+  return act('block_apps', { target, apps, until: until ?? 0 });
+}
+
+/** Apps allowed until then, whatever would block them; none named is all. */
+export function allowApps(target: string, apps: readonly string[], until: number): Promise<void> {
+  return act('allow_apps', { target, apps, until });
+}
+
+export function endOverride(target: string, kind: 'block' | 'allow'): Promise<void> {
+  return act('end_override', { target, kind });
+}
+
+/** Time added to the period's limit. */
+export function addTime(target: string, minutes: number): Promise<void> {
+  return act('bonus', { target, minutes });
+}
+
+/** The period's use forgotten. */
+export function resetTime(target: string): Promise<void> {
+  return act('reset', { target });
+}
+
+/** A session of this many minutes started; 0 stops the one running. */
+export function setSession(target: string, minutes: number): Promise<void> {
+  return act('session', { target, minutes });
+}
+
+const catalogSchema = z.object({
+  apps: z.array(z.object({ id: z.string(), name: z.string(), category: z.string() })),
+});
+export type CatalogApp = z.output<typeof catalogSchema>['apps'][number];
+
+/** The apps the router can block. */
+export async function getApps(): Promise<CatalogApp[]> {
+  return (await call('milkflint.devicecontrol', 'apps', {}, catalogSchema)).apps;
 }
 
 export const WHO_URL = '/cgi-bin/milkflint-device-control';
@@ -128,17 +218,19 @@ export interface DcData {
   devices: DcDevice[];
   /** DNS intercept on the home network (the DNS page) */
   intercept: boolean;
+  /** outside encrypted DNS is refused (the DNS page) */
+  blockDot: boolean;
   /** guest networks set up, by zone */
   guestZones: string[];
 }
 
 export async function loadDeviceControl(): Promise<DcData> {
-  const [fw, milkflint, neighbors, aps] = await Promise.all([
+  const [fw, neighbors, aps] = await Promise.all([
     loadFirewall(),
-    getConfig('milkflint').catch((): Section[] => []),
     getNeighbors().catch(() => []),
     getAccessPoints().catch(() => []),
   ]);
+  const { milkflint } = fw;
   const online = new Set(neighbors.filter(isReachable).map((n) => n.mac.toLowerCase()));
   const ssid = new Map<string, string | undefined>();
   for (const ap of aps) {
@@ -170,6 +262,7 @@ export async function loadDeviceControl(): Promise<DcData> {
     people: parsePeople(milkflint),
     devices,
     intercept: interceptOn(fw.sections),
+    blockDot: dotBlocked(fw.sections),
     guestZones,
   };
 }
@@ -193,6 +286,6 @@ export async function deviceStatus(
   const person = parsePeople(milkflint).find((p) => p.devices.includes(mac));
   if (person === undefined && !rules.some((r) => r.macs.includes(mac)) && !o.paused.has(mac)) return undefined;
   const clock: Clock = status === undefined ? { now: Math.floor(Date.now() / 1000), offset: 0 } : clockOf(status);
-  const st = deviceState(mac, rules, o, clock);
+  const st = stateNow(mac, rules, o, clock, person === undefined ? undefined : status?.limits[person.id]);
   return { who: person?.name, text: stateText(st, clock), next: nextText(st, clock) };
 }

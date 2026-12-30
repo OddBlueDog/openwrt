@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // System -> Processes: full-page process monitor and signal controls, matching
 // and extending LuCI's Status -> Processes. Shares the live milkflint.processes
 // query, snapshot diffing and detail components with ProcessesSheet so the
@@ -49,8 +51,8 @@ import { cn, errorMessage } from '@/lib/utils';
 import { useSendProcessSignal } from './queries';
 import { useProcessesLive } from './use-processes';
 
-const TITLE = 'Processes';
-const DESCRIPTION = 'Every program and kernel thread running on the router, with live CPU, memory and signal controls.';
+const titleText = (): string => tx('processes', 'page.processes');
+const descriptionText = (): string => tx('processes', 'page.everyProgramAndKernelThreadRunningOn');
 
 function isStateFilter(value: string): value is ProcessStateFilter {
   return PROCESS_STATE_OPTIONS.some((o) => o.value === value);
@@ -89,15 +91,15 @@ export function ProcessesPage(): ReactElement {
         setStatus({
           phase: 'done',
           nothingChanged: false,
-          title: `Sent ${meta.unix} to ${row.name} (PID ${String(row.p.pid)})`,
+          title: tx('processes', 'page.sentToPID', { unix: meta.unix, name: row.name, pid: String(row.p.pid) }),
         });
       } catch (err) {
         const msg = isProcessesUnsupported(err)
-          ? 'This firmware cannot send process signals yet: upgrade to a newer MilkFlint.'
+          ? tx('processes', 'page.thisFirmwareCannotSendProcessSignalsYet')
           : errorMessage(err);
         setStatus({
           phase: 'failed',
-          title: `Couldn’t send ${meta.unix} to ${row.name}`,
+          title: tx('processes', 'page.couldntSendTo', { unix: meta.unix, name: row.name }),
           message: msg,
         });
       } finally {
@@ -130,12 +132,12 @@ export function ProcessesPage(): ReactElement {
         label: 'PID',
         cell: (r) => r.p.pid,
         sort: (r) => r.p.pid,
-        sortLabel: 'Process ID',
+        sortLabel: tx('processes', 'page.processID'),
         className: 'w-16 text-right whitespace-nowrap text-muted-foreground tabular',
       },
       {
-        label: 'Process',
-        header: <span className="pl-6">Process</span>,
+        label: tx('processes', 'page.process'),
+        header: <span className="pl-6">{tx('processes', 'page.process')}</span>,
         cell: (r) => {
           const open = opened.has(r.key);
           const { p } = r;
@@ -156,24 +158,28 @@ export function ProcessesPage(): ReactElement {
               <span className="flex min-w-0 flex-col">
                 <span className="truncate font-medium">{r.name}</span>
                 <span className="truncate text-xs text-muted-foreground">
-                  {p.kernel ? 'Kernel thread' : <span className="font-mono">{p.cmd === '' ? p.name : p.cmd}</span>}
+                  {p.kernel ? (
+                    tx('processes', 'page.kernelThread')
+                  ) : (
+                    <span className="font-mono">{p.cmd === '' ? p.name : p.cmd}</span>
+                  )}
                 </span>
               </span>
             </button>
           );
         },
         sort: (r) => r.name,
-        sortLabel: 'Process name',
+        sortLabel: tx('processes', 'page.processName'),
         className: 'w-full max-w-0 py-0',
       },
       {
-        label: 'Owner',
+        label: tx('processes', 'page.owner'),
         cell: (r) => r.p.user,
         sort: (r) => r.p.user,
         className: 'whitespace-nowrap text-muted-foreground',
       },
       {
-        label: 'State',
+        label: tx('processes', 'page.state'),
         cell: (r) => <ProcessStateBadge state={r.p.state} />,
         sort: (r) => stateShort(r.p.state),
         className: 'whitespace-nowrap',
@@ -188,11 +194,11 @@ export function ProcessesPage(): ReactElement {
           ),
         sort: (r) => r.cpu,
         sortDescFirst: true,
-        sortLabel: 'Highest CPU first',
+        sortLabel: tx('processes', 'page.highestCPUFirst'),
         className: 'text-right whitespace-nowrap tabular',
       },
       {
-        label: 'Memory',
+        label: tx('processes', 'page.memory'),
         cell: (r) =>
           r.p.kernel ? (
             <span className="text-muted-foreground">—</span>
@@ -204,11 +210,11 @@ export function ProcessesPage(): ReactElement {
           ),
         sort: (r) => r.p.rss,
         sortDescFirst: true,
-        sortLabel: 'Most memory first',
+        sortLabel: tx('processes', 'page.mostMemoryFirst'),
         className: 'text-right whitespace-nowrap tabular',
       },
       {
-        label: 'Signal',
+        label: tx('processes', 'page.signal'),
         cell: (r) => <ProcessSignalActions row={r} pending={pending} onSignal={requestSignal} />,
         className: 'text-right whitespace-nowrap',
       },
@@ -228,11 +234,11 @@ export function ProcessesPage(): ReactElement {
         }}
       >
         {paused ? <PlayIcon aria-hidden /> : <PauseIcon aria-hidden />}
-        {paused ? 'Resume' : 'Pause'}
+        {paused ? tx('processes', 'page.resume') : tx('processes', 'page.pause')}
       </Button>
       <Button type="button" variant="outline" size="sm" disabled={fetching} onClick={refresh}>
         <RefreshCwIcon className={cn(fetching && 'animate-spin')} aria-hidden />
-        Refresh
+        {tx('processes', 'page.refresh')}
       </Button>
     </>
   );
@@ -240,7 +246,7 @@ export function ProcessesPage(): ReactElement {
   if (snap === undefined) {
     return (
       <>
-        <PageHeader title={TITLE} description={DESCRIPTION} actions={headerActions} />
+        <PageHeader title={titleText()} description={descriptionText()} actions={headerActions} />
         {error === undefined ? (
           <FormSkeleton />
         ) : isProcessesUnsupported(error) ? (
@@ -256,70 +262,86 @@ export function ProcessesPage(): ReactElement {
 
   const filtered = view !== 'all' || stateFilter !== 'all' || query.trim() !== '';
   const listStatus = filtered
-    ? `Showing ${formatNumber(rows.length)} of ${formatNumber(snap.rows.length)} processes`
-    : `${formatNumber(snap.rows.length)} processes`;
+    ? tx('processes', 'page.showingOfProcesses', { value: formatNumber(rows.length), value2: formatNumber(snap.rows.length) })
+    : tx('processes', 'summary.processes', { count: snap.rows.length });
 
   const cpuDetails = [
-    `${formatNumber(snap.cores)} ${snap.cores === 1 ? 'core' : 'cores'}`,
-    `${formatNumber(summary?.running ?? 0)} running`,
-    ...(summary !== undefined && summary.waiting > 0 ? [`${formatNumber(summary.waiting)} waiting`] : []),
-    ...(summary !== undefined && summary.zombies > 0 ? [`${formatNumber(summary.zombies)} zombie`] : []),
+    tx('dashboard', 'cpu.cores', { count: snap.cores }),
+    tx('processes', 'summary.running', { count: summary?.running ?? 0 }),
+    ...(summary !== undefined && summary.waiting > 0 ? [tx('processes', 'summary.waiting', { count: summary.waiting })] : []),
+    ...(summary !== undefined && summary.zombies > 0 ? [tx('processes', 'summary.zombies', { count: summary.zombies })] : []),
   ].join(' · ');
 
   return (
     <>
-      <PageHeader title={TITLE} description={DESCRIPTION} actions={headerActions} />
+      <PageHeader title={titleText()} description={descriptionText()} actions={headerActions} />
       <div className="flex flex-col gap-4">
         <ApplyStatus state={status} />
 
-        <Answer columns={4} label="Process summary">
-          <AnswerCell title="CPU in use" value={<Figure>{snap.cpu === undefined ? '—' : formatPercent(snap.cpu)}</Figure>}>
+        <Answer columns={4} label={tx('processes', 'page.processSummary')}>
+          <AnswerCell
+            title={tx('processes', 'page.cPUInUse')}
+            value={<Figure>{snap.cpu === undefined ? '—' : formatPercent(snap.cpu)}</Figure>}
+          >
             {cpuDetails}
           </AnswerCell>
-          <AnswerCell title="Memory in use" value={<Figure>{formatPercent(snap.memory)}</Figure>}>
+          <AnswerCell title={tx('processes', 'page.memoryInUse')} value={<Figure>{formatPercent(snap.memory)}</Figure>}>
             <span className="tabular">
-              {formatBytes(snap.memoryUsed)} of {formatBytes(snap.memoryTotal)}
+              <T
+                ns="processes"
+                k="page.of"
+                values={{ value: formatBytes(snap.memoryUsed), value2: formatBytes(snap.memoryTotal) }}
+              />
             </span>
           </AnswerCell>
-          <AnswerCell title="Processes" value={<Figure>{formatNumber(summary?.total ?? 0)}</Figure>}>
+          <AnswerCell title={tx('processes', 'page.processes')} value={<Figure>{formatNumber(summary?.total ?? 0)}</Figure>}>
             {summary !== undefined && (
               <span className="tabular">
-                {formatNumber(summary.programs)} programs · {formatNumber(summary.kernel)} kernel ·{' '}
-                {formatNumber(summary.threads)} threads
+                <T
+                  ns="processes"
+                  k="page.programsKernelThreads"
+                  values={{
+                    value: formatNumber(summary.programs),
+                    value2: formatNumber(summary.kernel),
+                    value3: formatNumber(summary.threads),
+                  }}
+                />
               </span>
             )}
           </AnswerCell>
           <AnswerCell
-            title="Live status"
+            title={tx('processes', 'page.liveStatus')}
             value={
               <>
-                <Badge variant={paused ? 'secondary' : 'success'}>{paused ? 'Paused' : 'Live'}</Badge>
+                <Badge variant={paused ? 'secondary' : 'success'}>
+                  {paused ? tx('processes', 'page.paused') : tx('processes', 'page.live')}
+                </Badge>
                 <span className="text-xs text-muted-foreground tabular">
-                  {paused ? 'Not polling' : <Freshness at={at} next={next} />}
+                  {paused ? tx('processes', 'page.notPolling') : <Freshness at={at} next={next} />}
                 </span>
               </>
             }
           >
-            Up for <span className="tabular">{formatDuration(snap.uptime)}</span>
+            {tx('processes', 'page.upFor')} <span className="tabular">{formatDuration(snap.uptime)}</span>
           </AnswerCell>
         </Answer>
 
         <Card className="pb-0">
           <CardHeading
-            title="Running processes"
-            description="Click any process to see its full command, parent, threads, age and total CPU time."
+            title={tx('processes', 'page.runningProcesses')}
+            description={tx('processes', 'page.clickAnyProcessToSeeItsFull')}
             status={listStatus}
           />
           <div className="flex flex-col gap-3 border-b px-5 pb-4">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <Segmented label="Show" value={view} options={PROCESS_VIEW_OPTIONS} onChange={setView} />
+              <Segmented label={tx('processes', 'page.show')} value={view} options={PROCESS_VIEW_OPTIONS} onChange={setView} />
               <Select
                 value={stateFilter}
                 onValueChange={(v) => {
                   if (isStateFilter(v)) setStateFilter(v);
                 }}
               >
-                <SelectTrigger aria-label="Filter by state" className="w-44">
+                <SelectTrigger aria-label={tx('processes', 'page.filterByState')} className="w-44">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -338,8 +360,8 @@ export function ProcessesPage(): ReactElement {
                 <Input
                   type="search"
                   value={query}
-                  placeholder="Find by name, command, owner or PID"
-                  aria-label="Find a process by name, command, owner or process ID"
+                  placeholder={tx('processes', 'page.findByNameCommandOwnerOrPID')}
+                  aria-label={tx('processes', 'page.findAProcessByNameCommandOwner')}
                   className="pl-9"
                   onChange={(e) => {
                     setQuery(e.target.value);
@@ -351,11 +373,11 @@ export function ProcessesPage(): ReactElement {
           </div>
 
           <DataTable
-            label="Processes"
+            label={tx('processes', 'page.processes')}
             columns={columns}
             rows={rows}
             rowKey={(r) => r.key}
-            empty="No process matches."
+            empty={tx('processes', 'empty.NoProcessMatches')}
             initialSort={{ id: 'CPU', desc: true }}
             framed={false}
             inset
@@ -388,7 +410,11 @@ export function ProcessesPage(): ReactElement {
                       <span className="flex min-w-0 flex-col">
                         <span className="truncate font-medium">{r.name}</span>
                         <span className="text-xs text-muted-foreground tabular">
-                          {p.kernel ? 'Kernel thread' : p.user} · PID {p.pid}
+                          <T
+                            ns="processes"
+                            k="page.pID2"
+                            values={{ value: p.kernel ? tx('processes', 'page.kernelThread') : p.user, pid: p.pid }}
+                          />
                         </span>
                       </span>
                     </button>
@@ -403,7 +429,7 @@ export function ProcessesPage(): ReactElement {
                         </strong>
                       </span>
                       <span>
-                        Memory{' '}
+                        {tx('processes', 'page.memory')}{' '}
                         <strong className="font-medium text-foreground">
                           {p.kernel ? '—' : `${formatBytes(p.rss)} (${formatShare(r.memory)})`}
                         </strong>

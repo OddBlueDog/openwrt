@@ -1,0 +1,20 @@
+{
+  "save": "保存",
+  "cancel": "キャンセル",
+  "close": "閉じる",
+  "discard": "破棄",
+  "reload": "再読み込み",
+  "tryAgain": "再試行",
+  "saveApply": "保存して適用",
+  "unsaved.region": "保存されていない変更",
+  "unsaved.invalid": "保存するには、強調表示された入力欄の内容を修正してください。",
+  "unsaved.applying": "変更を適用しています…",
+  "unsaved.pending": "保存されていない変更があります。",
+  "saveArea.warningTitle": "保存するとデバイスの接続が切れます",
+  "error.pageCrashed": "このページを表示できませんでした",
+  "error.loadSettings": "設定を読み込めませんでした",
+  "error.unreachable": "ルーターが応答しません。",
+  "error.sessionExpired": "セッションが終了しました。続けるには、もう一度ログインしてください。",
+  "routerOnly.title": "アクセスポイントモードでは使用できません",
+  "routerOnly.body": "現在はメインルーターがこの機能を管理しています。設定はメインルーターの管理画面で変更してください。MilkFlintで再び使うには、「<link>動作モード</link>」ページでルーターモードに戻してください。"
+}

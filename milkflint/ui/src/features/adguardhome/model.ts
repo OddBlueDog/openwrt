@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The AdGuard Home page's model: what its state means in words, the sign-in
 // form's checks and the networks it can tell apart.
 // AdGuard Home does the filtering, set in its own web interface; MilkFlint
@@ -20,14 +21,14 @@ export const credentialsSchema: z.ZodType<Credentials, Credentials> = credential
   const issue = (path: keyof Credentials, message: string): void => {
     ctx.addIssue({ code: 'custom', path: [path], message });
   };
-  if (!USER.test(c.user)) issue('user', 'Letters, digits and . _ @ -, up to 64.');
-  else if (c.user === API_USER) issue('user', 'That one is MilkFlint’s own: choose another.');
+  if (!USER.test(c.user)) issue('user', tx('adguardhome', 'credentials.user.invalid'));
+  else if (c.user === API_USER) issue('user', tx('adguardhome', 'credentials.user.reserved'));
   // bcrypt uses 72 bytes of a password; golang's refuses longer ones
   const bytes = new TextEncoder().encode(c.password).length;
-  if (c.password.length < 8) issue('password', 'At least 8 characters.');
-  else if (bytes > 72) issue('password', 'At most 72 bytes (fewer characters with accents or emoji).');
-  else if (/[\r\n]/.test(c.password)) issue('password', 'On one line.');
-  if (c.again !== c.password) issue('again', 'The two don’t match.');
+  if (c.password.length < 8) issue('password', tx('adguardhome', 'credentials.password.tooShort'));
+  else if (bytes > 72) issue('password', tx('adguardhome', 'credentials.password.tooLong'));
+  else if (/[\r\n]/.test(c.password)) issue('password', tx('adguardhome', 'credentials.password.oneLine'));
+  if (c.again !== c.password) issue('again', tx('adguardhome', 'credentials.again.mismatch'));
 });
 
 export type Tone = 'success' | 'warning' | 'muted' | 'info';
@@ -36,40 +37,40 @@ export type Tone = 'success' | 'warning' | 'muted' | 'info';
 export function describeState(s: AdGuardStatus): { tone: Tone; label: string; text: string } {
   const state: State = s.enabled === true ? (s.state ?? 'starting') : 'off';
   if (s.mode === 'ap')
-    return { tone: 'muted', label: 'Not used', text: 'In access point mode the main router answers your devices’ DNS lookups.' };
+    return { tone: 'muted', label: tx('adguardhome', 'state.ap.label'), text: tx('adguardhome', 'state.ap.text') };
   switch (state) {
     case 'active':
       return {
         tone: 'success',
-        label: 'Filtering',
-        text: 'Your devices’ lookups go through AdGuard Home, then to the DNS page’s servers.',
+        label: tx('adguardhome', 'state.active.label'),
+        text: tx('adguardhome', 'state.active.text'),
       };
     case 'starting':
       return {
         tone: 'info',
-        label: 'Starting',
-        text: 'It’s loading its lists. Until it answers, the router answers your devices’ lookups itself, unfiltered.',
+        label: tx('adguardhome', 'state.starting.label'),
+        text: tx('adguardhome', 'state.starting.text'),
       };
     case 'fallback':
       return {
         tone: 'warning',
-        label: s.reason === 'stopped' ? 'Stopped' : 'Not answering',
+        label: s.reason === 'stopped' ? tx('adguardhome', 'state.stopped.label') : tx('adguardhome', 'state.notAnswering.label'),
         text:
           s.reason === 'stopped'
-            ? 'AdGuard Home stopped. Your devices still get answers, unfiltered, from the router itself; it’s started again every few minutes.'
-            : 'AdGuard Home isn’t answering. Your devices still get answers, unfiltered, from the router itself, until it does again.',
+            ? tx('adguardhome', 'state.fallback.stopped.text')
+            : tx('adguardhome', 'state.fallback.notAnswering.text'),
       };
     case 'blocking':
       return {
         tone: 'warning',
-        label: s.reason === 'stopped' ? 'Stopped' : 'Not answering',
+        label: s.reason === 'stopped' ? tx('adguardhome', 'state.stopped.label') : tx('adguardhome', 'state.notAnswering.label'),
         text:
           s.reason === 'stopped'
-            ? 'AdGuard Home stopped. Your devices’ lookups fail until it’s back, so nothing gets through unfiltered; it’s started again every 30 seconds.'
-            : 'AdGuard Home isn’t answering. Your devices’ lookups fail until it does again, so nothing gets through unfiltered.',
+            ? tx('adguardhome', 'state.blocking.stopped.text')
+            : tx('adguardhome', 'state.blocking.notAnswering.text'),
       };
     case 'off':
-      return { tone: 'muted', label: 'Off', text: 'Your devices’ lookups go straight to the DNS page’s servers, unfiltered.' };
+      return { tone: 'muted', label: tx('adguardhome', 'state.off.label'), text: tx('adguardhome', 'state.off.text') };
   }
 }
 
@@ -115,11 +116,11 @@ export function networkRows(
     .map((n) => ({
       label:
         n.zone === 'lan'
-          ? 'Home network'
+          ? tx('adguardhome', 'network.home')
           : n.zone === 'wg_in'
-            ? 'Remote access (WireGuard)'
+            ? tx('adguardhome', 'model.remoteAccessWireGuard')
             : n.zone === 'ovpn_in'
-              ? 'Remote access (OpenVPN)'
+              ? tx('adguardhome', 'model.remoteAccessOpenVPN')
               : (guestLabel(n.zone) ?? n.interface),
       subnets: [...n.ipv4.map(networkOf), ...n.ipv6],
     }))
@@ -171,8 +172,7 @@ export function slotSeconds(unit: 'hours' | 'days' | undefined): number {
 
 /** Its window in words: "24 hours", "7 days". */
 export function windowText(slots: number, unit: 'hours' | 'days' | undefined): string {
-  const word = unit === 'days' ? 'day' : 'hour';
-  return `${String(slots)} ${word}${slots === 1 ? '' : 's'}`;
+  return tx('adguardhome', 'window', { unit: unit ?? 'hours', n: slots });
 }
 
 /**

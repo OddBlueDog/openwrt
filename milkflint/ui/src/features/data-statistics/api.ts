@@ -1,8 +1,10 @@
+import { formatLocale } from '@/i18n/intl';
 import { z } from 'zod';
-import { getInterfaces } from '@/lib/api/network';
+import { isIpv4, isMac } from '@/lib/schemas';
+import { getInterfaces, isIpv6 } from '@/lib/api/network';
 import { bool, getConfig, type Section, str } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
-import type { DataUsageForm } from './model';
+import { type DataUsageForm, resetDays } from './model';
 
 const periodsSchema = z.object({
   installed: z.boolean(),
@@ -35,13 +37,17 @@ export async function getUsage(period: string, group: 'mac' | 'layer7'): Promise
   const t = await call('milkflint.traffic', 'usage', { period, group }, tableSchema);
   const col = (name: string): number => t.columns.indexOf(name);
   const [cKey, cIp, cConns, cRx, cTx] = [col(group), col('ip'), col('conns'), col('rx_bytes'), col('tx_bytes')];
-  const num = (v: string | number | null | undefined): number => (typeof v === 'number' ? v : 0);
+  if (cKey < 0 || (cRx < 0 && cTx < 0)) return [];
+  const num = (v: string | number | null | undefined): number => (typeof v === 'number' && v >= 0 ? v : 0);
   const rows = new Map<string, UsageRow>();
   for (const r of t.data) {
-    const key = String(r[cKey] ?? 'other');
+    const raw = r[cKey];
+    if (group === 'mac' && (typeof raw !== 'string' || !isMac(raw))) continue;
+    if (r[cRx] === undefined && r[cTx] === undefined) continue;
+    const key = group === 'mac' ? String(raw).toLowerCase() : typeof raw === 'string' && raw !== '' ? raw : 'other';
     const row = rows.get(key) ?? { key, ip: undefined, conns: 0, rx: 0, tx: 0 };
     const ip = cIp >= 0 ? r[cIp] : undefined;
-    if (typeof ip === 'string' && !ip.includes(':')) row.ip = ip;
+    if (typeof ip === 'string' && (isIpv4(ip) || (row.ip === undefined && isIpv6(ip)))) row.ip = ip;
     row.conns += num(r[cConns]);
     row.rx += num(r[cRx]);
     row.tx += num(r[cTx]);
@@ -50,16 +56,16 @@ export async function getUsage(period: string, group: 'mac' | 'layer7'): Promise
   return [...rows.values()].sort((a, b) => b.rx + b.tx - (a.rx + a.tx));
 }
 
-/** The router's own IPv4 addresses: its traffic isn't a device's. */
+/** The router's own addresses: its traffic isn't a device's. */
 export async function loadRouterIps(): Promise<Set<string>> {
   const ifaces = await getInterfaces().catch(() => []);
-  return new Set(ifaces.flatMap((i) => (i['ipv4-address'] ?? []).map((a) => a.address)));
+  return new Set(ifaces.flatMap((i) => [...(i['ipv4-address'] ?? []), ...(i['ipv6-address'] ?? [])].map((a) => a.address)));
 }
 
 /** "1 Oct 2026" for an accounting period's start (YYYY-MM-DD). */
 export function periodStart(start: string): string {
   const d = new Date(`${start}T00:00:00Z`);
-  return d.toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' });
+  return d.toLocaleDateString(formatLocale(), { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 /** Counting's settings as saved, with what the form can't change. */
@@ -83,6 +89,6 @@ export async function loadSettings(): Promise<DataUsageSettings> {
     enabled: bool(ds, 'enabled', true),
     history: bool(ds, 'history', false),
     section: s?.['.name'],
-    day: /^\d+$/.test(interval) ? interval : 'custom',
+    day: resetDays.includes(interval) ? interval : 'custom',
   };
 }

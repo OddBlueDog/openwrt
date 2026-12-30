@@ -1,9 +1,10 @@
+import { tx } from '@/i18n/core';
 // Subnets & VLANs: networks of their own for different kinds of devices, and
-// the Wi-Fi names and ports that lead to each. Two tabs: Subnets (the main
-// network, the guest networks, the subnets made here
-// and in LuCI, a row each, a sheet to change one or add one), and VLANs for
-// finer control (each VLAN ID and its ports, each port's sheet, LuCI's
-// table). Every sheet saves at once, the network and the switch side
+// the Wi-Fi names and ports that lead to each. Three tabs: Subnets (the main
+// network, the guest networks, the subnets made here and in LuCI, a box each,
+// a dialog to change one or add one), the map of how they join up, and VLANs
+// for finer control (which port carries which VLAN ID, each port's own,
+// LuCI's table). Every dialog saves at once, the network and the switch side
 // together, so the network restarts once.
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
@@ -15,23 +16,28 @@ import { TabPanel, Tabs } from '@/components/ui/tabs';
 import { useApply } from '@/hooks/use-apply';
 import type { Change } from '@/lib/api/uci';
 import { useLive } from '@/lib/query/use-live';
+import { reconcile } from '@/lib/api/owned';
 import { tabFrom, tabLink, useSubPath } from '@/lib/router';
 import { lanQueries } from '../lan/queries';
 import type { ExtraId } from '../networks';
 import { useWed } from '../tuning/use-wed';
 import { isGuestNetwork } from '../wifi-guest/guest';
 import { needsFiltering, type PortInfo } from './bridge';
+import { pairRows, switchWanted } from './discovery';
+import { DiscoveryCard } from './discovery-card';
 import { LuciSheet } from './luci-sheet';
 import { MainSheet } from './main-sheet';
+import { MapTab } from './map-tab';
 import { passThrough, saveChanges, toForm, type VlanForm, vlanName, withoutNetwork } from './model';
 import { PortSheet } from './port-sheet';
 import { RemoveDialog } from './remove-dialog';
 import { vlanQueries } from './queries';
 import { SubnetSheet } from './subnet-sheet';
-import { devicesOn, type SubnetRow, subnetRows } from './subnets';
+import { devicesOn, networkNames, subnetRows, type SubnetTarget } from './subnets';
 import { SubnetsTab } from './subnets-tab';
 import { type SubnetsTab as Tab, subnetTabs } from './tabs';
 import { TableSheet } from './table-sheet';
+import { mapLines, vlanTints } from './views';
 import { VlanSheet } from './vlan-sheet';
 import { VlansTab } from './vlans-tab';
 import type { Kind } from './vnet';
@@ -80,28 +86,35 @@ function Subnets(): ReactElement {
     setOpen(undefined);
     return undefined;
   };
-  const openRow = (r: SubnetRow): void => {
-    const t = r.target;
+  const openTarget = (t: SubnetTarget): void => {
     if (t.kind === 'net') setOpen({ kind: 'net', id: t.id, added: undefined });
     else if (t.kind === 'vlan') setOpen({ kind: 'vlan', key: t.key, start: (saved) => saved });
     else setOpen(t);
+  };
+  const openPort = (port: PortInfo): void => {
+    setOpen({ kind: 'port', port });
   };
   const freeId = data.freeIds[0];
   const luci = open?.kind === 'luci' ? data.luci.find((l) => l.name === open.name) : undefined;
   const bridge = data.l2.bridge;
   const filtering = needsFiltering(form.vlans);
+  const tints = vlanTints(form.vlans);
 
   return (
     <>
       <PageHeader
-        title="Subnets & VLANs"
-        description="Networks of their own for different kinds of devices, and the Wi-Fi names and Ethernet ports that lead to each."
-        status={`${String(rows.length)} ${rows.length === 1 ? 'subnet' : 'subnets'} · ${
-          bridge === undefined ? 'Wi-Fi only' : filtering ? `VLAN filtering on ${bridge.name}` : 'no VLAN filtering'
+        title={tx('vlans', 'page.subnetsVLANs')}
+        description={tx('vlans', 'page.networksOfTheirOwnForDifferentKinds')}
+        status={`${tx('vlans', 'page.subnetCount', { count: rows.length })} · ${
+          bridge === undefined
+            ? tx('vlans', 'page.wiFiOnly')
+            : filtering
+              ? tx('vlans', 'page.vLANFilteringOn', { name: bridge.name })
+              : tx('vlans', 'page.noVLANFiltering')
         }`}
       />
       <Tabs
-        label="Subnets & VLANs"
+        label={tx('vlans', 'page.subnetsVLANs')}
         prefix="subnets"
         items={subnetTabs}
         value={tab}
@@ -114,20 +127,52 @@ function Subnets(): ReactElement {
       <TabPanel prefix="subnets" id="subnets" value={tab}>
         <SubnetsTab
           rows={rows}
+          ports={data.l2.ports}
+          tints={tints}
           devices={devices}
           canAdd={freeId !== undefined}
           showStarts={!data.nets.some((n) => !isGuestNetwork(n.id))}
-          onOpen={openRow}
+          onOpen={(r) => {
+            openTarget(r.target);
+          }}
           onAdd={(kind) => {
             const id = kind === 'visitors' ? data.freeGuestIds[0] : freeId;
             if (id !== undefined) setOpen({ kind: 'net', id, added: kind });
           }}
+        >
+          {rows.length > 1 && (
+            <DiscoveryCard
+              on={data.discovery.on}
+              pairs={pairRows(
+                data.discovery.links,
+                networkNames(rows),
+                data.nets.map((n) => ({ id: n.id, fromLan: n.zoneFixed ? undefined : n.form.fromLan })),
+                data.ctx.forwardAll,
+              )}
+              onSwitch={(on) => {
+                void apply(reconcile([switchWanted(on)], [], data.present));
+              }}
+              onEdit={(id) => {
+                openTarget({ kind: 'net', id });
+              }}
+            />
+          )}
+        </SubnetsTab>
+      </TabPanel>
+      <TabPanel prefix="subnets" id="map" value={tab}>
+        <MapTab
+          lines={mapLines(rows, form.vlans, data.l2.ports, name)}
+          ports={data.l2.ports}
+          devices={devices}
+          onOpen={openTarget}
+          onPort={openPort}
         />
       </TabPanel>
       <TabPanel prefix="subnets" id="vlans" value={tab}>
         <VlansTab
           l2={data.l2}
           vlans={form.vlans}
+          tints={tints}
           filtering={filtering}
           name={name}
           links={live?.links}
@@ -139,9 +184,7 @@ function Subnets(): ReactElement {
             const p = passThrough(form.vlans);
             setOpen({ kind: 'vlan', key: p.key, start: (saved) => ({ ...saved, vlans: [...saved.vlans, p] }) });
           }}
-          onPort={(port) => {
-            setOpen({ kind: 'port', port });
-          }}
+          onPort={openPort}
           onTable={() => {
             setOpen({ kind: 'table' });
           }}

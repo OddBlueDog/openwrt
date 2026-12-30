@@ -1,34 +1,79 @@
+import { tx } from '@/i18n/core';
 // The DNS filter's router side: milkflint.dnsfilter (what it is doing, its
 // lists, your own rules, its figures, its actions) and the settings it
 // reads (milkflint.dnsfilter and the list sections).
 import { z } from 'zod';
 import { getConfig, type Section } from '@/lib/api/uci';
 import { call, UbusError, UbusStatus } from '@/lib/ubus';
+import { loadFirewall } from '../firewall/api';
+import { isInternetZone } from '../firewall/model';
 import { type Catalog, frontTime, tooLongText } from './model';
+import type { Household } from './who';
 
 const errorWords: Record<string, string> = {
-  not_installed: 'Filtered Milk isn’t in this firmware.',
-  adguardhome_on:
-    'AdGuard Home is on. Only one of them can filter your devices’ lookups: turn AdGuard Home off on its page first.',
-  access_point: 'In access point mode the main router answers DNS.',
-  off: 'Turn the filter on first.',
-  not_running: 'The filter isn’t running right now.',
-  not_started: 'The router couldn’t start the update.',
-  not_saved: 'The router couldn’t save it.',
-  busy: 'An update is running. Try again in a minute.',
-  memory: 'Not enough memory free on the router to try this list now.',
-  failed: 'The list couldn’t be read.',
-  name: 'Not a name: letters, digits, dots and hyphens, as example.com.',
-  type: 'Choose a DNS record type.',
-  rule_limit: 'Your rules haven’t changed. Keep up to 10,000 rules here and import larger sets under Lists.',
-  allow_conflict: 'A $badfilter rule disables this exception. Check your own rules before trying again.',
-  seconds: 'A pause of a day at most.',
-  text: 'Too long, or not text.',
-  id: 'A short name of your own: lower-case letters, digits and _, not one of the catalog’s.',
-  url: 'An https:// address.',
-  source: 'Give an address or the list’s text, one of them.',
-  role: 'A blocklist or an allowlist.',
-  plain: 'How plain names are read: that name only, or everything under it.',
+  get not_installed(): string {
+    return tx('dnsfilter', 'api.filteredMilkIsntInThisFirmware');
+  },
+  get adguardhome_on(): string {
+    return tx('dnsfilter', 'api.adGuardHomeIsOnOnlyOneOf');
+  },
+  get access_point(): string {
+    return tx('dnsfilter', 'api.inAccessPointModeTheMainRouter');
+  },
+  get off(): string {
+    return tx('dnsfilter', 'api.turnTheFilterOnFirst');
+  },
+  get not_running(): string {
+    return tx('dnsfilter', 'api.theFilterIsntRunningRightNow');
+  },
+  get not_started(): string {
+    return tx('dnsfilter', 'api.theRouterCouldntStartTheUpdate');
+  },
+  get not_saved(): string {
+    return tx('dnsfilter', 'api.theRouterCouldntSaveIt');
+  },
+  get busy(): string {
+    return tx('dnsfilter', 'api.anUpdateIsRunningTryAgainIn');
+  },
+  get memory(): string {
+    return tx('dnsfilter', 'api.notEnoughMemoryFreeOnTheRouter');
+  },
+  get failed(): string {
+    return tx('dnsfilter', 'api.theListCouldntBeRead');
+  },
+  get name(): string {
+    return tx('dnsfilter', 'api.notANameLettersDigitsDotsAnd');
+  },
+  get type() {
+    return tx('dnsfilter', 'api.invalid.type');
+  },
+  get rule_limit(): string {
+    return tx('dnsfilter', 'api.yourRulesHaventChangedKeepUpTo');
+  },
+  get allow_conflict(): string {
+    return tx('dnsfilter', 'api.aBadfilterRuleDisablesThisExceptionCheck');
+  },
+  get seconds(): string {
+    return tx('dnsfilter', 'api.aPauseOfADayAtMost');
+  },
+  get text(): string {
+    return tx('dnsfilter', 'api.tooLongOrNotText');
+  },
+  get id() {
+    return tx('dnsfilter', 'api.invalid.id');
+  },
+  get url() {
+    return tx('dnsfilter', 'api.invalid.url');
+  },
+  get source(): string {
+    return tx('dnsfilter', 'api.giveAnAddressOrTheListsText');
+  },
+  get role(): string {
+    return tx('dnsfilter', 'api.aBlocklistOrAnAllowlist');
+  },
+  get plain(): string {
+    return tx('dnsfilter', 'api.howPlainNamesAreReadThatName');
+  },
 };
 
 const answerSchema = z.object({ ok: z.boolean().optional(), error: z.string().optional() }).loose();
@@ -36,7 +81,8 @@ const answerSchema = z.object({ ok: z.boolean().optional(), error: z.string().op
 /** A method's answer, or its refusal in words. */
 async function act<T extends z.ZodType>(method: string, params: Record<string, unknown>, schema: T): Promise<z.output<T>> {
   const raw = await call('milkflint.dnsfilter', method, params, answerSchema);
-  if (raw.error !== undefined) throw new Error(errorWords[raw.error] ?? `The router couldn’t: ${raw.error}.`);
+  if (raw.error !== undefined)
+    throw new Error(errorWords[raw.error] ?? tx('dnsfilter', 'api.theRouterCouldnt', { error: raw.error }));
   return schema.parse(raw);
 }
 
@@ -52,6 +98,8 @@ const statusSchema = z.object({
   installed: z.boolean(),
   enabled: z.boolean(),
   mode: z.string(),
+  /** the people and networks whose own settings there was no room for */
+  unapplied: z.array(z.string()).optional(),
   fallback: z.string(),
   state: z
     .object({
@@ -172,8 +220,28 @@ export async function loadSettings(): Promise<DnsFilterData> {
 
 const ok = z.object({ ok: z.boolean() }).loose();
 
+/** The home networks (those that don't lead to the internet) and the devices known on them. */
+export async function loadHousehold(): Promise<Household> {
+  const { cfg, sections, devices } = await loadFirewall();
+  return {
+    firewall: { cfg, sections },
+    networks: [
+      ...new Set(cfg.zones.filter((z) => z.enabled && !z.masq && !z.masq6 && !isInternetZone(z)).flatMap((z) => z.networks)),
+    ],
+    devices: devices.map((d) => ({ mac: d.mac, name: d.name })),
+  };
+}
+
 export async function enableFilter(on: boolean): Promise<void> {
   await act('enable', { on }, ok);
+}
+
+/**
+ * On, for app blocks and SafeSearch: the block lists a new router comes with
+ * are left off, unless the lists that are on were chosen.
+ */
+export async function enableForRules(): Promise<void> {
+  await act('enable', { on: true, rules_only: true }, ok);
 }
 
 export async function updateNow(): Promise<void> {
@@ -192,11 +260,16 @@ const checkSchema = z.object({
   lists: z.array(z.string()),
   labels: z.number(),
   action: z.string(),
+  /** what a rewritten lookup is answered with; absent from an older router */
+  instead: z.string().optional(),
+  /** the blocked apps the name belongs to */
+  apps: z.array(z.string()).optional(),
 });
 export type Checked = z.output<typeof checkSchema>;
 
-export function checkName(name: string, type = 'a'): Promise<Checked> {
-  return act('check', { name, type }, checkSchema);
+/** As `who` (a group's or network's section, or a device's MAC) when given. */
+export function checkName(name: string, type = 'a', who?: string): Promise<Checked> {
+  return act('check', { name, type, ...(who === undefined ? {} : { who }) }, checkSchema);
 }
 
 const hoursSchema = z.object({
@@ -249,7 +322,10 @@ const recentSchema = z.object({
       type: z.number(),
       outcome: z.string(),
       lists: z.array(z.string()),
+      apps: z.array(z.string()).optional(),
       took_us: z.number(),
+      /** the section whose own choice decided it */
+      group: z.string().optional(),
     }),
   ),
   more: z.boolean(),

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // DNS lookup tool (nslookup): queries the router's own resolver or a chosen
 // upstream server for A, AAAA, CNAME, MX, NS, TXT, PTR, SOA, SRV or ANY
 // records, parsing the answer into a structured table beside raw nslookup text.
@@ -35,12 +36,16 @@ function toRecordType(value: string): DnsRecordType {
 
 const recordColumns: readonly Column<DnsRecord>[] = [
   {
-    label: 'Type',
+    get label(): string {
+      return tx('diagnostics', 'nslookupPanel.type');
+    },
     cell: (r) => <Badge variant="secondary">{r.type}</Badge>,
     className: 'w-24 whitespace-nowrap',
   },
   {
-    label: 'Name',
+    get label(): string {
+      return tx('diagnostics', 'nslookupPanel.name');
+    },
     cell: (r) =>
       r.name === undefined ? (
         <span className="text-muted-foreground">—</span>
@@ -50,7 +55,9 @@ const recordColumns: readonly Column<DnsRecord>[] = [
     className: 'whitespace-nowrap',
   },
   {
-    label: 'Value',
+    get label(): string {
+      return tx('diagnostics', 'nslookupPanel.value');
+    },
     cell: (r) => <span className="font-mono text-xs break-all">{r.value}</span>,
     className: 'w-full',
   },
@@ -78,7 +85,7 @@ export function NslookupPanel({
     for (const ip of wanDnsServers) {
       if (!seen.has(ip)) {
         seen.add(ip);
-        out.splice(1, 0, { value: ip, label: `WAN DNS (${ip})` });
+        out.splice(1, 0, { value: ip, label: tx('diagnostics', 'nslookupPanel.wANDNS', { ip }) });
       }
     }
     return out;
@@ -108,19 +115,19 @@ export function NslookupPanel({
   return (
     <Card>
       <CardHeading
-        title="DNS lookup"
-        description="Resolve a domain name or reverse-lookup an IP address using the router’s resolver or any DNS server."
+        title={tx('diagnostics', 'nslookupPanel.dNSLookup')}
+        description={tx('diagnostics', 'nslookupPanel.resolveADomainNameOrReverseLookup')}
       />
       <CardContent className="flex flex-col gap-4">
         <form onSubmit={submit} className="flex flex-col gap-3">
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex min-w-52 flex-1 flex-col gap-1.5">
-              <Label htmlFor={`${id}-host`}>Domain name or IP address</Label>
+              <Label htmlFor={`${id}-host`}>{tx('diagnostics', 'nslookupPanel.domainNameOrIPAddress')}</Label>
               <Input
                 id={`${id}-host`}
                 type="text"
                 value={host}
-                placeholder="e.g. openwrt.org or 1.1.1.1"
+                placeholder={tx('diagnostics', 'nslookupPanel.eGOpenwrtOrgOr11')}
                 spellCheck={false}
                 autoCapitalize="none"
                 autoCorrect="off"
@@ -134,7 +141,7 @@ export function NslookupPanel({
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor={`${id}-type`}>Record type</Label>
+              <Label htmlFor={`${id}-type`}>{tx('diagnostics', 'nslookupPanel.recordType')}</Label>
               <Select value={recordType} onValueChange={setRecordType}>
                 <SelectTrigger id={`${id}-type`} className="w-52">
                   <SelectValue />
@@ -151,7 +158,7 @@ export function NslookupPanel({
 
             <Button type="submit" disabled={lookup.isPending || !capabilities.tools.nslookup}>
               {lookup.isPending ? <LoaderCircleIcon className="animate-spin" aria-hidden /> : <SearchIcon aria-hidden />}
-              {lookup.isPending ? 'Looking up…' : 'Look up'}
+              {lookup.isPending ? tx('diagnostics', 'nslookupPanel.lookingUp') : tx('diagnostics', 'nslookupPanel.lookUp')}
             </Button>
           </div>
 
@@ -164,12 +171,12 @@ export function NslookupPanel({
           <div className="flex flex-col gap-2 border-t pt-3">
             <div className="flex flex-wrap items-end gap-3">
               <div className="flex min-w-52 flex-1 flex-col gap-1.5 sm:max-w-sm">
-                <Label htmlFor={`${id}-server`}>DNS server (optional)</Label>
+                <Label htmlFor={`${id}-server`}>{tx('diagnostics', 'nslookupPanel.dNSServerOptional')}</Label>
                 <Input
                   id={`${id}-server`}
                   type="text"
                   value={server}
-                  placeholder="Leave blank for the router’s resolver"
+                  placeholder={tx('diagnostics', 'nslookupPanel.leaveBlankForTheRoutersResolver')}
                   spellCheck={false}
                   autoCapitalize="none"
                   autoCorrect="off"
@@ -209,7 +216,7 @@ export function NslookupPanel({
         </form>
 
         {lookup.error !== null && (
-          <Note tone="destructive" icon={<TriangleAlertIcon />} title="DNS lookup failed">
+          <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('diagnostics', 'nslookupPanel.dNSLookupFailed')}>
             {errorMessage(lookup.error)}
           </Note>
         )}
@@ -223,30 +230,35 @@ export function NslookupPanel({
                     <Badge variant="destructive">{parsed.errorHint}</Badge>
                   ) : parsed.records.length > 0 ? (
                     <Badge variant="success">
-                      {parsed.records.length} {parsed.records.length === 1 ? 'record' : 'records'}
+                      {parsed.records.length}{' '}
+                      {parsed.records.length === 1
+                        ? tx('diagnostics', 'nslookupPanel.record')
+                        : tx('diagnostics', 'nslookupPanel.records')}
                     </Badge>
                   ) : (
-                    <Badge variant="warning">No records returned</Badge>
+                    <Badge variant="warning">{tx('diagnostics', 'nslookupPanel.noRecordsReturned')}</Badge>
                   )}
                   {parsed.server !== undefined && (
                     <span className="text-muted-foreground">
-                      Server <span className="font-mono text-xs font-medium text-foreground">{parsed.server}</span>
+                      {tx('diagnostics', 'nslookupPanel.server')}{' '}
+                      <span className="font-mono text-xs font-medium text-foreground">{parsed.server}</span>
                     </span>
                   )}
                   {parsed.canonicalName !== undefined && (
                     <span className="text-muted-foreground">
-                      Canonical <span className="font-mono text-xs font-medium text-foreground">{parsed.canonicalName}</span>
+                      {tx('diagnostics', 'nslookupPanel.canonical')}{' '}
+                      <span className="font-mono text-xs font-medium text-foreground">{parsed.canonicalName}</span>
                     </span>
                   )}
                 </div>
 
                 {parsed.records.length > 0 && (
                   <DataTable
-                    label="DNS records"
+                    label={tx('diagnostics', 'nslookupPanel.dNSRecords')}
                     columns={recordColumns}
                     rows={parsed.records}
                     rowKey={(r) => `${r.type}|${r.name ?? ''}|${r.value}`}
-                    empty="No records returned."
+                    empty={tx('diagnostics', 'nslookupPanel.emptyNoRecordsReturned')}
                     framed={false}
                     wide="sm"
                   />
@@ -254,7 +266,7 @@ export function NslookupPanel({
               </>
             )}
 
-            <CommandOutput result={result} title="nslookup output" />
+            <CommandOutput result={result} title={tx('diagnostics', 'nslookupPanel.nslookupOutput')} />
           </div>
         )}
       </CardContent>

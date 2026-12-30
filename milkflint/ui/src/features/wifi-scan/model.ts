@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the Nearby networks page says about each of this router's bands from
 // a scan: whether anyone shares its channels, the loudest that does, and
 // whether a clearly quieter place exists at its width. Pure, so it's tested
@@ -61,8 +62,8 @@ export function blockLabel(channels: readonly number[]): string {
 /** "Quietest 160 MHz block: 100–128": for this router's width (2.4 GHz and 20 MHz: a channel). */
 export function quietestLabel(band: BandId, width: number, channels: readonly number[]): string {
   return band === '2g' || width <= 20
-    ? `Quietest channel: ${blockLabel(channels)}`
-    : `Quietest ${String(width)} MHz block: ${blockLabel(channels)}`;
+    ? tx('wifi-scan', 'model.quietestChannel', { value: blockLabel(channels) })
+    : tx('wifi-scan', 'model.quietestMHzBlock', { width: String(width), value: blockLabel(channels) });
 }
 
 /** Results older than this are shown fainter, with a nudge to scan again: networks come and go. */
@@ -70,21 +71,17 @@ export const STALE_AFTER_S = 5 * 60;
 
 /** "5 minutes", "2 hours", "3 days". */
 export function howLong(seconds: number): string {
-  const [n, unit] =
-    seconds < 3600
-      ? [Math.floor(seconds / 60), 'minute']
-      : seconds < 86400
-        ? [Math.floor(seconds / 3600), 'hour']
-        : [Math.floor(seconds / 86400), 'day'];
-  return `${String(n)} ${unit}${n === 1 ? '' : 's'}`;
+  if (seconds < 3600) return tx('wifi-scan', 'howLong.minutes', { n: Math.floor(seconds / 60) });
+  if (seconds < 86400) return tx('wifi-scan', 'howLong.hours', { n: Math.floor(seconds / 3600) });
+  return tx('wifi-scan', 'howLong.days', { n: Math.floor(seconds / 86400) });
 }
 
 /** Whole minutes, hours or days, as the scan's age is said. */
 export function ago(seconds: number): string {
-  if (seconds < 60) return 'just now';
-  if (seconds < 3600) return `${String(Math.floor(seconds / 60))} min ago`;
-  if (seconds < 86400) return `${String(Math.floor(seconds / 3600))} h ago`;
-  return `${String(Math.floor(seconds / 86400))} d ago`;
+  if (seconds < 60) return tx('wifi-scan', 'ago.now');
+  if (seconds < 3600) return tx('wifi-scan', 'model.minAgo', { value: String(Math.floor(seconds / 60)) });
+  if (seconds < 86400) return tx('wifi-scan', 'age.hours', { hours: Math.floor(seconds / 3600) });
+  return tx('wifi-scan', 'model.dAgo', { value: String(Math.floor(seconds / 86400)) });
 }
 
 /**
@@ -120,14 +117,14 @@ export function scanFailure(r: ScannedRadio, reg: { dfs_region: string; rules: r
   const band = bandLabel(r.band ?? r.phy);
   const error = r.error ?? '';
   // "busy", or the kernel's own words from firmware before it was named
-  if (error !== 'busy' && !/resource busy/i.test(error)) return error === '' ? `${band} didn’t scan.` : `${band}: ${error}.`;
-  if (!onRadarChannel(r, reg?.rules)) return `${band} was busy with another scan. Try again in a moment.`;
-  const lead = `${band} couldn’t leave its radar (DFS) channel to scan`;
-  if (reg?.dfs_region === 'ETSI')
-    return `${lead}: it was still checking the channel for radar, which it does for about a minute after it starts, or another scan was running. Try again in a minute.`;
+  if (error !== 'busy' && !/resource busy/i.test(error))
+    return error === '' ? tx('wifi-scan', 'model.didntScan', { band }) : `${band}: ${error}.`;
+  if (!onRadarChannel(r, reg?.rules)) return tx('wifi-scan', 'model.wasBusyWithAnotherScanTryAgain', { band });
+  const lead = tx('wifi-scan', 'model.couldntLeaveItsRadarDFSChannelTo', { band });
+  if (reg?.dfs_region === 'ETSI') return tx('wifi-scan', 'model.itWasStillCheckingTheChannelFor', { lead });
   if (reg?.dfs_region === 'FCC' || reg?.dfs_region === 'JP')
-    return `${lead}: under this country’s radar rules a radio never leaves a radar channel to scan. On a channel without radar checks it could.`;
-  return `${lead} while it listens there for radar.`;
+    return tx('wifi-scan', 'model.underThisCountrysRadarRulesARadio', { lead });
+  return tx('wifi-scan', 'model.whileItListensThereForRadar', { lead });
 }
 
 /**
@@ -176,8 +173,8 @@ export function bandAnswer(
     span === undefined || radio.channel === undefined
       ? undefined
       : radio.band === '2g' || mine.length <= 1
-        ? `channel ${radio.band === '2g' ? String(radio.channel) : blockLabel(mine)}`
-        : `channels ${blockLabel(mine)}`;
+        ? tx('wifi-scan', 'network.channel', { channels: radio.band === '2g' ? String(radio.channel) : blockLabel(mine) })
+        : tx('wifi-scan', 'network.channels', { channels: blockLabel(mine) });
   const empty = { where, sharing: 0, loudest: undefined, heard: 0, best: undefined, move: undefined, free: undefined };
   if (span === undefined) return { state: 'off', ...empty };
   if (!scanned) return { state: 'unscanned', ...empty };

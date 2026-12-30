@@ -152,7 +152,13 @@ function transmission(q: CakeQdisc, before: CakeQdisc | undefined) {
   return delta(q.bytes, before?.bytes);
 }
 
-export function recordQueues(previous: QueueHistory | undefined, at: number, direction: Direction): QueueHistory {
+/** `varying`: the line's speed is moved as it goes, so a new limit doesn't end what's been recorded. */
+export function recordQueues(
+  previous: QueueHistory | undefined,
+  at: number,
+  direction: Direction,
+  varying = false,
+): QueueHistory {
   if (previous?.at === at) return previous;
   const source = ordered(direction);
   const mode = queueMode(source);
@@ -176,7 +182,7 @@ export function recordQueues(previous: QueueHistory | undefined, at: number, dir
   const sent = source.queues.map((q, i) => transmission(q, previous.source.queues[i]));
   const transmitted = sent.reduce(sum, 0);
   const rate = bits(transmitted, seconds);
-  const stable = limit === previous.limit;
+  const stable = varying || limit === previous.limit;
   const share = rate !== undefined && stable && limit !== undefined ? rate / limit : undefined;
   const load = nextLoad(previous.load, share);
   const classes = Array.from({ length: mode === undefined ? 0 : modes[mode] }, emptyClass);

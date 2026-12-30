@@ -7,20 +7,75 @@ import { bedtime, scheduleError, scheduleForm, scheduleValues, splitList } from 
 import {
   editSection,
   isAddress,
+  builtInRule,
   isDmz,
   isMac,
+  lanZone,
   liveWarnings,
+  managerOf,
   moveTo,
   normalizeDay,
   parseFirewall,
   portError,
   portsOverlap,
+  protoText,
   protosOverlap,
+  ruleHours,
   scheduleText,
+  wanZone,
   WEEKDAYS,
+  zoneTitle,
+  zoneUsers,
 } from '../src/features/firewall/model.ts';
 import type { Section } from '../src/lib/api/uci.ts';
+import { fw4Check, fw4Skipped } from './fw4-mirror.ts';
 import { applied, section } from './uci-fixture.ts';
+import { wanZone as uplinkZone } from '../src/features/multi-wan/sections.ts';
+
+test('only active firewall zones can supply the home and internet networks to other pages', () => {
+  const sections = [
+    section('zone', 'oldLan', { name: 'lan', enabled: 'off' }),
+    section('zone', 'oldWan', { name: 'wan', network: 'wan', enabled: '0' }),
+    section('zone', 'missing', { network: 'wan' }),
+    section('zone', 'bad', { name: '3invalid', network: 'wan' }),
+    section('zone', 'listed', { name: 'modem', network: 'wan', enabled: ['1'] }),
+    section('zone', 'invalid', { name: 'stale', network: 'wan', masq6: 'invalid' }),
+    section('zone', 'inside', { name: 'home', network: 'lan', enabled: 'on' }),
+    section('zone', 'outside', { name: 'isp', network: ['wan', 'wan6'], masq: 'yes' }),
+  ];
+  const cfg = parseFirewall(sections);
+  assert.equal(wanZone(cfg)?.name, 'isp');
+  assert.equal(lanZone(cfg)?.name, 'home');
+  assert.equal(uplinkZone(sections)?.['.name'], 'outside');
+  assert.equal(uplinkZone(sections.slice(0, -1)), undefined);
+  assert.ok(
+    cfg.zones.some((zone) => zone.name === 'wan' && !zone.enabled),
+    'still available to edit',
+  );
+});
+
+test('custom UCI names are never mistaken for inherited labels, managers or OpenWrt rules', () => {
+  const cfg = parseFirewall([section('rule', 'constructor', { name: 'toString', src: 'constructor', target: 'DROP' })]);
+  const rule = cfg.rules[0];
+  assert.ok(rule);
+  assert.equal(zoneTitle('constructor', cfg), 'constructor');
+  assert.equal(managerOf(rule.section), undefined);
+  assert.equal(builtInRule(rule), undefined);
+  assert.equal(protoText(['constructor']), 'CONSTRUCTOR');
+  assert.equal(protoText(['icmpv6']), 'ICMPv6');
+});
+
+test('the rule timeline and Device control share the exact seconds included on a selected day', () => {
+  assert.deepEqual(ruleHours(undefined, undefined), [{ from: 0, to: 86400 }]);
+  assert.deepEqual(ruleHours(3600, undefined), [{ from: 3600, to: 86400 }]);
+  assert.deepEqual(ruleHours(undefined, 59), [{ from: 0, to: 60 }]);
+  assert.deepEqual(ruleHours(30600, 62999), [{ from: 30600, to: 63000 }]);
+  assert.deepEqual(ruleHours(79200, 25200), [
+    { from: 0, to: 25200 },
+    { from: 79201, to: 86400 },
+  ]);
+  assert.deepEqual(ruleHours(79200, 0), [{ from: 79201, to: 86400 }]);
+});
 
 test('an edit touches only what it’s given: options set in LuCI stay', () => {
   const rule = section('rule', 'r1', {
@@ -140,6 +195,12 @@ test('LuCI’s ways of writing it read too', () => {
   assert.equal(normalizeDay('x'), undefined);
 });
 
+test('excluding every day does not make the rule appear active every day', () => {
+  const schedule = { start: '22:00:00', stop: '07:00:00', weekdays: ['!', ...WEEKDAYS] };
+  assert.equal(scheduleText(schedule), 'Never');
+  assert.deepEqual(scheduleForm(schedule).days, []);
+});
+
 test('a schedule’s checks', () => {
   for (const [start, stop] of [
     ['24:00', '07:00'],
@@ -187,6 +248,20 @@ test('forwards that would clash', () => {
   assert.ok(protosOverlap(['tcp'], ['tcp', 'udp']));
   assert.ok(protosOverlap(['all'], ['udp']));
   assert.ok(!protosOverlap(['tcp'], ['udp']));
+});
+
+test('deleting a zone names the forwards reflected into it too, which fw4 skips whole without it', () => {
+  const sections = [
+    section('zone', 'lan', { name: 'lan', network: ['lan'] }),
+    section('zone', 'wan', { name: 'wan', network: ['wan'] }),
+    section('zone', 'iot', { name: 'iot', network: ['iot'] }),
+    section('redirect', 'nvr', { name: 'nvr', src: 'wan', dest: 'lan', dest_ip: '192.168.1.5', reflection_zone: ['lan', 'iot'] }),
+    section('redirect', 'web', { name: 'web', src: 'wan', dest: 'lan', dest_ip: '192.168.1.5', reflection_zone: 'lan' }),
+  ];
+  const without = sections.filter((s) => s['.name'] !== 'iot');
+  assert.deepEqual(fw4Skipped(fw4Check(without)), ['nvr']);
+  assert.deepEqual(zoneUsers(parseFirewall(sections), 'iot'), ['nvr']);
+  assert.deepEqual(zoneUsers(parseFirewall(sections), 'lan'), ['nvr', 'web'], 'once each');
 });
 
 test('a port forward reads as what fw4 does with it', () => {

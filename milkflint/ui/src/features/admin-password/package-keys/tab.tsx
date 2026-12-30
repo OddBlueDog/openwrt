@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The Package keys tab: the keys the package manager (apk) trusts, as
 // LuCI's Repository Public Keys page lists them. A key is added by pasting
 // it, dropping or picking its file, or giving its link; one that didn't come
@@ -26,7 +28,9 @@ function KeyName({ k }: { k: RepoKey }): ReactElement {
   return (
     <span className="flex min-w-0 flex-col">
       <span className="font-mono text-xs break-all">{k.name}</span>
-      {isBuiltIn(k.name) && <span className="text-xs text-muted-foreground">Comes with the firmware</span>}
+      {isBuiltIn(k.name) && (
+        <span className="text-xs text-muted-foreground">{tx('admin-password', 'tab.comesWithTheFirmware')}</span>
+      )}
     </span>
   );
 }
@@ -38,13 +42,13 @@ const keyText = (k: RepoKey): ReactElement => (
 /** A lock on the firmware's own keys; a remove button on the rest. */
 function RemoveKey({ k, onRemove }: { k: RepoKey; onRemove: (k: RepoKey) => void }): ReactElement {
   return isBuiltIn(k.name) ? (
-    <LockIcon className="ml-auto size-4 shrink-0 text-muted-foreground" aria-label="Can’t be removed" />
+    <LockIcon className="ml-auto size-4 shrink-0 text-muted-foreground" aria-label={tx('admin-password', 'tab.cantBeRemoved')} />
   ) : (
     <Button
       variant="ghost"
       size="icon"
       className="size-8 shrink-0"
-      aria-label={`Remove ${k.name}`}
+      aria-label={tx('admin-password', 'tab.remove', { name: k.name })}
       onClick={() => {
         onRemove(k);
       }}
@@ -71,9 +75,14 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
 
   const columns = useMemo(
     (): readonly Column<RepoKey>[] => [
-      { label: 'Name', cell: (k) => <KeyName k={k} />, className: 'w-56' },
-      { label: 'Key', cell: keyText },
-      { label: 'Remove', hidden: true, cell: (k) => <RemoveKey k={k} onRemove={setRemoving} />, className: 'w-10 text-right' },
+      { label: tx('admin-password', 'tab.name'), cell: (k) => <KeyName k={k} />, className: 'w-56' },
+      { label: tx('admin-password', 'tab.key'), cell: keyText },
+      {
+        label: tx('admin-password', 'tab.remove2'),
+        hidden: true,
+        cell: (k) => <RemoveKey k={k} onRemove={setRemoving} />,
+        className: 'w-10 text-right',
+      },
     ],
     [],
   );
@@ -120,7 +129,10 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
       keys.map((k) => k.name),
     );
     if (
-      await run(() => addKey.mutateAsync({ name, text: `${text}\n` }), `Saved as ${name}: packages signed with it install now.`)
+      await run(
+        () => addKey.mutateAsync({ name, text: `${text}\n` }),
+        tx('admin-password', 'tab.savedAsPackagesSignedWithItInstall', { name }),
+      )
     ) {
       setInput('');
       setFrom(undefined);
@@ -134,10 +146,10 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
       ) : (
         <Card className="pb-0">
           <CardHeading
-            title="Package keys"
+            title={tx('admin-password', 'page.packageKeys')}
             description={
               <>
-                The package manager installs a package only from a list signed by one of these keys. Each is a file in{' '}
+                {tx('admin-password', 'tab.thePackageManagerInstallsAPackageOnly')}{' '}
                 <span className="font-mono text-xs">{KEY_DIR}</span>.
               </>
             }
@@ -149,7 +161,7 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
             </CardContent>
           ) : (
             <DataTable
-              label="Package keys"
+              label={tx('admin-password', 'page.packageKeys')}
               columns={columns}
               rows={data}
               rowKey={(k) => k.name}
@@ -162,8 +174,8 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
                   {keyText(k)}
                 </div>
               )}
-              empty="No keys: the package manager can’t install anything."
-              defaultOrder="By name"
+              empty={tx('admin-password', 'tab.empty')}
+              defaultOrder={tx('admin-password', 'tab.defaultOrder')}
               framed={false}
               inset
               wide="md"
@@ -171,27 +183,26 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
           )}
           <CardContent className="flex flex-col gap-2 border-t py-4">
             <Note tone="warning" icon={<ShieldAlertIcon />}>
-              A key here lets whoever holds its private half install anything on the router: add only a package feed’s key you
-              trust.
+              {tx('admin-password', 'tab.aKeyHereLetsWhoeverHoldsIts')}
             </Note>
             <TextDrop
               id="repo-key-add"
-              label="A package key to add"
+              label={tx('admin-password', 'tab.aPackageKeyToAdd')}
               value={input}
               onChange={(t, file) => {
                 setInput(t);
                 setFrom(file);
                 setProblem(undefined);
               }}
-              placeholder="Paste a key (-----BEGIN PUBLIC KEY-----…), or its link (https://…), or drop its file here"
+              placeholder={tx('admin-password', 'tab.pasteAKeyBEGINPUBLICKEYOr')}
               accept=".pem,.pub,text/plain"
-              fileLabel="Open a key file"
+              fileLabel={tx('admin-password', 'tab.fileLabel')}
               invalid={problem !== undefined}
               describedBy={problem === undefined ? undefined : 'repo-key-add-error'}
               actions={
                 <Button size="sm" disabled={input.trim() === '' || busy || data === undefined} onClick={() => void add()}>
                   {busy && <LoaderCircleIcon className="animate-spin" />}
-                  Add key
+                  {tx('admin-password', 'tab.addKey')}
                 </Button>
               }
             />
@@ -211,8 +222,10 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Remove {removing?.name}?</DialogTitle>
-            <DialogDescription>Packages signed with it won’t install any more.</DialogDescription>
+            <DialogTitle>
+              <T ns="admin-password" k="tab.remove3" values={{ value: removing?.name }} />
+            </DialogTitle>
+            <DialogDescription>{tx('admin-password', 'tab.packagesSignedWithItWontInstallAny')}</DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button
@@ -221,7 +234,7 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
                 setRemoving(undefined);
               }}
             >
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
             <Button
               variant="destructive"
@@ -229,12 +242,12 @@ export function PackageKeysTab({ onStatus }: { onStatus: (s: ApplyState) => void
               onClick={() => {
                 if (removing === undefined) return;
                 const { name } = removing;
-                void run(() => removeKey.mutateAsync(name), `${name} is gone.`).then(() => {
+                void run(() => removeKey.mutateAsync(name), tx('admin-password', 'tab.isGone', { name })).then(() => {
                   setRemoving(undefined);
                 });
               }}
             >
-              Remove
+              {tx('admin-password', 'tab.remove2')}
             </Button>
           </DialogFooter>
         </DialogContent>

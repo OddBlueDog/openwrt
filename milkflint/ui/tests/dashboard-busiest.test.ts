@@ -56,6 +56,8 @@ test('All, Wi-Fi or LAN, busiest first; a Wi-Fi device’s connections don’t m
     { key: 'aa:00:00:00:00:20', mac: 'aa:00:00:00:00:20', name: 'desktop', ip: '192.168.1.20', down: 900_000, up: 1000 },
     // the phone's connections, seen by the router too: it's on the Wi-Fi
     { key: 'aa:00:00:00:00:30', mac: 'aa:00:00:00:00:30', name: 'phone', ip: '192.168.1.30', down: 40_000, up: 0 },
+    // A partial reading may have its IPv4 address before it learns the MAC.
+    { key: '192.168.1.30', mac: undefined, name: 'phone', ip: '192.168.1.30', down: 40_000, up: 0 },
   ];
   assert.deepEqual(
     busyDevices(wifi, wired, 'all').map((d) => [d.name, d.wifi === undefined ? 'cable' : 'wifi']),

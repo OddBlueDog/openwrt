@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // A band's radio, in the band's card under its network's fields: its Wi-Fi
 // mode, width, channel and power, then the rarely changed (a hidden name, a
 // random address, a forced cipher, beamforming), all shown; the card's foot
@@ -88,20 +90,20 @@ export function RadioFields({
   const cipherHint =
     form.cipher === ''
       ? form.encryption === 'psk-mixed'
-        ? 'OpenWrt’s choice: CCMP (AES), for WPA too. WPA-only devices with just TKIP can’t join on it.'
-        : 'OpenWrt’s choice: CCMP (AES), which every WPA2 and WPA3 device has.'
+        ? tx('wifi', 'cipher.hint.autoMixed')
+        : tx('wifi', 'cipher.hint.auto')
       : cipher === undefined
-        ? 'Set outside this page.'
+        ? tx('wifi', 'setOutside')
         : cipher.value === 'ccmp'
-          ? 'The same as Auto in this mode.'
-          : `${cipher.label}, for broadcasts to every device too.`;
+          ? tx('wifi', 'cipher.hint.ccmp')
+          : tx('wifi', 'radioCard.forBroadcastsToEveryDeviceToo', { label: cipher.label });
   const cipherWarning =
     cipher?.warning === undefined
       ? undefined
       : [
           cipher.warning,
-          form.encryption === 'sae-mixed' ? 'WPA2/WPA3 mode is there for WPA2 devices, and most of them have only CCMP.' : '',
-          cipher.value === 'tkip+ccmp' ? '' : noFaster,
+          form.encryption === 'sae-mixed' ? tx('wifi', 'radioCard.mostWPA2DevicesHaveOnlyCCMP') : '',
+          cipher.value === 'tkip+ccmp' ? '' : noFaster(),
         ]
           .filter((s) => s !== '')
           .join(' ');
@@ -120,9 +122,13 @@ export function RadioFields({
       <div className="divide-y border-t @min-[28rem]:col-start-1">
         <Field
           id={id('mode')}
-          label="Wi-Fi mode"
+          label={tx('wifi', 'mode.label')}
           {...explain(
-            `${standard?.hint ?? 'Set outside this page.'} The newest standard the radio runs, and the oldest a device needs to join. In OpenWrt’s terms: ${htmode}${form.requireMode === '' ? '' : `, require_mode ${form.requireMode}`}.`,
+            tx('wifi', 'radioCard.theNewestStandardTheRadioRunsAnd', {
+              value: standard?.hint ?? tx('wifi', 'setOutside'),
+              htmode,
+              value2: form.requireMode === '' ? '' : tx('wifi', 'radioCard.requireMode', { requireMode: form.requireMode }),
+            }),
             [`${radio}.htmode`, `${radio}.require_mode`],
           )}
         >
@@ -148,19 +154,33 @@ export function RadioFields({
               ))}
               {standard === undefined && (
                 <SelectItem value={`${form.modePrefix}:${form.requireMode}`}>
-                  {form.modePrefix}
-                  {form.requireMode === '' ? '' : `, require_mode ${form.requireMode}`} (set elsewhere)
+                  <T
+                    ns="wifi"
+                    k="radioCard.setElsewhere"
+                    values={{
+                      modePrefix: form.modePrefix,
+                      value:
+                        form.requireMode === '' ? '' : tx('wifi', 'radioCard.requireMode', { requireMode: form.requireMode }),
+                    }}
+                  />
                 </SelectItem>
               )}
             </SelectContent>
           </Select>
           {shutOut.length > 0 && (
             <Note tone="warning" icon={<TriangleAlertIcon />}>
-              {shutOut.map((n) => `${n.ssid} shows only ${standardLabel(onBand(n.standard, form.band))}`).join('; ')}: with this
-              mode, no device can join {shutOut.length === 1 ? 'it' : 'them'}. Choose a mode that lets older devices join, or
-              change {shutOut.length === 1 ? 'its' : 'their'} Wi-Fi standard on{' '}
+              {shutOut
+                .map((n) =>
+                  tx('wifi', 'radioCard.showsOnly', { ssid: n.ssid, value: standardLabel(onBand(n.standard, form.band)) }),
+                )
+                .join('; ')}
+              {tx('wifi', 'radioCard.withThisModeNoDeviceCanJoin')}{' '}
+              {shutOut.length === 1 ? tx('wifi', 'radioCard.it') : tx('wifi', 'radioCard.them')}
+              {tx('wifi', 'radioCard.chooseAModeThatLetsOlderDevices')}{' '}
+              {shutOut.length === 1 ? tx('wifi', 'radioCard.its') : tx('wifi', 'radioCard.their')}{' '}
+              {tx('wifi', 'radioCard.wiFiStandardOn')}{' '}
               <Link {...pageLink('subnets')} className="font-medium link">
-                Subnets &amp; VLANs
+                {tx('wifi', 'radioCard.subnetsVLANs')}
               </Link>
               .
             </Note>
@@ -169,13 +189,19 @@ export function RadioFields({
         {form.modePrefix !== 'NOHT' && (
           <Field
             id={id('width')}
-            label="Channel width"
-            {...explain('Wider is faster; narrower reaches further and meets less interference.', [`${radio}.htmode`])}
+            label={tx('wifi', 'width.label')}
+            {...explain(tx('wifi', 'width.hint'), [`${radio}.htmode`])}
             // an error, not an explanation: it shows in every theme
             error={
               modeWidths.includes(form.width)
                 ? undefined
-                : `${form.channel === 'auto' ? 'No channel' : `Channel ${form.channel}`} can’t be ${form.width} MHz wide in this country, so the network won’t start. Choose a narrower width or another channel.`
+                : tx('wifi', 'radioCard.cantBeMHzWideInThisCountry', {
+                    value:
+                      form.channel === 'auto'
+                        ? tx('wifi', 'radioCard.noChannel')
+                        : tx('wifi', 'live.channel', { channel: form.channel }),
+                    width: form.width,
+                  })
             }
           >
             <Select
@@ -193,7 +219,11 @@ export function RadioFields({
                     {w} MHz
                   </SelectItem>
                 ))}
-                {!modeWidths.includes(form.width) && <SelectItem value={form.width}>{form.width} MHz (not allowed)</SelectItem>}
+                {!modeWidths.includes(form.width) && (
+                  <SelectItem value={form.width}>
+                    <T ns="wifi" k="width.notAllowed" values={{ width: form.width }} />
+                  </SelectItem>
+                )}
               </SelectContent>
             </Select>
           </Field>
@@ -201,16 +231,16 @@ export function RadioFields({
         {force40Shown && (
           <Field
             id={id('force40')}
-            label="Stay at 40 MHz"
+            label={tx('wifi', 'radioCard.stayAt40MHz')}
             status={
               liveWidth !== undefined && liveWidth < 40
-                ? `Running at ${String(liveWidth)} MHz now${form.force40 ? '' : ': it found other networks nearby when it started'}.`
+                ? tx('wifi', 'radioCard.runningAtMHzNow', {
+                    liveWidth: String(liveWidth),
+                    value: form.force40 ? '' : tx('wifi', 'radioCard.itFoundOtherNetworksNearbyWhenIt'),
+                  })
                 : undefined
             }
-            {...explain(
-              'By Wi-Fi’s rules a 2.4 GHz network drops to 20 MHz when it finds other networks nearby as it starts, or a device nearby asks it to, and most homes have neighbours. On, it stays at 40 MHz anyway: faster for devices near the router, but it fills most of the band, so it meets more interference and leaves less room for neighbours and Bluetooth.',
-              [`${radio}.noscan`],
-            )}
+            {...explain(tx('wifi', 'radioCard.byWiFisRulesA24'), [`${radio}.noscan`])}
           >
             <Switch
               id={id('force40')}
@@ -223,13 +253,20 @@ export function RadioFields({
         )}
         <Field
           id={id('channel')}
-          label="Channel"
+          label={tx('wifi', 'channel.label')}
           {...explain(
             block === undefined
-              ? 'Auto picks the quietest one at start-up.'
+              ? tx('wifi', 'channel.hint.auto')
               : block.length === 1
-                ? `One 20 MHz channel${dfs.size > 0 ? '; DFS marks the ones that need a radar check first' : ''}.`
-                : `At ${String(width)} MHz this takes up channels ${describeBlock(form.band, block)}${fixedBlocks ? ', whichever of them you pick' : ''}. Channel ${form.channel} is the primary: the network announces itself there, and devices that can’t use the whole width use the part it’s in.`,
+                ? tx('wifi', 'radioCard.one20MHzChannel', {
+                    value: dfs.size > 0 ? tx('wifi', 'radioCard.dFSMarksTheOnesThatNeedA') : '',
+                  })
+                : tx('wifi', 'radioCard.atMHzThisTakesUpChannelsChannel', {
+                    width: String(width),
+                    value: describeBlock(form.band, block),
+                    value2: fixedBlocks ? tx('wifi', 'radioCard.whicheverOfThemYouPick') : '',
+                    channel: form.channel,
+                  }),
             [`${radio}.channel`],
           )}
         >
@@ -249,10 +286,18 @@ export function RadioFields({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="auto">Auto</SelectItem>
+              <SelectItem value="auto">{tx('wifi', 'channel.auto')}</SelectItem>
               {channels.map((c) => (
                 <SelectItem key={c.mhz} value={String(c.channel)}>
-                  {c.channel} ({(c.mhz / 1000).toFixed(3)} GHz){dfs.has(c.mhz) ? ' · DFS, radar check' : ''}
+                  <T
+                    ns="wifi"
+                    k="radioCard.gHz"
+                    values={{
+                      channel: c.channel,
+                      value: (c.mhz / 1000).toFixed(3),
+                      value2: dfs.has(c.mhz) ? tx('wifi', 'radioCard.dFSRadarCheck') : '',
+                    }}
+                  />
                 </SelectItem>
               ))}
               {!hasCurrent && <SelectItem value={form.channel}>{form.channel}</SelectItem>}
@@ -262,11 +307,8 @@ export function RadioFields({
         {form.band === '5g' && (options?.dfs.length ?? 0) > 0 && (
           <Field
             id={id('dfs')}
-            label="Use radar channels (DFS)"
-            {...explain(
-              'More channels, often quieter. On one, the router first listens for radar for a minute or more, and moves away if radar appears. Off, Auto keeps to the others and they leave the channel list.',
-              [`${radio}.acs_exclude_dfs`],
-            )}
+            label={tx('wifi', 'dfs.label')}
+            {...explain(tx('wifi', 'dfs.hint'), [`${radio}.acs_exclude_dfs`])}
           >
             <Switch
               id={id('dfs')}
@@ -282,13 +324,13 @@ export function RadioFields({
         )}
         <Field
           id={id('txpower')}
-          label="Transmit power"
+          label={tx('wifi', 'live.txpower')}
           {...explain(
             limit === undefined
-              ? 'Maximum allowed is the most the country lets this channel send.'
+              ? tx('wifi', 'txpower.hint.unknown')
               : form.channel === 'auto'
-                ? `Up to ${String(limit)} dBm, depending on the channel Auto picks.`
-                : `Up to ${String(limit)} dBm on channel ${form.channel}.`,
+                ? tx('wifi', 'txpower.hint.auto', { limit: String(limit) })
+                : tx('wifi', 'txpower.hint.channel', { limit: String(limit), channel: form.channel }),
             [`${radio}.txpower`],
           )}
         >
@@ -302,16 +344,18 @@ export function RadioFields({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="max">Maximum allowed</SelectItem>
+              <SelectItem value="max">{tx('wifi', 'txpower.max')}</SelectItem>
               {powers.map((d) => (
                 <SelectItem key={d} value={String(d)}>
-                  {d} dBm ({Math.round(10 ** (d / 10))} mW)
+                  <T ns="wifi" k="radioCard.dBmMW" values={{ d, value: Math.round(10 ** (d / 10)) }} />
                 </SelectItem>
               ))}
               {savedPower !== undefined && !powers.includes(savedPower) && (
                 <SelectItem value={form.txpower}>
                   {form.txpower} dBm
-                  {limit !== undefined && savedPower > limit ? ` (over the limit: ${String(limit)} dBm is used)` : ''}
+                  {limit !== undefined && savedPower > limit
+                    ? tx('wifi', 'radioCard.overTheLimitDBmIsUsed', { limit: String(limit) })
+                    : ''}
                 </SelectItem>
               )}
             </SelectContent>
@@ -321,8 +365,8 @@ export function RadioFields({
           <>
             <Field
               id={id('hidden')}
-              label="Hide the network name"
-              {...explain('Devices must type the name to join.', [`${iface}.hidden`])}
+              label={tx('wifi', 'hidden.label')}
+              {...explain(tx('wifi', 'hidden.hint'), [`${iface}.hidden`])}
             >
               <Switch
                 id={id('hidden')}
@@ -334,11 +378,8 @@ export function RadioFields({
             </Field>
             <Field
               id={id('random-bssid')}
-              label="New address at each start"
-              {...explain(
-                'A new random hardware address (BSSID) each time Wi-Fi starts. It can’t then be used to recognise this router; devices still find the network by name.',
-                [`${iface}.macaddr`],
-              )}
+              label={tx('wifi', 'randomBssid.label')}
+              {...explain(tx('wifi', 'randomBssid.hint'), [`${iface}.macaddr`])}
             >
               <Switch
                 id={id('random-bssid')}
@@ -351,7 +392,7 @@ export function RadioFields({
           </>
         )}
         {iface !== undefined && ciphers.length > 0 && (
-          <Field id={id('cipher')} label="Encryption cipher" {...explain(cipherHint, [`${iface}.encryption`])}>
+          <Field id={id('cipher')} label={tx('wifi', 'cipher.label')} {...explain(cipherHint, [`${iface}.encryption`])}>
             <Select
               value={form.cipher === '' ? 'auto' : form.cipher}
               onValueChange={(v) => {
@@ -362,14 +403,16 @@ export function RadioFields({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="auto">Auto (CCMP)</SelectItem>
+                <SelectItem value="auto">{tx('wifi', 'cipher.auto')}</SelectItem>
                 {ciphers.map((c) => (
                   <SelectItem key={c.value} value={c.value}>
                     {c.label}
                   </SelectItem>
                 ))}
                 {form.cipher !== '' && !ciphers.some((c) => c.value === form.cipher) && (
-                  <SelectItem value={form.cipher}>{cipher?.label ?? form.cipher} (set elsewhere)</SelectItem>
+                  <SelectItem value={form.cipher}>
+                    {cipher?.label ?? form.cipher} {tx('wifi', 'radioCard.setElsewhere2')}
+                  </SelectItem>
                 )}
               </SelectContent>
             </Select>
@@ -384,11 +427,8 @@ export function RadioFields({
           <>
             <Field
               id={id('beamforming')}
-              label="Beamforming"
-              {...explain(
-                'Aims the signal at each device instead of spreading it evenly, for more speed and range. Devices need Wi-Fi 5 or newer to use it. What each band runs with now is on the Wi-Fi driver page.',
-                [`${radio}.su_beamformer`, `${radio}.he_su_beamformer`],
-              )}
+              label={tx('wifi', 'beamforming.label')}
+              {...explain(tx('wifi', 'beamforming.hint'), [`${radio}.su_beamformer`, `${radio}.he_su_beamformer`])}
             >
               <Switch
                 id={id('beamforming')}
@@ -403,11 +443,12 @@ export function RadioFields({
             <Field
               id={id('mumimo')}
               label="MU-MIMO"
-              status={form.beamforming ? undefined : 'Needs beamforming.'}
-              {...explain(
-                'Beamforming to several devices at once. Some Wi-Fi cards handle it badly: turn it off if one keeps dropping out.',
-                [`${radio}.mu_beamformer`, `${radio}.he_mu_beamformer`, `${radio}.mu_beamformee`],
-              )}
+              status={form.beamforming ? undefined : tx('wifi', 'muMimo.status')}
+              {...explain(tx('wifi', 'muMimo.hint'), [
+                `${radio}.mu_beamformer`,
+                `${radio}.he_mu_beamformer`,
+                `${radio}.mu_beamformee`,
+              ])}
             >
               <Switch
                 id={id('mumimo')}
@@ -423,9 +464,9 @@ export function RadioFields({
       </div>
       {/* the card's foot: where the rest of the radio's settings are */}
       <p className="col-span-full self-end border-t pt-4 text-sm text-muted-foreground">
-        For further settings, see the{' '}
+        {tx('wifi', 'radioCard.forFurtherSettingsSeeThe')}{' '}
         <Link {...pageLink('wifi-driver')} className="font-medium link">
-          Wi-Fi driver page
+          {tx('wifi', 'radioCard.wiFiDriverPage')}
         </Link>
         .
       </p>

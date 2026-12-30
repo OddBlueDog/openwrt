@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The LAN page's settings: the router's own address and network size, and
 // the DHCP server's pool (first address, how many, lease time), with the UCI
 // changes that make them. Plain functions, so ui/tests can run them.
@@ -5,16 +6,48 @@ import { z } from 'zod';
 import { intToIp, ipToInt, type NamedRange, netmaskOf, overlaps } from '@/lib/api/network';
 import type { Change } from '@/lib/api/uci';
 import { ipv4, isIpv4, isPrivateIpv4 } from '@/lib/schemas';
+import { OVPN, ovpnPushRoute } from '../remote-access/sections';
+import { lostTargets, subnetTarget } from '../subnet-targets';
 
 export { prefixes } from '../mode/model';
 
 export const leaseTimes = [
-  { value: '30m', label: '30 minutes' },
-  { value: '1h', label: '1 hour' },
-  { value: '6h', label: '6 hours' },
-  { value: '12h', label: '12 hours' },
-  { value: '24h', label: '1 day' },
-  { value: '7d', label: '1 week' },
+  {
+    value: '30m',
+    get label(): string {
+      return tx('lan', 'model.30Minutes');
+    },
+  },
+  {
+    value: '1h',
+    get label(): string {
+      return tx('lan', 'leaseTime.oneHour');
+    },
+  },
+  {
+    value: '6h',
+    get label(): string {
+      return tx('lan', 'model.6Hours');
+    },
+  },
+  {
+    value: '12h',
+    get label(): string {
+      return tx('lan', 'leaseTime.twelveHours');
+    },
+  },
+  {
+    value: '24h',
+    get label(): string {
+      return tx('lan', 'leaseTime.oneDay');
+    },
+  },
+  {
+    value: '7d',
+    get label(): string {
+      return tx('lan', 'leaseTime.oneWeek');
+    },
+  },
 ] as const;
 
 /**
@@ -24,7 +57,7 @@ export const leaseTimes = [
  */
 export const lanFormSchema = z
   .object({
-    ipaddr: ipv4('Enter an IPv4 address, e.g. 192.168.1.1.'),
+    ipaddr: ipv4(() => tx('lan', 'error.ipaddr.invalid')),
     prefix: z.string(),
     dhcp: z.boolean(),
     relay: z.boolean().optional(),
@@ -37,22 +70,26 @@ export const lanFormSchema = z
     addedOptions: z.array(z.string()).optional(),
     apServer: z.boolean().optional(),
     otherIps: z.array(z.string()).optional(),
+    aliasMask: z.string().optional(),
     v4: z.string().optional(),
     start: z.string(),
     limit: z.string(),
     leasetime: z.string(),
     /** network.lan.ipaddr holds address/prefix (no netmask option) */
     cidrStyle: z.boolean(),
+    /** openvpn.ovpn_in push list when OpenVPN Remote access is configured, kept in sync when the LAN subnet moves */
+    ovpnPush: z.array(z.string()).optional(),
+    targets: z.array(subnetTarget).optional(),
   })
   .superRefine((f, ctx) => {
     const size = 2 ** (32 - Number(f.prefix));
     if (!Number.isInteger(Number(f.prefix)) || Number(f.prefix) < 8 || Number(f.prefix) > 30)
-      ctx.addIssue({ code: 'custom', path: ['prefix'], message: 'Choose a network size from /8 to /30.' });
+      ctx.addIssue({ code: 'custom', path: ['prefix'], message: tx('lan', 'model.chooseANetworkSizeFrom8To') });
     if (f.dhcp && f.relay === true)
       ctx.addIssue({
         code: 'custom',
         path: ['dhcp'],
-        message: 'Turn off the relay in LAN & DHCP before starting a local server.',
+        message: tx('lan', 'model.turnOffTheRelayInLANDHCP'),
       });
     if (f.relay ?? false) {
       const target = f.target ?? '';
@@ -73,18 +110,18 @@ export const lanFormSchema = z
         first >= 224 ||
         invalidHost
       )
-        ctx.addIssue({ code: 'custom', path: ['target'], message: 'Enter the IPv4 address of a different DHCP server.' });
+        ctx.addIssue({ code: 'custom', path: ['target'], message: tx('lan', 'model.enterTheIPv4AddressOfADifferent') });
     }
     const ip = ipToInt(f.ipaddr);
     if (ip !== undefined) {
       const host = ip % size;
       if (!isPrivateIpv4(ip) && (f.gateway ?? '') === '')
-        ctx.addIssue({ code: 'custom', path: ['ipaddr'], message: 'Use a private address (10.x, 172.16–31.x or 192.168.x).' });
+        ctx.addIssue({ code: 'custom', path: ['ipaddr'], message: tx('lan', 'error.ipaddr.notPrivate') });
       else if (host === 0 || host === size - 1)
         ctx.addIssue({
           code: 'custom',
           path: ['ipaddr'],
-          message: 'That’s the network or broadcast address, not usable by the router.',
+          message: tx('lan', 'error.ipaddr.reserved'),
         });
     }
     if (!f.dhcp) return;
@@ -97,11 +134,11 @@ export const lanFormSchema = z
       gateway >= ip - (ip % size) + start &&
       gateway < ip - (ip % size) + start + limit
     )
-      ctx.addIssue({ code: 'custom', path: ['limit'], message: 'Leave the main router’s address outside the DHCP range.' });
+      ctx.addIssue({ code: 'custom', path: ['limit'], message: tx('lan', 'model.leaveTheMainRoutersAddressOutsideThe') });
     if (!/^\d+$/.test(f.start) || !Number.isInteger(start) || start < 1 || start >= size - 1)
-      ctx.addIssue({ code: 'custom', path: ['start'], message: `Use 1 to ${String(size - 2)}.` });
+      ctx.addIssue({ code: 'custom', path: ['start'], message: tx('lan', 'model.use1To', { value: String(size - 2) }) });
     if (!/^\d+$/.test(f.limit) || !Number.isInteger(limit) || limit < 1 || start + limit > size - 1)
-      ctx.addIssue({ code: 'custom', path: ['limit'], message: 'The range would run past the end of the network.' });
+      ctx.addIssue({ code: 'custom', path: ['limit'], message: tx('lan', 'error.limit.pastEnd') });
   });
 
 export type LanForm = z.infer<typeof lanFormSchema>;
@@ -118,7 +155,11 @@ export function lanSchema(saved: LanForm, taken: readonly NamedRange[]): z.ZodTy
     if (ip === undefined || !moves(f, saved)) return;
     const clash = taken.find((u) => overlaps(ip, Number(f.prefix), u.ip, u.prefix));
     if (clash !== undefined)
-      ctx.addIssue({ code: 'custom', path: ['ipaddr'], message: `${clash.name} uses that range: pick another.` });
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ipaddr'],
+        message: tx('lan', 'model.usesThatRangePickAnother', { name: clash.name }),
+      });
   });
 }
 
@@ -147,8 +188,9 @@ export function leaseLabel(value: string): string {
 
 export function toChanges(f: LanForm, before: LanForm): Change[] {
   const changes: Change[] = [];
-  if (before.customRelay === true) throw new Error('Edit this relay in LuCI to keep its settings intact.');
+  if (before.customRelay === true) throw new Error(tx('lan', 'model.editThisRelayInLuCIToKeep'));
   if (f.ipaddr !== before.ipaddr || f.prefix !== before.prefix) {
+    changes.push(...lostTargets(before.targets ?? [], before, f));
     changes.push(
       f.cidrStyle
         ? {
@@ -170,6 +212,18 @@ export function toChanges(f: LanForm, before: LanForm): Change[] {
             },
           },
     );
+    if (before.ovpnPush !== undefined) {
+      const oldRoute = ovpnPushRoute(before.ipaddr, Number(before.prefix));
+      const newRoute = ovpnPushRoute(f.ipaddr, Number(f.prefix));
+      if (oldRoute !== undefined && newRoute !== undefined && oldRoute !== newRoute && before.ovpnPush.includes(oldRoute)) {
+        changes.push({
+          op: 'set',
+          config: 'openvpn',
+          section: OVPN,
+          values: { push: before.ovpnPush.map((p) => (p === oldRoute ? newRoute : p)) },
+        });
+      }
+    }
   }
   const pool = before.pool ?? 'lan';
   const values: Record<string, string | string[]> = {
@@ -229,8 +283,13 @@ export function moves(f: LanForm, before: LanForm): boolean {
 
 /** What's under More settings, as one line: the network size and, with DHCP on, the pool and lease time. */
 export function moreSummary(f: LanForm): string {
-  const size = `/${f.prefix} network`;
+  const size = tx('lan', 'model.networkSize', { prefix: f.prefix });
   if (!f.dhcp) return size;
   const r = range(f);
-  return `${size} · ${f.limit} addresses${r === undefined ? '' : ` from ${r.first}`} · lease ${leaseLabel(f.leasetime)}`;
+  return tx('lan', 'model.addressesLease', {
+    size,
+    limit: f.limit,
+    value: r === undefined ? '' : tx('lan', 'pool.from', { first: r.first }),
+    value2: leaseLabel(f.leasetime),
+  });
 }

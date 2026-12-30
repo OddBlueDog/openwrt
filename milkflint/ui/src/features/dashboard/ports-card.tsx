@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The router's Ethernet ports, as LuCI's port status shows them: each one
 // with a link or not, its speed, and its traffic now; the WAN port first.
 // A port says which network it carries only when that isn't the usual (the
@@ -25,16 +27,19 @@ function shortSpeed(mbit: number): string {
 
 /** What the port carries, when it isn't what its label says. */
 function unusual(p: Port): string | undefined {
-  if (p.networks.length === 0) return 'Not used';
-  const usual = p.wan ? 'Internet' : 'LAN';
+  if (p.networks.length === 0) return tx('dashboard', 'portsCard.notUsed');
+  const usual = p.wan ? tx('dashboard', 'glance.internet') : 'LAN';
   return p.networks.length === 1 && p.networks[0] === usual ? undefined : p.networks.join(', ');
 }
 
 /** A port's link in words: "Connected at 1 Gbit/s, full duplex". */
 function linkText(p: Port): string {
-  if (!p.link) return 'No cable, or the device at the other end is off';
-  if (p.mbit === undefined) return 'Connected';
-  return `Connected at ${speedText(p.mbit)}, ${p.half ? 'half duplex: usually a cable or device fault' : 'full duplex'}`;
+  if (!p.link) return tx('dashboard', 'portsCard.noCableOrTheDeviceAtThe');
+  if (p.mbit === undefined) return tx('dashboard', 'state.connected');
+  return tx('dashboard', 'portsCard.connectedAt', {
+    value: speedText(p.mbit),
+    value2: p.half ? tx('dashboard', 'portsCard.halfDuplexUsuallyACableOrDevice') : tx('dashboard', 'portsCard.fullDuplex'),
+  });
 }
 
 function Row({ label, children, tone }: { label: string; children: ReactNode; tone?: 'warning' }): ReactElement {
@@ -49,7 +54,7 @@ function Row({ label, children, tone }: { label: string; children: ReactNode; to
 /** Everything about a port the cell has no room for. */
 function PortDetails({ p }: { p: Port }): ReactElement {
   const note = speedNote(p);
-  const net = p.networks.length === 0 ? 'Nothing: not used' : p.networks.join(', ');
+  const net = p.networks.length === 0 ? tx('dashboard', 'portsCard.nothingNotUsed') : p.networks.join(', ');
   return (
     <TooltipContent side="bottom" align="start" className="max-w-xs text-pretty">
       <p className="font-medium">
@@ -58,29 +63,33 @@ function PortDetails({ p }: { p: Port }): ReactElement {
       <p className="mt-0.5 opacity-80">{linkText(p)}</p>
       {note !== undefined && <p className="mt-0.5 opacity-80">{note}</p>}
       <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-        {p.maxMbit !== undefined && <Row label="Port’s fastest">{speedText(p.maxMbit)}</Row>}
-        <Row label="Carries">{net}</Row>
+        {p.maxMbit !== undefined && <Row label={tx('dashboard', 'portsCard.portsFastest')}>{speedText(p.maxMbit)}</Row>}
+        <Row label={tx('dashboard', 'portsCard.carries')}>{net}</Row>
         {p.mac !== undefined && (
           <Row label="MAC">
             <span className="font-mono">{p.mac}</span>
           </Row>
         )}
         {p.link && p.down !== undefined && (
-          <Row label="Now">
+          <Row label={tx('dashboard', 'chart.now')}>
             <Way dir="down" /> {formatBitrate(p.down)} · <Way dir="up" /> {formatBitrate(p.up ?? 0)}
           </Row>
         )}
         {p.totalDown !== undefined && p.totalUp !== undefined && (
-          <Row label="Since it started">
+          <Row label={tx('dashboard', 'portsCard.sinceItStarted')}>
             <Way dir="down" /> {formatBytes(p.totalDown)} · <Way dir="up" /> {formatBytes(p.totalUp)}
           </Row>
         )}
         {p.errors !== undefined && p.errors > 0 && (
-          <Row label="Errors" tone="warning">
-            {formatNumber(p.errors)} frames
+          <Row label={tx('dashboard', 'portsCard.errors')} tone="warning">
+            <T ns="dashboard" k="portsCard.frames" values={{ value: formatNumber(p.errors) }} />
           </Row>
         )}
-        {p.dropped !== undefined && p.dropped > 0 && <Row label="Dropped">{formatNumber(p.dropped)} frames</Row>}
+        {p.dropped !== undefined && p.dropped > 0 && (
+          <Row label={tx('dashboard', 'portsCard.dropped')}>
+            <T ns="dashboard" k="portsCard.frames" values={{ value: formatNumber(p.dropped) }} />
+          </Row>
+        )}
       </dl>
     </TooltipContent>
   );
@@ -122,7 +131,7 @@ function TinyCell({ p, icons }: { p: Port; icons: boolean }): ReactElement {
         aria-hidden="true"
         className={cn('max-w-full truncate text-xs tabular', p.half ? 'text-warning' : 'text-muted-foreground')}
       >
-        {!p.link ? 'No link' : p.mbit === undefined ? 'On' : shortSpeed(p.mbit)}
+        {!p.link ? tx('dashboard', 'portsCard.noLink') : p.mbit === undefined ? tx('dashboard', 'state.on') : shortSpeed(p.mbit)}
       </span>
     </WithDetails>
   );
@@ -144,14 +153,14 @@ function PortCell({ p, icons }: { p: Port; icons: boolean }): ReactElement {
         <span className="truncate text-sm font-medium">{p.label}</span>
         <span className={cn('truncate text-xs tabular', p.half ? 'text-warning' : 'text-muted-foreground')}>
           {!p.link ? (
-            'No link'
+            tx('dashboard', 'portsCard.noLink')
           ) : p.mbit === undefined ? (
-            'Connected'
+            tx('dashboard', 'state.connected')
           ) : (
             <>
               <span className="@sm:hidden">{shortSpeed(p.mbit)}</span>
               <span className="hidden @sm:inline">{speedText(p.mbit)}</span>
-              {p.half && ', half'}
+              {p.half && tx('dashboard', 'portsCard.half')}
             </>
           )}
         </span>
@@ -182,29 +191,35 @@ export function PortsCard({ d }: { d: Dashboard }): ReactElement {
   const tiny = size.w === 1 && size.h === 1;
   const ports = d.ports;
   const linked = ports.filter((p) => p.link).length;
-  const link = <WidgetLink to={pageLink('lan')}>LAN & DHCP</WidgetLink>;
+  const link = <WidgetLink to={pageLink('lan')}>{tx('dashboard', 'connectionsCard.lANDHCP')}</WidgetLink>;
   if (ports.length === 0) {
     return (
       <Widget>
-        <OffNote action={link}>The router didn’t say which Ethernet ports it has.</OffNote>
+        <OffNote action={link}>{tx('dashboard', 'portsCard.unknown')}</OffNote>
       </Widget>
     );
   }
   return (
     <Widget
       // the tile says it port by port, with no room for a line more
-      status={tiny ? undefined : linked === 0 ? 'None connected' : `${String(linked)} of ${String(ports.length)} connected`}
+      status={
+        tiny
+          ? undefined
+          : linked === 0
+            ? tx('dashboard', 'portsCard.noneConnected')
+            : tx('dashboard', 'portsCard.ofConnected', { linked: String(linked), length: String(ports.length) })
+      }
       aside={link}
     >
       {tiny ? (
-        <ul aria-label="Ethernet ports" className="grid grid-cols-3 content-start gap-x-2 gap-y-1.5 px-5">
+        <ul aria-label={tx('dashboard', 'widget.ports.title')} className="grid grid-cols-3 content-start gap-x-2 gap-y-1.5 px-5">
           {ports.map((p) => (
             <TinyCell key={p.device} p={p} icons={icons} />
           ))}
         </ul>
       ) : (
         <ul
-          aria-label="Ethernet ports"
+          aria-label={tx('dashboard', 'widget.ports.title')}
           // all in a row from 48rem: as many columns as there are ports
           style={{ '--ports': ports.length } as CSSProperties}
           className="grid grid-cols-2 content-start gap-x-3 gap-y-3 px-5 @sm:grid-cols-3 @sm:gap-y-4 @3xl:grid-cols-[repeat(var(--ports),minmax(0,1fr))]"

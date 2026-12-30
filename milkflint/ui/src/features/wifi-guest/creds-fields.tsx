@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { T, tx } from '@/i18n';
 // A network's Wi-Fi fields, shared by Guest Wi-Fi and Subnets & VLANs: its
 // name, security and password, and the bands it's on. Each "Why?" names the
 // UCI options the control writes.
@@ -43,9 +45,9 @@ export function CredsFields({
     <>
       <Field
         id={`${at}-ssid`}
-        label="Wi-Fi name"
+        label={tx('wifi-guest', 'ssid.label')}
         error={ssidError}
-        {...explain('The name devices see in their list of Wi-Fi networks. 1 to 32 characters.', apOptions(aps, 'ssid'))}
+        {...explain(tx('wifi-guest', 'ssid.hint'), apOptions(aps, 'ssid'))}
       >
         <Input
           id={`${at}-ssid`}
@@ -97,8 +99,8 @@ export function BandsField({
 }): ReactElement {
   const offBands = radios.filter((r) => bands[r.name] === true && !r.on);
   return (
-    <Field id={id} label="Bands" error={error} {...explain(why, apOptions(aps, 'disabled'))}>
-      <div className="flex flex-wrap gap-2" role="group" aria-label="Bands">
+    <Field id={id} label={tx('wifi-guest', 'bands.label')} error={error} {...explain(why, apOptions(aps, 'disabled'))}>
+      <div className="flex flex-wrap gap-2" role="group" aria-label={tx('wifi-guest', 'bands.label')}>
         {radios.map((r) => {
           const on = bands[r.name] === true;
           return (
@@ -124,11 +126,18 @@ export function BandsField({
       </div>
       {offBands.length > 0 && (
         <p className="text-xs text-warning">
-          {offBands.map((r) => bandLabel(r.band)).join(' and ')} {offBands.length === 1 ? 'is' : 'are'} off in{' '}
-          <Link {...pageLink('wifi')} className="font-medium underline underline-offset-2">
-            Networks &amp; radios
-          </Link>
-          : this network starts there once {offBands.length === 1 ? 'it’s' : 'they’re'} on.
+          <T
+            ns="wifi-guest"
+            k="credsFields.offBands"
+            values={{
+              bands: listFormat().format(offBands.map((r) => bandLabel(r.band))),
+              page: (
+                <Link {...pageLink('wifi')} className="font-medium underline underline-offset-2">
+                  {tx('menu', 'page.wifi.title')}
+                </Link>
+              ),
+            }}
+          />
         </p>
       )}
     </Field>

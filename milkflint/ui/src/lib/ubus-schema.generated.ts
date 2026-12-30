@@ -2,7 +2,7 @@
 // Do not edit by hand; update the Rust wire structs and re-run `pnpm schema:generate`.
 import { z } from 'zod';
 
-export const milkflintSchemaCoverage = { typed: 40, total: 179 } as const;
+export const milkflintSchemaCoverage = { typed: 47, total: 193 } as const;
 
 export const milkflintSchemas = {
   'milkflint.airtime': {
@@ -15,6 +15,40 @@ export const milkflintSchemas = {
         now: z.number(),
         /** The radios as the service last saw them (none unless running). */
         radios: z.unknown(),
+      }),
+    },
+  },
+  'milkflint.autorate': {
+    status: {
+      args: z.object({}),
+      reply: z.object({
+        lines: z.array(
+          z.object({
+            /** The queue's device. */
+            device: z.string(),
+            state: z.enum(['waiting', 'unsupported', 'measuring', 'idle', 'no_reply']),
+            /** Added delay over the reflectors' usual, while measuring. */
+            delay_ms: z.number().nullable(),
+            download: z
+              .object({
+                /** What it's shaped at now. */
+                shaped: z.number(),
+                min: z.number(),
+                typical: z.number(),
+                max: z.number(),
+              })
+              .nullable(),
+            upload: z
+              .object({
+                /** What it's shaped at now. */
+                shaped: z.number(),
+                min: z.number(),
+                typical: z.number(),
+                max: z.number(),
+              })
+              .nullable(),
+          }),
+        ),
       }),
     },
   },
@@ -41,6 +75,8 @@ export const milkflintSchemas = {
             speed: z.number(),
             /** Other devices are on the port too (a switch, an access point): the speed is of the link to that, not of this device's own. */
             shared: z.boolean(),
+            /** The bridge recently saw a frame from this MAC. Absent on older firmware. */
+            recent: z.boolean().optional(),
           }),
         ),
       }),
@@ -153,6 +189,33 @@ export const milkflintSchemas = {
           }),
         ),
       }),
+    },
+  },
+  'milkflint.language': {
+    get: {
+      args: z.object({}),
+      reply: z.object({
+        language: z.string(),
+        luci: z.object({
+          lang: z.string(),
+          languages: z.array(z.string()),
+        }),
+      }),
+    },
+    set: {
+      args: z.object({
+        language: z.string(),
+        luci: z.array(z.string()).optional(),
+      }),
+      reply: z.union([
+        z.object({
+          saved: z.boolean(),
+          luci: z.string(),
+        }),
+        z.object({
+          error: z.string(),
+        }),
+      ]),
     },
   },
   'milkflint.line': {
@@ -513,7 +576,7 @@ export const milkflintSchemas = {
         ok: z.boolean(),
         /** The page to open. */
         auth_url: z.string().nullable(),
-        /** `off`, `server` (the control server's address can't be used), `not_running`, `timeout`, `other_server` (signed in to another one than the page has), or `refused` (`detail` says why). */
+        /** `off`, `server` (the control server's address can't be used), `not_running`, `timeout`, `other_server` (signed in to another one than the page has), or `crashed` or `refused` (`detail` says why). */
         error: z.string().nullable(),
         /** In Tailscale's words. */
         detail: z.string().nullable(),
@@ -1284,6 +1347,121 @@ export const milkflintSchemas = {
       reply: z.object({
         /** It is. */
         done: z.boolean(),
+      }),
+    },
+  },
+  'milkflint.ups': {
+    status: {
+      args: z.object({}),
+      reply: z.object({
+        source: z.enum(['usb', 'apcupsd', 'nut']),
+        link: z.enum(['connected', 'lost', 'unsupported']),
+        /** Its maker and model; empty when none was ever seen. */
+        name: z.string(),
+        serial: z.string(),
+        power: z.union([z.enum(['mains', 'battery']), z.literal('low')]),
+        /** Seconds since `power` last changed (or since the monitor started). */
+        since: z.number(),
+        charging: z.boolean().nullable(),
+        /** The battery wants replacing. */
+        replace: z.boolean(),
+        overload: z.boolean(),
+        /** Percent. */
+        charge: z.number().nullable(),
+        /** Seconds left on battery. */
+        runtime: z.number().nullable(),
+        /** Percent of what it can carry. */
+        load: z.number().nullable(),
+        watts: z.number().nullable(),
+        input_volts: z.number().nullable(),
+        battery_volts: z.number().nullable(),
+        /** The USB drives were unmounted for a low battery, and aren't back yet. */
+        drives_unmounted: z.boolean(),
+      }),
+    },
+    readings: {
+      args: z.object({}),
+      reply: z.object({
+        /** Everything in the reports that are read; none through a program. */
+        readings: z.array(
+          z.object({
+            /** The collections it's in and what it is, in USB's numbers (`84.4 84.24 85.66`: the Power Summary's Remaining Capacity). */
+            usage: z.string(),
+            report: z.number(),
+            value: z.number(),
+          }),
+        ),
+      }),
+    },
+  },
+  'milkflint.usbinternet': {
+    status: {
+      args: z.object({}),
+      reply: z.object({
+        kind: z.enum(['none', 'qmi', 'mbim', 'phone', 'iphone']),
+        /** What it calls itself. */
+        name: z.string(),
+        /** `/dev/cdc-wdm0`, or a phone's `usb0`. */
+        device: z.string(),
+        /** Something else is on the port too, through a hub. */
+        shared: z.boolean(),
+        /** For a modem only. */
+        modem: z
+          .object({
+            sim: z.enum(['ready', 'pin', 'puk', 'missing', 'unknown']),
+            /** PIN tries left, while the SIM asks for it. */
+            tries: z.number().nullable(),
+            pin: z.enum(['saved', 'unset', 'refused', 'lasttry', 'luci']),
+            /** netifd is connecting: the modem is left to it. */
+            busy: z.boolean(),
+            carrier: z.string().nullable(),
+            /** `2G` to `5G`. */
+            network: z.string().nullable(),
+            /** The LTE band. */
+            band: z.number().nullable(),
+            roaming: z.boolean().nullable(),
+            rsrp: z.number().nullable(),
+            rsrq: z.number().nullable(),
+            sinr: z.number().nullable(),
+          })
+          .nullable(),
+      }),
+    },
+    connect: {
+      args: z.object({
+        /** A PIN to keep for the SIM; left out, the saved one is used. */
+        pin: z.string().nullable().optional(),
+        /** Send it though the SIM has only one try left. */
+        confirm: z.boolean().nullable().optional(),
+      }),
+      reply: z.object({
+        kind: z.enum(['none', 'qmi', 'mbim', 'phone', 'iphone']),
+        /** What it calls itself. */
+        name: z.string(),
+        /** `/dev/cdc-wdm0`, or a phone's `usb0`. */
+        device: z.string(),
+        /** Something else is on the port too, through a hub. */
+        shared: z.boolean(),
+        /** For a modem only. */
+        modem: z
+          .object({
+            sim: z.enum(['ready', 'pin', 'puk', 'missing', 'unknown']),
+            /** PIN tries left, while the SIM asks for it. */
+            tries: z.number().nullable(),
+            pin: z.enum(['saved', 'unset', 'refused', 'lasttry', 'luci']),
+            /** netifd is connecting: the modem is left to it. */
+            busy: z.boolean(),
+            carrier: z.string().nullable(),
+            /** `2G` to `5G`. */
+            network: z.string().nullable(),
+            /** The LTE band. */
+            band: z.number().nullable(),
+            roaming: z.boolean().nullable(),
+            rsrp: z.number().nullable(),
+            rsrq: z.number().nullable(),
+            sinr: z.number().nullable(),
+          })
+          .nullable(),
       }),
     },
   },

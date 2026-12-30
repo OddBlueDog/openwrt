@@ -341,6 +341,26 @@ test('an expired sign-in is said first, and signing in again makes a new link', 
   await expect.element(link).toBeVisible();
 });
 
+test('a sign-in put aside stays aside when asking for another fails', async () => {
+  const me = status().me;
+  if (me === null) throw new Error('no me');
+  const url = 'https://login.tailscale.com/a/again';
+  say({ state: 'needs_login', me: { ...me, expired: true } });
+  const screen = await drawSetUp();
+  await expect.element(screen.getByText(/sign-in has expired/)).toBeVisible();
+  router.login = { ok: true, auth_url: url, error: null, detail: null };
+  say({ state: 'needs_login', me: { ...me, expired: true } }, url);
+  await screen.getByRole('button', { name: 'Sign in again' }).click();
+  await screen.getByRole('button', { name: 'Not now' }).click();
+  router.login = { ok: false, auth_url: null, error: 'crashed', detail: 'it crashed' };
+  await screen.getByRole('button', { name: 'Sign in again' }).click();
+  await expect.element(screen.getByText(/it crashed/).first()).toBeVisible();
+  // the router still has the old link, which is asked for again: not shown
+  await new Promise((done) => setTimeout(done, 300));
+  await expect.element(screen.getByRole('link', { name: 'Open the sign-in page' })).not.toBeInTheDocument();
+  await expect.element(screen.getByRole('heading', { name: 'Let my tailnet in' })).toBeVisible();
+});
+
 test('a key about to run out is replaced while the router stays connected', async () => {
   const me = status().me;
   if (me === null) throw new Error('no me');

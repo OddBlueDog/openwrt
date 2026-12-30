@@ -9,17 +9,21 @@ import { exec } from '@/lib/ubus';
 export interface NetworkConfig {
   network: Section[];
   milkflint: Section[];
+  firewall?: Section[] | undefined;
+  mwan3?: Section[] | undefined;
   /** the router's own Ethernet ports (empty when the board doesn't list them) */
   ports: BuiltinPort[];
 }
 
 export async function loadConfig(): Promise<NetworkConfig> {
-  const [network, milkflint, ports] = await Promise.all([
+  const [network, milkflint, firewall, mwan3, ports] = await Promise.all([
     getConfig('network'),
     getConfig('milkflint').catch((): Section[] => []),
+    getConfig('firewall').catch((): Section[] => []),
+    getConfig('mwan3').catch((): Section[] => []),
     getBuiltinPorts().catch((): BuiltinPort[] => []),
   ]);
-  return { network, milkflint, ports };
+  return { network, milkflint, firewall, mwan3, ports };
 }
 
 /** netifd starts the interface (an interface already up is left as it is). */

@@ -1,7 +1,9 @@
+import { LocalizedError, msg, tx } from '@/i18n';
 // WireGuard for the VPN pages: keys and live state from the router
 // (milkflint.vpn, source/feed/milkflint-ui/files/features/vpn/), and the
 // .conf format (wg-quick's) that the phone apps and VPN providers use.
 import { z } from 'zod';
+import { type Awg, awgFields, awgLines, validAwg } from './amneziawg';
 import { call, UbusError, UbusStatus } from '@/lib/ubus';
 
 const peerSchema = z.object({
@@ -17,6 +19,7 @@ const peerSchema = z.object({
 export type WgPeer = z.output<typeof peerSchema>;
 
 const ifaceSchema = z.object({
+  amneziawg: z.boolean().optional(),
   name: z.string(),
   public_key: z.string(),
   listen_port: z.number().nullable(),
@@ -36,6 +39,8 @@ const tunnelSchema = z.object({
 export type Tunnel = z.output<typeof tunnelSchema>;
 
 const statusSchema = z.object({
+  /** Both the optional driver package and its netifd protocol are installed. */
+  amneziawg: z.boolean().optional(),
   installed: z.boolean(),
   now: z.number(),
   interfaces: z.array(ifaceSchema),
@@ -48,6 +53,7 @@ const statusSchema = z.object({
     .record(
       z.string(),
       z.object({
+        amneziawg: z.boolean().optional(),
         kind: z.enum(['wireguard', 'openvpn']).catch('wireguard'),
         slot: z.number(),
         on: z.boolean().default(false),
@@ -93,7 +99,9 @@ export async function newKeys(): Promise<Keys> {
     }),
   );
   if (res.private_key === undefined || res.public_key === undefined || res.preshared_key === undefined) {
-    throw new Error(`The router couldn’t make WireGuard keys (${res.error ?? 'no answer'}).`);
+    throw new LocalizedError(
+      res.error === undefined ? msg('api', 'wireguard.keys.noAnswer') : msg('api', 'wireguard.keys.failed', { error: res.error }),
+    );
   }
   return { privateKey: res.private_key, publicKey: res.public_key, presharedKey: res.preshared_key };
 }
@@ -122,6 +130,7 @@ export function isConnected(peer: WgPeer | undefined, now: number): boolean {
 // ---- wg-quick's .conf ----
 
 export interface WgConf {
+  awg?: Awg | undefined;
   privateKey: string;
   addresses: string[];
   dns: string[];
@@ -174,6 +183,7 @@ export function parseConf(text: string): WgConf | { error: string } {
   };
   let section: 'interface' | 'peer' | 'other' | undefined;
   let peers = 0;
+  const invalidAwg = (): { error: string } => ({ error: tx('vpn', 'awg.invalid') });
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.replace(/[#;].*$/, '').trim();
     if (line === '') continue;
@@ -188,6 +198,21 @@ export function parseConf(text: string): WgConf | { error: string } {
     if (eq < 0) continue;
     const key = line.slice(0, eq).trim().toLowerCase();
     const value = line.slice(eq + 1).trim();
+    const field = awgFields.find((k) => k.toLowerCase() === key);
+    if (field !== undefined) {
+      if (section !== 'interface' || conf.awg?.[field] !== undefined) return invalidAwg();
+      conf.awg ??= {};
+      // Amnezia's own profiles can list the optional packets they don't use
+      if (value !== '' || !/^I\d$/.test(field)) conf.awg[field] = value;
+      continue;
+    }
+    // Never silently import a newer obfuscated profile as standard WireGuard.
+    if (
+      /^(?:[shi]\d+|jc\d*|jmin\d*|jmax\d*|advancedsecurity|headerprotectionkey|contentpaddingaddition|rekeyaftertime|rekeytimeout|rejectaftertime|keepalivetimeout|maxhandshakeattempts|randomtrailers|disablecookies)$/.test(
+        key,
+      )
+    )
+      return invalidAwg();
     if (section === 'interface') {
       if (key === 'privatekey') conf.privateKey = value;
       else if (key === 'address') conf.addresses.push(...splitList(value));
@@ -204,17 +229,23 @@ export function parseConf(text: string): WgConf | { error: string } {
       else if (key === 'persistentkeepalive') conf.peer.keepalive = value;
     }
   }
-  if (!isKey(conf.privateKey)) return { error: 'It has no [Interface] with a PrivateKey.' };
-  if (peers === 0 || !isKey(conf.peer.publicKey)) return { error: 'It has no [Peer] with a PublicKey.' };
-  if (conf.peer.endpointHost === '') return { error: 'Its [Peer] has no Endpoint: the server this router connects to.' };
-  if (conf.addresses.length === 0) return { error: 'Its [Interface] has no Address.' };
+  // Junk packets alone go to any WireGuard server: a file with none of the headers means WireGuard's own
+  const { Jc, H1, H2, H3, H4 } = conf.awg ?? {};
+  if (Jc !== undefined && [H1, H2, H3, H4].every((h) => h === undefined))
+    conf.awg = { ...conf.awg, H1: '1', H2: '2', H3: '3', H4: '4' };
+  if (conf.awg !== undefined && !validAwg(conf.awg)) return invalidAwg();
+  if (!isKey(conf.privateKey)) return { error: tx('api', 'wireguard.conf.noPrivateKey') };
+  if (peers === 0 || !isKey(conf.peer.publicKey)) return { error: tx('api', 'wireguard.conf.noPublicKey') };
+  if (conf.peer.endpointHost === '') return { error: tx('api', 'wireguard.conf.noEndpoint') };
+  if (conf.addresses.length === 0) return { error: tx('api', 'wireguard.conf.noAddress') };
   if (conf.peer.presharedKey !== '' && !isKey(conf.peer.presharedKey))
-    return { error: 'Its PresharedKey isn’t a WireGuard key.' };
+    return { error: tx('api', 'wireguard.conf.badPresharedKey') };
   return conf;
 }
 
 /** A config for a phone or laptop's WireGuard app. */
 export function formatConf(c: {
+  awg?: Awg | undefined;
   privateKey: string;
   address: string;
   dns: string[];
@@ -228,6 +259,7 @@ export function formatConf(c: {
     '[Interface]',
     `PrivateKey = ${c.privateKey}`,
     `Address = ${c.address}`,
+    ...awgLines(c.awg),
     ...(c.dns.length > 0 ? [`DNS = ${c.dns.join(', ')}`] : []),
     '',
     '[Peer]',

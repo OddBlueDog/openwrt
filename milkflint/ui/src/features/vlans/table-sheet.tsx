@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // LuCI's bridge VLAN table (Network → Interfaces → Devices → br-lan → Bridge
 // VLAN filtering), for what the port and network sheets don't cover: each
 // VLAN a row, each port a column, each cell not a member, untagged or tagged,
@@ -5,13 +6,13 @@
 // to). Also each VLAN's Local flag, and VLANs added or deleted.
 import { PlusIcon, Trash2Icon } from 'lucide-react';
 import type { ReactElement } from 'react';
-import { EditorSheet } from '@/components/editor-sheet';
+import { EditorDialog } from '@/components/editor-sheet';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import type { Change } from '@/lib/api/uci';
-import type { VlanEntry } from './bridge';
+import { type VlanEntry, withPrimaries } from './bridge';
 import { passThrough, type VlanData, vlanName, withoutVlan } from './model';
 import { type Member, withMember } from './ports';
 import { SaveNote, SheetActions, SheetStatus } from './sheet-parts';
@@ -20,11 +21,36 @@ import { useVlanSheet } from './use-vlan-sheet';
 type Cell = '-' | 'u' | 'u*' | 't' | 't*';
 
 const CELLS: { value: Cell; label: string }[] = [
-  { value: '-', label: 'Not a member' },
-  { value: 'u', label: 'Untagged' },
-  { value: 'u*', label: 'Untagged, primary' },
-  { value: 't', label: 'Tagged' },
-  { value: 't*', label: 'Tagged, primary' },
+  {
+    value: '-',
+    get label(): string {
+      return tx('vlans', 'bridge.notAMember');
+    },
+  },
+  {
+    value: 'u',
+    get label(): string {
+      return tx('vlans', 'bridge.untagged');
+    },
+  },
+  {
+    value: 'u*',
+    get label(): string {
+      return tx('vlans', 'tableSheet.untaggedPrimary');
+    },
+  },
+  {
+    value: 't',
+    get label(): string {
+      return tx('vlans', 'bridge.tagged');
+    },
+  },
+  {
+    value: 't*',
+    get label(): string {
+      return tx('vlans', 'tableSheet.taggedPrimary');
+    },
+  },
 ];
 
 function cellOf(m: Member | undefined): Cell {
@@ -54,9 +80,10 @@ export function TableSheet({
   const bridge = data.l2.bridge?.name ?? 'br-lan';
 
   return (
-    <EditorSheet
-      title="VLAN table"
-      description={`Every VLAN on ${bridge} and how each port carries it, as LuCI shows it under Bridge VLAN filtering.`}
+    <EditorDialog
+      edited={sheet.changes.length > 0}
+      title={tx('vlans', 'tableSheet.vLANTable')}
+      description={tx('vlans', 'tableSheet.everyVLANOnAndHowEachPort', { bridge })}
       onClose={onClose}
       status={
         <SheetStatus sheet={sheet}>
@@ -67,19 +94,20 @@ export function TableSheet({
               setVlans([...values.vlans, passThrough(values.vlans)]);
             }}
           >
-            <PlusIcon /> Add a VLAN
+            <PlusIcon /> {tx('vlans', 'tableSheet.addAVLAN')}
           </Button>
         </SheetStatus>
       }
-      actions={<SheetActions sheet={sheet} save="Save" onClose={onClose} />}
+      actions={<SheetActions sheet={sheet} save={tx('common', 'save')} onClose={onClose} />}
     >
       <div className="flex flex-col gap-5 px-6 py-5">
         <p className="text-sm text-muted-foreground">
-          Untagged frames into a port go to its primary VLAN (LuCI’s <span className="font-mono">*</span>); a port takes one.
-          Local: the router is on the VLAN, with a device for it ({bridge}.<span className="italic">ID</span>), as a network on it
-          needs.
+          {tx('vlans', 'tableSheet.untaggedFramesIntoAPortGoTo')} <span className="font-mono">*</span>
+          {tx('vlans', 'tableSheet.aPortTakesOneLocalTheRouter')}
+          {bridge}.<span className="italic">ID</span>
+          {tx('vlans', 'tableSheet.asANetworkOnItNeeds')}
         </p>
-        <div className="-mx-6 overflow-x-auto px-6">
+        <div className="relative -mx-6 overflow-x-auto px-6">
           <table className="w-full min-w-max border-separate border-spacing-0 text-sm">
             <thead>
               <tr className="text-left text-xs text-muted-foreground">
@@ -87,7 +115,7 @@ export function TableSheet({
                   VLAN
                 </th>
                 <th scope="col" className="border-b py-2 pr-3 font-medium">
-                  Local
+                  {tx('vlans', 'tableSheet.local')}
                 </th>
                 {ports.map((p) => (
                   <th key={p.device} scope="col" className="border-b px-1 py-2 font-medium">
@@ -95,7 +123,7 @@ export function TableSheet({
                   </th>
                 ))}
                 <th scope="col" className="border-b py-2">
-                  <span className="sr-only">Delete</span>
+                  <span className="sr-only">{tx('vlans', 'tableSheet.delete')}</span>
                 </th>
               </tr>
             </thead>
@@ -109,7 +137,7 @@ export function TableSheet({
                     <th scope="row" className="border-b py-2 pr-3 text-left font-normal">
                       <div className="flex w-28 flex-col gap-1">
                         <Input
-                          aria-label={`${title}: VLAN ID`}
+                          aria-label={tx('vlans', 'tableSheet.vLANID', { title })}
                           inputMode="numeric"
                           className="h-8 w-20 tabular"
                           value={v.vid}
@@ -124,12 +152,15 @@ export function TableSheet({
                     <td className="border-b py-2 pr-3">
                       {owned ? (
                         // as the section has it: a network on it needs the router there, but LuCI may say otherwise
-                        <span className="text-xs text-muted-foreground" title="Its network needs the router on it">
-                          {v.local ? 'Yes' : 'No'}
+                        <span
+                          className="text-xs text-muted-foreground"
+                          title={tx('vlans', 'tableSheet.itsNetworkNeedsTheRouterOnIt')}
+                        >
+                          {v.local ? tx('vlans', 'subnetSheet.yes') : tx('vlans', 'subnetSheet.no')}
                         </span>
                       ) : (
                         <Switch
-                          aria-label={`${title}: the router is on it`}
+                          aria-label={tx('vlans', 'tableSheet.theRouterIsOnIt', { title })}
                           checked={v.local}
                           onCheckedChange={(local) => {
                             setVlans(values.vlans.map((x) => (x.key === v.key ? { ...x, local } : x)));
@@ -137,37 +168,47 @@ export function TableSheet({
                         />
                       )}
                     </td>
-                    {ports.map((p) => (
-                      <td key={p.device} className="border-b px-1 py-2">
-                        <Select
-                          value={cellOf(v.members[p.device])}
-                          onValueChange={(c) => {
-                            setVlans(withMember(values.vlans, v.key, p.device, memberOf(c as Cell)));
-                          }}
-                        >
-                          <SelectTrigger
-                            aria-label={`${title} on ${p.label}: ${CELLS.find((c) => c.value === cellOf(v.members[p.device]))?.label ?? ''}`}
-                            className="h-8 w-[4.5rem] gap-1 px-2 font-mono"
+                    {ports.map((p) => {
+                      const taken = data.elsewhere[p.device];
+                      return (
+                        <td key={p.device} className="border-b px-1 py-2">
+                          <Select
+                            disabled={taken !== undefined}
+                            value={cellOf(v.members[p.device])}
+                            onValueChange={(c) => {
+                              // a port untagged in one VLAN only takes it as primary, marked or not: shown as netifd will have it
+                              setVlans(withPrimaries(withMember(values.vlans, v.key, p.device, memberOf(c as Cell))));
+                            }}
                           >
-                            {/* the code alone (LuCI's): the list says what each one means */}
-                            <SelectValue>{cellOf(v.members[p.device])}</SelectValue>
-                          </SelectTrigger>
-                          <SelectContent>
-                            {CELLS.map((c) => (
-                              <SelectItem key={c.value} value={c.value}>
-                                <span className="w-6 font-mono">{c.value}</span> {c.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </td>
-                    ))}
+                            <SelectTrigger
+                              title={taken === undefined ? undefined : tx('vlans', 'portRoles.usedByChangeItInLuCI', { taken })}
+                              aria-label={tx('vlans', 'tableSheet.on', {
+                                title,
+                                label: p.label,
+                                value: CELLS.find((c) => c.value === cellOf(v.members[p.device]))?.label ?? '',
+                              })}
+                              className="h-8 w-[4.5rem] gap-1 px-2 font-mono"
+                            >
+                              {/* the code alone (LuCI's): the list says what each one means */}
+                              <SelectValue>{cellOf(v.members[p.device])}</SelectValue>
+                            </SelectTrigger>
+                            <SelectContent>
+                              {CELLS.map((c) => (
+                                <SelectItem key={c.value} value={c.value}>
+                                  <span className="w-6 font-mono">{c.value}</span> {c.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </td>
+                      );
+                    })}
                     <td className="border-b py-2 pl-1">
                       {!owned && (
                         <Button
                           variant="ghost"
                           size="icon"
-                          aria-label={`Delete ${title}`}
+                          aria-label={tx('vlans', 'tableSheet.delete2', { title })}
                           onClick={() => {
                             sheet.set(withoutVlan(values, v.key));
                           }}
@@ -185,6 +226,6 @@ export function TableSheet({
 
         <SaveNote warnings={sheet.warnings} lockouts={sheet.lockouts} />
       </div>
-    </EditorSheet>
+    </EditorDialog>
   );
 }

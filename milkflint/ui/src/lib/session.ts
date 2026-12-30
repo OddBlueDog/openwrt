@@ -2,9 +2,23 @@
 // kind LuCI uses); it lives in sessionStorage, so it ends with the tab.
 import { useSyncExternalStore } from 'react';
 import { z } from 'zod';
-import { call, callAnonymous, exec, NULL_SESSION, onSessionExpired, setSessionId } from './ubus';
+import {
+  call,
+  callAnonymous,
+  exec,
+  getSessionId,
+  NULL_SESSION,
+  onSessionExpired,
+  requireSession,
+  SessionExpiredError,
+  setSessionId,
+} from './ubus';
 
 const STORAGE_KEY = 'milkflint.session';
+const loginId = z
+  .string()
+  .length(32)
+  .refine((id) => id !== NULL_SESSION);
 
 /**
  * The admin password earlier MilkFlint images gave a fresh install. A fresh
@@ -26,7 +40,7 @@ function readStored(): SessionState {
     if (raw !== null) {
       const parsed = z
         .object({
-          id: z.string().length(32),
+          id: loginId,
           username: z.string(),
           adminPassword: z.enum(['none', 'old-default', 'set']).default('set'),
         })
@@ -71,17 +85,26 @@ function update(next: SessionState): void {
 }
 
 onSessionExpired(() => {
-  if (state.status === 'authenticated') update({ status: 'anonymous', reason: 'expired' });
+  if (state.status === 'authenticated' && state.id === getSessionId()) {
+    update({ status: 'anonymous', reason: 'expired' });
+  } else {
+    // The new session expired during its password check, before we saved it.
+    setSessionId(state.status === 'authenticated' ? state.id : NULL_SESSION);
+  }
 });
 
 const loginResult = z.object({
-  ubus_rpc_session: z.string().length(32),
+  ubus_rpc_session: loginId,
   data: z.object({ username: z.string() }).partial().optional(),
 });
 
 /** Throws UbusError (permission denied) for a wrong username or password. */
 export async function login(username: string, password: string): Promise<void> {
+  const previous = state;
+  const previousId = getSessionId();
   const res = await callAnonymous('session', 'login', { username, password, timeout: 3600 }, loginResult);
+  // A newer login followed by logout has the same anonymous id again.
+  if (state !== previous || getSessionId() !== previousId) throw new SessionExpiredError();
   // While the account has no password the router takes any, so ask it.
   // A router without the call: an empty password is the likely sign.
   setSessionId(res.ubus_rpc_session);
@@ -89,6 +112,7 @@ export async function login(username: string, password: string): Promise<void> {
     (r) => r.set,
     () => password !== '',
   );
+  requireSession(res.ubus_rpc_session);
   update({
     status: 'authenticated',
     id: res.ubus_rpc_session,
@@ -103,6 +127,7 @@ export function setAdminPassword(adminPassword: AdminPassword): void {
 }
 
 export async function logout(): Promise<void> {
+  const ending = getSessionId();
   // Also end any AdGuard Home router-login session: best-effort, and not waited for (the router
   // gives a hung AdGuard Home 2 s); keepalive lets it finish after the page moves on.
   void fetch('/cgi-bin/milkflint-adguardhome', {
@@ -116,7 +141,8 @@ export async function logout(): Promise<void> {
   try {
     await exec('session', 'destroy');
   } finally {
-    update({ status: 'anonymous', reason: 'logged-out' });
+    // Another sign-out or expiry may already have allowed a fresh login.
+    if (getSessionId() === ending) update({ status: 'anonymous', reason: 'logged-out' });
   }
 }
 

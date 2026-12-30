@@ -1,0 +1,17 @@
+{
+  "tagline": "Fluido anche sotto carico.",
+  "title": "Accedi",
+  "expired": "La sessione è scaduta. Accedi di nuovo per continuare.",
+  "loggedOut": "Disconnessione effettuata.",
+  "password": "Password di amministratore",
+  "passwordHint": "La password di root del router, la stessa usata per LuCI.",
+  "error.service": "Il servizio di accesso del router non risponde. Riavvia il router e riprova.",
+  "error.wrongPassword": "Password errata.",
+  "error.unreachable": "Il router non risponde. Controlla la connessione.",
+  "submit": "Accedi",
+  "new.title": "Nuovo o appena ripristinato?",
+  "new.body": "Il router non ha ancora una password. Lascia vuoto il campo e accedi. Chiunque sia collegato al router via cavo può fare lo stesso. Imposta subito una password in Sicurezza, Accesso al router.",
+  "joinBench": "Partecipa a un banco di prova",
+  "luci": "Avanzate (LuCI)",
+  "login.thisIsTheDemoAnyPasswordWorks": "Questa è la demo. Va bene qualsiasi password."
+}

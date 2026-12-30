@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The Wi-Fi driver: how each band's radio shares the air, for those who want
 // the mechanism. Airtime fairness, Target Wake Time, spatial reuse, the
 // hold-back after a scheduled turn (MU EDCA), multicast to each device, what
@@ -38,13 +39,13 @@ export function WifiDriverPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Wi-Fi driver"
-        description="How each band’s radio shares the air between devices."
+        title={tx('wifi-driver', 'page.title')}
+        description={tx('wifi-driver', 'page.description')}
         status={
           <>
-            Network names, passwords and channels are on{' '}
+            {tx('wifi-driver', 'page.networkNamesPasswordsAndChannelsAreOn')}{' '}
             <Link {...pageLink('wifi')} className="font-medium link">
-              Networks &amp; radios
+              {tx('wifi-driver', 'page.networksRadios')}
             </Link>
             .
           </>

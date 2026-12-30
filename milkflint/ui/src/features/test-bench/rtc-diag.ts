@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What a device-to-device connection saw, in words a report can show: the
 // candidates each side offered (by kind, never their addresses, so a
 // report holds no public IPs), how far ICE and DTLS got, and, when no
@@ -103,14 +104,22 @@ const kindOf = (key: string): string => key.split('/')[2] ?? '';
 const protocolOf = (key: string): string => key.split('/')[1] ?? '';
 
 const where: Record<string, string> = {
-  mdns: 'mDNS name',
+  get mdns(): string {
+    return tx('test-bench', 'rtc.where.mdns');
+  },
   lan: 'LAN',
   'link-local': 'link-local',
   ula: 'IPv6 ULA',
-  cgnat: '100.64/10, a VPN?',
+  get cgnat(): string {
+    return tx('test-bench', 'rtc.where.cgnat');
+  },
   loopback: 'loopback',
-  public: 'public address',
-  global: 'global IPv6',
+  get public(): string {
+    return tx('test-bench', 'rtc.where.public');
+  },
+  get global(): string {
+    return tx('test-bench', 'rtc.where.global');
+  },
 };
 const typeName: Record<string, string> = { host: 'host', srflx: 'server-reflexive', prflx: 'peer-reflexive', relay: 'relay' };
 
@@ -128,7 +137,11 @@ export const candidateText = (key: string): string => `${protocolOf(key).toUpper
 /** "UDP, host (LAN) to peer-reflexive": a path in ICE's terms. */
 export function pathText(path: LinkDiag['path']): string {
   if (path === null) return '';
-  return `${protocolOf(path.local).toUpperCase()}, ${endText(path.local)} to ${endText(path.remote)}`;
+  return tx('test-bench', 'rtcDiag.to', {
+    value: protocolOf(path.local).toUpperCase(),
+    value2: endText(path.local),
+    value3: endText(path.remote),
+  });
 }
 
 /** Whether a path keeps to the home network (no VPN, no public address). */
@@ -159,25 +172,35 @@ export function noPathCauses(a: Side, b: Side): string[] {
   const da = a.diag;
   const db = b.diag;
   if (da === undefined && db === undefined) {
-    return ['Neither device reported on this pair: their pages were hidden, closed or out of reach when it was due.'];
+    return [tx('test-bench', 'rtc.cause.neither')];
   }
   if (da === undefined || db === undefined) {
     const missing = da === undefined ? a : b;
-    out.push(`${missing.name} never reported on this pair: its page may have been hidden, closed or out of reach.`);
+    out.push(tx('test-bench', 'rtc.cause.neverReported', { name: missing.name }));
   }
   const offer = da?.offerer === true ? { side: a, d: da } : db?.offerer === true ? { side: b, d: db } : undefined;
   const answer = offer?.side === a ? { side: b, d: db } : offer?.side === b ? { side: a, d: da } : undefined;
   if (offer !== undefined && !offer.d.sent) {
-    out.push(`${offer.side.name}'s offer never reached the router${offer.d.error !== null ? ` (${offer.d.error})` : ''}.`);
+    out.push(
+      tx('test-bench', 'rtcDiag.sOfferNeverReachedTheRouter', {
+        name: offer.side.name,
+        value: offer.d.error !== null ? ` (${offer.d.error})` : '',
+      }),
+    );
     return out;
   }
   if (answer?.d !== undefined && !answer.d.got) {
-    out.push(`The offer didn't reach ${answer.side.name}: it wasn't polling the router in time.`);
+    out.push(tx('test-bench', 'rtc.cause.offerUndelivered', { name: answer.side.name }));
     return out;
   }
   if (offer !== undefined && !offer.d.got) {
     const error = answer?.d?.error ?? null;
-    out.push(`${answer?.side.name ?? 'The other device'} never answered${error !== null ? ` (${error})` : ''}.`);
+    out.push(
+      tx('test-bench', 'rtcDiag.neverAnswered', {
+        value: answer?.side.name ?? tx('test-bench', 'rtc.otherDevice'),
+        value2: error !== null ? ` (${error})` : '',
+      }),
+    );
     return out;
   }
   for (const [s, d] of [
@@ -185,55 +208,43 @@ export function noPathCauses(a: Side, b: Side): string[] {
     [b, db],
   ] as const) {
     if (d !== undefined && total(d.local) === 0) {
-      out.push(
-        `${s.name}'s browser offered no addresses at all: a privacy setting or extension (WebRTC leak protection) blocks it.`,
-      );
+      out.push(tx('test-bench', 'rtc.cause.noAddresses', { name: s.name }));
     }
   }
   if (out.length > 0) return out;
   const views = [da, db].filter((d): d is LinkDiag => d !== undefined);
   // ICE worked, the encryption didn't
   if (views.some((d) => d.ice === 'connected' || d.ice === 'completed') && views.some((d) => d.dtls === 'failed')) {
-    out.push('ICE found a path, but the DTLS handshake on it failed.');
+    out.push(tx('test-bench', 'rtc.cause.dtls'));
     return out;
   }
   const sent = views.reduce((n, d) => n + d.requestsSent, 0);
   const heard = views.reduce((n, d) => n + d.requestsReceived + d.responsesReceived, 0);
   const allMdns = views.length > 0 && views.every((d) => only(d.remote, (k) => kindOf(k) === 'mdns'));
   if (allMdns && sent === 0) {
-    out.push(
-      "Each side had only the other's .local name, and neither got an address for it: mDNS (multicast) didn't get across between them. A peer-reflexive path needs just one side to resolve the other.",
-    );
+    out.push(tx('test-bench', 'rtc.cause.mdns'));
   } else if (sent > 0 && heard === 0) {
-    out.push(
-      'Both sides sent connectivity checks, and none arrived: something between them, or on one of them, drops the packets.',
-    );
+    out.push(tx('test-bench', 'rtc.cause.dropped'));
   } else if (sent > 0) {
     for (const [x, y, dx, dy] of [
       [a, b, da, db],
       [b, a, db, da],
     ] as const) {
       if (dx !== undefined && dy !== undefined && dy.requestsReceived > 0 && dx.responsesReceived === 0) {
-        out.push(`One way only: ${x.name}'s checks reached ${y.name}, but no replies came back to ${x.name}.`);
+        out.push(tx('test-bench', 'rtcDiag.oneWayOnlySChecksReachedBut', { name: x.name, name2: y.name, name3: x.name }));
       }
     }
   }
-  if (a.wifi === true && b.wifi === true)
-    out.push('Both are on Wi-Fi: client isolation on the access point (a guest network has it) keeps Wi-Fi devices apart.');
+  if (a.wifi === true && b.wifi === true) out.push(tx('test-bench', 'rtc.cause.isolation'));
   for (const s of [a, b]) {
-    if (s.os === 'Windows')
-      out.push(
-        `On ${s.name}, Windows Defender Firewall may block the browser's incoming UDP, especially on a network marked Public.`,
-      );
+    if (s.os === 'Windows') out.push(tx('test-bench', 'rtc.cause.windowsFirewall', { name: s.name }));
   }
   for (const s of [a, b]) {
     if (s.browser === 'Chrome' || s.browser === 'Edge') {
-      out.push(
-        `${s.name}'s ${s.browser} may have asked for permission to reach local devices; if that was dismissed, it blocks the connection.`,
-      );
+      out.push(tx('test-bench', 'rtc.cause.localNetwork', { name: s.name, browser: s.browser }));
     }
   }
-  out.push('A VPN on either device can capture its LAN traffic.');
+  out.push(tx('test-bench', 'rtc.cause.vpn'));
   return out;
 }
 
@@ -241,9 +252,7 @@ export function noPathCauses(a: Side, b: Side): string[] {
 export function pathNotes(path: LinkDiag['path']): string[] {
   if (path === null) return [];
   const out: string[] = [];
-  if (protocolOf(path.local) === 'tcp')
-    out.push('Only ICE over TCP connected: TCP resends what is lost, so loss between these two can’t be measured.');
-  if (!pathIsLocal(path))
-    out.push('The path leaves the home network’s addresses (a VPN, or a public address): its figures aren’t the LAN’s.');
+  if (protocolOf(path.local) === 'tcp') out.push(tx('test-bench', 'rtc.note.tcp'));
+  if (!pathIsLocal(path)) out.push(tx('test-bench', 'rtc.note.notLocal'));
   return out;
 }

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // This tab as a member of the open test bench: it joins (the QR code's
 // token, the typed code, or its own key when it comes back), polls the
 // bench once a second, keeps its clock in step with the router's, and runs
@@ -14,7 +15,6 @@ import {
   type LiveFigures,
   poll,
   type Poll,
-  report,
   type Run,
   type Schedule,
   sendSignal,
@@ -25,6 +25,7 @@ import {
 import { Clock, type ClockEstimate } from './clock';
 import { pageRounds, siteList } from './pages';
 import { internetProbe, probe, routerProbe } from './probes';
+import { Reports } from './reports';
 import { partnersOf, Peers } from './rtc';
 import type { LinkDiag } from './rtc-diag';
 import { parseAgent } from './ua';
@@ -38,9 +39,8 @@ const HIDDEN_POLL_MS = 5000;
 const SIGNAL_POLL_MS = 250;
 /** A member that hasn't reached the router for this long stops its part of a run. */
 export const LOST_MS = 5000;
-/** Results go to the router this often during a run, at most REPORT_CHARS of JSON at a time. */
+/** Results go to the router this often during a run. */
 const REPORT_MS = 2000;
-const REPORT_CHARS = 30_000;
 /** Clock syncs: a burst on joining and before a run starts, a few every 20 s during it, two a minute otherwise. */
 const SYNC_BURST = 8;
 const SYNC_RUN = 4;
@@ -163,16 +163,16 @@ export class BenchMember {
   private readonly listeners = new Set<() => void>();
   readonly clock = new Clock();
   private timer: ReturnType<typeof setTimeout> | undefined;
-  private lastOk = 0;
+  // A later join, leave or poll supersedes any answer still in flight.
+  private request = 0;
+  private lostTimer: ReturnType<typeof setTimeout> | undefined;
   private lastSync = 0;
   private signalsSeen = 0;
   // the armed run
   private phaseTimers: ReturnType<typeof setTimeout>[] = [];
   private abort: AbortController | undefined;
-  private records: RunRecord[] = [];
-  private seq = 0;
+  private reports: Reports | undefined;
   private reportTimer: ReturnType<typeof setInterval> | undefined;
-  private reporting = false;
   private lost = false;
   // the run's loads: the current phase's, what they moved, and whether the data budget is spent
   private loads: AbortController | undefined;
@@ -219,15 +219,18 @@ export class BenchMember {
 
   /** Join with a token or code. */
   async join(how: JoinWith, name?: string): Promise<void> {
-    this.set({ status: 'joining', error: undefined });
+    this.forget(undefined, 'joining');
+    const request = this.request;
     try {
       const j = await join(how, name, platformLabel());
+      if (request !== this.request) return;
       this.stored = { bench: j.bench, member: j.member, key: j.key, sid: j.sid };
       writeStored(this.stored);
       this.set({ status: 'in', bench: j.bench, me: j.member, error: undefined, poll: undefined, pollError: undefined });
       await this.syncBurst(SYNC_BURST);
-      this.schedule(0);
+      if (request === this.request) this.schedule(0);
     } catch (err) {
+      if (request !== this.request) return;
       this.set({ status: 'out', error: errorMessage(err) });
       throw err;
     }
@@ -246,13 +249,15 @@ export class BenchMember {
     this.set({ status: 'joining', error: undefined });
     try {
       const j = await join({ member: s.member, key: s.key });
+      if (this.stored !== s) return this.session !== undefined;
       this.stored = { ...s, sid: j.sid };
       writeStored(this.stored);
       this.set({ status: 'in', bench: j.bench, me: j.member });
       await this.syncBurst(SYNC_BURST);
-      this.schedule(0);
+      if (this.session === j.sid) this.schedule(0);
       return true;
     } catch (err) {
+      if (this.stored !== s) return this.session !== undefined;
       if (err instanceof UnreachableError) {
         this.set({ status: 'out', error: errorMessage(err) });
         return false;
@@ -273,17 +278,36 @@ export class BenchMember {
   /** Stop the run, for every member. */
   async stop(): Promise<void> {
     const sid = this.session;
-    if (sid !== undefined) await stopRun(sid);
-    this.schedule(0);
+    if (sid === undefined) return;
+    await stopRun(sid);
+    if (sid === this.session) this.schedule(0);
   }
 
   private forget(why: string | undefined, status: MemberStatus = 'closed'): void {
+    this.request++;
     this.endPart(why);
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
     this.stored = undefined;
     writeStored(undefined);
-    this.set({ status, error: why, me: undefined, poll: undefined, pollError: undefined });
+    this.reports = undefined;
+    this.signalsSeen = 0;
+    this.early = [];
+    this.clock.reset();
+    this.lastSync = 0;
+    this.set({
+      status,
+      error: why,
+      bench: undefined,
+      me: undefined,
+      poll: undefined,
+      pollError: undefined,
+      clock: undefined,
+      run: undefined,
+      schedule: undefined,
+      phase: -1,
+      ended: undefined,
+    });
   }
 
   private schedule(ms: number): void {
@@ -292,12 +316,15 @@ export class BenchMember {
   }
 
   private async syncBurst(n: number): Promise<void> {
+    const member = this.stored;
+    const reports = this.reports;
     for (let i = 0; i < n; i++) {
       const sid = this.session;
       if (sid === undefined) return;
       const sent = performance.now();
       try {
         const router = await sync(sid);
+        if (member !== this.stored || reports !== this.reports) return;
         this.clock.add({ sent, received: performance.now(), router });
       } catch {
         return;
@@ -307,7 +334,8 @@ export class BenchMember {
     this.set({ clock: this.clock.estimate });
     const c = this.clock.estimate;
     const t = this.clock.router();
-    if (this.abort !== undefined && c !== undefined && t !== undefined) this.records.push(['clock', t, c.offset, c.uncertainty]);
+    if (this.abort !== undefined && c !== undefined && t !== undefined)
+      this.reports?.record(['clock', t, c.offset, c.uncertainty]);
   }
 
   private runActive(): boolean {
@@ -318,7 +346,8 @@ export class BenchMember {
   private async tick(): Promise<void> {
     const sid = this.session;
     if (sid === undefined) return;
-    const now = performance.now();
+    const request = ++this.request;
+    const sent = performance.now();
     const phase = this.state.phase;
     const label = this.state.schedule?.phases[phase]?.label;
     try {
@@ -328,42 +357,42 @@ export class BenchMember {
         visible: visible(),
         clockUs: (this.clock.estimate?.uncertainty ?? 0) * 1000,
         phase,
-        note: label ?? (this.abort !== undefined ? 'Waiting for the run to start' : ''),
+        note: label ?? (this.abort !== undefined ? tx('test-bench', 'member.waiting') : ''),
         live: this.abort !== undefined ? this.liveFigures() : {},
       });
-      this.lastOk = performance.now();
+      if (request !== this.request) return;
+      // A poll is also a clock sample if the initial sync failed.
+      if (this.clock.estimate === undefined) {
+        this.clock.add({ sent, received: performance.now(), router: p.now });
+        this.set({ clock: this.clock.estimate });
+      }
       if (this.lost) {
         this.lost = false;
         const t = this.clock.router();
-        if (t !== undefined && this.abort !== undefined) this.records.push(['found', t]);
+        if (t !== undefined && this.abort !== undefined) this.reports?.record(['found', t]);
       }
       const last = p.signals[p.signals.length - 1];
       if (last !== undefined) this.signalsSeen = last.n;
       this.set({ poll: p, pollError: undefined, me: p.me });
       this.onRun(p);
+      if (this.abort !== undefined) this.watchLink();
       for (const sig of p.signals) {
         if (this.peers !== undefined) this.peers.onSignal(sig);
         else if (this.early.length < 32) this.early.push(sig);
       }
     } catch (err) {
+      if (request !== this.request) return;
       if (sessionGone(err)) {
-        if (!(await this.rejoin())) {
-          this.endPart('this device is no longer on the bench');
-          return;
+        if (!(await this.rejoin()) && request === this.request) {
+          this.endPart(tx('test-bench', 'member.thisDeviceIsNoLongerOnThe'));
         }
-      } else {
-        this.set({ pollError: errorMessage(err) });
-        if (this.abort !== undefined && !this.lost && now - this.lastOk > LOST_MS) {
-          this.lost = true;
-          // out of reach: its loads stop, as the router can't stop them
-          this.stopLoads();
-          const t = this.clock.router();
-          if (t !== undefined) this.records.push(['lost', t]);
-        }
+        return;
       }
+      this.set({ pollError: errorMessage(err) });
     }
     const since = performance.now() - this.lastSync;
     if (this.runActive() ? since > SYNC_RUN_MS : since > SYNC_IDLE_MS) await this.syncBurst(this.runActive() ? SYNC_RUN : 2);
+    if (request !== this.request) return;
     this.schedule(
       this.peers?.negotiating === true
         ? SIGNAL_POLL_MS
@@ -373,15 +402,28 @@ export class BenchMember {
     );
   }
 
+  /** Even a poll that never answers must not leave a load running unchecked. */
+  private watchLink(): void {
+    if (this.lostTimer !== undefined) clearTimeout(this.lostTimer);
+    this.lostTimer = setTimeout(() => {
+      this.lost = true;
+      this.stopLoads();
+      const t = this.clock.router();
+      if (t !== undefined) this.reports?.record(['lost', t]);
+    }, LOST_MS);
+  }
+
   // ---- The run ----
 
   private onRun(p: Poll): void {
     const r = p.run ?? undefined;
     const mine = this.state.run;
-    if (r === undefined) {
-      if (mine !== undefined) this.endPart('the run is gone');
-      return;
+    if (mine !== undefined && mine.id !== r?.id) {
+      this.endPart(tx('test-bench', 'member.theRunIsGone'));
+      this.reports = undefined;
+      this.set({ run: undefined, schedule: undefined, ended: undefined });
     }
+    if (r === undefined) return;
     if (mine?.id !== r.id) {
       if (r.state === 'scheduled' || r.state === 'running') {
         if (r.schedule !== undefined && r.schedule !== null) this.arm(r, r.schedule);
@@ -395,19 +437,27 @@ export class BenchMember {
     }
     this.set({ run: { ...r, schedule: mine.schedule } });
     if (r.state !== 'scheduled' && r.state !== 'running' && this.abort !== undefined) {
-      this.endPart(r.ended?.reason ?? (r.stop !== undefined && r.stop !== null ? `stopped by ${r.stop.by}` : 'the run ended'));
+      this.endPart(
+        r.ended?.reason ??
+          (r.stop !== undefined && r.stop !== null
+            ? tx('test-bench', 'member.stoppedBy', { by: r.stop.by })
+            : tx('test-bench', 'member.theRunEnded')),
+      );
+    } else if (this.abort === undefined && r.state !== 'done') {
+      // The interval stopped with the run. Keep retrying its last report
+      // while the router is still collecting results.
+      void this.reports?.flush(this.session);
     }
   }
 
   private arm(r: Run, s: Schedule): void {
-    this.endPart(undefined);
     this.abort = new AbortController();
-    this.records = [];
-    this.seq = 0;
+    const { signal } = this.abort;
+    this.reports = new Reports(r.id, r.next_seq ?? 0);
     this.lost = false;
     this.budgetHit = false;
     this.meter = new Meter(s.options.budget_mb * 1_000_000, () => {
-      this.onBudget();
+      if (!signal.aborted) this.onBudget();
     });
     this.liveRtt = { r: [], w: [] };
     this.loaded = new Set();
@@ -420,12 +470,10 @@ export class BenchMember {
           me,
           tag: r.id.slice(0, 6),
           clock: this.clock,
-          record: (rec) => {
-            this.records.push(rec);
-          },
+          record: this.reports.record,
           send: async (to, pair, kind, sdp) => {
             const sid = this.session;
-            if (sid === undefined) throw new Error('not on the bench');
+            if (sid === undefined) throw new Error(tx('test-bench', 'member.notOnTheBench'));
             await sendSignal(sid, to, pair, kind, sdp);
           },
         },
@@ -439,9 +487,9 @@ export class BenchMember {
     performance.setResourceTimingBufferSize(20_000);
     this.set({ run: r, schedule: s, phase: -1, ended: undefined });
     void this.syncBurst(SYNC_BURST).then(() => {
-      this.armTimers(r, s);
+      if (!signal.aborted) this.armTimers(r, s);
     });
-    this.reportTimer = setInterval(() => void this.flush(), REPORT_MS);
+    this.reportTimer = setInterval(() => void this.reports?.flush(this.session), REPORT_MS);
     this.meterTimer = setInterval(() => {
       this.onMeter();
     }, RECORD_MS);
@@ -459,6 +507,9 @@ export class BenchMember {
       );
     }
     s.phases.forEach((p, i) => {
+      // Returning in the middle of a run must not replay the earlier loads
+      // or mark their starts as if this page had been there.
+      if (at(r.t0 + p.start + p.dur) === 0) return;
       this.phaseTimers.push(
         setTimeout(
           () => {
@@ -501,11 +552,10 @@ export class BenchMember {
   /** Latency to the router and the internet, through the whole run. */
   private startProbes(s: Schedule): void {
     const signal = this.abort?.signal;
-    if (signal === undefined) return;
-    const record = (rec: RunRecord): void => {
-      this.records.push(rec);
-    };
+    if (signal === undefined || this.reports === undefined) return;
+    const { record } = this.reports;
     const keep = (k: 'r' | 'w') => (ms: number) => {
+      if (signal.aborted) return;
       const list = this.liveRtt[k];
       list.push(ms);
       if (list.length > 8) list.shift();
@@ -517,8 +567,8 @@ export class BenchMember {
   private enterPhase(r: Run, s: Schedule, i: number): void {
     const p = s.phases[i];
     const t = this.clock.router();
-    if (p === undefined || t === undefined || this.abort === undefined) return;
-    this.records.push(['mark', i, r.t0 + p.start, t, this.clock.estimate?.uncertainty ?? 0]);
+    if (p === undefined || t === undefined || this.abort === undefined || this.reports === undefined) return;
+    this.reports.record(['mark', i, r.t0 + p.start, t, this.clock.estimate?.uncertainty ?? 0]);
     this.set({ phase: i });
     this.stopLoads();
     // a rehearsal only marks the phase; DNS comes with its own kind
@@ -539,11 +589,10 @@ export class BenchMember {
       const sends = p.dir === 'both' || (p.dir === 'ba' ? b === me : a === me);
       if (sends) this.peers?.bulk(a === me ? b : a, signal);
     }
-    const record = (rec: RunRecord): void => {
-      this.records.push(rec);
-    };
+    const { record } = this.reports;
     if (role === 'dns' || role === 'pages') {
       void pageRounds(siteList(s.options.custom_sites), this.clock, signal, record, this.loaded, (kind, ms) => {
+        if (signal.aborted) return;
         const list = this.livePages[kind];
         list.push(ms);
         if (list.length > 10) list.shift();
@@ -570,7 +619,7 @@ export class BenchMember {
     const t = this.clock.router();
     if (t === undefined) return;
     this.meter.flush(t, (rec) => {
-      this.records.push(rec);
+      this.reports?.record(rec);
     });
   }
 
@@ -579,7 +628,7 @@ export class BenchMember {
     this.budgetHit = true;
     this.stopLoads();
     const t = this.clock.router();
-    if (t !== undefined) this.records.push(['budget', Math.round(t), this.meter.total]);
+    if (t !== undefined) this.reports?.record(['budget', Math.round(t), this.meter.total]);
   }
 
   /** What this member measures now, for the bench's live figures: median of the last probes, ms; Mbit/s; peers open of planned. */
@@ -609,6 +658,8 @@ export class BenchMember {
   private endPart(why: string | undefined): void {
     for (const t of this.phaseTimers) clearTimeout(t);
     this.phaseTimers = [];
+    if (this.lostTimer !== undefined) clearTimeout(this.lostTimer);
+    this.lostTimer = undefined;
     this.stopLoads();
     this.peers?.close();
     this.peers = undefined;
@@ -622,14 +673,14 @@ export class BenchMember {
     const t = this.clock.router();
     if (t !== undefined) {
       this.meter.flush(t, (rec) => {
-        this.records.push(rec);
+        this.reports?.record(rec);
       });
-      if (why !== undefined) this.records.push(['end', t, why]);
+      if (why !== undefined) this.reports?.record(['end', t, why]);
     }
     this.liveRtt = { r: [], w: [] };
     this.livePages = { page: [], lookup: [] };
     this.set({ phase: -1, ended: why });
-    void this.flush();
+    void this.reports?.flush(this.session);
   }
 
   private onVisibility(): void {
@@ -640,33 +691,7 @@ export class BenchMember {
     // a hidden page's timers slow down and a phone's stop: its loads stop, so nothing runs on unchecked
     if (!visible()) this.stopLoads();
     const t = this.clock.router();
-    if (t !== undefined) this.records.push([visible() ? 'visible' : 'hidden', t]);
-  }
-
-  /** Send the records held, in reports of at most REPORT_CHARS; what fails stays for the next try. */
-  private async flush(): Promise<void> {
-    const sid = this.session;
-    const run = this.state.run?.id;
-    if (this.reporting || sid === undefined || run === undefined || this.records.length === 0) return;
-    this.reporting = true;
-    try {
-      while (this.records.length > 0) {
-        let n = 0;
-        let size = 2;
-        while (n < this.records.length && (n === 0 || size + JSON.stringify(this.records[n]).length + 1 <= REPORT_CHARS)) {
-          size += JSON.stringify(this.records[n]).length + 1;
-          n++;
-        }
-        await report(sid, run, this.seq, this.records.slice(0, n));
-        this.records.splice(0, n);
-        this.seq++;
-      }
-    } catch (err) {
-      // the run is over at the router: what's left can't go anywhere
-      if (err instanceof BenchError) this.records = [];
-    } finally {
-      this.reporting = false;
-    }
+    if (t !== undefined) this.reports?.record([visible() ? 'visible' : 'hidden', t]);
   }
 }
 

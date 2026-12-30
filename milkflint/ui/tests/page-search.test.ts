@@ -4,12 +4,21 @@ import { groups } from '@/features/groups';
 import { featureIds } from '@/features/ids';
 import { searchPages } from '@/features/search';
 import { sections } from '@/features/sections';
-import type { Feature, GroupId } from '@/features/types';
+import type { Feature, Group, GroupId } from '@/features/types';
+import { addTexts, hasText, type Key, setActiveLocale, tx } from '@/i18n/core';
 import { href, tabFrom, tabHref } from '@/lib/router';
 
-// Pages as the search sees them, without loading any page's code.
+// Pages as the search sees them, without loading any page's code: their
+// other words from menu.json, as the registry gives them.
 const fake = (id: (typeof featureIds)[number], title: string, group?: GroupId): Feature =>
-  ({ id, title, description: '', order: 0, ...(group !== undefined ? { group } : {}) }) as unknown as Feature;
+  ({
+    id,
+    title,
+    description: '',
+    keywords: hasText('menu', `page.${id}.keywords`) ? tx('menu', `page.${id}.keywords` as Key<'menu'>) : '',
+    order: 0,
+    ...(group !== undefined ? { group } : {}),
+  }) as unknown as Feature;
 const titles: Partial<Record<(typeof featureIds)[number], [string, GroupId]>> = {
   sqm: ['Smart Queue', 'speed'],
   priorities: ['Traffic priorities (DSCP)', 'speed'],
@@ -33,7 +42,10 @@ const pages = featureIds
     const t = titles[id];
     return t === undefined ? fake(id, id) : fake(id, t[0], t[1]);
   });
-const groupOf = (f: Feature): (typeof groups)[number] | undefined => groups.find((g) => g.id === f.group);
+const groupOf = (f: Feature): Group | undefined => {
+  const g = groups.find((x) => x.id === f.group);
+  return g === undefined ? undefined : { ...g, title: tx('menu', `group.${g.id}`) };
+};
 const search = (q: string, from: readonly Feature[] = pages): string[] => searchPages(q, from, groupOf).map((m) => m.href);
 const first = (q: string): string | undefined => search(q)[0];
 
@@ -160,4 +172,34 @@ test('Filtered Milk, whose name says nothing of DNS, is found by what it does; t
   for (const page of ['#/dnsfilter', '#/adguardhome', '#/banip']) assert.ok(hits('blocking').includes(page), page);
   // a router's pages, all three: not in access point mode
   assert.ok(!hits('blocking', 'ap').some((h) => ['#/dnsfilter', '#/adguardhome', '#/banip'].includes(h)));
+});
+
+test('the same menu and section objects follow the current language and still match English searches', async () => {
+  const { groupOf: realGroupOf, menuFor } = await import('@/features/index');
+  const pages = menuFor('router').flatMap((e): Feature[] => (e.kind === 'page' ? [e.feature] : [...e.group.features]));
+  const hits = (q: string): string[] => searchPages(q, pages, realGroupOf).map((m) => m.href);
+  const page = pages.find((p) => p.id === 'diagnostics');
+  assert.equal(page?.title, 'Diagnostics');
+  addTexts('fr', {
+    menu: {
+      'group.network': 'Réseau',
+      'page.diagnostics.title': 'Outils de diagnostic',
+      'page.diagnostics.keywords': 'dépannage',
+      'section.diagnostics.neighbours.title': 'Voisins et ARP',
+      'section.diagnostics.neighbours.keywords': 'voisinage',
+    },
+  });
+  try {
+    setActiveLocale('fr');
+    assert.equal(page.title, 'Outils de diagnostic');
+    for (const q of ['outils', 'depannage', 'reseau outils', 'network diagnostics'])
+      assert.ok(hits(q).includes('#/diagnostics'), q);
+    for (const q of ['voisins', 'voisinage', 'diagnostics neighbours'])
+      assert.ok(hits(q).includes('#/diagnostics/neighbours'), q);
+    addTexts('zh-Hans', { menu: { 'page.diagnostics.title': '网络诊断' } });
+    setActiveLocale('zh-Hans');
+    assert.equal(hits('诊断')[0], '#/diagnostics');
+  } finally {
+    setActiveLocale('en');
+  }
 });

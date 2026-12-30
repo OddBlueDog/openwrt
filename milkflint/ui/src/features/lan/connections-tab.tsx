@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { formatLocale } from '@/i18n/intl';
 // The Connections tab: a graph of TCP, UDP and other connections while the
 // tab is open, what the router is tracking now, a summary of the whole table,
 // then the busiest connections (up to 500), for one device or all, IPv4,
@@ -40,7 +43,7 @@ import {
 
 type Family = 'all' | 'ipv4' | 'ipv6';
 const none = new Map<string, AddressName>();
-const num = (n: number): string => n.toLocaleString('en-GB');
+const num = (n: number): string => n.toLocaleString(formatLocale());
 const ROWS = 500;
 const SEARCH_WAIT_MS = 400;
 
@@ -114,7 +117,7 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
     return [
       ...connColumns,
       {
-        label: 'Traffic priority',
+        label: tx('lan', 'connectionsTab.trafficPriority'),
         hidden: true,
         cell: ({ c, label }) => {
           if (connectionProblem(c, endpoints) !== undefined || (main && overlaps(main, parseNet(c.remote)))) return null;
@@ -124,7 +127,11 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
               variant="link"
               size="sm"
               className="px-0"
-              aria-label={`Create priority rule for ${label}, ${c.l4.toUpperCase()} to ${remoteText(c)}`}
+              aria-label={tx('lan', 'connectionsTab.createPriorityRuleForTo', {
+                label,
+                value: c.l4.toUpperCase(),
+                value2: remoteText(c),
+              })}
               disabled={!ready || at === undefined}
               onClick={() => {
                 if (!ready || at === undefined) return;
@@ -133,7 +140,7 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
                 else open(entry);
               }}
             >
-              Create priority rule
+              {tx('lan', 'connectionsTab.createPriorityRule')}
             </Button>
           );
         },
@@ -142,7 +149,11 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
   }, [saved, endpoints, ready, at, dirty, open]);
 
   if (shown === undefined) {
-    return loading ? <p className="text-sm text-muted-foreground">Reading…</p> : <LoadError error={error} retry={refresh} />;
+    return loading ? (
+      <p className="text-sm text-muted-foreground">{tx('lan', 'addressesTab.reading')}</p>
+    ) : (
+      <LoadError error={error} retry={refresh} />
+    );
   }
   const router = devices.find((d) => d.key === 'router');
   const others = devices.filter((d) => d.key !== 'router');
@@ -151,19 +162,25 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
   return (
     <div className="flex flex-col gap-4">
       <ConnectionsGraph />
-      <dl className="flex flex-wrap gap-x-8 gap-y-3" aria-label="Summary">
-        <Stat label="Connections" value={shown.total} />
+      <dl className="flex flex-wrap gap-x-8 gap-y-3" aria-label={tx('lan', 'connectionsTab.summary')}>
+        <Stat label={tx('lan', 'connectionsTab.connections')} value={shown.total} />
         <Stat label="IPv4" value={shown.family.ipv4} />
         <Stat label="IPv6" value={shown.family.ipv6} />
         <Stat label="TCP" value={shown.proto.tcp} />
         <Stat label="UDP" value={shown.proto.udp} />
-        <Stat label="Other" value={shown.proto.other} />
-        <Stat label="Offloaded" value={shown.offloaded} />
+        <Stat label={tx('lan', 'connectionsGraph.other')} value={shown.proto.other} />
+        <Stat label={tx('lan', 'connectionsTab.offloaded')} value={shown.offloaded} />
       </dl>
-      <p className="text-sm text-muted-foreground">The router can track up to {num(shown.max)}.</p>
+      <p className="text-sm text-muted-foreground">
+        <T ns="lan" k="connectionsTab.theRouterCanTrackUpTo" values={{ value: num(shown.max) }} />
+      </p>
       {shown.partial && (
         <p className="text-sm text-muted-foreground">
-          Showing the first {num(shown.total)} of {num(shown.count)} tracked connections.
+          <T
+            ns="lan"
+            k="connectionsTab.showingTheFirstOfTrackedConnections"
+            values={{ value: num(shown.total), value2: num(shown.count) }}
+          />
         </p>
       )}
       <div className="flex flex-wrap gap-3">
@@ -174,8 +191,8 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
           />
           <Input
             type="search"
-            aria-label="Search connections"
-            placeholder="Search device, address or port"
+            aria-label={tx('lan', 'connectionsTab.searchConnections')}
+            placeholder={tx('lan', 'connectionsTab.searchDeviceAddressOrPort')}
             value={query}
             className="pl-9"
             onChange={(e) => {
@@ -184,11 +201,11 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
           />
         </div>
         <Select value={device} onValueChange={setDevice}>
-          <SelectTrigger aria-label="Device" className="w-56">
+          <SelectTrigger aria-label={tx('lan', 'connectionsTab.device')} className="w-56">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">All devices</SelectItem>
+            <SelectItem value="all">{tx('lan', 'connectionsTab.allDevices')}</SelectItem>
             {others.map((d) => (
               <SelectItem key={d.key} value={d.key}>
                 {d.label} · {num(d.n)}
@@ -197,7 +214,13 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
             {current !== undefined && current.key !== 'router' && !others.some((d) => d.key === current.key) && (
               <SelectItem value={current.key}>{current.label} · 0</SelectItem>
             )}
-            <SelectItem value="router">The router itself{router === undefined ? '' : ` · ${num(router.n)}`}</SelectItem>
+            <SelectItem value="router">
+              <T
+                ns="lan"
+                k="connectionsTab.theRouterItself"
+                values={{ value: router === undefined ? '' : ` · ${num(router.n)}` }}
+              />
+            </SelectItem>
           </SelectContent>
         </Select>
         <Select
@@ -206,11 +229,11 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
             setFamily(v === 'ipv4' || v === 'ipv6' ? v : 'all');
           }}
         >
-          <SelectTrigger aria-label="Internet protocol" className="w-36">
+          <SelectTrigger aria-label={tx('lan', 'connectionsTab.internetProtocol')} className="w-36">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">IPv4 and IPv6</SelectItem>
+            <SelectItem value="all">{tx('lan', 'connectionsTab.iPv4AndIPv6')}</SelectItem>
             <SelectItem value="ipv4">IPv4</SelectItem>
             <SelectItem value="ipv6">IPv6</SelectItem>
           </SelectContent>
@@ -219,20 +242,24 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
       {words.length > 0 && (
         <p className="text-sm text-muted-foreground" aria-live="polite">
           {matching === 0
-            ? 'No connections match.'
-            : `${num(matching)} ${matching === 1 ? 'connection matches' : 'connections match'}${
-                searched && shown.cut > 0 ? `: the ${num(rows.length)} busiest shown` : ''
+            ? tx('lan', 'connectionsTab.noConnectionsMatch')
+            : `${num(matching)} ${matching === 1 ? tx('lan', 'connectionsTab.connectionMatches') : tx('lan', 'connectionsTab.connectionsMatch')}${
+                searched && shown.cut > 0 ? tx('lan', 'connectionsTab.theBusiestShown', { value: num(rows.length) }) : ''
               }.`}
         </p>
       )}
       <DataTable
-        label="Connections"
+        label={tx('lan', 'connectionsTab.connections')}
         columns={columns}
         wide="lg"
         rows={rows}
         rowKey={(r) => r.id}
-        empty={words.length > 0 ? 'No connections match the search.' : 'No connections match.'}
-        defaultOrder="Busiest first"
+        empty={
+          words.length > 0
+            ? tx('lan', 'connectionsTab.noConnectionsMatchTheSearch')
+            : tx('lan', 'connectionsTab.noConnectionsMatch')
+        }
+        defaultOrder={tx('lan', 'defaultOrder.BusiestFirst')}
         pageSize={100}
       />
       {pending && (
@@ -246,7 +273,9 @@ export function ConnectionsTab({ dirty = false }: { dirty?: boolean }): ReactEle
         />
       )}
       {cut !== '' && (
-        <p className="text-sm text-muted-foreground">{cut}. A sort orders these; the search looks through every connection.</p>
+        <p className="text-sm text-muted-foreground">
+          <T ns="lan" k="connectionsTab.aSortOrdersTheseTheSearchLooks" values={{ cut }} />
+        </p>
       )}
     </div>
   );

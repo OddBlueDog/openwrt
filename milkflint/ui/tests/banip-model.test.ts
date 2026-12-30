@@ -86,9 +86,22 @@ test('the page’s option spec is the router’s, option by option', () => {
   }
 });
 
+test('the bundled banIP reads every option the page can save', () => {
+  const files = new URL('../../../package/milkflint/banip/files/', import.meta.url);
+  const functions = readFileSync(new URL('banip-functions.sh', files), 'utf8');
+  const init = readFileSync(new URL('banip.init', files), 'utf8');
+  const options = /ban_options="([^"]+)"/.exec(functions)?.[1]?.split(/\s+/) ?? [];
+  for (const name of Object.keys(OPTIONS)) {
+    assert.ok(options.includes(name) || init.includes(`uci_get banip global ${name} `), name);
+  }
+});
+
 test('values are checked as banIP takes them', () => {
   assert.equal(checkValue('ban_debug', '1'), null);
   assert.equal(checkValue('ban_debug', 'yes'), 'bool');
+  assert.equal(checkValue('ban_dev', ['pppoe-mf4', 'lan4.35']), null);
+  assert.equal(checkValue('ban_dev', ['-wan']), 'item');
+  assert.equal(checkValue('ban_dev', ['wan:1']), 'item');
   assert.equal(checkValue('ban_triggerdelay', '300'), null);
   assert.equal(checkValue('ban_triggerdelay', '301'), 'range');
   assert.equal(checkValue('ban_nicelimit', '-20'), null);
@@ -119,6 +132,9 @@ test('values are checked as banIP takes them', () => {
   assert.equal(checkValue('ban_asn', ['4294967296'], ctx), 'item');
   assert.equal(checkValue('ban_logterm', ['first:"GET /wp-login'], ctx), null);
   assert.equal(checkValue('ban_logterm', ['(unclosed'], ctx), 'regex');
+  assert.equal(checkValue('ban_logterm', ['first:.*'], ctx), 'regex');
+  assert.equal(checkValue('ban_logterm', ['last:(user)\\1'], ctx), 'regex');
+  assert.equal(checkValue('ban_logterm', ['user\\\\1'], ctx), null);
   // banIP's own default terms: capitals, digits and colons are fine; control characters aren't
   assert.equal(checkValue('ban_logterm', ['Exit before auth from', 'luci: failed login', 'port 22'], ctx), null);
   assert.equal(checkValue('ban_logterm', ['a\nb'], ctx), 'item');
@@ -433,14 +449,20 @@ test('a list limited to some ports says so in words', () => {
   assert.equal(limitText(web), 'TCP ports 80, 443 (web)');
 });
 
-test('a list that needs a personal key (urlhaus since banIP 1.9.1-r3, threatfox since 1.9.2-r2): found by its address, the key checked as banIP takes it', () => {
+test('a list that needs a personal key (threatfox since banIP 1.9.2-r2; urlhaus no longer since 2.0.1-r6): found by its address, the key checked as banIP takes it', () => {
   const feeds = JSON.parse(
     readFileSync(new URL('../../../package/milkflint/banip/files/banip.feeds', import.meta.url), 'utf8'),
   ) as Record<string, { url_4?: string; url_6?: string }>;
   const keyed = Object.entries(feeds)
     .filter(([, f]) => needsKey(f))
     .map(([name]) => name);
-  assert.deepEqual(keyed, ['threatfox', 'urlhaus']);
+  assert.deepEqual(keyed, ['threatfox']);
+  // where to get one is said for those alone
+  const said = Object.entries(FEED_INFO).filter(([, info]) => info.keyFrom !== undefined);
+  assert.deepEqual(
+    said.map(([name]) => name),
+    keyed,
+  );
   assert.equal(needsKey({ url_4: 'https://example.org/list.txt', url_6: null }), false);
   assert.equal(needsKey({ url_6: 'https://example.org/{authkey}/v6.txt' }), true);
   // banIP skips the list unless the key is letters, digits, - and _ (banip-service.sh)
@@ -453,7 +475,7 @@ test('a list that needs a personal key (urlhaus since banIP 1.9.1-r3, threatfox 
   assert.match(RESULTS['nokey'] ?? '', /Auth-Key/);
 });
 
-test('the banIP override names its source: the header’s openwrt/packages commit is URL’s, and the release is MilkFlint’s (+1000)', () => {
+test('the banIP override names its source: the header’s openwrt/packages commit is URL’s, and the release covers upstream and MilkFlint revisions', () => {
   const mk = readFileSync(new URL('../../../package/milkflint/banip/Makefile', import.meta.url), 'utf8');
   const header = /\(commit ([0-9a-f]{7,40})\)/.exec(mk)?.[1];
   const url = /^\tURL:=(.+)$/m.exec(mk)?.[1];
@@ -462,10 +484,10 @@ test('the banIP override names its source: the header’s openwrt/packages commi
   const version = /^PKG_VERSION:=(.+)$/m.exec(mk)?.[1];
   const release = Number(/^PKG_RELEASE:=(.+)$/m.exec(mk)?.[1]);
   assert.ok(release > 1000, 'MilkFlint’s build number');
-  assert.match(
-    mk,
-    new RegExp(`banIP ${String(version).replace(/\./g, '\\.')}-${String(release - 1000)}, from its openwrt-25\\.12`),
-  );
+  const upstream = /banIP ([\d.]+)-(\d+), from its (?:master|openwrt-\d+\.\d+)\b/.exec(mk);
+  assert.equal(upstream?.[1], version);
+  assert.ok(release >= 1000 + Number(upstream?.[2]));
+  assert.ok(mk.includes(`built as ${version}-r${release}.`));
   // the router passes on only an openwrt/packages address of this form (banip.uc package_source)
   assert.match(url, /^https:\/\/github\.com\/openwrt\/packages\/tree\/[0-9a-f]{7,40}\/net\/banip$/);
 });

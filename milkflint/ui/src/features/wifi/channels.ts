@@ -4,6 +4,8 @@
 // channels bond in fixed blocks of 2, 4, 8 or 16, counted from the first
 // channel of each run (80 MHz: 36–48, 52–64, …, 149–161), so every channel
 // in a block gives the same block: only the primary channel differs.
+import { tx } from '@/i18n';
+import { listFormat } from '@/i18n/intl';
 
 const runs: Record<string, number[]> = { '5g': [36, 100, 149], '6g': [1] };
 
@@ -35,7 +37,11 @@ export function describeBlock(band: string, block: readonly number[]): string {
   const last = block.at(-1);
   if (first === undefined || last === undefined) return '';
   const channels = first === last ? String(first) : `${String(first)}–${String(last)}`;
-  return `${channels} (${String(channelMhz(band, first) - 10)}–${String(channelMhz(band, last) + 10)} MHz)`;
+  return tx('wifi', 'channels.block', {
+    channels,
+    low: String(channelMhz(band, first) - 10),
+    high: String(channelMhz(band, last) + 10),
+  });
 }
 
 /** 80 from "HE80"; 20 for legacy (NOHT) and anything without a width. */
@@ -44,8 +50,11 @@ export function widthOf(htmode: string | undefined): number {
   return m === null ? 20 : Number(m[1]);
 }
 
-/** Channel numbers as runs: "channel 44", "channels 36–64", "channels 52–64 and 100–112". */
-export function describeChannels(list: readonly number[]): string {
+/**
+ * Channel numbers as runs: "channel 44", "channels 36–64", "channels 52–64 and
+ * 100–112"; `start`: to begin a sentence or a line ("Channels 36–64").
+ */
+export function describeChannels(list: readonly number[], start = false): string {
   const sorted = [...new Set(list)].sort((a, b) => a - b);
   const runs: number[][] = [];
   for (const c of sorted) {
@@ -54,6 +63,8 @@ export function describeChannels(list: readonly number[]): string {
     else runs.push([c]);
   }
   const text = runs.map((r) => (r.length === 1 ? String(r[0]) : `${String(r[0])}–${String(r.at(-1))}`));
-  const joined = text.length > 1 ? `${text.slice(0, -1).join(', ')} and ${String(text.at(-1))}` : (text[0] ?? '');
-  return `${sorted.length === 1 ? 'channel' : 'channels'} ${joined}`;
+  return tx('wifi', start ? 'channels.listStart' : 'channels.list', {
+    count: sorted.length,
+    list: listFormat().format(text),
+  });
 }

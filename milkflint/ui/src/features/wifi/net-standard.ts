@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The newest Wi-Fi standard one network shows. A radio runs one mode for
 // all its networks, but hostapd can leave a standard out of a single
 // network (disable_11ax, disable_11ac in its own section of the config):
@@ -58,5 +59,9 @@ export function standardLabel(s: NetStandard): string {
 export function standardBlocked(s: NetStandard, band: string, requireMode: string | undefined): string | undefined {
   const need = rank[requireMode ?? ''];
   if (need === undefined || (rank[onBand(s, band)] ?? 6) >= need) return undefined;
-  return `Only Wi-Fi ${String(need)} and newer devices may join ${band === '2g' ? '2.4 GHz' : band === '5g' ? '5 GHz' : band} (its Wi-Fi mode, on Networks & radios), so no device could join a ${standardLabel(onBand(s, band))} network there.`;
+  return tx('wifi', 'netStandard.onlyWiFiAndNewerDevicesMay', {
+    need: String(need),
+    value: band === '2g' ? '2.4 GHz' : band === '5g' ? '5 GHz' : band,
+    value2: standardLabel(onBand(s, band)),
+  });
 }

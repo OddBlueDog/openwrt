@@ -1,3 +1,7 @@
+import { formatLocale } from '@/i18n/intl';
+import { priorityLabel } from './priority-labels';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { focusManager, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftIcon, ChevronRightIcon, CircleCheckIcon, RefreshCwIcon, TriangleAlertIcon } from 'lucide-react';
 import { memo, type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
@@ -24,6 +28,7 @@ import {
   projectSnapshot,
   proposal,
   serviceGroups,
+  sourceLabel,
   sourceOf,
   sourcesIn,
 } from './priority-candidates';
@@ -56,11 +61,15 @@ interface FinderProps {
 function SourceLine({ source }: { source: Source }): ReactElement {
   return (
     <div className="grid gap-1">
-      <h3 className="font-semibold">{source.label}</h3>
+      <h3 className="font-semibold">{sourceLabel(source)}</h3>
       <p className="font-mono text-xs text-muted-foreground">{[...new Set([...source.ips, source.key])].join(' · ')}</p>
       {source.n !== undefined && (
         <p className="text-xs tabular">
-          {source.n} tracked · {formatBytes(source.sent ?? 0)} sent · {formatBytes(source.received ?? 0)} received
+          <T
+            ns="priorities"
+            k="priorityFinder.trackedSentReceived"
+            values={{ n: source.n, value: formatBytes(source.sent ?? 0), value2: formatBytes(source.received ?? 0) }}
+          />
         </p>
       )}
     </div>
@@ -95,21 +104,34 @@ function Group({
     <li className="grid min-w-0 gap-2 py-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="grid min-w-0 flex-1 basis-52 gap-1">
-          {group.change !== undefined && <strong className="text-xs text-primary">{group.change}</strong>}
+          {group.change !== undefined && (
+            <strong className="text-xs text-primary">
+              {group.change === 'More data seen'
+                ? tx('priorities', 'priorityCandidates.moreDataSeen')
+                : tx('priorities', 'priorityCandidates.firstSeenInThisSnapshot')}
+            </strong>
+          )}
           <h4 className="font-semibold">{name}</h4>
           <p className="text-xs text-muted-foreground tabular">
-            {c.l3 === 'ipv4' ? 'IPv4' : 'IPv6'} · {formatBytes(group.sent)} sent · {formatBytes(group.received)} received
+            <T
+              ns="priorities"
+              k="priorityFinder.sentReceived"
+              values={{
+                value: c.l3 === 'ipv4' ? 'IPv4' : 'IPv6',
+                value2: formatBytes(group.sent),
+                value3: formatBytes(group.received),
+              }}
+            />
           </p>
           {covered !== undefined && (
             <p className="flex flex-wrap items-center gap-x-1.5 text-xs">
               <CircleCheckIcon aria-hidden className="size-3.5 shrink-0 text-success" />
               <span>
-                Rule #{covered.index + 1}
-                {(covered.rule.name ?? '').trim() !== '' ? ' · ' + (covered.rule.name ?? '').trim() : ''} already sets this to{' '}
-                <strong className="font-medium">
-                  {covered.rule.priority.charAt(0).toUpperCase() + covered.rule.priority.slice(1)}
-                </strong>
-                .
+                {tx('priorities', 'priorityFinder.rule')}
+                {covered.index + 1}
+                {(covered.rule.name ?? '').trim() !== '' ? ' · ' + (covered.rule.name ?? '').trim() : ''}{' '}
+                {tx('priorities', 'priorityFinder.alreadySetsThisTo')}{' '}
+                <strong className="font-medium">{priorityLabel(covered.rule.priority)}</strong>.
               </span>
               <Button
                 type="button"
@@ -119,22 +141,32 @@ function Group({
                   view(covered.index);
                 }}
               >
-                View rule #{covered.index + 1}
+                {tx('priorities', 'priorityFinder.viewRule')}
+                {covered.index + 1}
               </Button>
             </p>
           )}
           {c.rport === 443 && problem === undefined && (
             <p className="text-xs">
-              Shared port · often {c.l4 === 'udp' ? 'QUIC' : 'encrypted web traffic'}. The app can’t be confirmed.
+              <T
+                ns="priorities"
+                k="priorityFinder.sharedPortOftenTheAppCantBe"
+                values={{ value: c.l4 === 'udp' ? 'QUIC' : tx('priorities', 'priorityFinder.encryptedWebTraffic') }}
+              />
             </p>
           )}
-          {clues.length > 1 && <p className="text-xs">Several presets share this port. Check the app before choosing one.</p>}
+          {clues.length > 1 && (
+            <p className="text-xs">{tx('priorities', 'priorityFinder.severalPresetsShareThisPortCheckThe')}</p>
+          )}
           {clues.slice(0, 3).map(({ preset: item, reason }) => (
             <div key={(descriptionFor(item) ? 'built-in-' : 'personal-') + item.name} className="text-xs">
               <p>
-                {item.name}
-                {descriptionFor(item) ? '' : ' (personal)'} · {reason}.
-                {clues.length === 1 && ' Other apps can use the same ports.'}
+                {descriptionFor(item)?.name ?? item.name}
+                {descriptionFor(item) ? '' : tx('priorities', 'priorityFinder.personal')} ·{' '}
+                {reason === 'Remote port only'
+                  ? tx('priorities', 'priorityFinder.remotePortOnly')
+                  : tx('priorities', 'priorityFinder.matchesService')}
+                .{clues.length === 1 && tx('priorities', 'priorityFinder.otherAppsCanUseTheSamePorts')}
               </p>
               {reason !== 'Remote port only' && (
                 <Button
@@ -145,7 +177,7 @@ function Group({
                     preset(item);
                   }}
                 >
-                  Review {item.name} preset
+                  <T ns="priorities" k="priorityFinder.reviewPreset" values={{ name: descriptionFor(item)?.name ?? item.name }} />
                 </Button>
               )}
             </div>
@@ -153,7 +185,7 @@ function Group({
         </div>
         {problem !== undefined ? (
           <details className="text-xs">
-            <summary className="cursor-pointer py-2 font-medium">Why unavailable?</summary>
+            <summary className="cursor-pointer py-2 font-medium">{tx('priorities', 'priorityFinder.whyUnavailable')}</summary>
             {problem}
           </details>
         ) : (
@@ -162,26 +194,41 @@ function Group({
             variant="outline"
             className="min-h-11"
             id={id}
-            aria-label={'Create rule for ' + source.label + ' · ' + name}
+            aria-label={tx('priorities', 'priorityFinder.createRuleFor') + sourceLabel(source) + ' · ' + name}
             onClick={() => {
               create(c);
             }}
           >
-            Create rule
+            {tx('priorities', 'priorityFinder.createRule')}
           </Button>
         )}
       </div>
       <details className="text-xs">
         <summary className="cursor-pointer py-1 hover:text-primary">
-          {group.rows.length} {group.rows.length === 1 ? 'connection' : 'connections'} · Client ports and status
+          <T
+            ns="priorities"
+            k="priorityFinder.clientPortsAndStatus"
+            values={{
+              length: group.rows.length,
+              value:
+                group.rows.length === 1
+                  ? tx('priorities', 'priorityActivity.connection')
+                  : tx('priorities', 'priorityActivity.connections'),
+            }}
+          />
         </summary>
         {group.rows.map((row, i) => (
           <div key={i} className="grid gap-1 border-t py-2">
             <span>
-              {protocolText(row)} · {row.owner} · client port {row.lport ?? '—'} · {row.offloaded ? 'Offloaded' : 'Not offloaded'}
+              {protocolText(row)} · {row.owner} {tx('priorities', 'priorityFinder.clientPort')} {row.lport ?? '—'} ·{' '}
+              {row.offloaded ? tx('priorities', 'priorityFinder.offloaded') : tx('priorities', 'priorityFinder.notOffloaded')}
             </span>
             <span>
-              {formatBytes(row.out_bytes)} sent · {formatBytes(row.in_bytes)} received
+              <T
+                ns="priorities"
+                k="priorityFinder.sentReceived2"
+                values={{ value: formatBytes(row.out_bytes), value2: formatBytes(row.in_bytes) }}
+              />
             </span>
             {group.rows.length > 1 && problem === undefined && (
               <Button
@@ -192,7 +239,7 @@ function Group({
                   create(row);
                 }}
               >
-                Review this connection
+                {tx('priorities', 'priorityFinder.reviewThisConnection')}
               </Button>
             )}
           </div>
@@ -202,12 +249,12 @@ function Group({
   );
 }
 
-const stamp = (at: number) => new Date(at).toLocaleTimeString();
+const stamp = (at: number) => new Date(at).toLocaleTimeString(formatLocale());
 const limit = 20;
 function More({ total, shown, more }: { total: number; shown: number; more: () => void }): ReactElement | null {
   return total > shown ? (
     <Button variant="outline" type="button" onClick={more}>
-      Show more · {shown} of {total}
+      <T ns="priorities" k="priorityFinder.showMoreOf" values={{ shown, total }} />
     </Button>
   ) : null;
 }
@@ -337,7 +384,7 @@ const PriorityFinder = memo(function PriorityFinder({
   const clues = useMemo(() => presetIndex(values.presets), [values.presets]);
   const words = useMemo(() => searchWords(query), [query]);
   const choices = useMemo(
-    () => list.filter((s) => matchesWords([s.label, s.key, ...s.ips].join(' ').toLowerCase(), words)),
+    () => list.filter((s) => matchesWords([sourceLabel(s), s.key, ...s.ips].join(' ').toLowerCase(), words)),
     [list, words],
   );
   const visibleDevices = useMemo(
@@ -475,7 +522,12 @@ const PriorityFinder = memo(function PriorityFinder({
   const available = (device?.ips.length ?? 0) > 0 && !moved;
   const confirmed = available || (start.kind === 'device' && start.confirmedMac === true && isMac(start.mac) && !moved);
   const searched = !!snapshot?.args.search;
-  const initialTitle = review || start.kind === 'connection' ? 'Create rule' : presets ? 'Application presets' : 'Find traffic';
+  const initialTitle =
+    review || start.kind === 'connection'
+      ? tx('priorities', 'priorityFinder.createRule')
+      : presets
+        ? tx('priorities', 'page.applicationPresets')
+        : tx('priorities', 'presetMenu.findTraffic');
   return (
     <Sheet
       open
@@ -499,7 +551,7 @@ const PriorityFinder = memo(function PriorityFinder({
           {showBack && (
             <Button type="button" variant="link" className="min-h-8 justify-self-start" onClick={back}>
               <ArrowLeftIcon />
-              Back
+              {tx('priorities', 'presetDialog.back')}
             </Button>
           )}
           <SheetTitle ref={title} tabIndex={-1}>
@@ -507,12 +559,14 @@ const PriorityFinder = memo(function PriorityFinder({
           </SheetTitle>
           <SheetDescription>
             {review
-              ? 'Review the exact match before adding it to your rules.'
+              ? tx('priorities', 'priorityFinder.reviewTheExactMatchBeforeAddingIt')
               : presets
-                ? 'Choose a preset for ' + (device?.label ?? 'this device') + '.'
+                ? tx('priorities', 'priorityFinder.chooseAPresetFor') +
+                  (device ? sourceLabel(device) : tx('priorities', 'priorityFinder.thisDevice')) +
+                  '.'
                 : guide
-                  ? 'Find the connection for ' + guide.name + '.'
-                  : 'Start the game or call on your device, then look for it here.'}
+                  ? tx('priorities', 'priorityFinder.findTheConnectionFor') + guide.name + '.'
+                  : tx('priorities', 'priorityFinder.startTheGameOrCallOnYour')}
           </SheetDescription>
         </header>
         <div
@@ -524,7 +578,7 @@ const PriorityFinder = memo(function PriorityFinder({
           }
         >
           {!arrived ? (
-            <p role="status">Checking the device…</p>
+            <p role="status">{tx('priorities', 'priorityFinder.checkingTheDevice')}</p>
           ) : review ? (
             <RuleReview
               review={review}
@@ -569,12 +623,17 @@ const PriorityFinder = memo(function PriorityFinder({
                   <h3 className="font-semibold">{guide.name}</h3>
                   <p>{guide.hint}</p>
                   <p>
-                    {device
-                      ? snapshot
-                        ? 'Compare two complete readings with the same filters, then review a connection.'
-                        : 'Read connections first, then compare while the app is in use.'
-                      : 'Pick a device to check its connections.'}{' '}
-                    A connection alone can’t confirm the app.
+                    <T
+                      ns="priorities"
+                      k="priorityFinder.aConnectionAloneCantConfirmTheApp"
+                      values={{
+                        value: device
+                          ? snapshot
+                            ? tx('priorities', 'priorityFinder.compareTwoCompleteReadingsWithTheSame')
+                            : tx('priorities', 'priorityFinder.readConnectionsFirstThenCompareWhileThe')
+                          : tx('priorities', 'priorityFinder.pickADeviceToCheckItsConnections'),
+                      }}
+                    />
                   </p>
                   <Button
                     type="button"
@@ -585,36 +644,54 @@ const PriorityFinder = memo(function PriorityFinder({
                       setGuide(undefined);
                     }}
                   >
-                    Clear guide
+                    {tx('priorities', 'priorityFinder.clearGuide')}
                   </Button>
                 </section>
               )}
               {selected && <SourceLine source={selected} />}
               {error !== '' && (
                 <p role="alert" className="text-destructive">
-                  Could not read connections. {error}
+                  <T ns="priorities" k="priorityFinder.couldNotReadConnections" values={{ error }} />
                 </p>
               )}
               {snapshot && (!device || !scoped || ownScope) && (
                 <div className="grid gap-1 text-xs">
                   <p role="status" className="font-medium">
-                    Snapshot · taken at {stamp(snapshot.at)} {searched ? '· router search' : scoped ? '· one device' : ''}
+                    <T
+                      ns="priorities"
+                      k="priorityFinder.snapshotTakenAt"
+                      values={{
+                        value: stamp(snapshot.at),
+                        value2: searched
+                          ? tx('priorities', 'priorityFinder.routerSearch')
+                          : scoped
+                            ? tx('priorities', 'priorityFinder.oneDevice')
+                            : '',
+                      }}
+                    />
                   </p>
                   {snapshot.cut > 0 && (
                     <p>
-                      Showing {snapshot.rows.length} of {snapshot.rows.length + snapshot.cut} matches in this reading.
+                      {tx('priorities', 'priorityFinder.showing')} {snapshot.rows.length} {tx('priorities', 'priorityFinder.of')}{' '}
+                      {snapshot.rows.length + snapshot.cut} {tx('priorities', 'priorityFinder.matchesInThisReading')}
                     </p>
                   )}
                   {snapshot.partial && (
-                    <p className="text-warning">Table partially read. Missing traffic may be outside this sample.</p>
+                    <p className="text-warning">{tx('priorities', 'priorityFinder.tablePartiallyReadMissingTrafficMayBe')}</p>
                   )}
-                  {snapshot.limited && <p>Owner summary limited to 256 addresses. Enter a device IP to look it up directly.</p>}
+                  {snapshot.limited && <p>{tx('priorities', 'priorityFinder.ownerSummaryLimitedTo256AddressesEnter')}</p>}
                   {baseline && (
                     <p>
-                      Earlier snapshot · {stamp(baseline.at)}.{' '}
-                      {canCompare
-                        ? 'Changes are clues only. A connection may have reused the same ports.'
-                        : 'Coverage differs or is incomplete. Only the current sample is shown.'}
+                      <T
+                        ns="priorities"
+                        k="priorityFinder.earlierSnapshot"
+                        values={{
+                          value: stamp(baseline.at),
+                          value2: canCompare
+                            ? tx('priorities', 'priorityFinder.changesAreCluesOnlyAConnectionMay')
+                            : tx('priorities', 'priorityFinder.coverageDiffersOrIsIncompleteOnlyThe'),
+                        }}
+                      />
                     </p>
                   )}
                 </div>
@@ -630,7 +707,11 @@ const PriorityFinder = memo(function PriorityFinder({
                     }}
                   >
                     <RefreshCwIcon />
-                    {pending ? 'Reading…' : device && (!snapshot || (scoped && !ownScope)) ? 'Read connections' : 'Refresh'}
+                    {pending
+                      ? tx('priorities', 'priorityFinder.reading')
+                      : device && (!snapshot || (scoped && !ownScope))
+                        ? tx('priorities', 'priorityFinder.readConnections')
+                        : tx('priorities', 'priorityFinder.refresh')}
                   </Button>
                 )}
                 {device && confirmed && (
@@ -643,7 +724,7 @@ const PriorityFinder = memo(function PriorityFinder({
                       choosePreset(true);
                     }}
                   >
-                    Use preset
+                    {tx('priorities', 'priorityFinder.usePreset')}
                   </Button>
                 )}
                 {device && (
@@ -656,27 +737,29 @@ const PriorityFinder = memo(function PriorityFinder({
                       });
                     }}
                   >
-                    Add rule manually
+                    {tx('priorities', 'priorityFinder.addRuleManually')}
                   </Button>
                 )}
                 {Number.isFinite(cooldown) && cooldown > 0 && (
-                  <span className="text-xs text-muted-foreground">Read again in {cooldown} s</span>
+                  <span className="text-xs text-muted-foreground">
+                    <T ns="priorities" k="priorityFinder.readAgainInS" values={{ cooldown }} />
+                  </span>
                 )}
               </div>
               {!device ? (
                 <>
                   <Input
                     type="search"
-                    aria-label="Search devices"
+                    aria-label={tx('priorities', 'priorityFinder.searchDevices')}
                     value={query}
                     onChange={(e) => {
                       search(e.target.value);
                       show(limit);
                     }}
-                    placeholder="Search name, IP or MAC"
+                    placeholder={tx('priorities', 'priorityFinder.searchNameIPOrMAC')}
                   />
                   {visibleDevices.length === 0 && !pending && (
-                    <p>No matching devices in this reading. Try another address or read again.</p>
+                    <p>{tx('priorities', 'priorityFinder.noMatchingDevicesInThisReadingTry')}</p>
                   )}
                   {snapshot?.limited === true && usableOwner(query.trim(), context) && visibleDevices.length === 0 && (
                     <Button
@@ -686,7 +769,7 @@ const PriorityFinder = memo(function PriorityFinder({
                         select(sourceOf(query.trim(), index), false, '');
                       }}
                     >
-                      Look up this address
+                      {tx('priorities', 'priorityFinder.lookUpThisAddress')}
                     </Button>
                   )}
                   <ol className="grid min-w-0 divide-y">
@@ -698,23 +781,25 @@ const PriorityFinder = memo(function PriorityFinder({
                             type="button"
                             variant="outline"
                             id={'owner-' + String(i)}
-                            aria-label={'View connections for ' + source.label + ' ' + source.key}
+                            aria-label={
+                              tx('priorities', 'priorityFinder.viewConnectionsFor') + sourceLabel(source) + ' ' + source.key
+                            }
                             onClick={() => {
                               select(source, false, 'owner-' + String(i));
                             }}
                           >
-                            View connections <ChevronRightIcon />
+                            {tx('priorities', 'priorityFinder.viewConnections')} <ChevronRightIcon />
                           </Button>
                           <Button
                             type="button"
                             variant="link"
                             id={'device-preset-' + String(i)}
-                            aria-label={'Use preset for ' + source.label + ' ' + source.key}
+                            aria-label={tx('priorities', 'priorityFinder.usePresetFor') + sourceLabel(source) + ' ' + source.key}
                             onClick={() => {
                               select(source, true, 'device-preset-' + String(i));
                             }}
                           >
-                            Use preset
+                            {tx('priorities', 'priorityFinder.usePreset')}
                           </Button>
                         </div>
                       </li>
@@ -730,33 +815,41 @@ const PriorityFinder = memo(function PriorityFinder({
                         show(Math.max(shown, visibleDevices.length + limit));
                       }}
                     >
-                      Other known devices
+                      {tx('priorities', 'priorityFinder.otherKnownDevices')}
                     </Button>
                   )}
                 </>
               ) : (
                 <>
-                  {moved && <p role="alert">The address owner changed. Go back and select the device again.</p>}
+                  {moved && <p role="alert">{tx('priorities', 'priorityFinder.theAddressOwnerChangedGoBackAnd')}</p>}
                   {skipped && (
-                    <Note tone="warning" icon={<TriangleAlertIcon />} title="A routing policy skips this device">
-                      A VPN or routing policy picks this device’s route, and priority rules leave such a device alone, even for
-                      sites that go direct. A rule made here won’t match while the policy names it.
+                    <Note
+                      tone="warning"
+                      icon={<TriangleAlertIcon />}
+                      title={tx('priorities', 'priorityFinder.aRoutingPolicySkipsThisDevice')}
+                    >
+                      {tx('priorities', 'priorityFinder.aVPNOrRoutingPolicyPicksThis')}
                     </Note>
                   )}
-                  {device.ips.length === 0 && (
-                    <p>No confirmed addresses for this device. Check its address before writing a manual rule.</p>
-                  )}
+                  {device.ips.length === 0 && <p>{tx('priorities', 'priorityFinder.noConfirmedAddressesForThisDeviceCheck')}</p>}
                   {available && scoped && !ownScope && (
-                    <p>
-                      The previous reading only included connections for another device. Read connections for this device to
-                      compare its traffic.
-                    </p>
+                    <p>{tx('priorities', 'priorityFinder.thePreviousReadingOnlyIncludedConnectionsFor')}</p>
                   )}
                   {available && snapshot && (!scoped || ownScope) && (
                     <>
                       {missing > 0 && (
                         <p>
-                          {missing} tracked {missing === 1 ? 'connection is' : 'connections are'} outside this sample.
+                          <T
+                            ns="priorities"
+                            k="priorityFinder.trackedOutsideThisSample"
+                            values={{
+                              missing,
+                              value:
+                                missing === 1
+                                  ? tx('priorities', 'priorityFinder.connectionIs')
+                                  : tx('priorities', 'priorityFinder.connectionsAre'),
+                            }}
+                          />
                         </p>
                       )}
                       {((!scoped && (selectedRows.length === 0 || missing > 0 || snapshot.cut > 0)) || searched) && (
@@ -768,21 +861,25 @@ const PriorityFinder = memo(function PriorityFinder({
                             void read(scopedArgs());
                           }}
                         >
-                          Read more for this device
+                          {tx('priorities', 'priorityFinder.readMoreForThisDevice')}
                         </Button>
                       )}
                       {snapshot.partial || snapshot.cut > 0 ? (
                         <p className="text-xs text-muted-foreground">
                           {snapshot.partial
-                            ? 'Comparisons need a complete table reading. Try again when fewer connections are open.'
+                            ? tx('priorities', 'priorityFinder.comparisonsNeedACompleteTableReadingTry')
                             : scoped
-                              ? 'To compare traffic, search this device on the router for a smaller set of connections.'
-                              : 'Choose Read more for this device to get a smaller sample for comparison.'}
+                              ? tx('priorities', 'priorityFinder.toCompareTrafficSearchThisDeviceOn')
+                              : tx('priorities', 'priorityFinder.chooseReadMoreForThisDeviceTo')}
                         </p>
                       ) : comparing ? (
                         <div className="grid justify-items-start gap-2">
                           <p>
-                            Start or resume the app now. Compare against the {stamp(snapshot.at)} snapshot using the same filters.
+                            <T
+                              ns="priorities"
+                              k="priorityFinder.startOrResumeTheAppNowCompare"
+                              values={{ value: stamp(snapshot.at) }}
+                            />
                           </p>
                           <Button
                             disabled={!canRead}
@@ -791,7 +888,7 @@ const PriorityFinder = memo(function PriorityFinder({
                               void read(snapshot.args, true);
                             }}
                           >
-                            Compare now
+                            {tx('priorities', 'priorityFinder.compareNow')}
                           </Button>
                         </div>
                       ) : (
@@ -803,16 +900,16 @@ const PriorityFinder = memo(function PriorityFinder({
                             compare(true);
                           }}
                         >
-                          Compare after starting the app
+                          {tx('priorities', 'priorityFinder.compareAfterStartingTheApp')}
                         </Button>
                       )}
                       {canCompare && (
                         <Segmented
-                          label="Snapshot changes"
+                          label={tx('priorities', 'priorityFinder.snapshotChanges')}
                           value={changed ? 'changed' : 'all'}
                           options={[
-                            { value: 'all', label: 'All' },
-                            { value: 'changed', label: 'New or more data' },
+                            { value: 'all', label: tx('priorities', 'presetMenu.all') },
+                            { value: 'changed', label: tx('priorities', 'priorityFinder.newOrMoreData') },
                           ]}
                           onChange={(v) => {
                             filterChanged(v === 'changed');
@@ -822,8 +919,8 @@ const PriorityFinder = memo(function PriorityFinder({
                       )}
                       <Input
                         type="search"
-                        aria-label="Search this sample"
-                        placeholder="Search this sample by address or port"
+                        aria-label={tx('priorities', 'priorityFinder.searchThisSample')}
+                        placeholder={tx('priorities', 'priorityFinder.searchThisSampleByAddressOrPort')}
                         value={filter}
                         onChange={(e) => {
                           filterRows(e.target.value);
@@ -840,15 +937,21 @@ const PriorityFinder = memo(function PriorityFinder({
                             void read(scopedArgs(filter));
                           }}
                         >
-                          Search this device on the router
+                          {tx('priorities', 'priorityFinder.searchThisDeviceOnTheRouter')}
                         </Button>
                       )}
                       {matches.length === 0 && (
                         <p>
-                          {selectedRows.length > 0
-                            ? 'No matching connections in this sample.'
-                            : 'No connections returned for this device.'}{' '}
-                          Try a fresh snapshot or use a preset.
+                          <T
+                            ns="priorities"
+                            k="priorityFinder.tryAFreshSnapshotOrUseA"
+                            values={{
+                              value:
+                                selectedRows.length > 0
+                                  ? tx('priorities', 'priorityFinder.noMatchingConnectionsInThisSample')
+                                  : tx('priorities', 'priorityFinder.noConnectionsReturnedForThisDevice'),
+                            }}
+                          />
                         </p>
                       )}
                       <ol className="grid min-w-0 grid-cols-1 divide-y">
@@ -877,15 +980,11 @@ const PriorityFinder = memo(function PriorityFinder({
                 </>
               )}
               <details className="text-xs text-muted-foreground">
-                <summary className="cursor-pointer py-2 font-medium">What can I prioritise?</summary>
-                <p>
-                  Choose outgoing TCP or UDP from a local device. Router traffic, inbound forwards, local destinations and
-                  addresses without a usable owner are excluded. Marks and application names are unavailable.
-                </p>
-                <p>
-                  A snapshot costs router time and runs only when requested. The busiest rows can omit quiet connections. Empty or
-                  zero-byte readings can reflect missing accounting. All discovery stays on this router and browser.
-                </p>
+                <summary className="cursor-pointer py-2 font-medium">
+                  {tx('priorities', 'priorityFinder.whatCanIPrioritise')}
+                </summary>
+                <p>{tx('priorities', 'priorityFinder.chooseOutgoingTCPOrUDPFromA')}</p>
+                <p>{tx('priorities', 'priorityFinder.aSnapshotCostsRouterTimeAndRuns')}</p>
               </details>
             </>
           )}

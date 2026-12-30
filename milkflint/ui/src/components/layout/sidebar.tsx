@@ -9,10 +9,13 @@ import { useRouterMode } from '@/lib/router-mode';
 import { logout } from '@/lib/session';
 import { cn } from '@/lib/utils';
 import { PageSearch } from './page-search';
+import { GlanceButton } from './glance/glance';
 import { Snowfall, Snowman } from './snowman';
 import { ThemeToggle } from './theme-toggle';
 import { useDecorativeIcons } from '@/lib/presentation';
 import { MILK, STONE, STONE_RIM } from '@/lib/logo';
+import { useT } from '@/i18n';
+import { LanguagePicker } from './language-picker';
 
 /**
  * MilkFlint's mark: a flint, chipped to a point, half full of milk
@@ -40,6 +43,10 @@ export function Logo({ snow = false, className, ...props }: ComponentProps<'svg'
   );
 }
 
+// the product's name, the same in every language: the letters around the
+// dotless i its spark sits on
+const MARK = { before: 'MilkFl', i: '\u0131', after: 'nt' } as const;
+
 /**
  * MilkFlint's stylized wordmark: tight bold tracking with an orange spark over
  * the i in Flint, the same orange in every theme. The dotless i and the spark
@@ -53,12 +60,12 @@ export function Wordmark({ className }: { className?: string }): ReactElement {
     <span className={cn('inline-flex items-baseline leading-none font-bold tracking-[-0.042em]', className)}>
       <span className="sr-only">MilkFlint</span>
       <span aria-hidden="true" className="inline-flex items-baseline">
-        MilkFl
+        {MARK.before}
         <span className="me-[-0.042em] inline-grid items-baseline justify-items-center tracking-normal">
-          <span className="[grid-area:1/1]">{'\u0131'}</span>
+          <span className="[grid-area:1/1]">{MARK.i}</span>
           <span className="size-[0.19em] -translate-y-[calc(1ex+0.05em)] rounded-full bg-brand-spark [grid-area:1/1]" />
         </span>
-        nt
+        {MARK.after}
       </span>
     </span>
   );
@@ -69,17 +76,28 @@ export function Wordmark({ className }: { className?: string }): ReactElement {
  * its hostname, or its model while the hostname is the firmware's own name
  * (the one it comes with), which would say the name twice.
  */
-export function Brand({ board, snow }: { board: Board | undefined; snow: boolean }): ReactElement {
+export function Brand({
+  board,
+  snow,
+  onNavigate,
+}: {
+  board: Board | undefined;
+  snow: boolean;
+  onNavigate?: (() => void) | undefined;
+}): ReactElement {
+  const t = useT('shell');
   const product = board?.release?.distribution ?? 'MilkFlint';
   const named = board !== undefined && board.hostname.toLowerCase() !== product.toLowerCase() ? board.hostname : undefined;
   return (
-    <Link {...pageLink('dashboard')} className="flex min-w-0 items-center gap-3 rounded-lg">
-      <Logo snow={snow} className="size-8 shrink-0" />
-      <span className="flex min-w-0 flex-col gap-0.5">
+    <div className="-ml-1.5 flex min-w-0 items-center gap-1.5">
+      <GlanceButton onNavigate={onNavigate}>
+        <Logo snow={snow} className="size-8 shrink-0" />
+      </GlanceButton>
+      <Link {...pageLink('dashboard')} onClick={onNavigate} className="flex min-w-0 flex-col gap-0.5 rounded-lg">
         <Wordmark className="text-sm" />
-        <span className="block truncate text-xs text-sidebar-muted-foreground">{named ?? board?.model ?? 'Router'}</span>
-      </span>
-    </Link>
+        <span className="block truncate text-xs text-sidebar-muted-foreground">{named ?? board?.model ?? t('brand.router')}</span>
+      </Link>
+    </div>
   );
 }
 
@@ -121,9 +139,10 @@ export function NavLink({
 
 /** LuCI in this tab, in place of MilkFlint (as LuCI's link back does): no second tab of the router left open. */
 export function LuciLink({ className }: { className?: string }): ReactElement {
+  const t = useT('shell');
   return (
     <a href="/cgi-bin/luci/" className={cn(itemClass, className)}>
-      <span className="flex-1">Open LuCI</span>
+      <span className="flex-1">{t('luci.open')}</span>
       <ArrowRightIcon className="size-3.5 text-sidebar-muted-foreground" />
     </a>
   );
@@ -198,7 +217,7 @@ function GroupSection({
         className={cn(itemClass, 'w-full', current && 'text-sidebar-accent-foreground')}
       >
         {icons && <Icon className="size-4 text-sidebar-muted-foreground" />}
-        <span className="flex-1 text-left">{group.title}</span>
+        <span className="flex-1 text-start">{group.title}</span>
         <ChevronDownIcon
           className={cn('size-4 text-sidebar-muted-foreground transition-transform duration-fast', expanded && 'rotate-180')}
         />
@@ -231,18 +250,19 @@ export function Sidebar({
     .find((e) => e.kind === 'group' && e.group.features.some((f) => f.id === active));
   const [isOpen, toggle] = useOpenGroup(activeGroup?.kind === 'group' ? activeGroup.group.id : undefined);
   const [navRef, moreBelow] = useMoreBelow();
+  const t = useT('shell');
 
   return (
     <div data-slot="sidebar" className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
       <div className="flex flex-col gap-4 px-3 pt-4 pb-3">
         <div className="px-1.5">
-          <Brand board={board} snow={snow} />
+          <Brand board={board} snow={snow} onNavigate={onNavigate} />
         </div>
         <PageSearch {...(onNavigate !== undefined ? { onNavigate } : {})} />
       </div>
 
       <div className="relative flex min-h-0 flex-1 flex-col">
-        <nav ref={navRef} aria-label="Main" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-3">
+        <nav ref={navRef} aria-label={t('nav.main')} className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-3">
           {bands.map(({ band, entries }, i) => (
             <div key={band} className={cn('flex flex-col gap-0.5', i > 0 && 'mt-3 border-t border-sidebar-border pt-3')}>
               {entries.map((entry) =>
@@ -286,11 +306,12 @@ export function Sidebar({
       >
         <div className="flex items-center gap-1">
           <LuciLink className="flex-1" />
+          <LanguagePicker className="w-auto shrink-0" />
           <button
             type="button"
             onClick={() => void logout()}
-            aria-label="Log out"
-            title="Log out"
+            aria-label={t('logout')}
+            title={t('logout')}
             className={cn(itemClass, 'px-2.5')}
           >
             <LogOutIcon className="size-4 text-sidebar-muted-foreground" />

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import type { AddressName } from '@/lib/api/names';
 import { isIpv4, isMac } from '@/lib/schemas';
@@ -89,10 +90,10 @@ export function deviceFor(devices: PriorityDevice[], address: string): PriorityD
   return devices.find((d) => d.mac === key || d.ips.includes(key));
 }
 
-export function matchesDevice(d: PriorityDevice, search: string): boolean {
+export function matchesDevice(d: PriorityDevice, search: string, vendor?: string): boolean {
   const query = search.trim().toLowerCase();
   return (
-    [d.name ?? '', d.mac, ...d.ips].some((value) => value.toLowerCase().includes(query)) ||
+    [d.name ?? '', d.mac, vendor ?? '', ...d.ips].some((value) => value.toLowerCase().includes(query)) ||
     (d.mac.replaceAll(':', '').includes(query.replace(/[:-]/g, '')) && /[0-9a-f]/.test(query))
   );
 }
@@ -100,14 +101,22 @@ export function matchesDevice(d: PriorityDevice, search: string): boolean {
 // Keep an invalid batch intact so the user can correct it without losing lines.
 export function parseDeviceInput(text: string, selected: string[]): { add: string[]; error?: string } {
   const add = new Set<string>();
-  if (text.trim() !== '' && /^[,\s]+$/.test(text)) return { add: [], error: 'Enter an IP address, MAC address or subnet.' };
+  if (text.trim() !== '' && /^[,\s]+$/.test(text))
+    return { add: [], error: tx('priorities', 'priorityDevices.enterAnIPAddressMACAddressOr') };
   for (const token of text.split(/[\s,]+/)) {
     if (token === '') continue;
     const key = deviceKey(token);
     if (!isSourceAddress(key))
-      return { add: [], error: 'Check “' + token.slice(0, 64) + '”. Enter an IP address, MAC address or subnet.' };
+      return {
+        add: [],
+        error:
+          tx('priorities', 'priorityDevices.check') +
+          token.slice(0, 64) +
+          tx('priorities', 'priorityDevices.enterAnIPAddressMACAddressOr2'),
+      };
     if (!selected.includes(key)) add.add(key);
   }
-  if (add.size === 0 && text.trim() !== '') return { add: [], error: 'This address is already selected.' };
+  if (add.size === 0 && text.trim() !== '')
+    return { add: [], error: tx('priorities', 'priorityDevices.thisAddressIsAlreadySelected') };
   return { add: [...add] };
 }

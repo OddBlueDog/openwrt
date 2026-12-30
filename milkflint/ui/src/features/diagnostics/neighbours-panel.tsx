@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
 // Neighbours & ARP tab: live IPv4 (ARP) and IPv6 (NDP) kernel neighbour cache
 // cross-referenced with known device names, plus LuCI's active ARP scan when
 // the optional arp-scan package is installed.
@@ -15,8 +17,10 @@ import { Label } from '@/components/ui/label';
 import { Segmented } from '@/components/ui/segmented';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import type { HostHints, Lease, Lease6 } from '@/lib/api/network';
+import { namesFromRouter } from '@/lib/api/names';
+import { type HostHints, isPrivateMac, type Lease, type Lease6 } from '@/lib/api/network';
 import { formatNumber } from '@/lib/format';
+import { macVendor, useMacVendors } from '@/lib/mac-vendor';
 import { cn, errorMessage } from '@/lib/utils';
 import type { DiagnosticsCapabilities } from './api';
 import { CommandOutput } from './command-output';
@@ -32,24 +36,31 @@ import {
 } from './model';
 import { diagnosticsQueries, useArpScan } from './queries';
 
+const arpScanPackage = 'arp-scan';
+
 const ALL_DEVICES = 'all';
 
 const neighbourColumns: readonly Column<NeighbourRow>[] = [
   {
-    label: 'Address',
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.address');
+    },
     cell: (r) => <span className="font-mono text-xs font-medium break-all">{r.ip}</span>,
     sort: (r) => r.ip,
     className: 'whitespace-nowrap',
   },
   {
-    label: 'Device',
-    cell: (r) =>
-      r.hostname === undefined ? (
-        <span className="text-muted-foreground">—</span>
-      ) : (
-        <span className="font-medium">{r.hostname}</span>
-      ),
-    sort: (r) => r.hostname,
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.device');
+    },
+    cell: (r) => (
+      <div className="flex flex-col wrap-anywhere">
+        {r.hostname !== undefined && <span className="font-medium">{r.hostname}</span>}
+        {r.vendor !== undefined && <span className="text-xs text-muted-foreground">{r.vendor}</span>}
+        {r.hostname === undefined && r.vendor === undefined && <span className="text-muted-foreground">—</span>}
+      </div>
+    ),
+    sort: (r) => r.hostname ?? r.vendor,
   },
   {
     label: 'MAC',
@@ -63,43 +74,84 @@ const neighbourColumns: readonly Column<NeighbourRow>[] = [
     className: 'whitespace-nowrap',
   },
   {
-    label: 'Interface',
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.interface');
+    },
     cell: (r) => <span className="font-mono text-xs text-muted-foreground">{r.dev}</span>,
     sort: (r) => r.dev,
     className: 'whitespace-nowrap',
   },
   {
-    label: 'Protocol',
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.protocol');
+    },
     cell: (r) => <span className="text-xs text-muted-foreground">{r.family === 'ipv6' ? 'IPv6' : 'IPv4'}</span>,
     sort: (r) => r.family,
     className: 'whitespace-nowrap',
   },
   {
-    label: 'State',
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.state');
+    },
     cell: (r) => <Badge variant={r.stateInfo.tone}>{r.stateInfo.label}</Badge>,
     sort: (r) => r.stateInfo.rank,
     className: 'text-right whitespace-nowrap',
   },
 ];
 
-const arpScanColumns: readonly Column<ArpScanHost>[] = [
+type ScanRow = ArpScanHost & { hostname: string | undefined };
+
+const arpScanColumns: readonly Column<ScanRow>[] = [
   {
-    label: 'IP address',
-    cell: (h) => <span className="font-mono text-xs font-medium">{h.ip}</span>,
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.iPAddress');
+    },
+    cell: (h) => (
+      <div className="flex flex-col items-start gap-0.5">
+        {h.hostname !== undefined && <span className="font-medium wrap-anywhere">{h.hostname}</span>}
+        <span className="font-mono text-xs">{h.ip}</span>
+        {h.vlan !== undefined && <span className="text-xs text-muted-foreground">VLAN {h.vlan}</span>}
+        {h.sharedIp === true && <Badge variant="warning">{tx('diagnostics', 'neighboursPanel.sharedIp')}</Badge>}
+      </div>
+    ),
     sort: (h) => h.ip,
-    className: 'whitespace-nowrap',
   },
   {
-    label: 'MAC address',
-    cell: (h) => <span className="font-mono text-xs">{h.mac}</span>,
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.mACAddress');
+    },
+    cell: (h) => (
+      <div className="flex flex-col text-xs">
+        <span className="font-mono">{h.mac}</span>
+        {isPrivateMac(h.mac) && <span className="text-muted-foreground">{tx('device-control', 'device.privateMac')}</span>}
+      </div>
+    ),
     sort: (h) => h.mac,
     className: 'whitespace-nowrap',
   },
   {
-    label: 'Vendor',
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.vendor');
+    },
     cell: (h) => h.vendor ?? <span className="text-muted-foreground">—</span>,
     sort: (h) => h.vendor,
-    className: 'w-full',
+    className: 'wrap-anywhere',
+  },
+  {
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.replyTime');
+    },
+    cell: (h) => (h.rttMs === undefined ? '—' : `${formatNumber(h.rttMs, 3)} ms`),
+    sort: (h) => h.rttMs,
+    className: 'text-right whitespace-nowrap tabular',
+  },
+  {
+    get label(): string {
+      return tx('diagnostics', 'neighboursPanel.replies');
+    },
+    cell: (h) => formatNumber(h.replies),
+    sort: (h) => h.replies,
+    className: 'text-right tabular',
   },
 ];
 
@@ -123,7 +175,9 @@ export function NeighboursPanel({
   const activeScanDevice = scanDevices.some((d) => d.device === scanDevice) ? scanDevice : (scanDevices[0]?.device ?? '');
   const arpScan = useArpScan();
   const id = useId();
-  const scanResult = arpScan.data;
+  const sameInterface = arpScan.variables?.device === activeScanDevice;
+  const scanResult = sameInterface ? arpScan.data : undefined;
+  const vendors = useMacVendors(active);
 
   const neighboursQuery = useQuery({
     ...diagnosticsQueries.neighbours(),
@@ -131,8 +185,12 @@ export function NeighboursPanel({
   });
 
   const enriched = useMemo(
-    () => (neighboursQuery.data === undefined ? [] : enrichNeighbours(neighboursQuery.data, hints, leases)),
-    [neighboursQuery.data, hints, leases],
+    () =>
+      enrichNeighbours(neighboursQuery.data ?? [], hints, leases).map((r) => ({
+        ...r,
+        vendor: macVendor(r.mac, vendors),
+      })),
+    [neighboursQuery.data, hints, leases, vendors],
   );
 
   const devicesInTable = useMemo(() => [...new Set(enriched.map((r) => r.dev))].sort(), [enriched]);
@@ -143,12 +201,18 @@ export function NeighboursPanel({
     [enriched, family, activeDeviceFilter, query],
   );
 
-  const reachableCount = useMemo(
-    () => enriched.filter((r) => r.stateInfo.label === 'Reachable' || r.stateInfo.label === 'Permanent').length,
-    [enriched],
-  );
+  const reachableCount = useMemo(() => enriched.filter((r) => r.stateInfo.tone === 'success').length, [enriched]);
 
-  const scannedHosts = useMemo(() => (scanResult === undefined ? [] : parseArpScanOutput(scanResult.stdout)), [scanResult]);
+  const scannedHosts = useMemo(() => {
+    if (scanResult === undefined) return [];
+    // Match by MAC only. Two replies for one IP may belong to different hosts.
+    const names = namesFromRouter(leases, hints, []);
+    return parseArpScanOutput(scanResult.stdout).map((h) => ({
+      ...h,
+      hostname: names.get(h.mac),
+      vendor: h.vendor ?? macVendor(h.mac, vendors),
+    }));
+  }, [scanResult, hints, leases, vendors]);
 
   const runScan = (e: SyntheticEvent<HTMLFormElement>): void => {
     e.preventDefault();
@@ -160,12 +224,15 @@ export function NeighboursPanel({
     <div className="flex flex-col gap-4">
       <Card className="pb-0">
         <CardHeading
-          title="Neighbour table (ARP & NDP)"
-          description="IPv4 ARP and IPv6 neighbour entries currently known to the router’s kernel, refreshed every 10 s while open."
+          title={tx('diagnostics', 'neighboursPanel.neighbourTableARPNDP')}
+          description={tx('diagnostics', 'neighboursPanel.iPv4ARPAndIPv6NeighbourEntriesCurrently')}
           status={
             neighboursQuery.data === undefined
               ? undefined
-              : `${formatNumber(enriched.length)} ${enriched.length === 1 ? 'entry' : 'entries'} · ${formatNumber(reachableCount)} reachable`
+              : tx('diagnostics', 'neighboursPanel.reachableCount', {
+                  count: enriched.length,
+                  reachable: formatNumber(reachableCount),
+                })
           }
           action={
             <Button
@@ -178,20 +245,25 @@ export function NeighboursPanel({
               }}
             >
               <RefreshCwIcon className={cn(neighboursQuery.isFetching && 'animate-spin')} aria-hidden />
-              Refresh
+              {tx('diagnostics', 'neighboursPanel.refresh')}
             </Button>
           }
         />
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b px-5 pb-4">
-          <Segmented label="Neighbour protocol" value={family} options={NEIGHBOUR_FAMILY_OPTIONS} onChange={setFamily} />
+          <Segmented
+            label={tx('diagnostics', 'neighboursPanel.neighbourProtocol')}
+            value={family}
+            options={NEIGHBOUR_FAMILY_OPTIONS}
+            onChange={setFamily}
+          />
           {devicesInTable.length > 1 && (
             <Select value={activeDeviceFilter} onValueChange={setDeviceFilter}>
-              <SelectTrigger aria-label="Filter by interface" className="w-40">
+              <SelectTrigger aria-label={tx('diagnostics', 'neighboursPanel.filterByInterface')} className="w-40">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ALL_DEVICES}>All interfaces</SelectItem>
+                <SelectItem value={ALL_DEVICES}>{tx('diagnostics', 'neighboursPanel.allInterfaces')}</SelectItem>
                 {devicesInTable.map((dev) => (
                   <SelectItem key={dev} value={dev}>
                     {dev}
@@ -208,8 +280,8 @@ export function NeighboursPanel({
             <Input
               type="search"
               value={query}
-              placeholder="Find by address, MAC, device or state"
-              aria-label="Find a neighbour by address, MAC, device or state"
+              placeholder={tx('diagnostics', 'neighboursPanel.findByAddressMACDeviceOrState')}
+              aria-label={tx('diagnostics', 'neighboursPanel.findANeighbourByAddressMACDevice')}
               className="pl-9"
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -220,24 +292,32 @@ export function NeighboursPanel({
 
         {neighboursQuery.isPending ? (
           <div role="status" className="flex flex-col gap-3 px-5 py-4">
-            <span className="sr-only">Reading the neighbour table…</span>
+            <span className="sr-only">{tx('diagnostics', 'neighboursPanel.readingTheNeighbourTable')}</span>
             {Array.from({ length: 5 }, (_, i) => (
               <Skeleton key={i} className="h-8" />
             ))}
           </div>
         ) : neighboursQuery.error !== null && neighboursQuery.data === undefined ? (
           <div className="px-5 py-4">
-            <Note tone="destructive" icon={<TriangleAlertIcon />} title="Couldn’t read the neighbour table">
+            <Note
+              tone="destructive"
+              icon={<TriangleAlertIcon />}
+              title={tx('diagnostics', 'neighboursPanel.couldntReadTheNeighbourTable')}
+            >
               {errorMessage(neighboursQuery.error)}
             </Note>
           </div>
         ) : (
           <DataTable
-            label="Neighbour table"
+            label={tx('diagnostics', 'neighboursPanel.neighbourTable')}
             columns={neighbourColumns}
             rows={filtered}
             rowKey={(r) => r.key}
-            empty={enriched.length === 0 ? 'No neighbour entries in the kernel cache.' : 'No neighbour matches that filter.'}
+            empty={
+              enriched.length === 0
+                ? tx('diagnostics', 'neighboursPanel.noNeighbourEntriesInTheKernelCache')
+                : tx('diagnostics', 'neighboursPanel.noNeighbourMatchesThatFilter')
+            }
             framed={false}
             inset
             wide="md"
@@ -247,11 +327,12 @@ export function NeighboursPanel({
                   <div className="flex min-w-0 flex-col">
                     <span className="font-mono text-xs font-medium break-all">{r.ip}</span>
                     {r.hostname !== undefined && <span className="text-xs text-muted-foreground">{r.hostname}</span>}
+                    {r.vendor !== undefined && <span className="text-xs wrap-anywhere text-muted-foreground">{r.vendor}</span>}
                   </div>
                   <Badge variant={r.stateInfo.tone}>{r.stateInfo.label}</Badge>
                 </div>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-                  <span className="font-mono">{r.mac ?? 'No MAC'}</span>
+                  <span className="font-mono">{r.mac ?? tx('diagnostics', 'neighboursPanel.noMAC')}</span>
                   <span className="font-mono">{r.dev}</span>
                   <span>{r.family === 'ipv6' ? 'IPv6' : 'IPv4'}</span>
                 </div>
@@ -263,18 +344,18 @@ export function NeighboursPanel({
 
       <Card>
         <CardHeading
-          title="ARP scan"
-          description="Actively probe a local subnet with ARP requests to discover devices that have not recently sent traffic."
+          title={tx('diagnostics', 'neighboursPanel.aRPScan')}
+          description={tx('diagnostics', 'neighboursPanel.activelyProbeALocalSubnetWithARP')}
         />
         <CardContent className="flex flex-col gap-4">
           {capabilities.tools.arp_scan ? (
             <>
               <form onSubmit={runScan} className="flex flex-wrap items-end gap-3">
                 <div className="flex min-w-52 flex-col gap-1.5">
-                  <Label htmlFor={`${id}-scan-dev`}>Local interface</Label>
-                  <Select value={activeScanDevice} onValueChange={setScanDevice}>
+                  <Label htmlFor={`${id}-scan-dev`}>{tx('diagnostics', 'neighboursPanel.localInterface')}</Label>
+                  <Select value={activeScanDevice} onValueChange={setScanDevice} disabled={arpScan.isPending}>
                     <SelectTrigger id={`${id}-scan-dev`} className="w-60">
-                      <SelectValue placeholder="Choose an interface" />
+                      <SelectValue placeholder={tx('diagnostics', 'neighboursPanel.chooseAnInterface')} />
                     </SelectTrigger>
                     <SelectContent>
                       {scanDevices.map((d) => (
@@ -287,12 +368,14 @@ export function NeighboursPanel({
                 </div>
                 <Button type="submit" disabled={arpScan.isPending || activeScanDevice === ''}>
                   {arpScan.isPending ? <LoaderCircleIcon className="animate-spin" aria-hidden /> : <PlayIcon aria-hidden />}
-                  {arpScan.isPending ? 'Scanning…' : 'Run ARP scan'}
+                  {arpScan.isPending
+                    ? tx('diagnostics', 'neighboursPanel.scanning')
+                    : tx('diagnostics', 'neighboursPanel.runARPScan')}
                 </Button>
               </form>
 
-              {arpScan.error !== null && (
-                <Note tone="destructive" icon={<TriangleAlertIcon />} title="ARP scan failed">
+              {sameInterface && arpScan.error !== null && (
+                <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('diagnostics', 'neighboursPanel.aRPScanFailed')}>
                   {errorMessage(arpScan.error)}
                 </Note>
               )}
@@ -302,25 +385,27 @@ export function NeighboursPanel({
                   {scannedHosts.length > 0 && (
                     <div className="border-t pt-4">
                       <DataTable
-                        label="ARP scan results"
+                        label={tx('diagnostics', 'neighboursPanel.aRPScanResults')}
                         columns={arpScanColumns}
                         rows={scannedHosts}
                         rowKey={(h) => `${h.ip}|${h.mac}`}
-                        empty="No hosts responded."
+                        empty={tx('diagnostics', 'neighboursPanel.emptyNoHostsResponded')}
                         framed={false}
-                        wide="sm"
+                        wide="md"
                       />
                     </div>
                   )}
-                  <CommandOutput result={scanResult} title="arp-scan output" />
+                  <CommandOutput result={scanResult} title={tx('diagnostics', 'neighboursPanel.arpScanOutput')} />
                 </div>
               )}
             </>
           ) : (
             <Note tone="info" icon={<InfoIcon />}>
-              Active ARP scanning uses the optional <span className="font-mono text-xs">arp-scan</span> package (not installed by
-              default). Install it via <span className="font-mono text-xs">apk add arp-scan</span> if you need active subnet
-              sweeps; the live ARP and IPv6 NDP table above already shows every neighbour the router has heard.
+              {tx('diagnostics', 'neighboursPanel.activeARPScanningUsesTheOptional')}{' '}
+              <span className="font-mono text-xs">{arpScanPackage}</span>{' '}
+              {tx('diagnostics', 'neighboursPanel.packageNotInstalledByDefaultInstallIt')}{' '}
+              <span className="font-mono text-xs">apk add arp-scan</span>
+              {carryOn(tx('diagnostics', 'neighboursPanel.ifYouNeedActiveSubnetSweepsThe'))}
             </Note>
           )}
         </CardContent>

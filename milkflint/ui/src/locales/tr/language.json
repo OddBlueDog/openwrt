@@ -1,0 +1,18 @@
+{
+  "choose.title": "Bu yönlendiricinin dili",
+  "choose.description": "Bu sayfaları açan her cihaz burada seçilen dili gösterir. Otomatik, her cihaza tarayıcısının dilini gösterir (bu dillerden biriyse).",
+  "choose.label": "Dil",
+  "auto.label": "Otomatik",
+  "auto.hint": "Her cihazın tarayıcı dili. Bu cihazda: {name}.",
+  "partial": "{share, number, percent} çevrildi. Gerisi İngilizce görünür.",
+  "luci.title": "LuCI",
+  "luci.description": "LuCI’deki gelişmiş ayarlar, LuCI’de bu dil varsa bu dili kullanır. LuCI’nin dilleri, paket yöneticisiyle eklenen paketler olarak gelir.",
+  "luci.following": "LuCI’nin dili: {name}.",
+  "luci.auto": "LuCI, sahip olduğu paketlerden her tarayıcının dilini gösterir: {list}.",
+  "luci.autoNone": "LuCI’de dil paketi yok, bu yüzden İngilizce görünür.",
+  "luci.missing": "LuCI’de {name} paketi yok, bu yüzden İngilizce görünür. Eklemek için yönlendiricide <code>apk update && apk add luci-i18n-base-{pack}</code> komutunu çalıştırın, sonra burada {name} dilini yeniden seçin.",
+  "luci.none": "LuCI’nin {name} çevirisi yok, bu yüzden İngilizce görünür.",
+  "about.title": "Çeviriler hakkında",
+  "about.body": "Arayüzün özgün dili İngilizcedir. Diğer diller için yapay zekâdan ve makine çevirisinden yararlandık. Hata görürseniz düzeltme önerilerinizi bekliyoruz. Henüz çevrilmemiş metinler İngilizce görünür.",
+  "error.notSaved": "Yönlendirici dili kaydetmedi ({error})."
+}

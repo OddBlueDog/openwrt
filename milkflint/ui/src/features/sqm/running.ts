@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { midSentence } from '@/i18n/intl';
 // Whether CAKE runs as the Smart Queue page saved it: tc's qdiscs
 // (milkflint.sqm_status) against the internet's queue. sqm-scripts reports a
 // start as done even when tc refused a CAKE (downloads then pass unshaped),
@@ -17,7 +19,8 @@ function rootCake(qdiscs: readonly CakeQdisc[], device: string): CakeQdisc | und
   return qdiscs.find((q) => q.dev === device && (q.kind === 'cake_mq' || q.parent === undefined));
 }
 
-const kindName = (kind: CakeQdisc['kind']): string => (kind === 'cake_mq' ? 'multi-queue CAKE' : 'one CAKE');
+const kindName = (kind: CakeQdisc['kind']): string =>
+  kind === 'cake_mq' ? tx('sqm', 'running.multiQueueCAKE') : tx('sqm', 'running.oneCAKE');
 
 /**
  * What's not as saved, as sentences; none when it all is. A queue without
@@ -29,23 +32,25 @@ export function shapingProblems(queue: Section | undefined, qdiscs: readonly Cak
   const on = bool(queue, 'enabled');
   const useMq = bool(queue, 'use_mq');
   const egress = str(queue, 'use_mq_egress');
+  // a varying line's speed is moved as it goes (./varying.ts)
+  const varying = bool(queue, 'autorate');
   const directions = [
     {
-      name: 'Downloads',
+      name: tx('sqm', 'running.downloads'),
       dev: ifbOf(device),
       kbit: Number(str(queue, 'download') ?? '0'),
       // sqm makes the ifb with a queue per CPU for multi-queue
       kind: useMq ? 'cake_mq' : 'cake',
-      // autorate-ingress: CAKE sets its own speed
-      autorate: words(str(queue, 'iqdisc_opts')).includes('autorate-ingress'),
+      // whether the speed moves: autorate-ingress is CAKE setting its own
+      autorate: varying || words(str(queue, 'iqdisc_opts')).includes('autorate-ingress'),
     },
     {
-      name: 'Uploads',
+      name: tx('sqm', 'running.uploads'),
       dev: device,
       kbit: Number(str(queue, 'upload') ?? '0'),
       // multi-queue only where the device sends on several queues (pppoe-wan has one): either then
       kind: (egress === undefined ? useMq : egress === '1') ? undefined : 'cake',
-      autorate: false,
+      autorate: varying,
     },
   ] as const;
 
@@ -55,19 +60,27 @@ export function shapingProblems(queue: Section | undefined, qdiscs: readonly Cak
     const want = on && Number.isFinite(d.kbit) && d.kbit > 0;
     const cake = rootCake(qdiscs, d.dev);
     if (want && cake === undefined) {
-      problems.push(`${d.name} aren’t shaped: there’s no CAKE on ${d.dev}.`);
+      problems.push(tx('sqm', 'running.arentShapedTheresNoCAKEOn', { name: d.name, dev: d.dev }));
     } else if (!want && cake !== undefined) {
       problems.push(
-        `CAKE still shapes ${d.name.toLowerCase()} on ${d.dev}, though ${on ? 'their speed is 0' : 'Smart Queue is off'}.`,
+        tx('sqm', 'running.cAKEStillShapesOnThough', {
+          value: midSentence(d.name),
+          dev: d.dev,
+          value2: on ? tx('sqm', 'running.theirSpeedIs0') : tx('sqm', 'running.smartQueueIsOff'),
+        }),
       );
     } else if (cake !== undefined) {
       if (d.kind !== undefined && cake.kind !== d.kind)
-        problems.push(`${d.name} run ${kindName(cake.kind)}, not ${kindName(d.kind)} as saved.`);
+        problems.push(tx('sqm', 'running.runNotAsSaved', { name: d.name, value: kindName(cake.kind), value2: kindName(d.kind) }));
       const bandwidth = cake.options?.bandwidth;
       const bits = typeof bandwidth === 'number' ? bandwidth * 8 : 0;
       if (!d.autorate && (typeof bandwidth === 'number' || bandwidth === 'unlimited') && Math.round(bits / 1000) !== d.kbit) {
         problems.push(
-          `${d.name} are shaped at ${bits === 0 ? 'no limit' : formatBitrate(bits)}, not the ${formatBitrate(d.kbit * 1000)} saved.`,
+          tx('sqm', 'running.areShapedAtNotTheSaved', {
+            name: d.name,
+            value: bits === 0 ? tx('sqm', 'running.noLimit') : formatBitrate(bits),
+            value2: formatBitrate(d.kbit * 1000),
+          }),
         );
       }
     }

@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { themeName } from './texts';
 // Themes: how the interface looks. The theme in use is the router's, so every
 // device that opens the interface shows it; light or dark is each device's
 // own. Built-in themes can be customised into your own, kept on the router.
@@ -34,11 +37,19 @@ function sourceFor(path: string, view: ReturnType<typeof useThemes>): EditorSour
     return { id: mine.id, name: mine.name, base: baseOf(mine, builtIn), colors: mine.colors };
   if (action !== 'new') return undefined;
   if (mine !== undefined)
-    return { name: `${mine.name} copy`.slice(0, 40), base: baseOf(mine, builtIn), colors: structuredClone(mine.colors) };
+    return {
+      name: tx('themes', 'page.copyName', { name: mine.name }).slice(0, 40),
+      base: baseOf(mine, builtIn),
+      colors: structuredClone(mine.colors),
+    };
   const theme = view.builtIn.find((t) => t.id === id);
   return theme === undefined
     ? undefined
-    : { name: `My ${theme.name}`.slice(0, 40), base: theme, colors: { light: {}, dark: {} } };
+    : {
+        name: tx('themes', 'page.myName', { name: themeName(theme) }).slice(0, 40),
+        base: theme,
+        colors: { light: {}, dark: {} },
+      };
 }
 
 /** How many pairs of an imported theme are below WCAG 2.2 AA, counted as the editor counts them. */
@@ -52,15 +63,15 @@ function SchemePicker(): ReactElement {
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-sm text-muted-foreground" id="themes-scheme-label">
-        On this device
+        {tx('themes', 'page.scheme.title')}
       </span>
       <Segmented<SchemeChoice>
-        label="Light or dark on this device"
+        label={tx('themes', 'page.scheme.label')}
         value={choice}
         options={[
-          { value: 'light', label: 'Light' },
-          { value: 'system', label: 'Match device' },
-          { value: 'dark', label: 'Dark' },
+          { value: 'light', label: tx('themes', 'page.scheme.light') },
+          { value: 'system', label: tx('themes', 'page.scheme.system') },
+          { value: 'dark', label: tx('themes', 'page.scheme.dark') },
         ]}
         onChange={setTheme}
       />
@@ -91,13 +102,13 @@ export function ThemesPage(): ReactElement {
     }
   };
   const pick = (theme: Theme): void => {
-    void run(() => pickTheme.mutateAsync(theme.id), `${theme.name} is in use.`);
+    void run(() => pickTheme.mutateAsync(theme.id), tx('themes', 'page.isInUse', { value: themeName(theme) }));
   };
 
   const importFile = async (file: File): Promise<void> => {
     setState({ phase: 'applying' });
     const failed = (message: string): void => {
-      setState({ phase: 'failed', title: 'Couldn’t import that file', message });
+      setState({ phase: 'failed', title: tx('themes', 'page.couldntImportThatFile'), message });
     };
     const read = await openThemeFile(file);
     if (!read.ok) {
@@ -107,7 +118,12 @@ export function ThemesPage(): ReactElement {
     try {
       const added = await addTheme.mutateAsync(read.value);
       setHardToSee(pairsBelow(added) > 0 ? added.id : undefined);
-      setState({ phase: 'done', nothingChanged: false, title: 'Theme imported', note: `${added.name} is with your themes.` });
+      setState({
+        phase: 'done',
+        nothingChanged: false,
+        title: tx('themes', 'page.themeImported'),
+        note: tx('themes', 'page.isWithYourThemes', { name: added.name }),
+      });
     } catch (e) {
       failed(errorMessage(e));
     }
@@ -133,20 +149,16 @@ export function ThemesPage(): ReactElement {
 
   return (
     <>
-      <PageHeader
-        title="Themes"
-        description="How the interface looks on every device that opens it. Light or dark is each device’s own choice."
-        actions={<SchemePicker />}
-      />
+      <PageHeader title={tx('themes', 'page.themes')} description={tx('themes', 'page.description')} actions={<SchemePicker />} />
       <div className="flex flex-col gap-8">
         {path !== '' && (
           <Note tone="warning" icon={<TriangleAlertIcon />}>
-            That theme isn’t on this router any more, so here are the ones that are.
+            {tx('themes', 'page.missing')}
           </Note>
         )}
         <section aria-labelledby="themes-built-in" className="flex flex-col gap-3">
           <h2 id="themes-built-in" className="text-base font-semibold">
-            Built in
+            {tx('themes', 'page.builtIn')}
           </h2>
           <ThemeGrid
             themes={view.builtIn}
@@ -164,7 +176,7 @@ export function ThemesPage(): ReactElement {
         <section aria-labelledby="themes-yours" className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 id="themes-yours" className="text-base font-semibold">
-              Your themes
+              {tx('themes', 'page.yours')}
             </h2>
             <Button
               size="sm"
@@ -175,12 +187,12 @@ export function ThemesPage(): ReactElement {
               }}
             >
               <UploadIcon />
-              Import a theme
+              {tx('themes', 'page.importATheme')}
             </Button>
             <input
               ref={filePicker}
               type="file"
-              aria-label="Theme file"
+              aria-label={tx('themes', 'page.themeFile')}
               accept=".json,application/json"
               hidden
               onChange={(e) => {
@@ -191,24 +203,37 @@ export function ThemesPage(): ReactElement {
             />
           </div>
           {warned !== undefined && below > 0 && (
-            <Note tone="warning" icon={<TriangleAlertIcon />} title={`Some text or lines in ${warned.name} are hard to see`}>
-              {below} colour {below === 1 ? 'pair is' : 'pairs are'} below WCAG 2.2 AA.{' '}
-              <Link {...pageLink('themes', `edit/${warned.id}`)} className="link">
-                Edit it
-              </Link>{' '}
-              to see which.
+            <Note
+              tone="warning"
+              icon={<TriangleAlertIcon />}
+              title={tx('themes', 'page.someTextOrLinesInAreHard', { name: warned.name })}
+            >
+              <T
+                ns="themes"
+                k="page.pairsBelow"
+                values={{
+                  count: below,
+                  link: (c) => (
+                    <Link {...pageLink('themes', `edit/${warned.id}`)} className="link">
+                      {c}
+                    </Link>
+                  ),
+                }}
+              />
             </Note>
           )}
           {view.custom.length === 0 ? (
-            <p className="max-w-prose text-sm text-muted-foreground">
-              None yet. Customise a theme above to change its colours and keep it as your own, or import one from a file.
-            </p>
+            <p className="max-w-prose text-sm text-muted-foreground">{tx('themes', 'page.noneYetCustomiseAThemeAboveTo')}</p>
           ) : (
             <ThemeGrid
               themes={view.custom.map((c) => c.theme)}
               current={view.current}
               busy={busy}
               custom
+              describe={(t) => {
+                const mine = view.custom.find((c) => c.saved.id === t.id);
+                return mine && tx('themes', 'page.yourOwnFrom', { name: themeName(baseOf(mine.saved, builtIn)) });
+              }}
               actionsFor={(t) => ({
                 onUse: () => {
                   pick(t);
@@ -220,7 +245,7 @@ export function ThemesPage(): ReactElement {
                   if (mine !== undefined) saveThemeFile(mine.saved);
                 },
                 onDelete: () => {
-                  void run(() => deleteTheme.mutateAsync(t.id), `${t.name} is gone from the router.`);
+                  void run(() => deleteTheme.mutateAsync(t.id), tx('themes', 'page.note.deleted', { name: t.name }));
                 },
               })}
             />

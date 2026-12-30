@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // The Wi-Fi settings both Wi-Fi pages edit, as one form per band: what's read
 // from the wireless config (and milkflint.wifi), what each choice may be, and
 // what a save writes. Networks & radios (page.tsx) edits a band's network and
@@ -19,11 +21,11 @@ import { blockOf } from './channels';
 import { type HoldBack, holdBackValues } from './hold-back';
 import { type MuruSetting, muruDriverOptions } from './muru';
 import type { NetStandard } from './net-standard';
-import { keyError } from './security';
+import { isRawKey, isWpa2, keyError } from './security';
 import { type SprSetting, sprDriverMode, sprOption, sprRadioOptions } from './spatial-reuse';
 import { type TwtSetting, twtDriverOptions, twtRadioOptions, twtRestarts } from './twt';
 
-export const noFaster = 'It’s no faster: the router’s Wi-Fi chip encrypts with every one of these ciphers in hardware.';
+export const noFaster = (): string => tx('wifi', 'cipher.noFaster');
 
 // LuCI's "Cipher": the part of OpenWrt's `encryption` after its first '+'
 // (sae-mixed+gcmp). Auto leaves it off, which is CCMP for every mode above.
@@ -32,31 +34,47 @@ export const noFaster = 'It’s no faster: the router’s Wi-Fi chip encrypts wi
 // the group cipher too (broadcasts and multicasts, to every device). WPA
 // (v1) has no GCMP or 256-bit ciphers; TKIP is only offered where WPA is.
 export const cipherOptions = [
-  { value: 'ccmp', label: 'CCMP (AES)', modes: ['sae-mixed', 'sae', 'psk2', 'psk-mixed'], warning: undefined },
+  {
+    value: 'ccmp',
+    get label(): string {
+      return tx('wifi', 'model.cCMPAES');
+    },
+    modes: ['sae-mixed', 'sae', 'psk2', 'psk-mixed'],
+    warning: undefined,
+  },
   {
     value: 'gcmp',
     label: 'GCMP',
     modes: ['sae-mixed', 'sae', 'psk2'],
-    warning: 'Devices without GCMP can’t join, and many don’t have it, older ones especially.',
+    get warning(): string {
+      return tx('wifi', 'cipher.gcmp.warning');
+    },
   },
   {
     value: 'ccmp256',
     label: 'CCMP-256',
     modes: ['sae-mixed', 'sae', 'psk2'],
-    warning: 'Few devices have CCMP-256: the rest can’t join.',
+    get warning(): string {
+      return tx('wifi', 'cipher.ccmp256.warning');
+    },
   },
   {
     value: 'gcmp256',
     label: 'GCMP-256',
     modes: ['sae-mixed', 'sae', 'psk2'],
-    warning: 'Few devices have GCMP-256: the rest can’t join.',
+    get warning(): string {
+      return tx('wifi', 'cipher.gcmp256.warning');
+    },
   },
   {
     value: 'tkip+ccmp',
-    label: 'TKIP and CCMP (AES)',
+    get label(): string {
+      return tx('wifi', 'cipher.tkipCcmp.label');
+    },
     modes: ['psk-mixed'],
-    warning:
-      'Devices that join with TKIP are held to 54 Mbit/s, and broadcasts to every device use TKIP too. TKIP is long outdated: use it only while a WPA-only device needs it.',
+    get warning(): string {
+      return tx('wifi', 'cipher.tkipCcmp.warning');
+    },
   },
 ] as const;
 
@@ -78,16 +96,31 @@ export function cipherFits(cipher: string, security: string): boolean {
   return (cipherOption(cipher)?.modes as readonly string[] | undefined)?.includes(security) === true;
 }
 
+/** The cipher a band keeps when its security changes: one the new mode, or its extra passwords (CCMP alone), can't use would keep the network from starting. */
+export function cipherAfter(cipher: string, security: string, extraPasswords: boolean): string {
+  return cipherFits(cipher, security) && !(extraPasswords && cipherOption(cipher)?.value !== 'ccmp') ? cipher : '';
+}
+
 /**
  * The security modes in plain words, for the select on the surface; the
  * standard's own names (WPA2-PSK/WPA3-SAE) stay in its "Why?".
  */
 export const SECURITY_PLAIN: Record<string, string> = {
-  'sae-mixed': 'WPA2/WPA3 (recommended)',
-  sae: 'WPA3 only',
-  psk2: 'WPA2 only',
-  'psk-mixed': 'WPA/WPA2 (very old devices)',
-  none: 'Open (no password)',
+  get 'sae-mixed'(): string {
+    return tx('wifi', 'security.plain.saeMixed');
+  },
+  get sae(): string {
+    return tx('wifi', 'security.plain.sae');
+  },
+  get psk2(): string {
+    return tx('wifi', 'security.plain.psk2');
+  },
+  get 'psk-mixed'(): string {
+    return tx('wifi', 'security.plain.pskMixed');
+  },
+  get none(): string {
+    return tx('wifi', 'model.openNoPassword');
+  },
 };
 
 // Wi-Fi mode is the first part of OpenWrt's htmode (HE80 = 802.11ax at
@@ -146,8 +179,8 @@ export function standardsFor(band: string, available: readonly { prefix: string 
           value: 'NOHT:',
           prefix: 'NOHT',
           requireMode: '',
-          label: `${legacy} only (legacy)`,
-          hint: 'Slow: only for devices from before 2009.',
+          label: tx('wifi', 'model.onlyLegacy', { legacy }),
+          hint: tx('wifi', 'standards.legacy.hint'),
         },
       ];
     return list.slice(i).flatMap((oldest, k): Standards[] => {
@@ -157,18 +190,22 @@ export function standardsFor(band: string, available: readonly { prefix: string 
       if (!everyone && (band === '6g' || oldest.require === undefined)) return [];
       const requireMode = everyone ? '' : (oldest.require ?? '');
       const wifi = joins.filter((m) => m.prefix !== 'NOHT').map((m) => m.wifi.replace('Wi-Fi ', ''));
-      const older = joins.some((m) => m.prefix === 'NOHT') ? ' and older' : '';
+      const older = joins.some((m) => m.prefix === 'NOHT') ? tx('wifi', 'model.andOlder') : '';
       return [
         {
           value: `${top.prefix}:${requireMode}`,
           prefix: top.prefix,
           requireMode,
-          label: `${joins.length === 1 ? `${name(top)} only` : joins.map(name).join(' / ')} (Wi-Fi ${wifi.join(', ')}${older})`,
+          label: tx('wifi', 'model.wiFi', {
+            value: joins.length === 1 ? tx('wifi', 'security.only', { name: name(top) }) : joins.map(name).join(' / '),
+            value2: wifi.join(', '),
+            older,
+          }),
           hint: everyone
-            ? 'Every device can join, each at the newest standard it has.'
+            ? tx('wifi', 'standards.hint.everyone')
             : joins.length === 1
-              ? `Only ${top.wifi} (802.11${top.name.toLowerCase()}) devices can join.`
-              : `Devices older than ${oldest.wifi} (802.11${oldest.name.toLowerCase()}) can’t join.`,
+              ? tx('wifi', 'model.only80211DevicesCanJoin', { wifi: top.wifi, value: top.name.toLowerCase() })
+              : tx('wifi', 'model.devicesOlderThan80211CantJoin', { wifi: oldest.wifi, value: oldest.name.toLowerCase() }),
         },
       ];
     });
@@ -200,6 +237,8 @@ export interface RadioForm {
   /** A forced cipher, the rest of `encryption` as saved (gcmp, tkip+ccmp); '' is Auto. */
   cipher: string;
   key: string;
+  /** The extra passwords on its network (../ppsk), which need WPA2 and a password of their own here */
+  extraKeys?: string[];
   hidden: boolean;
   /** A new random BSSID each time the network starts (macaddr 'random'). */
   randomBssid: boolean;
@@ -543,13 +582,15 @@ export function saveRadarSeconds(
 
 /** "about a minute", "about 10 minutes": how long a radar check keeps 5 GHz off */
 export function radarWait(seconds: number): string {
-  return seconds <= 60 ? 'about a minute' : `about ${String(Math.ceil(seconds / 60))} minutes`;
+  return seconds <= 60
+    ? tx('wifi', 'model.aboutAMinute')
+    : tx('wifi', 'model.aboutMinutes', { value: String(Math.ceil(seconds / 60)) });
 }
 
 /** What the save's result says when a radar check follows (0: nothing). */
 export function radarNote(seconds: number): string | undefined {
   if (seconds <= 0) return undefined;
-  return `The 5 GHz network goes off for ${radarWait(seconds)} while the router listens for radar on its channels; devices on it reconnect after that.`;
+  return tx('wifi', 'model.the5GHzNetworkGoesOffFor', { value: radarWait(seconds) });
 }
 
 export function bandLabel(band: string): string {
@@ -562,15 +603,21 @@ export function bandOrder(band: string): number {
   return i === -1 ? 9 : i;
 }
 
-type NetworkErrors = Partial<Record<'ssid' | 'key', string>>;
+type NetworkErrors = Partial<Record<'ssid' | 'encryption' | 'key', string>>;
 type DriverErrors = Partial<Record<AirtimeBandKey, string>>;
 
 function networkChecks(f: RadioForm): NetworkErrors {
   const errors: NetworkErrors = {};
   const bytes = new TextEncoder().encode(f.ssid).length;
-  if (f.iface !== undefined && (bytes < 1 || bytes > 32)) errors.ssid = 'Use 1 to 32 characters.';
+  if (f.iface !== undefined && (bytes < 1 || bytes > 32)) errors.ssid = tx('wifi', 'network.ssid.error');
   const keyBad = f.iface === undefined ? undefined : keyError(f.encryption, f.key);
   if (keyBad !== undefined) errors.key = keyBad;
+  const extra = f.iface === undefined ? [] : (f.extraKeys ?? []);
+  if (extra.length > 0) {
+    if (!isWpa2(f.cipher === '' ? f.encryption : `${f.encryption}+${f.cipher}`)) errors.encryption = tx('ppsk', 'error.security');
+    if (extra.includes(f.key)) errors.key = tx('ppsk', 'error.used');
+    else if (isRawKey(f.key)) errors.key = tx('ppsk', 'error.rawKey');
+  }
   return errors;
 }
 
@@ -591,6 +638,7 @@ export function networkErrors(f: RadioForm): NetworkErrors {
   const found = formErrors(radioNetwork, f);
   const errors: NetworkErrors = {};
   if (found['ssid'] !== undefined) errors.ssid = found['ssid'];
+  if (found['encryption'] !== undefined) errors.encryption = found['encryption'];
   if (found['key'] !== undefined) errors.key = found['key'];
   return errors;
 }
@@ -886,7 +934,7 @@ export function driverRadarSeconds(
 }
 
 function list(items: readonly string[]): string {
-  return items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} and ${String(items.at(-1))}`;
+  return items.length <= 1 ? (items[0] ?? '') : listFormat().format(items);
 }
 
 /**
@@ -907,37 +955,48 @@ export function impactLines(impacts: readonly Impact[], allOff = false): string[
     if (first === undefined) continue;
     const bands = list(group.map((g) => bandLabel(g.band)));
     const one = group.length === 1;
-    const thisOne = one ? 'this one too if it’s connected there' : 'this one too if it’s connected to one of them';
+    const thisOne = one ? tx('wifi', 'model.thisOneTooIfItsConnectedThere') : tx('wifi', 'model.thisOneTooIfItsConnectedTo');
     // only the bands on radar channels wait for a radar check
     const waiting = group.filter((g) => g.radarS > 0);
     const radar =
       waiting.length === 0
         ? ''
-        : ` ${list(waiting.map((g) => bandLabel(g.band)))} then ${waiting.length === 1 ? 'stays' : 'stay'} off for ${radarWait(Math.max(...waiting.map((g) => g.radarS)))} while the router listens for radar.`;
+        : tx('wifi', 'model.thenOffForWhileTheRouterListens', {
+            bands: list(waiting.map((g) => bandLabel(g.band))),
+            count: waiting.length,
+            duration: radarWait(Math.max(...waiting.map((g) => g.radarS))),
+          });
     switch (first.kind) {
       case 'off':
         lines.push(
           allOff
-            ? 'Wi-Fi turns off on every band: devices on it lose their connection, this one too if it’s on Wi-Fi. A cable still reaches the router.'
-            : `${bands} ${one ? 'turns' : 'turn'} off: ${one ? 'its' : 'their'} devices lose Wi-Fi, ${thisOne}.`,
+            ? tx('wifi', 'impact.off.all')
+            : tx('wifi', 'model.offDevicesLoseWiFi', {
+                bands,
+                count: group.length,
+                thisOne,
+              }),
         );
         break;
       case 'rejoin': {
         const what = first.changed.filter((c) => c !== 'security');
         lines.push(
           what.length > 0
-            ? `Devices on ${bands} disconnect and must join again with the new ${what.join(' and ')}, ${thisOne}.${radar}`
-            : `Devices on ${bands} disconnect and reconnect with the new security, ${thisOne}; some may have to join again.${radar}`,
+            ? tx('wifi', 'model.devicesOnDisconnectAndMustJoinAgain', {
+                bands,
+                changed: what.length > 1 ? 'both' : (what[0] ?? 'name'),
+                thisOne,
+                radar,
+              })
+            : tx('wifi', 'model.devicesOnDisconnectAndReconnectWithThe', { bands, thisOne, radar }),
         );
         break;
       }
       case 'restart':
-        lines.push(
-          `Saving restarts ${bands}: devices on ${one ? 'it' : 'them'} drop and reconnect by themselves, ${thisOne}.${radar}`,
-        );
+        lines.push(tx('wifi', 'model.savingRestartsDevicesOnDropAndReconnect', { bands, count: group.length, thisOne, radar }));
         break;
       case 'reconnect':
-        lines.push(`Devices on ${bands} drop and reconnect by themselves, ${thisOne}.${radar}`);
+        lines.push(tx('wifi', 'model.devicesOnDropAndReconnectByThemselves', { bands, thisOne, radar }));
         break;
     }
   }

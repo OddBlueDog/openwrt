@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import { getConfig, type Section, str } from '@/lib/api/uci';
 import { homeDhcp, readDeviceDns } from '../dns/device-dns';
@@ -100,23 +101,44 @@ const resultSchema = z.object({
 export const OPEN_URL = '/cgi-bin/milkflint-adguardhome';
 
 const errors: Record<string, string> = {
-  not_installed: 'AdGuard Home isn’t in this firmware.',
-  not_configured: 'Turn it on first: that writes its settings.',
-  not_running: 'AdGuard Home isn’t running right now.',
-  access_point: 'In access point mode the main router answers DNS.',
-  dns_filter_on:
-    'Filtered Milk is on. Only one of them can filter your devices’ lookups: turn Filtered Milk off on its page first.',
-  router_login_off: 'Router sign-in is off: sign in at AdGuard Home with its own password.',
-  login: 'The router couldn’t sign in to AdGuard Home.',
-  user: 'The user name: letters, digits and . _ @ - (not “milkflint”, MilkFlint’s own).',
-  password: 'The password: 8 to 72 characters, on one line.',
-  hash: 'The router couldn’t make the password’s hash.',
-  write: 'The router couldn’t write AdGuard Home’s settings.',
+  get not_installed(): string {
+    return tx('adguardhome', 'error.notInstalled');
+  },
+  get not_configured(): string {
+    return tx('adguardhome', 'error.notConfigured');
+  },
+  get not_running(): string {
+    return tx('adguardhome', 'error.notRunning');
+  },
+  get access_point(): string {
+    return tx('adguardhome', 'error.accessPoint');
+  },
+  get dns_filter_on(): string {
+    return tx('adguardhome', 'api.filteredMilkIsOnOnlyOneOf');
+  },
+  get router_login_off(): string {
+    return tx('adguardhome', 'error.routerLoginOff');
+  },
+  get login(): string {
+    return tx('adguardhome', 'error.login');
+  },
+  get user(): string {
+    return tx('adguardhome', 'error.user');
+  },
+  get password(): string {
+    return tx('adguardhome', 'error.password');
+  },
+  get hash(): string {
+    return tx('adguardhome', 'error.hash');
+  },
+  get write(): string {
+    return tx('adguardhome', 'error.write');
+  },
 };
 
 async function act(method: string, params: Record<string, unknown>): Promise<z.output<typeof resultSchema>> {
   const r = await call('milkflint.adguardhome', method, params, resultSchema);
-  if (r.error !== undefined) throw new Error(errors[r.error] ?? `The router couldn’t: ${r.error}.`);
+  if (r.error !== undefined) throw new Error(errors[r.error] ?? tx('adguardhome', 'error.other', { error: r.error }));
   return r;
 }
 

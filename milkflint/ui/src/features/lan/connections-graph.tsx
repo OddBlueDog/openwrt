@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { formatLocale } from '@/i18n/intl';
 // The Connections tab's graph: TCP, UDP and other connections from the tab's
 // own reads (connections-history.ts), over the last minute to ten as it stays
 // open. It records only while the tab is open, and says so.
@@ -8,7 +10,7 @@ import { formatNumber } from '@/lib/format';
 import { gapOf, samplesNow, seriesOf, subscribeSamples, windowOf } from './connections-history';
 
 const clock = (t: number): string =>
-  new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+  new Date(t).toLocaleTimeString(formatLocale(), { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 
 export function ConnectionsGraph(): ReactElement {
   const samples = useSyncExternalStore(subscribeSamples, samplesNow);
@@ -18,19 +20,23 @@ export function ConnectionsGraph(): ReactElement {
   const series: ChartLine[] = [
     { label: 'TCP', color: 'var(--chart-1)', points: s.tcp },
     { label: 'UDP', color: 'var(--chart-2)', points: s.udp },
-    { label: 'Other', color: 'var(--chart-3)', points: s.other },
+    { label: tx('lan', 'connectionsGraph.other'), color: 'var(--chart-3)', points: s.other },
   ];
   const minutes = Math.round((to - from) / 60_000);
   return (
     <section aria-labelledby="connections-graph" className="flex flex-col gap-3 rounded-xl border bg-card px-5 py-4 shadow-xs">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h2 id="connections-graph" className="text-sm font-medium">
-          Connections over time
+          {tx('lan', 'connectionsGraph.connectionsOverTime')}
         </h2>
         <p className="text-xs text-muted-foreground">
           {samples.length < 2
-            ? 'Recorded while this tab is open: the lines start with the next reads.'
-            : `Recorded while this tab is open: the last ${minutes === 1 ? 'minute' : `${String(minutes)} minutes`}.`}
+            ? tx('lan', 'connectionsGraph.recordedWhileThisTabIsOpenThe')
+            : minutes === 1
+              ? tx('lan', 'connectionsGraph.recordedLastMinute')
+              : tx('lan', 'connectionsGraph.recordedWhileThisTabIsOpenThe2', {
+                  value: tx('lan', 'graph.minutes', { count: minutes }),
+                })}
         </p>
       </div>
       <TimeChart
@@ -44,7 +50,7 @@ export function ConnectionsGraph(): ReactElement {
         format={(v) => formatNumber(v)}
         timeText={clock}
         className="h-40"
-        label="TCP, UDP and other connections while this tab is open"
+        label={tx('lan', 'connectionsGraph.tCPUDPAndOtherConnectionsWhileThis')}
       />
     </section>
   );

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { midSentence } from '@/i18n/intl';
 import { createChartCursor } from '@tanstack/charts/cursor';
 import { type ComponentProps, type ReactElement, useMemo, useState } from 'react';
 import { niceCeil } from '@/components/charts/scale';
@@ -178,8 +180,8 @@ export function Timelines({ data }: { data: RunData }): ReactElement | null {
       });
       if (view === 'internet') {
         for (const [key, label] of [
-          ['wan', 'Router to its gateway'],
-          ['far', 'Router to the internet'],
+          ['wan', tx('test-bench', 'timeline.series.wan')],
+          ['far', tx('test-bench', 'timeline.series.far')],
         ] as const) {
           const w = worstEachSecond(routerRtts(data.probes, key, { from: t0, to: t0 + to }), t0);
           out.push({ label, color: 'var(--muted-foreground)', points: w.points, marks: w.lost, dashed: key === 'wan' });
@@ -199,59 +201,99 @@ export function Timelines({ data }: { data: RunData }): ReactElement | null {
     const wan = wanPort(data.router);
     const speed: ChartLine[] = [];
     if (wan !== undefined) {
-      speed.push({ label: 'Internet line, download', color: 'var(--chart-2)', points: ifRate(data.router, t0, wan, 0) });
-      speed.push({ label: 'Internet line, upload', color: 'var(--chart-1)', points: ifRate(data.router, t0, wan, 1) });
+      speed.push({
+        label: tx('test-bench', 'timeline.series.lineDown'),
+        color: 'var(--chart-2)',
+        points: ifRate(data.router, t0, wan, 0),
+      });
+      speed.push({
+        label: tx('test-bench', 'timeline.series.lineUp'),
+        color: 'var(--chart-1)',
+        points: ifRate(data.router, t0, wan, 1),
+      });
     }
     for (const m of members) {
       const recs = data.records.get(m.id) ?? [];
       const c = color(m.id);
       speed.push({
-        label: `${m.name}, download`,
+        label: tx('test-bench', 'timeline.series.memberDown', { name: m.name }),
         color: c,
         points: memberRate(recs, 'd', t0, phases, m.id, t0 + to),
         dashed: true,
       });
       speed.push({
-        label: `${m.name}, upload`,
+        label: tx('test-bench', 'timeline.series.memberUp', { name: m.name }),
         color: c,
         points: memberRate(recs, 'u', t0, phases, m.id, t0 + to),
         dashed: true,
       });
-      speed.push({ label: `${m.name} from its peer`, color: c, points: peerRate(recs, t0) });
+      speed.push({ label: tx('test-bench', 'timeline.series.fromPeer', { name: m.name }), color: c, points: peerRate(recs, t0) });
     }
 
     const down = cakeSeconds(data.router, t0, 'down');
     const up = cakeSeconds(data.router, t0, 'up');
     const cake = down.length + up.length > 0;
     const delay = grid([
-      { label: 'Download, average', color: 'var(--chart-2)', points: pts(down, (s) => s.avgMs) },
-      { label: 'Upload, average', color: 'var(--chart-1)', points: pts(up, (s) => s.avgMs) },
-      { label: 'Download, peak', color: 'var(--chart-2)', points: pts(down, (s) => s.peakMs), dashed: true },
-      { label: 'Upload, peak', color: 'var(--chart-1)', points: pts(up, (s) => s.peakMs), dashed: true },
+      { label: tx('test-bench', 'timeline.series.downAverage'), color: 'var(--chart-2)', points: pts(down, (s) => s.avgMs) },
+      { label: tx('test-bench', 'timeline.series.upAverage'), color: 'var(--chart-1)', points: pts(up, (s) => s.avgMs) },
+      {
+        label: tx('test-bench', 'timeline.series.downPeak'),
+        color: 'var(--chart-2)',
+        points: pts(down, (s) => s.peakMs),
+        dashed: true,
+      },
+      {
+        label: tx('test-bench', 'timeline.series.upPeak'),
+        color: 'var(--chart-1)',
+        points: pts(up, (s) => s.peakMs),
+        dashed: true,
+      },
     ]);
     const signals = grid([
-      { label: 'Download drops', color: 'var(--chart-2)', points: pts(down, (s) => s.drops) },
-      { label: 'Download ECN marks', color: 'var(--chart-2)', points: pts(down, (s) => s.marks), dashed: true },
-      { label: 'Upload drops', color: 'var(--chart-1)', points: pts(up, (s) => s.drops) },
-      { label: 'Upload ECN marks', color: 'var(--chart-1)', points: pts(up, (s) => s.marks), dashed: true },
+      { label: tx('test-bench', 'timeline.series.downDrops'), color: 'var(--chart-2)', points: pts(down, (s) => s.drops) },
+      {
+        label: tx('test-bench', 'timeline.series.downMarks'),
+        color: 'var(--chart-2)',
+        points: pts(down, (s) => s.marks),
+        dashed: true,
+      },
+      { label: tx('test-bench', 'timeline.series.upDrops'), color: 'var(--chart-1)', points: pts(up, (s) => s.drops) },
+      {
+        label: tx('test-bench', 'timeline.series.upMarks'),
+        color: 'var(--chart-1)',
+        points: pts(up, (s) => s.marks),
+        dashed: true,
+      },
     ]);
     const backlog = grid([
-      { label: 'Download queued', color: 'var(--chart-2)', points: pts(down, (s) => s.backlog) },
-      { label: 'Upload queued', color: 'var(--chart-1)', points: pts(up, (s) => s.backlog) },
+      { label: tx('test-bench', 'timeline.series.downQueued'), color: 'var(--chart-2)', points: pts(down, (s) => s.backlog) },
+      { label: tx('test-bench', 'timeline.series.upQueued'), color: 'var(--chart-1)', points: pts(up, (s) => s.backlog) },
     ]);
 
     const cpu = cpuRows(data.router, t0);
     // the connection scans are 10 s apart
     const conns = grid(
       [
-        { label: 'Tracked', color: 'var(--chart-3)', points: routerSeries(data.router, t0, (l) => l.ct) },
-        { label: 'Offloaded', color: 'var(--chart-2)', points: routerSeries(data.router, t0, (l) => l.ct_scan?.off) },
+        {
+          label: tx('test-bench', 'timeline.series.tracked'),
+          color: 'var(--chart-3)',
+          points: routerSeries(data.router, t0, (l) => l.ct),
+        },
+        {
+          label: tx('test-bench', 'timeline.series.offloaded'),
+          color: 'var(--chart-2)',
+          points: routerSeries(data.router, t0, (l) => l.ct_scan?.off),
+        },
       ],
       6000,
     );
     const softnet = grid([
-      { label: 'Dropped', color: 'var(--destructive)', points: softnetRate(data.router, t0, 1) },
-      { label: 'Squeezed', color: 'var(--chart-4)', points: softnetRate(data.router, t0, 2) },
+      {
+        label: tx('test-bench', 'timeline.series.dropped'),
+        color: 'var(--destructive)',
+        points: softnetRate(data.router, t0, 1),
+      },
+      { label: tx('test-bench', 'timeline.series.squeezed'), color: 'var(--chart-4)', points: softnetRate(data.router, t0, 2) },
     ]);
 
     const stations = members.map((m) => ({ m, s: stationSamples(data.router, t0, m.id) })).filter((x) => x.s.length > 0);
@@ -288,18 +330,18 @@ export function Timelines({ data }: { data: RunData }): ReactElement | null {
   if (data.router.length === 0 && built.latencyViews.length === 0) return null;
   const view = built.latencyViews.find((v) => v.k === latency) ?? built.latencyViews[0];
   const latencyNames: Record<LatencyView, string> = {
-    router: 'To the router',
-    internet: 'To the internet',
-    ping: 'Router’s pings',
-    peers: 'To peers',
+    router: tx('test-bench', 'results.col.router'),
+    internet: tx('test-bench', 'timeline.latency.internet'),
+    ping: tx('test-bench', 'timeline.latency.ping'),
+    peers: tx('test-bench', 'timeline.latency.peers'),
   };
   const softnetQuiet = !built.softnet.some(hasData);
 
   return (
     <section className="flex flex-col gap-5">
-      <h3 className="text-sm font-semibold">Over time</h3>
+      <h3 className="text-sm font-semibold">{tx('test-bench', 'timeline.title')}</h3>
 
-      <div className="relative h-6" style={{ marginLeft: PLOT_LEFT }} aria-label="The run’s phases">
+      <div className="relative h-6" style={{ marginLeft: PLOT_LEFT }} aria-label={tx('test-bench', 'timeline.phases')}>
         {phases.map((p, i) => {
           const left = (p.start / to) * 100;
           const width = (Math.min(p.dur, to - p.start) / to) * 100;
@@ -321,12 +363,12 @@ export function Timelines({ data }: { data: RunData }): ReactElement | null {
 
       {view !== undefined && (
         <Chart
-          title="Latency"
-          hint="The worst probe in each second; a tick along the foot is one that got no answer"
+          title={tx('test-bench', 'timeline.latency.title')}
+          hint={tx('test-bench', 'timeline.latency.hint')}
           action={
             built.latencyViews.length > 1 && (
               <Picker
-                label="Latency to"
+                label={tx('test-bench', 'timeline.latency.picker')}
                 value={view.k}
                 options={built.latencyViews.map((v) => ({ key: v.k, label: latencyNames[v.k] }))}
                 onChange={setLatency}
@@ -340,86 +382,109 @@ export function Timelines({ data }: { data: RunData }): ReactElement | null {
             marks={view.marks}
             format={msText}
             minMax={10}
-            label={`Latency ${latencyNames[view.k].toLowerCase()}`}
+            label={tx('test-bench', 'timelinesReport.latency', { value: midSentence(latencyNames[view.k]) })}
           />
         </Chart>
       )}
 
       {built.speed.length > 0 && (
-        <Chart title="Speed" hint="The internet line as the router’s WAN port counted it; each device’s own loads dashed">
-          <Timeline {...common} lines={built.speed} format={mbit} minMax={1} label="Speed" />
+        <Chart title={tx('test-bench', 'results.col.speed')} hint={tx('test-bench', 'timeline.speed.hint')}>
+          <Timeline {...common} lines={built.speed} format={mbit} minMax={1} label={tx('test-bench', 'results.col.speed')} />
         </Chart>
       )}
 
       {built.cake && (
         <>
           <Chart
-            title="Smart Queue delay"
-            hint="Each queue’s, weighted by what it sent that second; none where too few packets went to tell"
+            title={tx('test-bench', 'run.router.sqm')}
+            hint={tx('test-bench', 'timelinesReport.eachQueuesWeightedByWhatItSent')}
           >
-            <Timeline {...common} lines={built.delay} format={msText} minMax={5} className="h-28" label="Smart Queue delay" />
+            <Timeline
+              {...common}
+              lines={built.delay}
+              format={msText}
+              minMax={5}
+              className="h-28"
+              label={tx('test-bench', 'run.router.sqm')}
+            />
           </Chart>
-          <Chart title="Smart Queue drops and marks" hint="Each second, every tin">
+          <Chart title={tx('test-bench', 'timeline.sqm.signals')} hint={tx('test-bench', 'timeline.sqm.signalsHint')}>
             <Timeline
               {...common}
               lines={built.signals}
               format={perSecond}
               minMax={1}
               className="h-28"
-              label="Smart Queue drops and marks"
+              label={tx('test-bench', 'timeline.sqm.signals')}
             />
           </Chart>
-          <Chart title="Smart Queue backlog">
-            <Timeline {...common} lines={built.backlog} format={kb} minMax={1024} className="h-28" label="Smart Queue backlog" />
+          <Chart title={tx('test-bench', 'timeline.sqm.backlog')}>
+            <Timeline
+              {...common}
+              lines={built.backlog}
+              format={kb}
+              minMax={1024}
+              className="h-28"
+              label={tx('test-bench', 'timeline.sqm.backlog')}
+            />
           </Chart>
         </>
       )}
 
       {built.cpu.spans.length > 0 && (
-        <Chart
-          title="Router CPU, per core"
-          hint="Busy share each second, the deeper the busier; the hover adds its softirq share"
-        >
-          <CoresChart cpu={built.cpu} from={0} to={to} timeText={clockText} cursor={cursor} label="Router CPU per core" />
+        <Chart title={tx('test-bench', 'run.router.cpu')} hint={tx('test-bench', 'timeline.cpu.hint')}>
+          <CoresChart
+            cpu={built.cpu}
+            from={0}
+            to={to}
+            timeText={clockText}
+            cursor={cursor}
+            label={tx('test-bench', 'timeline.cpu.label')}
+          />
         </Chart>
       )}
 
       {built.conns.some(hasData) && (
-        <Chart title="Connections" hint="Offloaded: from the connection scans, every few seconds">
+        <Chart title={tx('test-bench', 'timeline.conns.title')} hint={tx('test-bench', 'timeline.conns.hint')}>
           <Timeline
             {...common}
             lines={built.conns}
             format={(v) => formatNumber(v)}
             minMax={10}
             className="h-28"
-            label="Connections"
+            label={tx('test-bench', 'timeline.conns.title')}
           />
         </Chart>
       )}
 
       {built.cpu.spans.length > 0 &&
         (softnetQuiet ? (
-          <p className="text-xs text-muted-foreground">
-            softnet: no packets dropped from a CPU’s backlog and no squeezes in the run.
-          </p>
+          <p className="text-xs text-muted-foreground">{tx('test-bench', 'timeline.softnet.quiet')}</p>
         ) : (
-          <Chart title="softnet" hint="Packets dropped from a CPU’s backlog, and the times NAPI ran out of budget, every CPU">
-            <Timeline {...common} lines={built.softnet} format={perSecond} minMax={1} className="h-28" label="softnet" />
+          <Chart title={tx('test-bench', 'check.softnet.title')} hint={tx('test-bench', 'timeline.softnet.hint')}>
+            <Timeline
+              {...common}
+              lines={built.softnet}
+              format={perSecond}
+              minMax={1}
+              className="h-28"
+              label={tx('test-bench', 'check.softnet.title')}
+            />
           </Chart>
         ))}
 
       {built.stations > 0 && (
         <Chart
           title="Wi-Fi"
-          hint="Each Wi-Fi device’s station, every 2 s"
+          hint={tx('test-bench', 'timeline.wifi.hint')}
           action={
             <Picker
-              label="Wi-Fi figure"
+              label={tx('test-bench', 'timeline.wifi.picker')}
               value={wifiView}
               options={[
-                { key: 'rate', label: 'Rate' },
-                { key: 'retries', label: 'Retries' },
-                { key: 'aql', label: 'Queued' },
+                { key: 'rate', label: tx('test-bench', 'timeline.wifi.rate') },
+                { key: 'retries', label: tx('test-bench', 'timeline.wifi.retries') },
+                { key: 'aql', label: tx('test-bench', 'timeline.wifi.aql') },
               ]}
               onChange={setWifiView}
             />

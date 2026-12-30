@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import { call } from '@/lib/ubus';
 import type { MilkflintReply } from '@/lib/ubus-schema.generated';
@@ -51,7 +52,7 @@ export async function getHomeLayout(): Promise<unknown> {
 export async function setHomeLayout(widgets: readonly Entry[] | undefined): Promise<void> {
   const args = widgets === undefined ? {} : { widgets: widgets.map(({ id, size }) => ({ id, size })) };
   const reply = await call('milkflint.home', 'set', args);
-  if ('error' in reply) throw new Error(`The router didn’t save Home’s layout (${reply.error}).`);
+  if ('error' in reply) throw new Error(tx('dashboard', 'api.error.notSaved', { error: reply.error }));
 }
 
 // The internet line's speed as typed on the traffic map, the same for every device.
@@ -66,5 +67,5 @@ export async function getLineSpeed(): Promise<LineSpeed> {
 export async function setLineSpeed({ down, up }: LineSpeed): Promise<void> {
   const args = { ...(down === undefined ? {} : { down }), ...(up === undefined ? {} : { up }) };
   const reply = await call('milkflint.line', 'set', args);
-  if ('error' in reply) throw new Error(`The router didn’t save the line speed (${reply.error}).`);
+  if ('error' in reply) throw new Error(tx('dashboard', 'api.theRouterDidntSaveTheLineSpeed', { error: reply.error }));
 }

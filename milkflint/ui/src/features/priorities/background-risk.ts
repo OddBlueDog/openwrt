@@ -7,10 +7,11 @@ import type { PriorityForm } from './model';
  * CAKE with calls and games. Downloads follow the main switch. A separate
  * upload override can still matter on hardware with several transmit queues.
  */
-export function backgroundRisk(f: PriorityForm, { form, pppoe }: SqmData, uploadOverride = false): boolean {
+export function backgroundRisk(f: PriorityForm, { form, pppoe, priority }: SqmData, uploadOverride = false): boolean {
   return (
     form.enabled &&
-    (uploadOverride || usesMultiQueue(Math.round(Number(form.downloadMbit) * 1000), f.multiQueue, pppoe !== undefined)) &&
+    (uploadOverride ||
+      usesMultiQueue(Math.round(Number(form.downloadMbit) * 1000), f.multiQueue, pppoe !== undefined, priority)) &&
     ((f.automatic && (f.p2p === 'background' || f.downloads === 'background')) ||
       (f.custom && f.rules.some((r) => r.enabled && r.priority === 'background')))
   );

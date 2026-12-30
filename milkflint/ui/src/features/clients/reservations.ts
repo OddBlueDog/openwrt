@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // A device's fixed addresses: one on each network it joins. Each is a dhcp
 // host section as LuCI's Static Leases tab makes one (anonymous, with the
 // device's MAC, the address and its name), so one device on the main
@@ -14,7 +16,7 @@
 // for another network copies what describes the device itself (its name,
 // whether the name is in DNS, its DHCPv6 host ID and DUID, broadcast and
 // lease time) and not what's about one network (tags, the dnsmasq instance).
-import { inSubnet, intToIp, ipToInt } from '@/lib/api/network';
+import { clientMac, inSubnet, intToIp, ipToInt, validClientMac } from '@/lib/api/network';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { leadingZerosError } from '@/lib/schemas';
 import type { Network } from './api';
@@ -30,18 +32,16 @@ export function reservedIp(host: Section | undefined): string | undefined {
   return ip !== undefined && ipToInt(ip) !== undefined ? ip : undefined;
 }
 
-const lower = (m: string): string => m.toLowerCase();
-
 /** The host sections that are the device `mac`'s: those that list its MAC (LuCI may list several in one). */
 export function hostsOf(mac: string, hosts: readonly Section[]): Section[] {
-  const m = lower(mac);
-  return hosts.filter((h) => h['.type'] === 'host' && list(h, 'mac').some((x) => lower(x) === m));
+  const m = clientMac(mac);
+  return hosts.filter((h) => h['.type'] === 'host' && list(h, 'mac').some((x) => clientMac(x) === m));
 }
 
 /** The other MACs a host section lists besides `mac`'s, as written. */
 export function othersIn(host: Section, mac: string): string[] {
-  const m = lower(mac);
-  return list(host, 'mac').filter((x) => lower(x) !== m);
+  const m = clientMac(mac);
+  return list(host, 'mac').filter((x) => clientMac(x) !== m);
 }
 
 /** The name you gave a device: its first host section's that has one. */
@@ -485,7 +485,7 @@ export interface LineState {
 
 /** "a, b or c". */
 export function orText(items: readonly string[]): string {
-  return items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} or ${items.at(-1) ?? ''}`;
+  return items.length <= 1 ? (items[0] ?? '') : listFormat({ type: 'disjunction' }).format(items);
 }
 
 /**
@@ -503,27 +503,27 @@ export function reservedBy(
   except?: string,
 ): string | undefined {
   const at = ipToInt(ip);
-  const m = lower(mac);
+  const m = clientMac(mac);
   const h = hosts.find((x) => {
     const r = reservedIp(x);
     if (x['.name'] === except || r === undefined || ipToInt(r) !== at) return false;
-    return !(list(x, 'mac').some((y) => lower(y) === m) && othersIn(x, mac).length === 0);
+    return !(list(x, 'mac').some((y) => clientMac(y) === m) && othersIn(x, mac).length === 0);
   });
   if (h === undefined) return undefined;
   const others = othersIn(h, mac);
   const name = str(h, 'name');
   if (name !== undefined && name !== '' && others.length === list(h, 'mac').length) return name;
   const other = others[0];
-  if (other === undefined) return name ?? 'another device';
-  return nameOf(lower(other)) ?? lower(other);
+  if (other === undefined) return name ?? tx('clients', 'reservations.anotherDevice');
+  return nameOf(clientMac(other)) ?? clientMac(other);
 }
 
 const ownAddressError = (ip: string, n: Network): string | undefined => {
   const a = ipToInt(ip);
   const base = ipToInt(rangeText(n).split('/')[0] ?? '');
   if (a === undefined || base === undefined) return undefined;
-  if (a === base) return `That’s the network’s own address (${rangeText(n)}): no device can have it.`;
-  if (a === base + 2 ** (32 - n.prefix) - 1) return `That’s the network’s broadcast address: no device can have it.`;
+  if (a === base) return tx('clients', 'reservations.thatsTheNetworksOwnAddressNoDevice', { value: rangeText(n) });
+  if (a === base + 2 ** (32 - n.prefix) - 1) return tx('clients', 'reservations.thatsTheNetworksBroadcastAddressNoDevice');
   return undefined;
 };
 
@@ -542,7 +542,7 @@ export function lineStates(
   ctx: ReserveContext,
   device: { now: string | undefined; online: boolean },
 ): LineState[] {
-  const m = lower(mac);
+  const m = clientMac(mac);
   const single = ctx.networks.length === 1;
   const nowOn = device.online ? networkOf(device.now, ctx.networks) : undefined;
   const nets = lines.map((l) => lineNetwork(l, ctx.networks)?.name);
@@ -552,30 +552,39 @@ export function lineStates(
     const savedIp = l.section === undefined ? undefined : reservedIp(ctx.hosts.find((h) => h['.name'] === l.section));
     if (l.ip === '')
       return {
-        error: net === undefined || single ? 'Type the address it should always get.' : `Type an address on ${net.label}.`,
+        error:
+          net === undefined || single
+            ? tx('clients', 'reservations.typeTheAddressItShouldAlwaysGet')
+            : tx('clients', 'reservations.typeAnAddressOn', { label: net.label }),
       };
     const n = ipToInt(l.ip);
     if (n === undefined) {
       return {
         error:
           single || net === undefined
-            ? `Type an address such as ${example(net ?? ctx.networks[0])}.`
-            : `Type an address on ${net.label} (${range}).`,
+            ? tx('clients', 'reservations.typeAnAddressSuchAs', { value: example(net ?? ctx.networks[0]) })
+            : tx('clients', 'reservations.typeAnAddressOn2', { label: net.label, range }),
       };
     }
     // the router reads 020 as no number at all, and dnsmasq then won't start
     const zeros = leadingZerosError(l.ip);
     if (zeros !== undefined) return { error: zeros };
-    if ([...ctx.networks, ...ctx.unserved].some((n) => n.ip === l.ip)) return { error: 'That’s the router’s own address.' };
-    if (ctx.networks.some((n) => n.gateway === l.ip)) return { error: 'That’s the main router’s address.' };
+    if ([...ctx.networks, ...ctx.unserved].some((n) => n.ip === l.ip)) return { error: tx('clients', 'edit.ip.error.router') };
+    if (ctx.networks.some((n) => n.gateway === l.ip)) return { error: tx('clients', 'reservations.thatsTheMainRoutersAddress') };
     if (net !== undefined) {
       const own = ownAddressError(l.ip, net);
       if (own !== undefined) return { error: own };
       if (networkOf(l.ip, [net]) === undefined) {
         const other = containing(l.ip, ctx.networks);
         if (other !== undefined && !single)
-          return { error: `That’s an address on ${other.label}: this one is for ${net.label} (${range}).` };
-        return { error: single ? `Use an address in your network (${range}).` : `Use an address on ${net.label} (${range}).` };
+          return {
+            error: tx('clients', 'reservations.thatsAnAddressOnThisOneIs', { label: other.label, label2: net.label, range }),
+          };
+        return {
+          error: single
+            ? tx('clients', 'reservations.useAnAddressInYourNetwork', { range })
+            : tx('clients', 'reservations.useAnAddressOn', { label: net.label, range }),
+        };
       }
     } else {
       // its network went: as the router has it, it's only a warning
@@ -588,8 +597,8 @@ export function lineStates(
         const all = ctx.networks.map(rangeText);
         return {
           error: single
-            ? `Use an address in your network (${all[0] ?? ''}).`
-            : `Use an address on one of your networks (${orText(all)}).`,
+            ? tx('clients', 'reservations.useAnAddressInYourNetwork2', { value: all[0] ?? '' })
+            : tx('clients', 'reservations.useAnAddressOnOneOfYour', { value: orText(all) }),
         };
       }
     }
@@ -597,18 +606,23 @@ export function lineStates(
     const first = nets.findIndex((n) => n !== undefined && n === here);
     if (here !== undefined && first !== i) {
       const n = ctx.networks.find((x) => x.name === here);
-      return { error: `One address per network: it has ${lines[first]?.ip ?? ''} on ${n?.label ?? here} already.` };
+      return {
+        error: tx('clients', 'reservations.oneAddressPerNetworkItHasOn', {
+          value: lines[first]?.ip ?? '',
+          value2: n?.label ?? here,
+        }),
+      };
     }
     const taken = reservedBy(l.ip, mac, ctx.hosts, (x) => ctx.devices.find((d) => d.mac === x)?.name, l.section);
-    if (taken !== undefined) return { error: `Already reserved for ${taken}.` };
+    if (taken !== undefined) return { error: tx('clients', 'reservations.alreadyReservedFor', { taken }) };
     const using = ctx.devices.find((d) => d.mac !== m && (d.leases.includes(l.ip) || (d.online && d.now === l.ip)));
     if (using !== undefined) {
       const who = using.name ?? using.mac;
-      return { warning: `${who} is using this address now: this device gets it once ${who} lets it go.` };
+      return { warning: tx('clients', 'reservations.isUsingThisAddressNowThisDevice', { who, who2: who }) };
     }
     const to = lineNetwork(l, ctx.networks);
     if (nowOn !== undefined && to !== undefined && nowOn.name !== to.name && !single) {
-      return { note: `It’s on ${nowOn.label} now: it gets this address once it joins ${to.label}.` };
+      return { note: tx('clients', 'reservations.itsOnNowItGetsThisAddress', { label: nowOn.label, label2: to.label }) };
     }
     return {};
   });
@@ -617,8 +631,8 @@ export function lineStates(
 /** Why a fixed address does nothing now: its network has DHCP off, or there's no such network any more. */
 function staleText(ip: string, ctx: ReserveContext): string {
   const off = containing(ip, ctx.unserved);
-  if (off !== undefined) return `${off.label} doesn’t hand out addresses (its DHCP is off), so this does nothing for now.`;
-  return 'None of your networks has this address any more, so this does nothing: change it, or remove it.';
+  if (off !== undefined) return tx('clients', 'reservations.doesntHandOutAddressesItsDHCPIs', { label: off.label });
+  return tx('clients', 'reservations.noneOfYourNetworksHasThisAddress');
 }
 
 /** An address on `n` to show as an example: its 20th, or its last on a smaller one. */
@@ -641,7 +655,7 @@ export function suggestAddress(
   device: { now: string | undefined },
   ctx: ReserveContext,
 ): string {
-  const m = lower(mac);
+  const m = clientMac(mac);
   const size = 2 ** (32 - network.prefix);
   const base = Math.floor((ipToInt(network.ip) ?? 0) / size) * size;
   const moved = (ip: string | undefined): string | undefined => {
@@ -655,7 +669,7 @@ export function suggestAddress(
     ip !== undefined &&
     ip !== network.gateway &&
     networkOf(ip, [network]) !== undefined &&
-    !ctx.hosts.some((h) => reservedIp(h) === ip && !list(h, 'mac').some((x) => lower(x) === m)) &&
+    !ctx.hosts.some((h) => reservedIp(h) === ip && !list(h, 'mac').some((x) => clientMac(x) === m)) &&
     !ctx.devices.some((d) => d.mac !== m && (d.leases.includes(ip) || (d.online && d.now === ip)));
   const candidates = [
     device.now !== undefined && networkOf(device.now, [network]) !== undefined ? device.now : undefined,
@@ -663,4 +677,64 @@ export function suggestAddress(
     moved(device.now),
   ];
   return candidates.find(free) ?? '';
+}
+
+export interface MovePlan {
+  changes: Change[];
+  error?: string;
+  warning?: string;
+}
+
+/** Move one saved IPv4 address in a single DHCP apply. Build both halves
+ * with the regular editor so names, DHCPv6 settings and other networks
+ * stay with their device. Never replace a destination's existing address. */
+export function moveReservation(
+  sourceMac: string,
+  line: AddressLine,
+  target: string,
+  ctx: ReserveContext & { lanDhcp?: boolean },
+): MovePlan {
+  const stop = (error: string): MovePlan => ({ changes: [], error });
+  const mac = clientMac(target);
+  const from = clientMac(sourceMac);
+  if (!validClientMac(mac)) return stop(tx('clients', 'import.enterOneDeviceMACEG02'));
+  if (mac === from) return stop(tx('clients', 'move.same'));
+  const source = hostsOf(from, ctx.hosts);
+  const old = source.find((h) => h['.name'] === line.section && reservedIp(h) === line.ip);
+  if (old === undefined) return stop(tx('clients', 'reservationActions.addressesChangedWhileYouWereEditingReview'));
+  const network = networkOf(line.ip, ctx.networks);
+  if (network?.name !== line.network) return stop(tx('clients', 'import.outsideTheNetworksServedHere'));
+  if (network.name === 'lan' && ctx.lanDhcp === false) return stop(tx('clients', 'import.theMainNetworkUsesAnotherDHCPServer'));
+  const dest = hostsOf(mac, ctx.hosts);
+  if (othersIn(old, from).length > 0 || dest.some((h) => othersIn(h, mac).length > 0)) return stop(tx('clients', 'move.shared'));
+  if (dest.some((h) => str(h, 'ip') === 'ignore')) return stop(tx('clients', 'import.thisDeviceIsExcludedFromDHCP'));
+  const current = addressLines(dest, ctx.networks);
+  const conflict = current.find((l) => l.network === network.name);
+  if (conflict) return stop(tx('clients', 'move.taken', { ip: conflict.ip, network: network.label }));
+  // Exempt the exact record being moved. Other claims still matter.
+  const check = lineStates(mac, [line], ctx, { now: undefined, online: false })[0];
+  if (check?.error !== undefined) return stop(check.error);
+  const third = ctx.devices.find(
+    (d) => d.mac !== from && d.mac !== mac && (d.leases.includes(line.ip) || (d.online && d.now === line.ip)),
+  );
+  if (third) return stop(tx('clients', 'move.inUse', { mac: third.mac }));
+  const keep = addressLines(source, ctx.networks).filter((l) => l.section !== line.section);
+  const changes = editChanges(from, source, { reserve: keep.length > 0, name: undefined, lines: keep });
+  // With several sections the editor can remove the whole old section.
+  // Don't lose a custom tag, DUID or lease option that exists only there.
+  if (changes.some((c) => c.op === 'delete' && c.section === line.section)) {
+    const extra = Object.keys(old).some((key) => {
+      if (key.startsWith('.') || ['mac', 'ip', 'name', 'dns'].includes(key)) return false;
+      if (key === 'hostid' && str(old, key) === derivedHostid(line.ip)) return false;
+      return !source.some((h) => h !== old && h[key] === old[key]);
+    });
+    if (extra) return stop(tx('clients', 'move.custom'));
+  }
+  changes.push(
+    ...editChanges(mac, dest, { reserve: true, name: undefined, lines: [...current, { section: undefined, ip: line.ip }] }),
+  );
+  const owner = ctx.devices.find((d) => d.mac === from);
+  return owner?.leases.includes(line.ip) === true || (owner?.online === true && owner.now === line.ip)
+    ? { changes, warning: tx('clients', 'move.lease') }
+    : { changes };
 }

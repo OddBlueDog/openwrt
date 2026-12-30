@@ -1,9 +1,10 @@
+import { tx } from '@/i18n/core';
 // What the queues' live figures say is wrong: they aren't as saved, a class
 // has more than its share, or traffic waits longer than it should.
 import type { Section } from '@/lib/api/uci';
 import type { Direction } from './cake';
 import type { SqmData } from './model';
-import { type ClassIndex, type Side, classNames, directions } from './priority-classes';
+import { type ClassIndex, type Side, classNames, directions, sideLabel } from './priority-classes';
 import type { QueueHistory } from './priority-queues';
 import { intervalSeconds } from './priority-samples';
 import { shapingProblems } from './running';
@@ -39,19 +40,19 @@ export function runtimeIssues(data: SqmData, lines: Lines): Issue[] {
       issues.push({
         side,
         action: 'settings',
-        evidence: side + ' class layout is missing or inconsistent. Unable to confirm Diffserv4.',
+        evidence: tx('sqm', 'priorityDiagnostics.missingLayout', { direction: sideLabel(side) }),
       });
     if (mode !== undefined && mode !== 'diffserv4')
       issues.push({
         side,
         action: 'settings',
-        evidence: side + ' runs ' + mode + ' instead of Diffserv4. Per-priority reporting is unavailable.',
+        evidence: tx('sqm', 'priorityDiagnostics.unexpectedMode', { direction: sideLabel(side), mode }),
       });
     if (side === 'Download' && runningWash(d) === false)
       issues.push({
         side,
         action: 'advanced',
-        evidence: 'Download wash is off on a running queue. Restoring priorities requires wash.',
+        evidence: tx('sqm', 'priorityDiagnostics.downloadWashIsOffOnARunning'),
       });
   }
   return issues;
@@ -59,8 +60,18 @@ export function runtimeIssues(data: SqmData, lines: Lines): Issue[] {
 
 /** How much of the line's speed a Diffserv4 class keeps its priority for (CAKE's tin thresholds). undefined: no share of its own. */
 export const classShare: Record<ClassIndex, { fraction: number; words: string } | undefined> = {
-  3: { fraction: 1 / 4, words: 'a quarter' },
-  2: { fraction: 1 / 2, words: 'half' },
+  3: {
+    fraction: 1 / 4,
+    get words(): string {
+      return tx('sqm', 'priorityDiagnostics.aQuarter');
+    },
+  },
+  2: {
+    fraction: 1 / 2,
+    get words(): string {
+      return tx('sqm', 'priorityDiagnostics.half');
+    },
+  },
   1: undefined,
   0: undefined,
 };
@@ -79,7 +90,11 @@ export function shareIssues(lines: Lines): Issue[] {
         side,
         tin,
         action: 'activity',
-        evidence: `${side} · ${classNames[tin]} is above ${share.words} of the line. The extra loses its priority.`,
+        evidence: tx('sqm', 'priorityDiagnostics.isAboveOfTheLineTheExtra', {
+          side: sideLabel(side),
+          value: classNames[tin],
+          words: share.words,
+        }),
       });
     }
   }
@@ -95,15 +110,13 @@ export function delayIssue(lines: Lines): Issue | undefined {
       side,
       queue,
       action: 'queues',
-      evidence:
-        side +
-        (queue > 0 ? ' queue ' + String(queue) : '') +
-        ' · ' +
-        classNames[tin] +
-        ' · Above reference for ' +
-        seconds.toFixed(1) +
-        ' s.' +
-        (background ? ' Background traffic was also present on that queue.' : ''),
+      evidence: tx('sqm', 'priorityDiagnostics.delay', {
+        direction: sideLabel(side),
+        queue: queue > 0 ? tx('sqm', 'priorityDiagnostics.queue', { number: queue }) : '',
+        name: classNames[tin],
+        seconds: seconds.toFixed(1),
+        background: background ? 'yes' : 'no',
+      }),
     };
   }
   return undefined;

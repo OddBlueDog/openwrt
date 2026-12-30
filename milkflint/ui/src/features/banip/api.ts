@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import { call } from '@/lib/ubus';
 import type { Options } from './options';
@@ -218,47 +219,110 @@ const resultSchema = z
 export type Result = z.output<typeof resultSchema>;
 
 const LOCKOUT_WHAT: Record<string, string> = {
-  browser: 'this device (it has these pages open)',
-  inside: 'your own network',
-  wan: 'the router’s own internet address',
-  gateway: 'your internet provider’s gateway',
-  dns: 'a DNS server the router uses',
-  ntp: 'a time server the router uses',
-  feed: 'MilkFlint’s package server',
+  get browser(): string {
+    return tx('banip', 'api.lockout.browser');
+  },
+  get inside(): string {
+    return tx('banip', 'api.lockout.inside');
+  },
+  get wan(): string {
+    return tx('banip', 'api.lockout.wan');
+  },
+  get gateway(): string {
+    return tx('banip', 'api.lockout.gateway');
+  },
+  get dns(): string {
+    return tx('banip', 'api.lockout.dns');
+  },
+  get ntp(): string {
+    return tx('banip', 'api.lockout.ntp');
+  },
+  get feed(): string {
+    return tx('banip', 'api.lockout.feed');
+  },
 };
 
 export function lockoutText(l: Lockout): string {
-  return `${l.entry} would block ${LOCKOUT_WHAT[l.what] ?? l.what}${l.name !== null && l.name !== undefined && l.name !== l.entry ? ` (${l.name})` : ''}.`;
+  return tx('banip', 'api.wouldBlock', {
+    entry: l.entry,
+    value: LOCKOUT_WHAT[l.what] ?? l.what,
+    value2: l.name !== null && l.name !== undefined && l.name !== l.entry ? ` (${l.name})` : '',
+  });
 }
 
 const REASONS: Record<string, string> = {
-  not_installed: 'banIP isn’t in this firmware.',
-  access_point: 'In access point mode the main router faces the internet, so banIP stays off here.',
-  off: 'Turn banIP on first.',
-  allowlist_empty: 'Add what devices may reach to the allowlist first: allowlist-only mode blocks everything else.',
-  edited:
-    'The custom feed file was changed outside this page. Take it over or go back to banIP’s catalogue first (Advanced, Downloads).',
-  no_conntrack: 'Ending open connections needs conntrack, which isn’t installed.',
-  no_msmtp: 'Mail needs msmtp, which isn’t installed.',
-  no_receiver: 'Set the address to send to first.',
-  busy: 'An install is running already.',
-  write: 'The router couldn’t write the file.',
-  lookup: 'The registry didn’t answer.',
-  internal: 'The router hit an error doing that; it’s in the system log.',
+  get not_installed(): string {
+    return tx('banip', 'api.reason.notInstalled');
+  },
+  get access_point(): string {
+    return tx('banip', 'state.ap.text');
+  },
+  get off(): string {
+    return tx('banip', 'api.reason.off');
+  },
+  get allowlist_empty(): string {
+    return tx('banip', 'api.reason.allowlistEmpty');
+  },
+  get edited(): string {
+    return tx('banip', 'api.reason.edited');
+  },
+  get no_conntrack(): string {
+    return tx('banip', 'api.reason.noConntrack');
+  },
+  get no_msmtp(): string {
+    return tx('banip', 'api.reason.noMsmtp');
+  },
+  get no_receiver(): string {
+    return tx('banip', 'api.reason.noReceiver');
+  },
+  get busy(): string {
+    return tx('banip', 'api.reason.busy');
+  },
+  get write(): string {
+    return tx('banip', 'api.reason.write');
+  },
+  get lookup(): string {
+    return tx('banip', 'api.reason.lookup');
+  },
+  get internal(): string {
+    return tx('banip', 'api.reason.internal');
+  },
 };
 
 const FIELD_REASONS: Record<string, string> = {
-  range: 'out of range',
-  format: 'not in the right form',
-  value: 'not one of the choices',
-  item: 'an entry isn’t in the right form',
-  feed: 'a list that isn’t in the catalogue',
-  country: 'a country banIP doesn’t know',
-  duplicate: 'an entry is there twice',
-  regex: 'not a valid pattern',
-  not_settable: 'not set here',
-  path: 'not a full path',
-  type: 'the wrong kind of value',
+  get range(): string {
+    return tx('banip', 'api.field.range');
+  },
+  get format(): string {
+    return tx('banip', 'api.field.format');
+  },
+  get value(): string {
+    return tx('banip', 'api.field.value');
+  },
+  get item(): string {
+    return tx('banip', 'api.field.item');
+  },
+  get feed(): string {
+    return tx('banip', 'api.field.feed');
+  },
+  get country(): string {
+    return tx('banip', 'api.field.country');
+  },
+  get duplicate(): string {
+    return tx('banip', 'api.field.duplicate');
+  },
+  get regex(): string {
+    return tx('banip', 'api.field.regex');
+  },
+  get not_settable(): string {
+    return tx('banip', 'api.field.notSettable');
+  },
+  get path(): string {
+    return tx('banip', 'api.field.path');
+  },
+  get type(): string {
+    return tx('banip', 'api.field.type');
+  },
 };
 
 /** Thrown for an answer with error: its words, and the details for the page. */
@@ -271,23 +335,24 @@ export class BanipError extends Error {
 }
 
 export function errorText(r: Result): string {
-  if (r.error === 'lockout' && r.lockouts !== undefined) return `Refused: ${r.lockouts.map(lockoutText).join(' ')}`;
+  if (r.error === 'lockout' && r.lockouts !== undefined)
+    return tx('banip', 'api.refused2', { value: r.lockouts.map(lockoutText).join(' ') });
   if (r.error === 'memory' && r.memory !== undefined && r.memory !== null) {
     const need = Math.round(((r.memory.kept_kb ?? 0) + (r.memory.load_kb ?? 0)) / 1024);
     const free = Math.round((r.memory.available_kb + r.memory.freed_kb - r.memory.reserve_kb) / 1024);
-    return `Refused: these lists need about ${String(need)} MB while they load, and the router can spare about ${String(Math.max(0, free))} MB. Choose fewer, or a smaller split size (Advanced, Firewall).`;
+    return tx('banip', 'api.refusedTheseListsNeedAboutMBWhile', { need: String(need), value: String(Math.max(0, free)) });
   }
   if (r.error === 'invalid' && r.problems !== undefined) {
     const p = r.problems
       .slice(0, 3)
       .map((x) =>
         x.line !== undefined && x.line !== null
-          ? `line ${String(x.line)} (${x.text ?? ''})`
+          ? tx('banip', 'api.line', { line: String(x.line), value: x.text ?? '' })
           : `${x.field ?? ''}: ${FIELD_REASONS[x.reason ?? ''] ?? x.reason ?? ''}`,
       );
-    return `Not saved: ${p.join('; ')}${r.problems.length > 3 ? '…' : ''}.`;
+    return tx('banip', 'api.notSaved', { value: p.join('; '), value2: r.problems.length > 3 ? '…' : '' });
   }
-  return REASONS[r.error ?? ''] ?? `The router couldn’t: ${r.error ?? 'unknown error'}.`;
+  return REASONS[r.error ?? ''] ?? tx('banip', 'api.theRouterCouldnt', { value: r.error ?? tx('banip', 'api.unknownError') });
 }
 
 async function act(method: string, params: Record<string, unknown>): Promise<Result> {
@@ -383,10 +448,7 @@ export type Search = z.output<typeof searchSchema>;
 
 export async function search(query: string): Promise<Search> {
   const r = await call('milkflint.banip', 'search', { query }, searchSchema);
-  if (r.error !== undefined)
-    throw new Error(
-      r.error === 'query' ? 'Type an address (IPv4 or IPv6), a network, a MAC address or a domain name.' : errorText(r),
-    );
+  if (r.error !== undefined) throw new Error(r.error === 'query' ? tx('banip', 'api.search.query') : errorText(r));
   return r;
 }
 
@@ -423,7 +485,7 @@ export type Survey = z.output<typeof surveySchema>;
 
 export async function survey(set: string, offset: number, limit: number, filter: string, hits: boolean): Promise<Survey> {
   const r = await call('milkflint.banip', 'survey', { set, offset, limit, filter, hits, fresh: false }, surveySchema);
-  if (r.error !== undefined) throw new Error(r.error === 'no_set' ? 'That list isn’t loaded now.' : errorText(r));
+  if (r.error !== undefined) throw new Error(r.error === 'no_set' ? tx('banip', 'api.survey.noSet') : errorText(r));
   return r;
 }
 

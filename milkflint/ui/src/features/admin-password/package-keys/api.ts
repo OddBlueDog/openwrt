@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Package keys on Router access: the files in /etc/apk/keys, listed, read,
 // added and removed through rpcd's file object as LuCI's Repository Public
 // Keys page does. The feature's ACL allows that directory.
@@ -32,8 +33,9 @@ export async function fetchRepoKey(url: string): Promise<string> {
   try {
     res = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(15_000) });
   } catch {
-    throw new Error('Couldn’t fetch it from this browser: the site may not allow that. Download the file, then drop it here.');
+    throw new Error(tx('admin-password', 'api.couldntFetchItFromThisBrowserThe'));
   }
-  if (!res.ok) throw new Error(`The site answered ${String(res.status)} ${res.statusText}.`);
+  if (!res.ok)
+    throw new Error(tx('admin-password', 'api.theSiteAnswered', { status: String(res.status), statusText: res.statusText }));
   return res.text();
 }

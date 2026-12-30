@@ -138,13 +138,30 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
           }),
         );
       }
+      if (key === 'milkflint.diagnostics arp_scan') {
+        return Promise.resolve(
+          schema.parse({
+            ok: true,
+            command: 'arp-scan -l --rtt -I br-lan',
+            code: 0,
+            stdout: [
+              '192.168.1.42\taa:bb:cc:dd:ee:01\t(Unknown: locally administered)\tRTT=0.120 ms',
+              '192.168.1.42\taa:bb:cc:dd:ee:01\t(Unknown: locally administered) (DUP: 2)\tRTT=0.200 ms',
+              '192.168.1.42\tb8:27:eb:11:22:33\t(Unknown) (DUP: 3)\tRTT=1.083 ms',
+            ].join('\n'),
+            stderr: '',
+            duration_ms: 1900,
+            timed_out: false,
+          }),
+        );
+      }
       if (key === 'milkflint.diagnostics neighbours') {
         router.neighbourCalls++;
         return Promise.resolve(
           schema.parse({
             neighbours: [
               { ip: '192.168.1.42', mac: 'aa:bb:cc:dd:ee:01', dev: 'br-lan', family: 'ipv4', state: 0x02 },
-              { ip: 'fe80::1', mac: 'aa:bb:cc:dd:ee:02', dev: 'eth1', family: 'ipv6', state: 0x04 },
+              { ip: 'fe80::1', mac: 'b8:27:eb:11:22:33', dev: 'eth1', family: 'ipv6', state: 0x04 },
             ],
           }),
         );
@@ -220,4 +237,30 @@ test('Neighbours & ARP tab loads live table only when opened, enriches hostnames
   await expect.element(page.getByText('workstation').first()).toBeVisible();
   await expect.element(page.getByText('2 entries · 1 reachable')).toBeVisible();
   await expect.element(page.getByText(/apk add arp-scan/)).toBeVisible();
+  await expect.element(page.getByText('Raspberry Pi Foundation').first()).toBeVisible();
+  await page.getByRole('searchbox', { name: /Find by address/ }).fill('raspberry');
+  await expect.element(page.getByText('workstation').first()).not.toBeInTheDocument();
+  await expect.element(page.getByText('Raspberry Pi Foundation').first()).toBeVisible();
+  expect(router.calls.some((c) => c.method === 'arp_scan')).toBe(false);
+});
+
+test('ARP runs only on request and distinguishes repeat replies from different devices answering for one IP', async () => {
+  router.arpScanInstalled = true;
+  await openPage('/neighbours');
+  const scans = () => router.calls.filter((c) => c.method === 'arp_scan');
+  expect(scans()).toHaveLength(0);
+  await page.getByRole('button', { name: 'Run ARP scan' }).click();
+  const table = page.getByRole('table', { name: 'ARP scan results' });
+  const known = table.getByRole('row').filter({ hasText: 'workstation' });
+  await expect.element(known.getByText('private address')).toBeVisible();
+  await expect.element(known.getByText('0.12 ms')).toBeVisible();
+  await expect.element(known.getByText('2', { exact: true })).toBeVisible();
+  const other = table.getByRole('row').filter({ hasText: 'Raspberry Pi Foundation' });
+  await expect.element(other.getByText('1.083 ms')).toBeVisible();
+  await expect.element(other.getByText('Multiple MACs for one IP')).toBeVisible();
+  expect(other.getByText('workstation').elements()).toHaveLength(0);
+  await page.getByRole('combobox', { name: 'Local interface' }).click();
+  await page.getByRole('option', { name: 'wan (eth1)', exact: true }).click();
+  await expect.element(table).not.toBeInTheDocument();
+  expect(scans()).toEqual([{ method: 'arp_scan', params: { device: 'br-lan' } }]);
 });

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A subnet's speed limit: download and upload for all its devices together,
 // shared evenly between them, each box empty for no limit that way. It's an
 // SQM queue (CAKE) on the subnet's bridge, so it covers its Wi-Fi and ports.
@@ -37,7 +38,7 @@ export function SpeedInput({
         <Input
           id={id}
           inputMode="decimal"
-          placeholder="No limit"
+          placeholder={tx('vlans', 'speedFields.noLimit')}
           value={value}
           className="pr-16 tabular"
           aria-invalid={invalid}
@@ -46,7 +47,7 @@ export function SpeedInput({
           }}
         />
         <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">
-          Mbit/s
+          {tx('units', 'label.mbit')}
         </span>
       </div>
     </div>
@@ -78,17 +79,14 @@ export function SpeedFields({
     <>
       <Field
         id={`${at}-down`}
-        label="Speed limit"
+        label={tx('vlans', 'speedFields.speedLimit')}
         error={error}
-        {...explain(
-          'For all its devices together, Wi-Fi and wired, shared evenly between them. Leave a box empty for no limit that way. It’s a queue of its own on the subnet’s bridge, where upload is what its devices download.',
-          [`sqm.${queue}.upload`, `sqm.${queue}.download`],
-        )}
+        {...explain(tx('vlans', 'speedFields.forAllItsDevicesTogetherWiFi'), [`sqm.${queue}.upload`, `sqm.${queue}.download`])}
       >
         <div className="grid grid-cols-2 gap-2">
           <SpeedInput
             id={`${at}-down`}
-            label="Download"
+            label={tx('vlans', 'speedFields.download')}
             way="down"
             value={down}
             invalid={error !== undefined && !speedOk(down)}
@@ -98,7 +96,7 @@ export function SpeedFields({
           />
           <SpeedInput
             id={`${at}-up`}
-            label="Upload"
+            label={tx('vlans', 'speedFields.upload')}
             way="up"
             value={up}
             invalid={error !== undefined && !speedOk(up)}
@@ -110,18 +108,15 @@ export function SpeedFields({
       </Field>
       {wedOn && !limited && (
         <div className="py-3.5">
-          <Note tone="info" icon={<ZapIcon />} title="Speed limits are off while hardware offloading (WED) is on">
-            <p>
-              The router’s chip forwards established connections by itself, past a limit’s queue, so turning WED on turned the
-              limits off; they come back as they were when it’s turned off. Setting one here turns WED off instead.
-            </p>
+          <Note tone="info" icon={<ZapIcon />} title={tx('vlans', 'speedFields.speedLimitsAreOffWhileHardwareOffloading')}>
+            <p>{tx('vlans', 'speedFields.theRoutersChipForwardsEstablishedConnectionsBy')}</p>
           </Note>
         </div>
       )}
       {wedOn && limited && (
         <div className="py-3.5">
-          <Note tone="warning" icon={<ZapIcon />} title="Saving turns hardware offloading (WED) off">
-            <p>A speed limit and WED can’t both run: the connections WED forwards in hardware never reach the limit’s queue.</p>
+          <Note tone="warning" icon={<ZapIcon />} title={tx('vlans', 'speedFields.savingTurnsHardwareOffloadingWEDOff')}>
+            <p>{tx('vlans', 'speedFields.aSpeedLimitAndWEDCantBoth')}</p>
           </Note>
         </div>
       )}

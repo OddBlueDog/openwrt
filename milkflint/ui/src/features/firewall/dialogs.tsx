@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import type { ReactElement } from 'react';
 import type { Change } from '@/lib/api/uci';
 import { ForwardSheet } from '../port-forwards/forward-sheet';
@@ -46,9 +47,9 @@ export function FirewallDialogs({
               ? undefined
               : () => {
                   confirm({
-                    title: `Delete ${r.name ?? r.label}?`,
-                    body: 'The port closes and the forward is gone; turning it off keeps it for later.',
-                    action: 'Delete',
+                    title: tx('firewall', 'dialogs.delete', { value: r.name ?? r.label }),
+                    body: tx('firewall', 'delete.forward'),
+                    action: tx('firewall', 'delete.action'),
                     changes: deleteChange(r.section),
                   });
                 }
@@ -71,12 +72,12 @@ export function FirewallDialogs({
               : () => {
                   const managed = managerOf(r.section);
                   confirm({
-                    title: `Delete ${r.name ?? r.label}?`,
+                    title: tx('firewall', 'dialogs.delete', { value: r.name ?? r.label }),
                     body:
                       managed === undefined
-                        ? 'The rule is gone for good; turning it off keeps it for later.'
-                        : `The ${managed.title} page made it, and adds it back when you next save there. Turning it off keeps it for later.`,
-                    action: 'Delete',
+                        ? tx('firewall', 'delete.rule')
+                        : tx('firewall', 'dialogs.thePageMadeItAndAddsIt', { title: managed.title }),
+                    action: tx('firewall', 'delete.action'),
                     changes: deleteChange(r.section),
                   });
                 }
@@ -99,9 +100,9 @@ export function FirewallDialogs({
               ? undefined
               : () => {
                   confirm({
-                    title: `Delete ${r.name ?? r.label}?`,
-                    body: 'The NAT rule is gone for good; turning it off keeps it for later.',
-                    action: 'Delete',
+                    title: tx('firewall', 'dialogs.delete', { value: r.name ?? r.label }),
+                    body: tx('firewall', 'delete.nat'),
+                    action: tx('firewall', 'delete.action'),
                     changes: deleteChange(r.section),
                   });
                 }

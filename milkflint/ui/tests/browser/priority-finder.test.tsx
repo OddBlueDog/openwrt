@@ -57,7 +57,7 @@ function sample(rows = [udp, tcp]): Connections {
 afterEach(async () => {
   await cleanup();
   vi.restoreAllMocks();
-  vi.clearAllMocks();
+  vi.resetAllMocks();
   document.documentElement.removeAttribute('data-theme');
   document.documentElement.removeAttribute('data-darkmode');
   await page.viewport(1400, 1000);
@@ -73,6 +73,7 @@ async function draw(
     firewall?: uci.Section[];
     defaults?: uci.Section;
     interfaces?: NetIf[];
+    network?: uci.Section[];
   },
 ) {
   const scans = vi.mocked(connections.getConnections).mockResolvedValue(sample());
@@ -129,7 +130,7 @@ async function draw(
         wanDevice: 'eth1',
         wanProto: 'dhcp',
         devices: ['eth1'],
-        ...(opts?.interfaces ? { network: { config: [], interfaces: opts.interfaces } } : {}),
+        ...(opts?.interfaces ? { network: { config: opts.network ?? [], interfaces: opts.interfaces } } : {}),
       }),
     ),
   );
@@ -260,7 +261,7 @@ test('the priority map, activity and guide share the preview without changing th
   expect(screen.getByRole('region', { name: 'Unsaved changes' }).elements()).toHaveLength(0);
 });
 
-test('one scan, fixed UDP review, draft, undo and a rapid reopen have no router writes', async () => {
+test('one scan, fixed UDP review, draft and undo have no router writes', async () => {
   await page.viewport(320, 800);
   const { screen, find, scans, save } = await draw();
   await find.click();
@@ -291,13 +292,25 @@ test('one scan, fixed UDP review, draft, undo and a rapid reopen have no router 
   await expect.element(screen.getByRole('switch', { name: 'Automatic traffic priorities' })).toBeChecked();
   await screen.getByRole('button', { name: 'Undo addition' }).click();
   expect(screen.getByRole('region', { name: 'Unsaved changes' }).elements()).toHaveLength(0);
+  expect(scans).toHaveBeenCalledTimes(1);
+  expect(scans).toHaveBeenCalledWith({ rows: 100 });
+  expect(save).not.toHaveBeenCalled();
+});
+
+// On its own: a scan is due again 5 s after the last, and the long test above
+// takes longer than that on a busy computer.
+test('a rapid reopen scans no second time', async () => {
+  const { find, scans } = await draw();
+  await find.click();
+  const dialog = page.getByRole('dialog', { name: 'Find traffic' });
+  await expect.element(dialog.getByRole('button', { name: /View connections for Console/ })).toBeVisible();
+  await userEvent.keyboard('{Escape}');
+  await expect.element(find).toHaveFocus();
   await find.click();
   await expect.element(dialog.getByRole('button', { name: 'Refresh' })).toBeDisabled();
   await userEvent.keyboard('{Escape}');
   await expect.element(find).toHaveFocus();
   expect(scans).toHaveBeenCalledTimes(1);
-  expect(scans).toHaveBeenCalledWith({ rows: 100 });
-  expect(save).not.toHaveBeenCalled();
 });
 
 test('a rule survives a failed save, and goes in without touching the queue', async () => {
@@ -679,28 +692,35 @@ test('zero enabled Wi-Fi networks show the default map notice and a 64-rule open
   await expect.element(name).toHaveValue('Still editing');
 });
 
-test('a device that a VPN policy routes is told so before its rule is added, and counts no matches', async () => {
-  const { find } = await draw(false, {
-    firewall: [
-      section('zone', 'home', { name: 'lan', network: ['lan'] }),
-      section('rule', 'wg_out_mark_lan', { target: 'MARK', src: 'lan', src_mac: [mac.toUpperCase()] }),
-    ],
-    interfaces: [
-      { interface: 'lan', proto: 'static', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] },
-    ],
-  });
-  await find.click();
-  const dialog = page.getByRole('dialog', { name: 'Find traffic' });
-  await dialog.getByRole('button', { name: /View connections for Console/ }).click();
-  await dialog.getByRole('button', { name: /Create rule for Console.*UDP/ }).click();
-  const review = page.getByRole('dialog', { name: 'Create rule' });
-  await review.getByRole('radio', { name: 'Gaming' }).click();
-  await expect.element(review.getByText('A routing policy skips this device')).toBeVisible();
-  await expect.element(review.getByText(/Possible scope · 0 of 2/)).toBeVisible();
-  await expect.element(review.getByRole('link', { name: 'Send through a VPN' })).toBeVisible();
-  // It can still be added: the policy may go, and the rule says what it would do.
-  await expect.element(review.getByRole('button', { name: 'Turn on custom rules and add' })).toBeEnabled();
-});
+test.each(['Send through a VPN', 'Tailscale'])(
+  '%s exclusions show the policy that skips the device and count no matches',
+  async (policy) => {
+    const exit = policy === 'Tailscale';
+    const { find } = await draw(false, {
+      firewall: [
+        section('zone', 'home', { name: 'lan', network: ['lan'] }),
+        ...(exit
+          ? []
+          : [section('rule', 'wg_out_mark_lan', { target: 'MARK', src: 'lan', dest: '*', src_mac: [mac.toUpperCase()] })]),
+      ],
+      network: exit ? [section('rule', 'tailscale_exit_lan', { in: 'lan', lookup: '52' })] : [],
+      interfaces: [
+        { interface: 'lan', proto: 'static', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] },
+      ],
+    });
+    await find.click();
+    const dialog = page.getByRole('dialog', { name: 'Find traffic' });
+    await dialog.getByRole('button', { name: /View connections for Console/ }).click();
+    await dialog.getByRole('button', { name: /Create rule for Console.*UDP/ }).click();
+    const review = page.getByRole('dialog', { name: 'Create rule' });
+    await review.getByRole('radio', { name: 'Gaming' }).click();
+    await expect.element(review.getByText('A routing policy skips this device')).toBeVisible();
+    await expect.element(review.getByText(/Possible scope · 0 of 2/)).toBeVisible();
+    await expect.element(review.getByRole('link', { name: policy })).toBeVisible();
+    // It can still be added: the policy may go, and the rule says what it would do.
+    await expect.element(review.getByRole('button', { name: 'Turn on custom rules and add' })).toBeEnabled();
+  },
+);
 
 test('a gaming preset for a device on a guest network goes in as explicit rules that run there', async () => {
   const { screen, find } = await draw(true, {

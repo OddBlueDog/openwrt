@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The Tailscale page's settings: what /etc/config/milkflint keeps, read
 // into a form and written back. What each setting needs from OpenWrt's
 // firewall, routing and DNS is its block's (bricks/), put together in
@@ -217,8 +218,8 @@ export function rangeError(v: string): string | undefined {
   const zeros = leadingZerosError(v);
   if (zeros !== undefined) return zeros;
   const net = parseNet(v);
-  if (net === null) return `“${v}” isn’t an address or a range like 192.168.8.0/24.`;
-  if (net.bits === 0) return 'For the whole internet, use the exit node block.';
+  if (net === null) return tx('tailscale', 'model.isntAnAddressOrARangeLike', { v });
+  if (net.bits === 0) return tx('tailscale', 'model.forTheWholeInternetUseTheExit');
   return undefined;
 }
 
@@ -235,26 +236,27 @@ export function formSchema({ ports }: Limits): z.ZodType<TailscaleForm, Tailscal
     const wrong = (key: keyof TailscaleForm, message: string): void => {
       ctx.addIssue({ code: 'custom', path: [key], message });
     };
-    if (f.hostname !== '' && !HOST.test(f.hostname)) wrong('hostname', 'Letters, digits and hyphens, 63 at most.');
+    if (f.hostname !== '' && !HOST.test(f.hostname)) wrong('hostname', tx('tailscale', 'model.lettersDigitsAndHyphens63AtMost'));
     if (f.loginServer !== '' && !isServerUrl(f.loginServer))
-      wrong('loginServer', 'An address like https://headscale.example.com.');
-    if (!/^\d+$/.test(f.port) || !isPortOrRange(f.port)) wrong('port', 'A port from 1 to 65535.');
-    else {
+      wrong('loginServer', tx('tailscale', 'model.anAddressLikeHttpsHeadscaleExampleCom'));
+    if (!/^\d+$/.test(f.port) || !isPortOrRange(f.port)) wrong('port', tx('tailscale', 'model.aPortFrom1To65535'));
+    else if (f.enabled) {
       const owner = ports.get(f.port);
-      if (owner !== undefined) wrong('port', `${owner} uses this port.`);
+      if (owner !== undefined) wrong('port', tx('tailscale', 'model.usesThisPort', { owner }));
     }
+    if (!f.enabled) return;
     if (f.share) {
       const bad = f.shareRanges.map(rangeError).find((e) => e !== undefined);
       if (bad !== undefined) wrong('shareRanges', bad);
-      if (f.shareNets.length === 0 && f.shareRanges.length === 0) wrong('shareNets', 'Choose what to share, or turn this off.');
+      if (f.shareNets.length === 0 && f.shareRanges.length === 0)
+        wrong('shareNets', tx('tailscale', 'model.chooseWhatToShareOrTurnThis'));
     }
-    if (f.reach && f.reachNets.length === 0) wrong('reachNets', 'Choose a network, or turn this off.');
+    if (f.reach && f.reachNets.length === 0) wrong('reachNets', tx('tailscale', 'model.chooseANetworkOrTurnThisOff'));
     if (f.useExit) {
-      if (f.exitNode === '') wrong('exitNode', 'Choose an exit node.');
-      if (f.exitNets.length === 0 && !f.exitRouter) wrong('exitNets', 'Choose what goes through it, or turn this off.');
-      if (f.offerExit) wrong('useExit', 'The router can be an exit node or use one, not both.');
-      if (f.acceptRoutes && f.keepAddresses)
-        wrong('keepAddresses', 'An exit node only takes the router’s own address: turn this off, or stop using the exit node.');
+      if (f.exitNode === '') wrong('exitNode', tx('tailscale', 'model.chooseAnExitNode'));
+      if (f.exitNets.length === 0 && !f.exitRouter) wrong('exitNets', tx('tailscale', 'model.chooseWhatGoesThroughItOrTurn'));
+      if (f.offerExit) wrong('useExit', tx('tailscale', 'model.theRouterCanBeAnExitNode'));
+      if (f.acceptRoutes && f.keepAddresses) wrong('keepAddresses', tx('tailscale', 'model.anExitNodeOnlyTakesTheRouters'));
     }
   });
 }

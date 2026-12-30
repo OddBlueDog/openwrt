@@ -4,11 +4,14 @@
 // address devices use, and from the router itself the WireGuard server's
 // public key, the internet port's addresses, the UDP ports in use and
 // whether OpenVPN is in the image.
+import { readAwg } from '@/lib/api/amneziawg';
 import { getInterfaces, ipToInt, liveRanges, type NetworkInterface, prefixLength } from '@/lib/api/network';
 import { getOpenvpnConfig, getOvpnStatus, NO_OVPN } from '@/lib/api/openvpn';
-import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { bool, emptyIfMissing, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { loadUplinkSources, resolveUplinks } from '@/lib/api/uplinks';
 import { portsInUse } from '@/lib/api/ports';
 import { getWgStatus, publicKeyOf, type WgStatus } from '@/lib/api/wireguard';
+import { entriesFrom } from '../ddns/model';
 import { interceptOn } from '../dns/intercept';
 import { lanZone, parseFirewall, wanZone } from '../firewall/model';
 import { extraLabels, extraZones, isExtraNetwork } from '../networks';
@@ -64,19 +67,23 @@ function ovpnDeviceOf(s: Section): OvpnDeviceForm {
 
 export async function loadServer(): Promise<ServerData> {
   const noStatus: WgStatus = { installed: false, now: Date.now() / 1000, interfaces: [], tunnel: null, tunnels: {} };
-  const [network, firewall, milkflint, openvpnConfig, interfaces, status, ovpnStatus, udpPorts, tcpPorts] = await Promise.all([
-    getConfig('network'),
-    getConfig('firewall'),
-    getConfig('milkflint').catch((): Section[] => []),
-    // undefined: no /etc/config/openvpn (no OpenVPN in the image)
-    getOpenvpnConfig(),
-    getInterfaces().catch((): NetworkInterface[] => []),
-    getWgStatus().catch(() => noStatus),
-    getOvpnStatus().catch(() => NO_OVPN),
-    portsInUse('udp').catch((): number[] => []),
-    // unknown: the ports the router usually has, so none of those is opened for OpenVPN by mistake
-    portsInUse('tcp').catch((): number[] => USUAL_TCP_PORTS),
-  ]);
+  const [network, firewall, milkflint, openvpnConfig, interfaces, status, ovpnStatus, udpPorts, tcpPorts, ddnsSections] =
+    await Promise.all([
+      getConfig('network'),
+      getConfig('firewall'),
+      getConfig('milkflint').catch(emptyIfMissing),
+      // undefined: no /etc/config/openvpn (no OpenVPN in the image)
+      getOpenvpnConfig(),
+      getInterfaces().catch((): NetworkInterface[] => []),
+      getWgStatus().catch(() => noStatus),
+      getOvpnStatus().catch(() => NO_OVPN),
+      portsInUse('udp').catch((): number[] => []),
+      // unknown: the ports the router usually has, so none of those is opened for OpenVPN by mistake
+      portsInUse('tcp').catch((): number[] => USUAL_TCP_PORTS),
+      getConfig('ddns').catch(emptyIfMissing),
+    ]);
+  const uplinkSources = await loadUplinkSources({ network, firewall });
+  const uplinks = resolveUplinks(interfaces, uplinkSources, uplinkSources.health);
   const openvpn = openvpnConfig ?? [];
   const cfg = parseFirewall(firewall);
   const iface = network.find((s) => s['.type'] === 'interface' && s['.name'] === SERVER);
@@ -111,9 +118,17 @@ export async function loadServer(): Promise<ServerData> {
     label: labels[id],
     range: rangeOf(network.find((s) => s['.type'] === 'interface' && s['.name'] === id)),
   }));
-  const wanIf = interfaces.find((i) => i.interface === 'wan');
-  const wan6If = interfaces.find((i) => i.interface === 'wan6');
   const wanName = wanZone(cfg)?.name ?? 'wan';
+  const ddns = entriesFrom(ddnsSections)
+    .filter((e) => e.hostname.trim() !== '')
+    .map((e) => ({
+      section: e.section,
+      hostname: e.hostname.trim(),
+      enabled: e.enabled,
+      ipVersion: e.ipVersion,
+      ipSource: e.ipSource,
+      interfaceName: e.interfaceName,
+    }));
 
   const port = str(iface, 'listen_port') ?? DEFAULT_PORT;
   const privateKey = str(iface, 'private_key') ?? '';
@@ -127,12 +142,14 @@ export async function loadServer(): Promise<ServerData> {
   const ovpnUp = ovpnStatus.instances[OVPN]?.running === true;
   const data: ServerData = {
     installed: status.installed,
+    amneziawg: status.amneziawg,
     exists: iface !== undefined,
     // its config is there even before MilkFlint's part of it answers
     ovpnInstalled: ovpnStatus.installed || openvpnConfig !== undefined,
     ovpnExists: ovpn !== undefined,
     form: {
       enabled: on,
+      awg: readAwg(iface),
       address,
       prefix: bits !== undefined && /^\d+$/.test(bits) ? Number(bits) : PREFIX,
       extraAddresses: addresses.filter((a) => a !== v4),
@@ -163,12 +180,24 @@ export async function loadServer(): Promise<ServerData> {
     extras,
     taken,
     wan: {
-      ipv4: wanIf?.['ipv4-address']?.[0]?.address,
-      ipv6: wan6If?.['ipv6-address']?.[0]?.address ?? wanIf?.['ipv6-address']?.[0]?.address,
-      gateway: wanIf?.route?.find((r) => r.target === '0.0.0.0' && r.mask === 0)?.nexthop,
+      ipv4: uplinks.primaryV4?.ipv4,
+      ipv6: uplinks.primaryV6?.ipv6 ?? uplinks.primaryV4?.ipv6,
+      gateway: uplinks.primaryV4?.gateway,
       // 'static' when the provider gives a fixed address; DHCP and PPPoE addresses can change
-      proto: wanIf?.proto,
+      proto: uplinks.primaryV4?.proto,
     },
+    wanIface: uplinks.primaryV4?.name,
+    multiWan: uplinks.multiWan
+      ? {
+          enabled: true,
+          strategy: uplinks.strategy ?? 'backup',
+          ipv4Shared: uplinks.ipv4Shared,
+          ipv4Links: uplinks.ipv4.map((u) => u.name),
+          ipv6Links: uplinks.ipv6.map((u) => u.name),
+        }
+      : undefined,
+    ddns,
+    uplinks,
     dnsIntercept: interceptOn(firewall),
     // the servers' own sockets aren't in the way
     portsInUse: {

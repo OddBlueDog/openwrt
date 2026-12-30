@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { formatLocale } from '@/i18n/intl';
 // The process list's sums, filters, states and signal rules, kept apart from
 // React so both the Processes sheet and the System -> Processes page share one
 // source of truth and every rule is tested under node --test.
@@ -127,19 +129,59 @@ export function summarizeSnapshot(snap: Snapshot): ProcessSummary {
 export type ProcessView = 'all' | 'programs' | 'kernel';
 
 export const PROCESS_VIEW_OPTIONS: readonly { value: ProcessView; label: string }[] = [
-  { value: 'all', label: 'All' },
-  { value: 'programs', label: 'Programs' },
-  { value: 'kernel', label: 'Kernel threads' },
+  {
+    value: 'all',
+    get label(): string {
+      return tx('components', 'processes.view.all');
+    },
+  },
+  {
+    value: 'programs',
+    get label(): string {
+      return tx('components', 'processes.view.programs');
+    },
+  },
+  {
+    value: 'kernel',
+    get label(): string {
+      return tx('components', 'processes.view.kernel');
+    },
+  },
 ];
 
 export type ProcessStateFilter = 'all' | 'running' | 'sleeping' | 'waiting' | 'stopped';
 
 export const PROCESS_STATE_OPTIONS: readonly { value: ProcessStateFilter; label: string }[] = [
-  { value: 'all', label: 'All states' },
-  { value: 'running', label: 'Running' },
-  { value: 'sleeping', label: 'Sleeping / Idle' },
-  { value: 'waiting', label: 'Waiting on device' },
-  { value: 'stopped', label: 'Stopped / Zombie' },
+  {
+    value: 'all',
+    get label(): string {
+      return tx('components', 'model.allStates');
+    },
+  },
+  {
+    value: 'running',
+    get label(): string {
+      return tx('components', 'processes.state.running');
+    },
+  },
+  {
+    value: 'sleeping',
+    get label(): string {
+      return tx('components', 'model.sleepingIdle');
+    },
+  },
+  {
+    value: 'waiting',
+    get label(): string {
+      return tx('components', 'model.waitingOnDevice');
+    },
+  },
+  {
+    value: 'stopped',
+    get label(): string {
+      return tx('components', 'model.stoppedZombie');
+    },
+  },
 ];
 
 function matchesState(state: string, filter: ProcessStateFilter): boolean {
@@ -159,7 +201,7 @@ function matchesState(state: string, filter: ProcessStateFilter): boolean {
 
 /** The first comparison that tells two rows apart. */
 const first = (...order: number[]): number => order.find((n) => n !== 0) ?? 0;
-const words = (a: string, b: string): number => a.localeCompare(b, 'en-GB', { sensitivity: 'base' });
+const words = (a: string, b: string): number => a.localeCompare(b, formatLocale(), { sensitivity: 'base' });
 
 /**
  * The rows in view: by kind, optional state and a few typed letters of a name,
@@ -198,25 +240,57 @@ export function formatShare(fraction: number): string {
 }
 
 const states: Readonly<Record<string, string>> = {
-  R: 'Running',
-  S: 'Sleeping',
-  D: 'Waiting on a device',
-  I: 'Idle',
-  Z: 'Zombie: ended, not yet collected',
-  T: 'Stopped',
-  t: 'Stopped by a debugger',
-  X: 'Ending',
+  get R(): string {
+    return tx('components', 'processes.state.running');
+  },
+  get S(): string {
+    return tx('components', 'processes.state.sleeping');
+  },
+  get D(): string {
+    return tx('components', 'processes.state.waiting');
+  },
+  get I(): string {
+    return tx('components', 'processes.state.idle');
+  },
+  get Z(): string {
+    return tx('components', 'processes.state.zombie');
+  },
+  get T(): string {
+    return tx('components', 'processes.state.stopped');
+  },
+  get t(): string {
+    return tx('components', 'processes.state.traced');
+  },
+  get X(): string {
+    return tx('components', 'processes.state.ending');
+  },
 };
 
 const shortStates: Readonly<Record<string, string>> = {
-  R: 'Running',
-  S: 'Sleeping',
-  D: 'Waiting',
-  I: 'Idle',
-  Z: 'Zombie',
-  T: 'Stopped',
-  t: 'Traced',
-  X: 'Ending',
+  get R(): string {
+    return tx('components', 'processes.state.running');
+  },
+  get S(): string {
+    return tx('components', 'processes.state.sleeping');
+  },
+  get D(): string {
+    return tx('components', 'model.waiting');
+  },
+  get I(): string {
+    return tx('components', 'processes.state.idle');
+  },
+  get Z(): string {
+    return tx('components', 'model.zombie');
+  },
+  get T(): string {
+    return tx('components', 'processes.state.stopped');
+  },
+  get t(): string {
+    return tx('components', 'model.traced');
+  },
+  get X(): string {
+    return tx('components', 'processes.state.ending');
+  },
 };
 
 /** proc(5)'s state letter in words, with the letter as top shows it. */
@@ -250,24 +324,40 @@ export interface SignalMeta {
 
 export const SIGNAL_INFO: Readonly<Record<ProcessSignal, SignalMeta>> = {
   HUP: {
-    label: 'Hang up',
+    get label(): string {
+      return tx('components', 'model.hangUp');
+    },
     short: 'HUP',
     unix: 'SIGHUP',
-    description: 'Asks the process to reload its configuration, or exit if it does not handle reload.',
+    get description(): string {
+      return tx('components', 'model.asksTheProcessToReloadItsConfiguration');
+    },
     destructive: false,
   },
   TERM: {
-    label: 'Terminate',
-    short: 'Term',
+    get label(): string {
+      return tx('components', 'model.terminate');
+    },
+    get short(): string {
+      return tx('components', 'model.term');
+    },
     unix: 'SIGTERM',
-    description: 'Asks the process to stop cleanly so it can save state and close files.',
+    get description(): string {
+      return tx('components', 'model.asksTheProcessToStopCleanlySo');
+    },
     destructive: false,
   },
   KILL: {
-    label: 'Kill',
-    short: 'Kill',
+    get label(): string {
+      return tx('components', 'model.kill');
+    },
+    get short(): string {
+      return tx('components', 'model.kill');
+    },
     unix: 'SIGKILL',
-    description: 'Forces the kernel to stop the process at once with no cleanup.',
+    get description(): string {
+      return tx('components', 'model.forcesTheKernelToStopTheProcess');
+    },
     destructive: true,
   },
 };
@@ -278,20 +368,48 @@ export function canSignalProcess(p: Process): boolean {
 }
 
 const criticalProcesses: Readonly<Record<string, string>> = {
-  procd: 'PID 1 manages every service on the router.',
-  ubusd: 'Every ubus service, this web interface and LuCI stop communicating.',
-  rpcd: 'This web interface and LuCI stop answering until procd restarts rpcd.',
-  uhttpd: 'This web interface and LuCI disconnect until procd restarts uhttpd.',
-  netifd: 'Every network interface (internet, LAN, bridges, VPNs) drops.',
-  dnsmasq: 'Devices stop getting DHCP leases and DNS answers until it restarts.',
-  odhcpd: 'Devices stop getting IPv6 addresses and router advertisements.',
-  hostapd: 'Wi-Fi access points go down.',
-  wpad: 'Wi-Fi goes down.',
-  wpa_supplicant: 'Wireless client or mesh links drop.',
-  dropbear: 'SSH stops accepting new connections.',
-  logd: 'System logging stops until it restarts.',
-  urngd: 'Kernel entropy gathering stops.',
-  adguardhome: 'DNS filtering pauses while AdGuard Home restarts.',
+  get procd(): string {
+    return tx('components', 'model.pID1ManagesEveryServiceOnThe');
+  },
+  get ubusd(): string {
+    return tx('components', 'model.everyUbusServiceThisWebInterfaceAnd');
+  },
+  get rpcd(): string {
+    return tx('components', 'model.thisWebInterfaceAndLuCIStopAnswering');
+  },
+  get uhttpd(): string {
+    return tx('components', 'model.thisWebInterfaceAndLuCIDisconnectUntil');
+  },
+  get netifd(): string {
+    return tx('components', 'model.everyNetworkInterfaceInternetLANBridgesVPNs');
+  },
+  get dnsmasq(): string {
+    return tx('components', 'model.devicesStopGettingDHCPLeasesAndDNS');
+  },
+  get odhcpd(): string {
+    return tx('components', 'model.devicesStopGettingIPv6AddressesAndRouter');
+  },
+  get hostapd(): string {
+    return tx('components', 'model.wiFiAccessPointsGoDown');
+  },
+  get wpad(): string {
+    return tx('components', 'model.wiFiGoesDown');
+  },
+  get wpa_supplicant(): string {
+    return tx('components', 'model.wirelessClientOrMeshLinksDrop');
+  },
+  get dropbear(): string {
+    return tx('components', 'model.sSHStopsAcceptingNewConnections');
+  },
+  get logd(): string {
+    return tx('components', 'model.systemLoggingStopsUntilItRestarts');
+  },
+  get urngd(): string {
+    return tx('components', 'model.kernelEntropyGatheringStops');
+  },
+  get adguardhome(): string {
+    return tx('components', 'model.dNSFilteringPausesWhileAdGuardHomeRestarts');
+  },
 };
 
 /** Plain-English consequence for signalling a core router daemon, or undefined for ordinary processes. */

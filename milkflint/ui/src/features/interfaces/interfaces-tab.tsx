@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The Interfaces tab: every interface but loopback with its state, protocol,
 // device and addresses, the page it's set up on, and Start, Stop and Restart.
 // Stopping asks first, and says so when the interface carries the internet
@@ -17,7 +19,7 @@ import { ConfirmDialog } from '../firewall/parts';
 import { OriginMark, RowButton } from '../firewall/table-parts';
 import { LUCI_INTERFACES } from '../vlans/luci-sheet';
 import type { NetworkConfig } from './api';
-import { type InterfaceRow, interfaceRows, protocolLabel, servesPage } from './model';
+import { type InterfaceRow, interfaceRows, protocolLabel, servesPage, stopUplinkWarning } from './model';
 import { type InterfaceAction, useInterfaceAction } from './queries';
 
 function State({ row }: { row: InterfaceRow }): ReactElement {
@@ -27,20 +29,20 @@ function State({ row }: { row: InterfaceRow }): ReactElement {
     case 'up':
       return (
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <Badge variant="success">Up</Badge>
+          <Badge variant="success">{tx('interfaces', 'devicesTab.up')}</Badge>
           {row.uptime !== undefined && (
             <span className="text-xs text-muted-foreground tabular">{formatDuration(row.uptime)}</span>
           )}
         </span>
       );
     case 'starting':
-      return <Badge variant="warning">Starting</Badge>;
+      return <Badge variant="warning">{tx('interfaces', 'interfacesTab.starting')}</Badge>;
     case 'disabled':
-      return <Badge variant="secondary">Turned off</Badge>;
+      return <Badge variant="secondary">{tx('interfaces', 'interfacesTab.turnedOff')}</Badge>;
     case 'down':
       return (
         <span className="flex flex-col items-start gap-1">
-          <Badge variant="outline">Down</Badge>
+          <Badge variant="outline">{tx('interfaces', 'devicesTab.down')}</Badge>
           {row.errors.length > 0 && <span className="text-xs text-destructive">{row.errors.join(' ')}</span>}
         </span>
       );
@@ -54,7 +56,7 @@ function SetUpOn({ row }: { row: InterfaceRow }): ReactElement {
     <a
       href={LUCI_INTERFACES}
       className="inline-flex h-5 items-center gap-1 rounded-full border px-2 text-xs whitespace-nowrap underline-offset-4 hover:underline"
-      title="Set up in LuCI or by a package: edit it in LuCI"
+      title={tx('interfaces', 'interfacesTab.setUpInLuCIOrByA')}
     >
       LuCI <ExternalLinkIcon className="size-3" aria-hidden />
     </a>
@@ -77,7 +79,7 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
     };
     return [
       {
-        label: 'Interface',
+        label: tx('interfaces', 'interfacesTab.interface'),
         cell: (r) => (
           <span className="flex min-w-0 flex-col">
             <span className="font-mono text-sm font-medium">{r.name}</span>
@@ -86,9 +88,9 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
         ),
         sort: (r) => r.name,
       },
-      { label: 'State', cell: (r) => <State row={r} /> },
+      { label: tx('interfaces', 'interfacesTab.state'), cell: (r) => <State row={r} /> },
       {
-        label: 'Protocol',
+        label: tx('interfaces', 'interfacesTab.protocol'),
         cell: (r) => (
           <span className="flex flex-col">
             <span>{protocolLabel(r.proto)}</span>
@@ -98,7 +100,7 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
         sort: (r) => protocolLabel(r.proto),
       },
       {
-        label: 'Addresses',
+        label: tx('interfaces', 'interfacesTab.addresses'),
         cell: (r) =>
           r.addresses.length === 0 ? (
             <span className="text-muted-foreground">—</span>
@@ -112,9 +114,9 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
             </span>
           ),
       },
-      { label: 'Set up on', cell: (r) => <SetUpOn row={r} /> },
+      { label: tx('interfaces', 'interfacesTab.setUpOn'), cell: (r) => <SetUpOn row={r} /> },
       {
-        label: 'Start, stop and restart',
+        label: tx('interfaces', 'interfacesTab.startStopAndRestart'),
         hidden: true,
         className: 'w-24 text-right',
         cell: (r) => (
@@ -122,7 +124,7 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
             {(r.state === 'up' || r.state === 'starting') && (
               <>
                 <RowButton
-                  label={`Restart ${r.name}`}
+                  label={tx('interfaces', 'interfacesTab.restart', { name: r.name })}
                   icon={RotateCwIcon}
                   disabled={busy}
                   onClick={() => {
@@ -130,7 +132,7 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
                   }}
                 />
                 <RowButton
-                  label={`Stop ${r.name}`}
+                  label={tx('interfaces', 'interfacesTab.stop', { name: r.name })}
                   icon={SquareIcon}
                   disabled={busy}
                   onClick={() => {
@@ -141,7 +143,7 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
             )}
             {r.state === 'down' && (
               <RowButton
-                label={`Start ${r.name}`}
+                label={tx('interfaces', 'interfacesTab.start', { name: r.name })}
                 icon={PlayIcon}
                 disabled={busy}
                 onClick={() => {
@@ -158,8 +160,8 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
   return (
     <Card className="pb-0">
       <CardHeading
-        title="Interfaces"
-        description="Each is set up on the page it names; one made in LuCI is edited in LuCI."
+        title={tx('interfaces', 'interfacesTab.interfaces')}
+        description={tx('interfaces', 'interfacesTab.eachIsSetUpOnThePage')}
         status={
           <span className="text-xs text-muted-foreground">
             <Freshness at={live.at} next={live.next} />
@@ -168,23 +170,27 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
       />
       {error !== null && (
         <p role="alert" className="px-6 pb-3 text-sm text-destructive">
-          Couldn’t {variables.action} {variables.name}: {error.message}
+          <T
+            ns="interfaces"
+            k="interfacesTab.couldntAction"
+            values={{ action: variables.action, name: variables.name, message: error.message }}
+          />
         </p>
       )}
       <DataTable
-        label="Interfaces"
+        label={tx('interfaces', 'interfacesTab.interfaces')}
         columns={columns}
         rows={rows}
         rowKey={(r) => r.name}
-        empty={<p className="py-6 text-center text-sm text-muted-foreground">No interfaces.</p>}
+        empty={<p className="py-6 text-center text-sm text-muted-foreground">{tx('interfaces', 'interfacesTab.noInterfaces')}</p>}
         framed={false}
         inset
         wide="lg"
       />
       {stopping !== undefined && (
         <ConfirmDialog
-          title={`Stop ${stopping.name}?`}
-          action="Stop"
+          title={tx('interfaces', 'interfacesTab.stop2', { name: stopping.name })}
+          action={tx('interfaces', 'interfacesTab.actionStop')}
           onClose={() => {
             setStopping(undefined);
           }}
@@ -193,20 +199,20 @@ export function InterfacesTab({ data, live }: { data: NetworkConfig; live: Live<
             setStopping(undefined);
           }}
         >
-          <p>It stays stopped until you start it again or the router restarts.</p>
-          {stopping.name === 'wan' && <p>Your devices have no internet while it’s stopped.</p>}
-          {stopping.name === 'wan6' && <p>Your devices have no IPv6 internet while it’s stopped.</p>}
+          <p>{tx('interfaces', 'interfacesTab.itStaysStoppedUntilYouStartIt')}</p>
+          {(() => {
+            const warning = stopUplinkWarning(stopping.name, rows, data.firewall, data.mwan3, live.data);
+            if (warning === 'no-internet') return <p>{tx('interfaces', 'interfacesTab.yourDevicesHaveNoInternetWhileIts')}</p>;
+            if (warning === 'failover-v4') return <p>{tx('interfaces', 'interfacesTab.otherInternetUp')}</p>;
+            if (warning === 'no-ipv6') return <p>{tx('interfaces', 'interfacesTab.yourDevicesHaveNoIPv6InternetWhile')}</p>;
+            if (warning === 'failover-v6') return <p>{tx('interfaces', 'interfacesTab.otherIPv6InternetUp')}</p>;
+            return null;
+          })()}
           {servesPage(stopping, host) === true && (
-            <p className="font-medium text-foreground">
-              This page reaches the router through it, so the page stops answering: start it again from another network, or
-              restart the router.
-            </p>
+            <p className="font-medium text-foreground">{tx('interfaces', 'interfacesTab.thisPageReachesTheRouterThroughIt')}</p>
           )}
           {servesPage(stopping, host) === undefined && (
-            <p className="font-medium text-foreground">
-              If this page reaches the router through it, the page stops answering: start it again from another network, or
-              restart the router.
-            </p>
+            <p className="font-medium text-foreground">{tx('interfaces', 'interfacesTab.ifThisPageReachesTheRouterThrough')}</p>
           )}
         </ConfirmDialog>
       )}

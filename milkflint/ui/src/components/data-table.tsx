@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { formatLocale } from '@/i18n/intl';
 // Every table in the UI, on TanStack Table: a table when its own box is wide
 // (a container query), a card per row when narrow, so a widget and a page
 // draw the very same list. A column with a `sort` value sorts from its
@@ -86,7 +89,7 @@ export function DataTable<T extends RowData>({
   rowKey,
   empty,
   initialSort,
-  defaultOrder = 'As listed',
+  defaultOrder = tx('components', 'dataTable.asListed'),
   limit,
   pageSize,
   compact = false,
@@ -183,7 +186,8 @@ export function DataTable<T extends RowData>({
   const fitProp = fit ? { 'data-fit': '' } : {};
   // a sticky heading needs separate borders, which rows don't draw: their cells draw the lines then
   const line = stickyHeader ? '[&>td]:border-b last:[&>td]:border-b-0' : 'border-b last:border-b-0';
-  const scroll = stickyHeader ? undefined : 'overflow-x-auto';
+  // relative: hidden labels in the cells stay in the box, so a table wider than it never widens the page
+  const scroll = stickyHeader ? undefined : 'relative overflow-x-auto';
   const pad = (i: number): string | false => (i === 0 ? 'pl-5' : i === cols.length - 1 && 'pr-5');
   const bodyRows = (list: readonly T[]): ReactNode =>
     list.map((r) => {
@@ -341,7 +345,7 @@ export function DataTable<T extends RowData>({
           setSorting(c === undefined ? [] : [{ id: c.label, desc: c.sortDescFirst === true }]);
         }}
       >
-        <SelectTrigger aria-label="Sort" className="w-56">
+        <SelectTrigger aria-label={tx('components', 'dataTable.sort')} className="w-56">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -357,7 +361,7 @@ export function DataTable<T extends RowData>({
         <Button
           variant="outline"
           size="icon"
-          aria-label="Reverse the order"
+          aria-label={tx('components', 'dataTable.reverseTheOrder')}
           aria-pressed={active.desc !== (sortable.find((c) => c.label === active.id)?.sortDescFirst === true)}
           onClick={() => {
             setSorting([{ id: active.id, desc: !active.desc }]);
@@ -416,10 +420,18 @@ export function ShowMore({
   return (
     <div className={cn('flex flex-wrap items-center gap-3 text-sm text-muted-foreground', className)}>
       <span>
-        Showing {shown.toLocaleString('en-GB')} of {total.toLocaleString('en-GB')}.
+        <T
+          ns="components"
+          k="dataTable.showingOf"
+          values={{ value: shown.toLocaleString(formatLocale()), value2: total.toLocaleString(formatLocale()) }}
+        />
       </span>
       <Button variant="outline" size="sm" onClick={onMore}>
-        Show {Math.min(step, total - shown).toLocaleString('en-GB')} more
+        <T
+          ns="components"
+          k="dataTable.showMore"
+          values={{ value: Math.min(step, total - shown).toLocaleString(formatLocale()) }}
+        />
       </Button>
     </div>
   );

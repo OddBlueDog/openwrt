@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // "Is this blocked?": one box for an address, a network, a MAC address or a
 // domain name. The router looks in every loaded list (and resolves a name),
 // and says where it is and why, with the fix one click away: unblock it,
@@ -24,29 +26,38 @@ import { infoOf } from './feeds';
 import { lineOwner } from './model';
 
 function direction(h: SetHit): string {
-  if (h.verdict === 'allow-only') return 'outside the allowlist';
-  if (h.inbound && h.outbound) return 'both ways';
-  if (h.outbound) return 'for your devices';
-  return 'coming in';
+  if (h.verdict === 'allow-only') return tx('banip', 'lookup.outsideTheAllowlist');
+  if (h.inbound && h.outbound) return tx('banip', 'lookup.bothWays');
+  if (h.outbound) return tx('banip', 'lookup.forYourDevices');
+  return tx('banip', 'lookup.comingIn');
 }
 
 function HitLine({ h }: { h: SetHit }): ReactElement {
-  const feed = h.feed === 'blocklist' ? 'your blocklist' : h.feed === 'allowlist' ? 'your allowlist' : h.feed;
+  const feed =
+    h.feed === 'blocklist'
+      ? tx('banip', 'lookup.hit.yourBlocklist')
+      : h.feed === 'allowlist'
+        ? tx('banip', 'lookup.hit.yourAllowlist')
+        : h.feed;
   const info = infoOf(h.feed);
   return (
     <li className="flex flex-wrap items-baseline gap-x-2 text-sm">
       <span className="font-medium">{feed}</span>
       <span className="text-muted-foreground">
-        {h.feed === 'allowlist' ? 'lets it through' : `blocks it ${direction(h)}`}
-        {h.ports !== null && h.ports !== undefined ? `, ports ${h.ports}` : ''}
-        {h.element.includes('/') || h.element.includes('-') ? ', as part of ' : ''}
+        {h.feed === 'allowlist' ? tx('banip', 'lookup.letsItThrough') : tx('banip', 'lookup.blocksIt', { value: direction(h) })}
+        {h.ports !== null && h.ports !== undefined ? tx('banip', 'lookup.ports', { ports: h.ports }) : ''}
+        {h.element.includes('/') || h.element.includes('-') ? tx('banip', 'lookup.asPartOf') : ''}
       </span>
       {(h.element.includes('/') || h.element.includes('-')) && <span className="font-mono text-xs">{h.element}</span>}
       {h.packets !== null && h.packets !== undefined && h.packets > 0 && (
-        <span className="text-xs text-muted-foreground tabular">({h.packets} packets so far)</span>
+        <span className="text-xs text-muted-foreground tabular">
+          <T ns="banip" k="lookup.packetsSoFar" values={{ packets: h.packets }} />
+        </span>
       )}
       {h.expires !== null && h.expires !== undefined && (
-        <span className="text-xs text-muted-foreground">expires in {h.expires}</span>
+        <span className="text-xs text-muted-foreground">
+          <T ns="banip" k="activity.expiresIn" values={{ expires: h.expires }} />
+        </span>
       )}
       {info !== undefined && <span className="w-full text-xs text-muted-foreground">{info.text}</span>}
     </li>
@@ -98,11 +109,11 @@ function AddressResult({
   const spin = (what: string): ReactElement | null => (busy === what ? <LoaderCircleIcon className="animate-spin" /> : null);
   const verdict = allowed
     ? blocks.length > 0
-      ? 'Allowed: your allowlist overrides the lists below'
-      : 'Allowed'
+      ? tx('banip', 'lookup.verdict.allowedOverrides')
+      : tx('banip', 'lookup.verdict.allowed')
     : blocks.length > 0
-      ? 'Blocked'
-      : 'Not blocked';
+      ? tx('banip', 'lookup.verdict.blocked')
+      : tx('banip', 'lookup.verdict.notBlocked');
   return (
     <div className="flex flex-col gap-2 border-t pt-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -126,10 +137,10 @@ function AddressResult({
           ))}
           {r.allowlist.map((l) => (
             <li key={`a${String(l.line)}`} className="text-sm">
-              <span className="font-medium">your allowlist</span>
+              <span className="font-medium">{tx('banip', 'lookup.hit.yourAllowlist')}</span>
               <span className="text-muted-foreground">
                 {' '}
-                has <span className="font-mono text-xs">{l.value}</span>
+                {tx('banip', 'lookup.has')} <span className="font-mono text-xs">{l.value}</span>
                 {l.comment !== null && l.comment !== undefined && l.comment !== '' ? ` (${l.comment})` : ''}
               </span>
             </li>
@@ -141,8 +152,12 @@ function AddressResult({
           {[who.org ?? who.name, who.country, who.network]
             .filter((x) => x !== null && x !== undefined && x !== '')
             .join(', ')
-            .replace(/^$/, 'The registry has no details.')}
-          {who.registry !== null && who.registry !== undefined && <span className="text-xs"> (from {who.registry})</span>}
+            .replace(/^$/, tx('banip', 'lookup.who.none'))}
+          {who.registry !== null && who.registry !== undefined && (
+            <span className="text-xs">
+              <T ns="banip" k="lookup.who.from" values={{ registry: who.registry }} />
+            </span>
+          )}
         </p>
       )}
       {note !== undefined && <p className="text-sm text-muted-foreground">{note}</p>}
@@ -156,12 +171,12 @@ function AddressResult({
               run('unblock', async () => {
                 const x = await unblock(r.address);
                 return x.still !== undefined && x.still.length > 0
-                  ? `Out of your blocklist. Still on ${x.still.join(', ')}: Always allow overrides them.`
-                  : 'Out of your blocklist.';
+                  ? tx('banip', 'lookup.outOfYourBlocklistStillOnAlways', { value: x.still.join(', ') })
+                  : tx('banip', 'lookup.unblocked');
               });
             }}
           >
-            {spin('unblock') ?? <UndoIcon />} Unblock
+            {spin('unblock') ?? <UndoIcon />} {tx('banip', 'lookup.unblock')}
           </Button>
         )}
         {blocks.length > 0 && !allowed && (
@@ -172,11 +187,11 @@ function AddressResult({
             onClick={() => {
               run('allow', async () => {
                 await allowAddress(r.address);
-                return 'Allowed: in your allowlist, ahead of every list.';
+                return tx('banip', 'lookup.allowed');
               });
             }}
           >
-            {spin('allow') ?? <ShieldCheckIcon />} Always allow
+            {spin('allow') ?? <ShieldCheckIcon />} {tx('banip', 'lookup.allow')}
           </Button>
         )}
         {mineAllowed.length > 0 && (
@@ -187,11 +202,11 @@ function AddressResult({
             onClick={() => {
               run('unallow', async () => {
                 for (const l of mineAllowed) await listEntry('allowlist', 'remove', l.value);
-                return 'Out of your allowlist.';
+                return tx('banip', 'lookup.unallowed');
               });
             }}
           >
-            {spin('unallow') ?? <UndoIcon />} Stop allowing
+            {spin('unallow') ?? <UndoIcon />} {tx('banip', 'lookup.unallow')}
           </Button>
         )}
         {blocks.length === 0 && !allowed && (
@@ -201,12 +216,12 @@ function AddressResult({
             disabled={busy !== undefined}
             onClick={() => {
               run('block', async () => {
-                await listEntry('blocklist', 'add', r.address, 'blocked on the banIP page');
-                return 'Blocked: in your blocklist, both ways. Connections already open keep going until they end.';
+                await listEntry('blocklist', 'add', r.address, tx('banip', 'lookup.blockedOnTheBanIPPage'));
+                return tx('banip', 'lookup.blocked');
               });
             }}
           >
-            {spin('block') ?? <BanIcon />} Block
+            {spin('block') ?? <BanIcon />} {tx('banip', 'lookup.block')}
           </Button>
         )}
         {blocks.length > 0 && !allowed && conntrack && (
@@ -217,13 +232,12 @@ function AddressResult({
             onClick={() => {
               run('flush', async () => {
                 const x = await endConnections(r.address);
-                return x.ended === 0
-                  ? 'It had no open connections.'
-                  : `Ended ${String(x.ended)} open connection${x.ended === 1 ? '' : 's'}.`;
+                const ended = x.ended ?? 0;
+                return ended === 0 ? tx('banip', 'lookup.flushed.none') : tx('banip', 'lookup.flushed', { count: ended });
               });
             }}
           >
-            {spin('flush') ?? <UnplugIcon />} End open connections
+            {spin('flush') ?? <UnplugIcon />} {tx('banip', 'lookup.flush')}
           </Button>
         )}
         {!r.address.includes('/') && (
@@ -245,7 +259,7 @@ function AddressResult({
               );
             }}
           >
-            {spin('who') ?? <GlobeIcon />} Who is it?
+            {spin('who') ?? <GlobeIcon />} {tx('banip', 'lookup.who')}
           </Button>
         )}
       </div>
@@ -270,32 +284,31 @@ export function LookupResult({
     <div className="flex flex-col gap-2">
       {result.kind === 'domain' && (
         <p className="text-sm text-muted-foreground">
-          {result.query} is{' '}
-          {results.length === 0
-            ? 'not found in DNS.'
-            : `at ${results.map((r) => r.address).join(', ')}. banIP blocks addresses, so each is looked up:`}
+          <T
+            ns="banip"
+            k="lookup.is"
+            values={{
+              query: result.query,
+              value:
+                results.length === 0
+                  ? tx('banip', 'lookup.notFoundInDNS')
+                  : tx('banip', 'lookup.atBanIPBlocksAddressesSoEachIs', { value: results.map((r) => r.address).join(', ') }),
+            }}
+          />
         </p>
       )}
-      {result.loaded === false && (
-        <p className="text-sm text-muted-foreground">
-          No lists are loaded now (banIP is off or starting), so only your own lists were searched.
-        </p>
-      )}
-      {result.stale === true && (
-        <p className="text-sm text-muted-foreground">
-          banIP’s lists changed in their last update and are being read again: look again in a moment to be sure.
-        </p>
-      )}
+      {result.loaded === false && <p className="text-sm text-muted-foreground">{tx('banip', 'lookup.notLoaded')}</p>}
+      {result.stale === true && <p className="text-sm text-muted-foreground">{tx('banip', 'lookup.stale')}</p>}
       {results.map((r) => (
         <AddressResult key={r.address} r={r} conntrack={conntrack} onChanged={onChanged} redo={redo} />
       ))}
       {result.kind === 'mac' && (
         <p className="text-sm text-muted-foreground">
           {(result.allowlist?.length ?? 0) + (result.blocklist?.length ?? 0) === 0
-            ? 'That device isn’t in your allowlist or blocklist.'
+            ? tx('banip', 'lookup.mac.none')
             : [
-                ...(result.allowlist ?? []).map((l) => `In your allowlist: ${l.value}`),
-                ...(result.blocklist ?? []).map((l) => `In your blocklist (its internet is blocked): ${l.value}`),
+                ...(result.allowlist ?? []).map((l) => tx('banip', 'lookup.mac.allowlist', { value: l.value })),
+                ...(result.blocklist ?? []).map((l) => tx('banip', 'lookup.mac.blocklist', { value: l.value })),
               ].join('. ')}
         </p>
       )}
@@ -345,21 +358,25 @@ export function LookupBox({
         }}
       >
         <label htmlFor="banip-lookup" className="sr-only">
-          An address, network, MAC address or domain name
+          {tx('banip', 'lookup.label')}
         </label>
         <Input
           id="banip-lookup"
           value={query}
           spellCheck={false}
           autoComplete="off"
-          placeholder="Is it blocked? An address, a network or a domain name"
+          placeholder={tx('banip', 'lookup.placeholder')}
           className="min-w-0 flex-1 font-mono placeholder:font-sans"
           onChange={(e) => {
             setQuery(e.target.value);
           }}
         />
         <Button type="submit" variant="outline" disabled={busy || query.trim() === ''}>
-          {busy ? <LoaderCircleIcon className="animate-spin" /> : <SearchIcon />} Look up
+          <T
+            ns="banip"
+            k="lookup.lookUp"
+            values={{ value: busy ? <LoaderCircleIcon className="animate-spin" /> : <SearchIcon /> }}
+          />
         </Button>
       </form>
       {failed !== undefined && <p className="text-sm text-destructive">{failed}</p>}
@@ -381,7 +398,7 @@ export function LookupBox({
               setResult(undefined);
             }}
           >
-            <CheckIcon /> Done
+            <CheckIcon /> {tx('banip', 'lookup.done')}
           </Button>
         </div>
       )}

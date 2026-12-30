@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // "What this sets up": the settings in words, a line each, and the very
 // sections they're kept in. The words are the blocks' own (bricks/), the
 // sections are those build.ts writes, so neither can say something else
@@ -47,7 +48,7 @@ export function describe(form: TailscaleForm, data: TailscaleData): Line[] {
     return [
       {
         ok: false,
-        text: 'Off: no port is open, and the firewall and routing rules this page made are gone. Your blocks are kept for when it’s on again.',
+        text: tx('tailscale', 'summary.offNoPortIsOpenAndThe'),
       },
     ];
   const missed = passedBy(form, data);
@@ -56,13 +57,13 @@ export function describe(form: TailscaleForm, data: TailscaleData): Line[] {
     form.direct
       ? {
           ok: true,
-          text: `Opens UDP port ${form.port} on the internet side, to the router only. Tailscale answers nothing there but your tailnet’s devices.`,
+          text: tx('tailscale', 'summary.opensUDPPortOnTheInternetSide', { port: form.port }),
         }
-      : { ok: false, text: 'No port is open on the internet side, so more connections go through a relay.' },
-    { ok: true, text: 'Adds a firewall zone for your tailnet. It’s closed: only what’s listed here gets through.' },
+      : { ok: false, text: tx('tailscale', 'summary.noPortIsOpenOnTheInternet') },
+    { ok: true, text: tx('tailscale', 'summary.addsAFirewallZoneForYourTailnet') },
     ...(added.length === 0
       ? []
-      : [{ ok: true, text: `Firewall rules added elsewhere name that zone, and count as well: ${listText(added)}.` }]),
+      : [{ ok: true, text: tx('tailscale', 'summary.firewallRulesAddedElsewhereNameThatZone', { value: listText(added) }) }]),
     ...bricks.flatMap((b): Line[] => {
       if (form[b.key]) return [{ ok: true, text: b.adds(form, data) }];
       return b.without === undefined ? [] : [{ ok: false, text: b.without }];
@@ -72,7 +73,11 @@ export function describe(form: TailscaleForm, data: TailscaleData): Line[] {
       : [
           {
             ok: false,
-            text: `${listText(missed.map((n) => `“${n}”`))} ${missed.length === 1 ? 'blocks' : 'block'} only your own internet connection, not what goes out through ${exitLabel(form)}.`,
+            text: tx('tailscale', 'summary.onlyYourOwnInternetConnectionNotWhatByCount', {
+              value: listText(missed.map((n) => `“${n}”`)),
+              count: missed.length,
+              value3: exitLabel(form),
+            }),
           },
         ]),
   ];
@@ -80,11 +85,41 @@ export function describe(form: TailscaleForm, data: TailscaleData): Line[] {
 
 /** Where a kind of section is found in LuCI, in the order they're listed. */
 const PLACES = [
-  { title: 'Firewall zone', config: 'firewall', types: ['zone'] },
-  { title: 'Firewall forwardings', config: 'firewall', types: ['forwarding'] },
-  { title: 'Firewall rules', config: 'firewall', types: ['rule'] },
-  { title: 'Address translation (NAT)', config: 'firewall', types: ['nat'] },
-  { title: 'Routing rules, IPv4 and IPv6', config: 'network', types: ['rule', 'rule6'] },
+  {
+    get title(): string {
+      return tx('tailscale', 'summary.firewallZone');
+    },
+    config: 'firewall',
+    types: ['zone'],
+  },
+  {
+    get title(): string {
+      return tx('tailscale', 'summary.firewallForwardings');
+    },
+    config: 'firewall',
+    types: ['forwarding'],
+  },
+  {
+    get title(): string {
+      return tx('tailscale', 'summary.firewallRules');
+    },
+    config: 'firewall',
+    types: ['rule'],
+  },
+  {
+    get title(): string {
+      return tx('tailscale', 'summary.addressTranslationNAT');
+    },
+    config: 'firewall',
+    types: ['nat'],
+  },
+  {
+    get title(): string {
+      return tx('tailscale', 'summary.routingRulesIPv4AndIPv6');
+    },
+    config: 'network',
+    types: ['rule', 'rule6'],
+  },
 ] as const;
 
 export interface Written {

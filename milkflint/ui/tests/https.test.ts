@@ -48,6 +48,23 @@ test('one an authority issued: a date after 2049, host names before addresses, I
   });
 });
 
+test('the certificate viewer rejects impossible dates and incorrectly sized IP addresses', () => {
+  for (const [date, invalid] of [
+    ['261113153240Z', '260229153240Z'],
+    ['20521116153240Z', '20521116240000Z'],
+  ] as const) {
+    const der = Buffer.from(ISSUED, 'base64');
+    der.write(invalid, der.indexOf(date), 'ascii');
+    assert.equal(parseCertificate(der), undefined);
+  }
+  const der = Buffer.from(ISSUED, 'base64');
+  // An IP address cannot be the ten bytes of the router.lan DNS name.
+  const tag = der.lastIndexOf('router.lan') - 2;
+  assert.equal(der[tag], 0x82);
+  der[tag] = 0x87;
+  assert.equal(parseCertificate(der), undefined);
+});
+
 test('anything that isn’t a whole certificate gives nothing, never a throw', () => {
   const der = fromBase64(OWN);
   for (let n = 0; n < der.length; n++)
@@ -145,4 +162,8 @@ test('the LAN and Operating Mode pages send people on over the page’s protocol
   // outside a browser (or anything else): HTTP
   assert.equal(routerUrl('192.168.2.1', undefined), 'http://192.168.2.1/');
   assert.equal(routerUrl('192.168.2.1'), 'http://192.168.2.1/');
+});
+
+test('malformed base64 from the certificate file is unreadable', () => {
+  assert.equal(parseCertificate(fromBase64('!invalid!')), undefined);
 });

@@ -1,9 +1,22 @@
+import { tx } from '@/i18n/core';
 // A NAT rule's form (fw4 nat sections): its schema, the form as a rule holds
 // it, and the changes it saves. The sheet that edits it is in nat.tsx.
 import { z } from 'zod';
-import type { Change, Section } from '@/lib/api/uci';
+import type { Change } from '@/lib/api/uci';
 import { splitList } from './forms';
-import { editSection, type FirewallConfig, isAddress, isIpv4, isShortName, type NatRule, portError } from './model';
+import {
+  changedValues,
+  editSection,
+  type FirewallConfig,
+  isAddress,
+  isIpv4,
+  isShortName,
+  type NatRule,
+  type Opened,
+  portError,
+  type Values,
+  wanZone,
+} from './model';
 
 const natTargets = ['MASQUERADE', 'SNAT', 'ACCEPT'] as const;
 const natProtos = ['all', 'tcp udp', 'tcp', 'udp'] as const;
@@ -25,25 +38,45 @@ const natFields = z.object({
 
 export type NatForm = z.infer<typeof natFields>;
 
+const isIpv6Addr = (v: string): boolean => !v.includes('/') && isAddress(v) && !isIpv4(v);
+
 // one address or network each: fw4 takes no lists in NAT rules
-function addrError(v: string): string | undefined {
+function addrError(v: string, family: NatForm['family']): string | undefined {
   const a = splitList(v);
-  if (a.length > 1) return 'One address or network.';
-  return a[0] !== undefined && !isAddress(a[0]) ? `“${a[0]}” isn’t an address or network.` : undefined;
+  if (a.length > 1) return tx('firewall', 'nat.error.oneAddress');
+  const item = a[0];
+  if (item === undefined) return undefined;
+  if (!isAddress(item)) return tx('firewall', 'nat.error.address', { value: item });
+  if (family !== 'any' && item.includes(':') !== (family === 'ipv6'))
+    return tx('firewall', 'ruleForm.onlyAddressesTheRuleIsForThat', { value: family === 'ipv4' ? 'IPv4' : 'IPv6' });
+  return undefined;
 }
 
 /** A NAT rule's checks: one message per field. */
 export const natFormSchema: z.ZodType<NatForm, NatForm> = natFields.superRefine((f, ctx) => {
   const e: Partial<Record<keyof NatForm, string>> = {};
   const ports = f.proto !== 'all';
-  if (!isShortName(f.name)) e.name = 'A short name.';
-  const bs = addrError(f.srcIp);
+  if (!isShortName(f.name)) e.name = tx('firewall', 'nat.error.name');
+  const bs = addrError(f.srcIp, f.family);
   if (bs !== undefined) e.srcIp = bs;
-  const bd = addrError(f.destIp);
+  const bd = addrError(f.destIp, f.family);
   if (bd !== undefined) e.destIp = bd;
   const portProblem = ports && f.destPort !== '' ? portError(f.destPort) : undefined;
   if (portProblem !== undefined) e.destPort = portProblem;
-  if (f.target === 'SNAT' && !isIpv4(f.snatIp)) e.snatIp = 'The address to send from, e.g. 203.0.113.9.';
+  if (f.target === 'SNAT') {
+    const validSnat =
+      f.family === 'ipv6'
+        ? isIpv6Addr(f.snatIp)
+        : f.family === 'ipv4'
+          ? isIpv4(f.snatIp)
+          : isIpv4(f.snatIp) || isIpv6Addr(f.snatIp);
+    if (!validSnat) {
+      e.snatIp =
+        f.family !== 'any' && (isIpv4(f.snatIp) || isIpv6Addr(f.snatIp))
+          ? tx('firewall', 'ruleForm.onlyAddressesTheRuleIsForThat', { value: f.family === 'ipv4' ? 'IPv4' : 'IPv6' })
+          : tx('firewall', 'nat.error.snatIp');
+    }
+  }
   const snatPortProblem = f.target === 'SNAT' && ports && f.snatPort !== '' ? portError(f.snatPort) : undefined;
   if (snatPortProblem !== undefined) e.snatPort = snatPortProblem;
   for (const [path, message] of Object.entries(e)) ctx.addIssue({ code: 'custom', path: [path], message });
@@ -63,7 +96,7 @@ export function natFormOf(nat: NatRule | undefined, cfg: FirewallConfig): NatFor
   return {
     name: nat?.name ?? '',
     target: natTarget(nat?.target ?? 'SNAT'),
-    src: nat?.src ?? cfg.zones.find((z) => z.name === 'wan')?.name ?? cfg.zones[0]?.name ?? 'wan',
+    src: nat?.src ?? wanZone(cfg)?.name ?? cfg.zones.find((z) => z.enabled)?.name ?? 'wan',
     srcIp: nat?.srcIp.join(' ') ?? '',
     destIp: nat?.destIp.join(' ') ?? '',
     proto: natProto(nat?.proto ?? ['all']),
@@ -74,9 +107,9 @@ export function natFormOf(nat: NatRule | undefined, cfg: FirewallConfig): NatFor
   };
 }
 
-export function natChanges(f: NatForm, section: Section | undefined): Change[] {
+function valuesOf(f: NatForm): Values {
   const ports = f.proto !== 'all';
-  return editSection('nat', section, {
+  return {
     name: f.name.trim(),
     target: f.target,
     src: f.src,
@@ -87,5 +120,11 @@ export function natChanges(f: NatForm, section: Section | undefined): Change[] {
     snat_ip: f.target === 'SNAT' ? f.snatIp : undefined,
     snat_port: f.target === 'SNAT' && ports && f.snatPort !== '' ? f.snatPort : undefined,
     family: f.family === 'any' ? undefined : f.family,
-  });
+  };
+}
+
+export function natChanges(f: NatForm, opened: Opened<NatForm> | undefined): Change[] {
+  if (opened === undefined) return editSection('nat', undefined, valuesOf(f));
+  if (opened.section === undefined) return [];
+  return editSection('nat', opened.section, changedValues(valuesOf(f), valuesOf(opened.saved)));
 }

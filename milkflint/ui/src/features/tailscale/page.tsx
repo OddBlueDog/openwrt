@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Tailscale: the router in a private network of one's own devices. Until
 // it's signed in the page is one card, how to do that. After that it opens
 // on the answer (connected or not, and what needs doing), then the blocks:
@@ -35,8 +36,8 @@ export function TailscalePage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Tailscale"
-        description="Your devices, wherever they are, in one private network: reach home from anywhere, with no server to run."
+        title={tx('menu', 'page.tailscale.title')}
+        description={tx('tailscale', 'page.yourDevicesWhereverTheyAreInOne')}
       />
       <PageBoundary>
         <Tailscale />
@@ -49,8 +50,8 @@ function NotInstalled(): ReactElement {
   return (
     <Alert>
       <PackageXIcon />
-      <AlertTitle>Tailscale isn’t in this firmware</AlertTitle>
-      <AlertDescription>MilkFlint’s own images have it. In an image of your own, add the package tailscale.</AlertDescription>
+      <AlertTitle>{tx('tailscale', 'page.tailscaleIsntInThisFirmware')}</AlertTitle>
+      <AlertDescription>{tx('tailscale', 'page.milkFlintsOwnImagesHaveItInAn')}</AlertDescription>
     </Alert>
   );
 }
@@ -82,8 +83,11 @@ function Tailscale(): ReactElement {
   };
 
   const signIn = (choice: LoginChoice): void => {
-    setAside(false);
-    login.mutate(choice);
+    login.mutate(choice, {
+      onSuccess: () => {
+        setAside(false);
+      },
+    });
   };
   const connect = async ({ authKey, loginServer, hostname }: ConnectChoice): Promise<void> => {
     const end = await apply(toChanges({ ...saved, enabled: true, loginServer, hostname }, data));
@@ -132,7 +136,13 @@ function Tailscale(): ReactElement {
         <ConnectCard
           data={data}
           byHand={status?.by_hand === true}
-          busy={applying ? 'Turning Tailscale on…' : signingIn ? 'Asking Tailscale for a sign-in page…' : undefined}
+          busy={
+            applying
+              ? tx('tailscale', 'page.turningTailscaleOn')
+              : signingIn
+                ? tx('tailscale', 'page.askingTailscaleForASignInPage')
+                : undefined
+          }
           error={login.isError ? errorMessage(login.error) : undefined}
           onConnect={(choice) => void connect(choice)}
           onOff={saved.enabled ? turnOff : undefined}
@@ -164,18 +174,18 @@ function Tailscale(): ReactElement {
       />
       {login.isError && (
         <Alert variant="destructive" role="alert">
-          <AlertTitle>The router isn’t signed in</AlertTitle>
+          <AlertTitle>{tx('tailscale', 'page.theRouterIsntSignedIn')}</AlertTitle>
           <AlertDescription>{errorMessage(login.error)}</AlertDescription>
         </Alert>
       )}
       {fix.length > 0 && (
         <Alert variant="warning">
           <WrenchIcon />
-          <AlertTitle>Something Tailscale needs was changed elsewhere</AlertTitle>
+          <AlertTitle>{tx('tailscale', 'page.somethingTailscaleNeedsWasChangedElsewhere')}</AlertTitle>
           <AlertDescription>
-            <p>Its firewall, routing or DNS settings aren’t as this page saved them, so a block may not work.</p>
+            <p>{tx('tailscale', 'page.itsFirewallRoutingOrDNSSettingsArent')}</p>
             <Button variant="outline" size="sm" onClick={() => void apply(fix)}>
-              Put them back
+              {tx('tailscale', 'page.putThemBack')}
             </Button>
           </AlertDescription>
         </Alert>
@@ -194,14 +204,13 @@ function Tailscale(): ReactElement {
         busy={applying}
         invalid={settings.dirty && settings.invalid}
         warnings={consequences(form, data)}
-        warningTitle="What this changes"
+        warningTitle={tx('tailscale', 'page.whatThisChanges')}
         confirm={
           cutOff
             ? {
-                title: 'You’re here through Tailscale',
-                description:
-                  'After this, the page can’t be reached the way you opened it. You’ll need to be at home to change it back.',
-                action: 'Save anyway',
+                title: tx('tailscale', 'page.youreHereThroughTailscale'),
+                description: tx('tailscale', 'page.afterThisThePageCantBeReached'),
+                action: tx('tailscale', 'page.saveAnyway'),
               }
             : undefined
         }

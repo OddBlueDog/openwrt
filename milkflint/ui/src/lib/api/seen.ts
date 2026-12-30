@@ -1,3 +1,5 @@
+import { dateTimeFormat as formatter } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import { call } from '@/lib/ubus';
 
@@ -20,14 +22,21 @@ const BEFORE_RECORD = 600;
 /** While the record is younger than this, a first-seen date says when the records began. */
 const YOUNG_RECORD = 7 * 86_400;
 
-const dateFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
-const dateTimeFormat = new Intl.DateTimeFormat('en-GB', {
-  day: 'numeric',
-  month: 'short',
-  year: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-});
+const dateFormat = () => formatter({ day: 'numeric', month: 'short', year: 'numeric' });
+const dateTimeFormat = () =>
+  formatter({
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+/** The recorder updates at most once per day. A time would imply precision it doesn't have. */
+export function lastSeenDay(seen: Seen, mac: string): string | undefined {
+  const last = seen.devices[mac.toLowerCase()]?.[1];
+  return last === undefined || last <= 0 ? undefined : dateFormat().format(new Date(last * 1000));
+}
 
 /** "First seen 3 Nov 2026, 14:05", or "First seen on or before 3 Nov 2026" for a device already there when the record began (either with " (records began 1 Nov 2026)" while the record is under a week old); undefined when it isn't recorded. */
 export function firstSeenText(seen: Seen, mac: string): string | undefined {
@@ -37,9 +46,9 @@ export function firstSeenText(seen: Seen, mac: string): string | undefined {
   // a record that is only days old can't say when a device really arrived
   const began =
     seen.since !== null && entry[0] - seen.since < YOUNG_RECORD
-      ? ` (records began ${dateFormat.format(new Date(seen.since * 1000))})`
+      ? tx('api', 'seen.recordsBegan', { value: dateFormat().format(new Date(seen.since * 1000)) })
       : '';
   if (seen.since !== null && entry[0] - seen.since < BEFORE_RECORD)
-    return `First seen on or before ${dateFormat.format(first)}${began}`;
-  return `First seen ${dateTimeFormat.format(first)}${began}`;
+    return tx('api', 'seen.firstSeenOnOrBefore', { value: dateFormat().format(first), began });
+  return tx('api', 'seen.firstSeen', { value: dateTimeFormat().format(first), began });
 }

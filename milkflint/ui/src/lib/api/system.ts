@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { collator } from '@/i18n/intl';
 import { call, exec } from '@/lib/ubus';
 
 const boardSchema = z.object({
@@ -77,7 +78,7 @@ export async function getTimezones(): Promise<{ name: string; tz: string }[]> {
   const zones = await call('luci', 'getTimezones', {}, zonesSchema);
   return Object.entries(zones)
     .map(([name, z]) => ({ name, tz: z.tzstring ?? 'UTC0' }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => collator().compare(a.name, b.name));
 }
 
 export function setPassword(password: string): Promise<void> {

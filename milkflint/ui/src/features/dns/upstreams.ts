@@ -1,3 +1,5 @@
+import { tx } from '@/i18n';
+import { listFormat } from '@/i18n/intl';
 // The DNS page's servers: one, or up to five from different providers (or
 // custom), all asked at once or the first with the others as backups. What
 // dnsproxy gets (its upstreams, fallbacks, bootstrap and mode) and dnsmasq
@@ -8,7 +10,7 @@
 
 import {
   type Block,
-  blockLabels,
+  blockLabel,
   type DnsServer,
   type Proto,
   protoCarriers,
@@ -40,7 +42,7 @@ export const MAX_SERVERS = 5;
 /** "A", "A and B", "A, B and C". */
 export function joinNames(names: readonly string[]): string {
   if (names.length <= 1) return names[0] ?? '';
-  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1] ?? ''}`;
+  return listFormat().format(names);
 }
 
 const splitList = (v: string): string[] => v.split(/[\s,]+/).filter((x) => x !== '');
@@ -148,15 +150,13 @@ export function proxyServers(picks: readonly ServerPick[], proto: Proto, use: Ba
 
 /** A server's name for a sentence: "Cloudflare Family", a custom one's host, or "the custom server". */
 export function serverLabel(pick: ServerPick): string {
-  if (pick.provider === 'custom') return customName(pick.custom) ?? 'the custom server';
+  if (pick.provider === 'custom') return customName(pick.custom) ?? tx('dns', 'server.custom.label');
   const server = serverOf(pick);
   return server === undefined ? providers[pick.provider].label : `${providers[pick.provider].label} ${server.name}`;
 }
 
 function blockList(blocks: readonly Block[]): string {
-  const names = blocks.map((b) => blockLabels[b]);
-  const last = names.pop();
-  return last === undefined ? 'nothing' : names.length === 0 ? last : `${names.join(', ')} and ${last}`;
+  return blocks.length === 0 ? tx('dns', 'block.nothing') : listFormat().format(blocks.map(blockLabel));
 }
 
 const blocksOf = (p: ServerPick): readonly Block[] | undefined => (p.provider === 'custom' ? undefined : serverOf(p)?.blocks);
@@ -175,11 +175,13 @@ export function filterWarning(picks: readonly ServerPick[], use: BackupUse): str
     const two = picks.length === 2;
     if (all.some((b) => b === undefined))
       return two
-        ? 'Check that both servers block the same sites: with both asked at once, the first answer is used.'
-        : `Check that all ${String(picks.length)} servers block the same sites: with them all asked at once, the first answer is used.`;
+        ? tx('dns', 'filter.checkBoth')
+        : tx('dns', 'upstreams.checkThatAllServersBlockTheSame', { length: String(picks.length) });
     if (all.every((b) => b !== undefined && a !== undefined && sameBlocks(a, b))) return undefined;
-    const each = picks.map((p, i) => `${serverLabel(p)} blocks ${blockList(all[i] ?? [])}`).join(', ');
-    return `${each}. With ${two ? 'both' : 'them all'} asked at once, whether those sites load depends on which answers first.`;
+    const each = picks
+      .map((p, i) => tx('dns', 'filter.entry', { server: serverLabel(p), blocks: blockList(all[i] ?? []) }))
+      .join(', ');
+    return tx('dns', two ? 'filter.parallelBoth' : 'filter.parallelAll', { each });
   }
   // the main server blocks nothing: no backup lets more through
   if (a?.length === 0) return undefined;
@@ -188,7 +190,10 @@ export function filterWarning(picks: readonly ServerPick[], use: BackupUse): str
   if (unknown.length > 0) {
     const one = unknown.length === 1;
     out.push(
-      `Check that ${joinNames(unknown.map(serverLabel))} block${one ? 's' : ''} what ${serverLabel(main)} blocks: ${one ? 'its' : 'their'} answers are used while the main server isn't answering.`,
+      tx('dns', one ? 'filter.checkBackup' : 'filter.checkBackups', {
+        backup: joinNames(unknown.map(serverLabel)),
+        main: serverLabel(main),
+      }),
     );
   }
   if (a !== undefined)
@@ -198,7 +203,12 @@ export function filterWarning(picks: readonly ServerPick[], use: BackupUse): str
       const missing = a.filter((x) => !b.includes(x));
       if (missing.length > 0)
         out.push(
-          `While ${serverLabel(main)} isn't answering, ${blockList(missing)} can get through ${serverLabel(p)}, which doesn't block ${missing.length === 1 ? 'it' : 'them'}.`,
+          tx('dns', 'filter.fallback', {
+            main: serverLabel(main),
+            missing: blockList(missing),
+            backup: serverLabel(p),
+            count: missing.length,
+          }),
         );
     }
   return out.length === 0 ? undefined : out.join(' ');
@@ -231,7 +241,7 @@ export function plainServers(picks: readonly ServerPick[]): string[] {
 
 /** A server's name in a sentence: its provider, with the server's name unless it's the provider's first ("Cloudflare", "Cloudflare Family"); a custom one's host. */
 export function shortName(pick: ServerPick): string {
-  if (pick.provider === 'custom') return customName(pick.custom) ?? 'your custom server';
+  if (pick.provider === 'custom') return customName(pick.custom) ?? tx('dns', 'server.custom.short');
   const s = serverOf(pick);
   const p = providers[pick.provider];
   return s === undefined || s.name === p.servers[0].name ? p.label : `${p.label} ${s.name}`;
@@ -259,21 +269,32 @@ export function suggestBackup(
 
 /** What happens to a lookup, in a sentence: the DNS page's summary; `picks`, the servers in order; `proto`, the encryption type chosen. */
 export function describe(mode: 'auto' | 'static' | 'encrypted', picks: readonly ServerPick[], pair: Pair, proto: Proto): string {
-  if (mode === 'auto') return 'Lookups go to your internet provider’s DNS servers.';
+  if (mode === 'auto') return tx('dns', 'describe.auto');
   const used = pair === 'one' ? picks.slice(0, 1) : picks;
   const carrier = mode === 'encrypted' ? carrierOf(used, proto) : undefined;
-  const how = mode === 'encrypted' ? (carrier === undefined ? 'encrypted' : `encrypted over ${carrier}`) : 'unencrypted';
+  const how =
+    mode === 'encrypted'
+      ? carrier === undefined
+        ? tx('dns', 'upstreams.encrypted')
+        : tx('dns', 'upstreams.encryptedOver', { carrier })
+      : tx('dns', 'upstreams.unencrypted');
   const [main, ...rest] = used;
   const a = main === undefined ? '' : shortName(main);
-  if (rest.length === 0) return `Lookups go ${how} to ${a}.`;
+  if (rest.length === 0) return tx('dns', 'upstreams.lookupsGoTo', { how, a });
   const others = rest.map(shortName);
-  if (pair === 'parallel') return `Each lookup goes ${how} to ${joinNames([a, ...others])} at once; the first answer is used.`;
+  if (pair === 'parallel') return tx('dns', 'upstreams.eachLookupGoesToAtOnceThe', { how, value: joinNames([a, ...others]) });
   if (others.length === 1)
-    return `Lookups go ${how} to ${a}, and to ${others[0] ?? ''} only when ${a} ${mode === 'encrypted' ? 'fails or is slow' : 'doesn’t answer'}.`;
+    return tx('dns', 'upstreams.lookupsGoToAndToOnlyWhen', {
+      how,
+      a,
+      value: others[0] ?? '',
+      a2: a,
+      value2: mode === 'encrypted' ? tx('dns', 'upstreams.failsOrIsSlow') : tx('dns', 'upstreams.doesntAnswer'),
+    });
   // dnsproxy asks its fallbacks all at once; dnsmasq's strictorder one after another
   return mode === 'encrypted'
-    ? `Lookups go ${how} to ${a}, and to ${joinNames(others)} at once only when ${a} fails or is slow.`
-    : `Lookups go ${how} to ${a}; when it doesn’t answer, to ${others.join(', then ')}.`;
+    ? tx('dns', 'upstreams.lookupsGoToAndToAtOnce', { how, a, value: joinNames(others), a2: a })
+    : tx('dns', 'upstreams.lookupsGoToWhenItDoesntAnswer', { how, a, value: others.join(tx('dns', 'upstreams.then')) });
 }
 
 /**
@@ -294,19 +315,28 @@ export function protoNote(picks: readonly ServerPick[], proto: Proto): string | 
   if (lacking.length === 0) return undefined;
   const name = (p: Proto): string => protoLabels[p].replace(/ \(.*\)$/, '');
   return lacking.length === 1
-    ? `${shortName(lacking[0] ?? main)} doesn’t offer ${name(proto)}, so it uses ${name('doh')}.`
-    : `${joinNames(lacking.map(shortName))} don’t offer ${name(proto)}, so they use ${name('doh')}.`;
+    ? tx('dns', 'upstreams.doesntOfferSoItUses', {
+        value: shortName(lacking[0] ?? main),
+        value2: name(proto),
+        value3: name('doh'),
+      })
+    : tx('dns', 'upstreams.dontOfferSoTheyUse', {
+        value: joinNames(lacking.map(shortName)),
+        value2: name(proto),
+        value3: name('doh'),
+      });
 }
 
 /** A server's description and whether it checks DNSSEC, for its field's hint. */
 export function serverHint(server: DnsServer): string {
-  return `${server.description} ${server.dnssec ? 'Checks DNSSEC.' : 'Doesn’t check DNSSEC.'}`;
+  const description = tx('dns', server.description);
+  return server.dnssec ? tx('dns', 'server.hint.dnssec', { description }) : tx('dns', 'server.hint.noDnssec', { description });
 }
 
 /** When the main server doesn't check DNSSEC (the router doesn't either): what that means. */
 export function dnssecWarning(main: ServerPick): string | undefined {
   if (main.provider === 'custom' || serverOf(main)?.dnssec !== false) return undefined;
-  return `${serverLabel(main)} doesn’t check DNSSEC, the signatures that prove an answer came from the site’s owner, so a forged answer wouldn’t be caught. The router doesn’t check them itself; every other provider here does.`;
+  return tx('dns', 'dnssec.main', { server: serverLabel(main) });
 }
 
 /** When a server after the first doesn't check DNSSEC: when its answers are used unchecked. */
@@ -314,10 +344,10 @@ export function backupDnssecWarning(others: readonly ServerPick[], use: BackupUs
   const bad = others.filter((p) => p.provider !== 'custom' && serverOf(p)?.dnssec === false);
   if (bad.length === 0) return undefined;
   const one = bad.length === 1;
-  const who = `${joinNames(bad.map(serverLabel))} ${one ? 'doesn’t' : 'don’t'} check DNSSEC`;
-  return use === 'parallel'
-    ? `${who}: with ${others.length === 1 ? 'both' : 'them all'} asked at once, a forged answer ${one ? 'it passes' : 'they pass'} on could be the one used.`
-    : `${who}: while the main server isn’t answering, a forged answer wouldn’t be caught.`;
+  const server = joinNames(bad.map(serverLabel));
+  if (use !== 'parallel') return tx('dns', one ? 'dnssec.backupFallback' : 'dnssec.backupsFallback', { server });
+  if (others.length === 1) return tx('dns', 'dnssec.backupParallel', { server });
+  return tx('dns', one ? 'dnssec.oneOfMany' : 'dnssec.many', { server });
 }
 
 /** How long an answer may still be given out after it expires, in hours: the choices, and dnsproxy's default. */

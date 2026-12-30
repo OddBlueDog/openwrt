@@ -1,10 +1,8 @@
 import { NetworkIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 export const feature = {
   id: 'multi-wan',
-  title: 'Multi-WAN',
-  description: 'Fail over to a backup internet connection or share traffic across links.',
   group: 'network',
   order: 41,
   routerOnly: true,
@@ -13,4 +11,4 @@ export const feature = {
     () => import('./page'),
     (m) => m.MultiWanPage,
   ),
-} satisfies Feature;
+} satisfies FeatureDef;

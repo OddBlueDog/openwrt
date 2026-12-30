@@ -29,20 +29,22 @@ export async function loadAllGuests(): Promise<Record<ExtraId, Guest[]>> {
   const byMac = new Map(leases.map((l) => [l.macaddr.toLowerCase(), l]));
   const of = (id: ExtraId): Guest[] =>
     aps
-      .filter((ap) => ap.networks.includes(id))
       .flatMap((ap) =>
-        ap.stations.map((s): Guest => {
-          const lease = byMac.get(s.mac.toLowerCase());
-          return {
-            mac: s.mac.toLowerCase(),
-            name: lease?.hostname,
-            ip: lease?.ipaddr,
-            band: bandOf(ap.info?.frequency),
-            signal: s.signal_avg ?? s.signal,
-            snr: stationSnr(s, ap.info?.noise),
-            connected: s.connected_time,
-          };
-        }),
+        // on a VLAN of an extra password, the VLAN's network; else the access point's
+        ap.stations
+          .filter((s) => (s.network === undefined ? ap.networks.includes(id) : s.network === id))
+          .map((s): Guest => {
+            const lease = byMac.get(s.mac.toLowerCase());
+            return {
+              mac: s.mac.toLowerCase(),
+              name: lease?.hostname,
+              ip: lease?.ipaddr,
+              band: bandOf(ap.info?.frequency),
+              signal: s.signal_avg ?? s.signal,
+              snr: stationSnr(s, ap.info?.noise),
+              connected: s.connected_time,
+            };
+          }),
       )
       .sort((a, b) => (b.signal ?? -200) - (a.signal ?? -200));
   return Object.fromEntries(EXTRA_IDS.map((id) => [id, of(id)])) as Record<ExtraId, Guest[]>;

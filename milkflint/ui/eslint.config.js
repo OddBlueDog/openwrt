@@ -8,6 +8,13 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import reactRefresh from 'eslint-plugin-react-refresh';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
+import milkflint from './eslint-rules/i18n.js';
+
+// Code whose words all come from src/locales (src/i18n/README.md): no words
+// people read may be typed into it. Everything but the development-only
+// specimen pages (src/dev), which are left in English.
+const TRANSLATED = ['src/**/*.tsx'];
+const UNTRANSLATED = ['src/dev/**', 'src/demo/**'];
 
 const SEE = 'See ui/ARCHITECTURE.md.';
 const oldHooks = [
@@ -72,7 +79,7 @@ const boundaries = [
 // escape hatches without a reason.
 export default defineConfig([
   // out/ is scratch (git-ignored): previews and logs a tool leaves there aren't the project's code
-  globalIgnores(['dist', 'dist-demo', 'node_modules', 'out']),
+  globalIgnores(['dist', 'dist-demo', 'node_modules', 'out', 'src/i18n/messages.generated.ts']),
   {
     linterOptions: {
       reportUnusedDisableDirectives: 'error',
@@ -116,6 +123,15 @@ export default defineConfig([
     languageOptions: {
       globals: globals.browser,
     },
+  },
+  // Words people read come from src/locales.
+  {
+    plugins: { milkflint },
+  },
+  {
+    files: TRANSLATED,
+    ignores: UNTRANSLATED,
+    rules: { 'milkflint/no-raw-text': 'error' },
   },
   // Node code: the Vite config, the packaging scripts and the tests.
   {

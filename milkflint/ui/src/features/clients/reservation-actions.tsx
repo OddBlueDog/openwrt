@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { DownloadIcon, PlusIcon, UploadIcon } from 'lucide-react';
 import { type ReactElement, useMemo, useState } from 'react';
 import { ApplyStatus } from '@/components/apply-status';
@@ -33,7 +35,7 @@ export function ReservationActions({
             href={'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(rows, null, 2))}
           >
             <DownloadIcon />
-            Export
+            {tx('clients', 'reservationActions.export')}
           </a>
         </Button>
       )}
@@ -46,7 +48,7 @@ export function ReservationActions({
         }}
       >
         <UploadIcon />
-        Import reservations
+        {tx('clients', 'reservationActions.importReservations')}
       </Button>
       {full && (
         <Button
@@ -57,7 +59,7 @@ export function ReservationActions({
           }}
         >
           <PlusIcon />
-          Add reservation
+          {tx('clients', 'reservationActions.addReservation')}
         </Button>
       )}
       {open !== undefined && (
@@ -107,10 +109,12 @@ export function ReservationSheet({
     try {
       const live = planReservations(parsed.rows, await loadClients(), replace, excluded);
       if (JSON.stringify(live) !== JSON.stringify(plan)) {
-        setError('Addresses changed while you were editing. Review the updated list and try again.');
+        setError(tx('clients', 'reservationActions.addressesChangedWhileYouWereEditingReview'));
         return;
       }
-      const result = await apply(live.changes, { note: 'Devices get their reserved addresses at their next DHCP renewal.' });
+      const result = await apply(live.changes, {
+        note: tx('clients', 'reservationActions.devicesGetTheirReservedAddressesAtTheir'),
+      });
       if (result.phase === 'done') onClose();
     } catch (e) {
       setError(errorMessage(e));
@@ -120,11 +124,11 @@ export function ReservationSheet({
   };
   return (
     <EditorSheet
-      title={bulk ? 'Import reservations' : 'Reserve an address'}
+      title={bulk ? tx('clients', 'reservationActions.importReservations') : tx('clients', 'reservationActions.reserveAnAddress')}
       description={
         bulk
-          ? 'Choose a GL.iNet or OpenWrt DHCP file, JSON or CSV. Only the reservations you review leave this browser.'
-          : 'The device gets this address the next time it requests a lease.'
+          ? tx('clients', 'reservationActions.chooseAGLINetOrOpenWrtDHCP')
+          : tx('clients', 'reservationActions.theDeviceGetsThisAddressTheNext')
       }
       onClose={() => {
         if (!busy) onClose();
@@ -132,10 +136,14 @@ export function ReservationSheet({
       actions={
         <>
           <Button variant="ghost" disabled={busy} onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button disabled={busy || plan.count === 0} onClick={() => void submit()}>
-            {busy ? 'Saving…' : bulk ? 'Import ' + String(plan.count) : 'Save & apply'}
+            {busy
+              ? tx('clients', 'reservationActions.saving')
+              : bulk
+                ? tx('clients', 'reservationActions.import') + String(plan.count)
+                : tx('common', 'saveApply')}
           </Button>
         </>
       }
@@ -144,7 +152,7 @@ export function ReservationSheet({
         {bulk ? (
           <>
             <label htmlFor="reserve-file" className="grid gap-2 font-medium">
-              Reservation file
+              {tx('clients', 'reservationActions.reservationFile')}
               <Input
                 id="reserve-file"
                 type="file"
@@ -156,7 +164,7 @@ export function ReservationSheet({
                   setReplace(false);
                   setError('');
                   if (file.size > maxBytes) {
-                    setError('Choose a file under 1 MB.');
+                    setError(tx('clients', 'import.chooseAFileUnder1MB'));
                     return;
                   }
                   setChecking(true);
@@ -173,7 +181,7 @@ export function ReservationSheet({
               />
             </label>
             <label htmlFor="reserve-text" className="grid gap-2">
-              Or paste reservations
+              {tx('clients', 'reservationActions.orPasteReservations')}
               <Textarea
                 id="reserve-text"
                 rows={4}
@@ -188,16 +196,19 @@ export function ReservationSheet({
                 }}
               />
             </label>
-            <p className="text-xs text-muted-foreground">
-              From a backup, extract etc/config/dhcp first. JSON takes an array with mac, ip and an optional name. CSV uses the
-              same columns.
-            </p>
+            <p className="text-xs text-muted-foreground">{tx('clients', 'reservationActions.fromABackupExtractEtcConfigDhcp')}</p>
           </>
         ) : (
           <>
             {(['mac', 'ip', 'name'] as const).map((k) => (
               <label key={k} className="grid gap-1.5 font-medium">
-                {{ mac: 'MAC address', ip: 'IPv4 address', name: 'Name (optional)' }[k]}
+                {
+                  {
+                    mac: tx('clients', 'reservationActions.mACAddress'),
+                    ip: tx('clients', 'copyLabel.Ipv4Address'),
+                    name: tx('clients', 'reservationActions.nameOptional'),
+                  }[k]
+                }
                 <Input
                   value={row[k]}
                   autoCapitalize="none"
@@ -208,7 +219,9 @@ export function ReservationSheet({
                     setReplace(false);
                     setError('');
                   }}
-                  placeholder={k === 'mac' ? '02:11:22:33:44:55' : k === 'name' ? 'printer' : undefined}
+                  placeholder={
+                    k === 'mac' ? '02:11:22:33:44:55' : k === 'name' ? tx('clients', 'reservationActions.printer') : undefined
+                  }
                 />
               </label>
             ))}
@@ -226,18 +239,18 @@ export function ReservationSheet({
             {parsed.error}
           </p>
         )}
-        {(bulk || plan.preview.some((r) => r.action === 'Replace' || r.reason.startsWith('Kept existing'))) && (
+        {(bulk || plan.preview.some((r) => r.action === 'Replace' || r.keptExisting === true)) && (
           <SwitchRow
             id="replace-reservations"
-            title="Replace existing reservations"
-            hint="Only for the same device on the same network. Another device’s address stays protected."
+            title={tx('clients', 'reservationActions.replaceExistingReservations')}
+            hint={tx('clients', 'reservationActions.onlyForTheSameDeviceOnThe')}
             checked={replace}
             onChange={setReplace}
           />
         )}
         {bulk && plan.preview.length > 0 && (
           <p role="status" className="font-medium tabular">
-            {plan.count} ready · {skipped} skipped
+            <T ns="clients" k="reservationActions.readySkipped" values={{ count: plan.count, skipped }} />
           </p>
         )}
         <ol className="divide-y">
@@ -249,7 +262,7 @@ export function ReservationSheet({
                     type="checkbox"
                     className="mt-1 size-4 shrink-0 accent-primary"
                     checked={!excluded.has(r.index)}
-                    aria-label={'Include ' + r.ip}
+                    aria-label={tx('clients', 'reservationActions.include') + r.ip}
                     onChange={(e) => {
                       const next = new Set(excluded);
                       if (e.target.checked) next.delete(r.index);
@@ -259,14 +272,20 @@ export function ReservationSheet({
                   />
                 )}
                 <div className="min-w-0 grow wrap-anywhere">
-                  <p className="font-medium">{r.name !== '' ? r.name : r.mac !== '' ? r.mac : 'Row ' + String(r.index + 1)}</p>
+                  <p className="font-medium">
+                    {r.name !== ''
+                      ? r.name
+                      : r.mac !== ''
+                        ? r.mac
+                        : tx('clients', 'reservationActions.row') + String(r.index + 1)}
+                  </p>
                   <p className="font-mono text-xs wrap-anywhere">
                     {r.ip} {r.name.length > 0 && r.mac}
                   </p>
                   <p className="mt-1 text-xs text-muted-foreground">{r.reason}</p>
                 </div>
                 <Badge variant={r.action === 'Add' ? 'success' : r.action === 'Unchanged' ? 'outline' : 'warning'}>
-                  {excluded.has(r.index) ? 'Omit' : r.action}
+                  {excluded.has(r.index) ? tx('clients', 'reservationActions.omit') : tx('clients', `import.action.${r.action}`)}
                 </Badge>
               </li>
             ),

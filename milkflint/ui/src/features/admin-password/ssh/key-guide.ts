@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // One choice drives all three commands and the public key example. These
 // are OpenSSH commands to run on the user's computer, never on the router.
 import { type Curve, preferredCurves } from './keys';
@@ -18,9 +19,9 @@ export function keySelection(curves: readonly Curve[] | undefined, selected: Key
     label: `P-${c}`,
   }));
   if (options.length === 0) options.push({ value: 'rsa', label: 'RSA 4096' });
-  options.push({ value: 'security', label: 'Security key' });
+  options.push({ value: 'security', label: tx('admin-password', 'keyGuide.securityKey') });
   const choice = options.find((o) => o.value === selected)?.value ?? options[0]?.value ?? 'rsa';
-  const placeholder = `Paste one public key per line or drop a .pub file here\n${keySpec(choice).type} AAAA… user@laptop`;
+  const placeholder = tx('admin-password', 'keyGuide.pasteOnePublicKeyPerLineOr', { value: keySpec(choice).type });
   return { options, choice, placeholder, verified: curves !== undefined };
 }
 

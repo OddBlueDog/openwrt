@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The figures under the traffic map's picture, worked out from what Home
 // reads: how far away the internet is (Network Quality's pings), how long
 // Smart Queue holds traffic and how much it slowed, and the words for how
@@ -63,12 +64,24 @@ export function awayFrom(live: Live | undefined): Away | undefined {
 }
 
 const KNOWN: Readonly<Record<string, string>> = {
-  '1.1.1.1': 'Cloudflare',
-  '1.0.0.1': 'Cloudflare',
-  'one.one.one.one': 'Cloudflare',
-  '8.8.8.8': 'Google',
-  '8.8.4.4': 'Google',
-  'dns.google': 'Google',
+  get '1.1.1.1'(): string {
+    return tx('dashboard', 'figures.cloudflare');
+  },
+  get '1.0.0.1'(): string {
+    return tx('dashboard', 'figures.cloudflare');
+  },
+  get 'one.one.one.one'(): string {
+    return tx('dashboard', 'figures.cloudflare');
+  },
+  get '8.8.8.8'(): string {
+    return tx('dashboard', 'figures.google');
+  },
+  get '8.8.4.4'(): string {
+    return tx('dashboard', 'figures.google');
+  },
+  get 'dns.google'(): string {
+    return tx('dashboard', 'figures.google');
+  },
   '9.9.9.9': 'Quad9',
   'dns.quad9.net': 'Quad9',
 };
@@ -143,34 +156,38 @@ export function lineWords({ down, up }: Uses, queue: QueueNow, mostly: string | 
   const [full, nearly] = [LINE_FULL, LINE_BUSY].map((from) => shares.map((s) => s >= from));
   const say = (which: readonly boolean[] | undefined, what: string): string | undefined =>
     which?.[0] === true && which[1] === true
-      ? `Both ways are ${what}`
+      ? tx('dashboard', 'figures.bothWaysAre', { what })
       : which?.[0] === true
-        ? `Download is ${what}`
+        ? tx('dashboard', 'figures.downloadIs', { what })
         : which?.[1] === true
-          ? `Upload is ${what}`
+          ? tx('dashboard', 'figures.uploadIs', { what })
           : undefined;
-  const title = say(full, 'full') ?? say(nearly, 'nearly full');
+  const title = say(full, tx('dashboard', 'figures.full')) ?? say(nearly, tx('dashboard', 'figures.nearlyFull'));
   const how =
     queue.on === true
-      ? 'Devices take turns, light traffic first.'
+      ? tx('dashboard', 'figures.devicesTakeTurnsLightTrafficFirst')
       : queue.on === false
-        ? 'Smart Queue is off: one queue for all.'
+        ? tx('dashboard', 'figures.smartQueueIsOffOneQueueFor')
         : undefined;
   if (title !== undefined) {
-    const parts = [mostly === undefined ? undefined : `Mostly ${mostly}.`, how].filter((p) => p !== undefined);
+    const parts = [mostly === undefined ? undefined : tx('dashboard', 'figures.mostly', { mostly }), how].filter(
+      (p) => p !== undefined,
+    );
     return { title, detail: parts.length === 0 ? undefined : parts.join(' '), busy: true };
   }
-  if (down === undefined && up === undefined) return { title: 'Your router', detail: undefined, busy: false };
+  if (down === undefined && up === undefined)
+    return { title: tx('dashboard', 'details.yourRouter'), detail: undefined, busy: false };
   // one way's speed isn't known: nothing can be said of that one
   if (down === undefined || up === undefined)
     return {
-      title: down === undefined ? 'Upload has room' : 'Download has room',
-      detail: `The ${down === undefined ? 'download' : 'upload'} speed isn’t set, so how full it is isn’t known.`,
+      title: down === undefined ? tx('dashboard', 'figures.uploadHasRoom') : tx('dashboard', 'figures.downloadHasRoom'),
+      detail: tx('dashboard', 'figures.theSpeedIsntSetSoHowFull', { direction: down === undefined ? 'download' : 'upload' }),
       busy: false,
     };
   return {
-    title: 'Room to spare',
-    detail: queue.on === true ? 'Smart Queue is ready for when the line fills.' : 'Nothing has to wait.',
+    title: tx('dashboard', 'figures.roomToSpare'),
+    detail:
+      queue.on === true ? tx('dashboard', 'figures.smartQueueIsReadyForWhenThe') : tx('dashboard', 'figures.nothingHasToWait'),
     busy: false,
   };
 }

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Step 4: everything's here. The last question, with what stays and what
 // goes, then the countdown while the router installs and restarts.
 import { Link } from '@tanstack/react-router';
@@ -18,9 +19,15 @@ import { count, type Image, shortName, type Status } from './model';
 const UPGRADE_SECONDS = 120;
 
 const PHASES: Record<RestartPhase, string> = {
-  starting: 'Starting the upgrade…',
-  offline: 'Installing and restarting; the router is offline',
-  back: 'The router is back. Reloading…',
+  get starting(): string {
+    return tx('upgrade', 'phase.starting');
+  },
+  get offline(): string {
+    return tx('upgrade', 'phase.offline');
+  },
+  get back(): string {
+    return tx('upgrade', 'phase.back');
+  },
 };
 
 /**
@@ -50,21 +57,27 @@ export function Upgrading({ since: pressed, phase }: { since: number | undefined
           </span>
           <span className="text-sm text-muted-foreground">
             {phase === 'back'
-              ? 'Sign in again to see the new firmware.'
+              ? tx('upgrade', 'countdown.signIn')
               : left > 0
-                ? 'Usually back in about 2 minutes.'
-                : 'Taking a little longer than usual; still checking.'}
+                ? tx('upgrade', 'countdown.usual')
+                : tx('upgrade', 'countdown.longer')}
           </span>
         </div>
         <span
           className="text-2xl font-semibold tabular"
           role="timer"
-          aria-label={`${String(Math.floor(left / 60))} minutes ${String(left % 60)} seconds left`}
+          aria-label={tx('upgrade', 'install.minutesSecondsLeft', {
+            value: String(Math.floor(left / 60)),
+            value2: String(left % 60),
+          })}
         >
           {String(Math.floor(left / 60))}:{String(left % 60).padStart(2, '0')}
         </span>
       </div>
-      <Progress value={phase === 'back' ? 100 : (elapsed / UPGRADE_SECONDS) * 100} aria-label="Upgrade progress" />
+      <Progress
+        value={phase === 'back' ? 100 : (elapsed / UPGRADE_SECONDS) * 100}
+        aria-label={tx('upgrade', 'countdown.progress')}
+      />
     </div>
   );
 }
@@ -116,59 +129,55 @@ export function Confirm({
         }}
       >
         <DialogHeader>
-          <DialogTitle>{keep ? 'Install and keep your settings?' : 'Install and erase every setting?'}</DialogTitle>
+          <DialogTitle>{keep ? tx('upgrade', 'confirm.titleKeep') : tx('upgrade', 'confirm.titleErase')}</DialogTitle>
           <DialogDescription>
-            The router installs{' '}
-            <span className="font-medium break-all text-foreground">{shortName(image.firmware) ?? image.name}</span> and restarts:
-            it’s offline for about 2 minutes. Once it starts it can’t be stopped, so don’t unplug it.
+            {tx('upgrade', 'install.theRouterInstalls')}{' '}
+            <span className="font-medium break-all text-foreground">{shortName(image.firmware) ?? image.name}</span>{' '}
+            {tx('upgrade', 'install.andRestartsItsOfflineForAbout2')}
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-4 text-sm">
           {keep ? (
-            <Note tone="success" icon={<CheckCircle2Icon />} title="Settings are kept">
-              It comes back with the same address, admin password and Wi-Fi.
+            <Note tone="success" icon={<CheckCircle2Icon />} title={tx('upgrade', 'confirm.kept.title')}>
+              {tx('upgrade', 'confirm.kept.body')}
             </Note>
           ) : (
-            <Note tone="destructive" icon={<TriangleAlertIcon />} title="All settings are erased">
-              {erasedText(kind)} A backup brings them back, on{' '}
+            <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('upgrade', 'confirm.erased.title')}>
+              {erasedText(kind)} {tx('upgrade', 'install.aBackupBringsThemBackOn')}{' '}
               <Link {...pageLink('backup-reset')} className="font-medium link">
-                Backup &amp; reset
+                {tx('upgrade', 'install.backupReset')}
               </Link>
               .
             </Note>
           )}
           {brings.length > 0 && (
-            <Note
-              tone="success"
-              icon={<CheckCircle2Icon />}
-              title={`${count(brings.length, 'package')} ${brings.length === 1 ? 'comes' : 'come'} along`}
-            >
+            <Note tone="success" icon={<CheckCircle2Icon />} title={tx('upgrade', 'install.packages', { count: brings.length })}>
               <p className="max-h-24 overflow-y-auto break-words">{listText(brings)}</p>
             </Note>
           )}
           {behind === null ? (
-            <Note tone="warning" icon={<TriangleAlertIcon />} title="Packages you added won’t be there">
-              The router couldn’t read which ones there are, so none come along.
+            <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'install.packagesYouAddedWontBeThere')}>
+              {tx('upgrade', 'install.theRouterCouldntReadWhichOnesThere')}
             </Note>
           ) : (
             behind.length > 0 && (
               <Note
                 tone="warning"
                 icon={<TriangleAlertIcon />}
-                title={`${count(behind.length, 'package')} you added won’t be there`}
+                title={tx('upgrade', 'install.youAddedWontBeThere', { value: count(behind.length, 'package') })}
               >
                 <p className="max-h-24 overflow-y-auto break-words">{listText(behind)}</p>
               </Note>
             )
           )}
           {image.direction === 'older' && keep && (
-            <Note tone="warning" icon={<TriangleAlertIcon />} title="It’s an older version">
-              The settings come from a newer one and may not suit it.
+            <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'install.itsAnOlderVersion')}>
+              {tx('upgrade', 'install.theSettingsComeFromANewerOne')}
             </Note>
           )}
           {force && (
-            <Note tone="warning" icon={<TriangleAlertIcon />} title="It failed the router’s checks">
-              It’s installed anyway, as you chose. A wrong image can stop the router from starting.
+            <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'install.itFailedTheRoutersChecks')}>
+              {tx('upgrade', 'confirm.force.body')}
             </Note>
           )}
           <BackupFirst />
@@ -180,10 +189,10 @@ export function Confirm({
               onOpenChange(false);
             }}
           >
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button variant={!keep || force ? 'destructive' : 'default'} onClick={onInstall}>
-            {keep ? 'Install and restart' : 'Erase and install'}
+            {keep ? tx('upgrade', 'confirm.install') : tx('upgrade', 'confirm.erase')}
           </Button>
         </DialogFooter>
       </DialogContent>

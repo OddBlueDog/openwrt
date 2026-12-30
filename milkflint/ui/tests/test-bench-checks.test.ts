@@ -14,6 +14,7 @@ import {
   thresholdKeys,
   worst,
 } from '../src/features/test-bench/checks.ts';
+import { parseDns } from '../src/features/test-bench/dns-pages.ts';
 import { latencyRows } from '../src/features/test-bench/latency.ts';
 import { fixture, type FixtureOptions } from './test-bench-fixture.ts';
 
@@ -176,4 +177,15 @@ test('a rehearsal has only its data quality', () => {
     runChecks(fixture({ dry: true }), defaultThresholds()).map((c) => c.id),
     ['quality'],
   );
+});
+
+test('the router’s lookups: what filters them on their way in is named', () => {
+  const detail = (first: string): string | undefined => {
+    const data = fixture();
+    data.dns = { ...data.dns, via: parseDns([first]).via };
+    return runChecks(data, defaultThresholds()).find((c) => c.id === 'dns')?.detail;
+  };
+  assert.match(detail('{"via": "adguardhome"}') ?? '', /\(through AdGuard Home, then dnsmasq\)/);
+  assert.match(detail('{"via": "dnsfilter"}') ?? '', /\(through Filtered Milk, then dnsmasq\)/);
+  assert.match(detail('{}') ?? '', /^The router’s own lookups, typical over the sites/);
 });

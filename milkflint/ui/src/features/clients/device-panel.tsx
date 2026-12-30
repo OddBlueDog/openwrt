@@ -1,14 +1,17 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // A device's panel, the same wherever a device is opened (its row on All
 // devices, Home's traffic map): its side sheet with the settings it needs,
 // what a save does, and the "are you sure" before it's removed.
 import { useQuery } from '@tanstack/react-query';
+import { evaluate } from '@tanstack/react-form';
 import { type ReactElement, useState } from 'react';
 import { useRouterMode } from '@/lib/router-mode';
 import { ConfirmDialog } from '../firewall/parts';
 import { useWed } from '../tuning/use-wed';
 import type { ClientsData, Device } from './api';
 import { DeviceSheet } from './device-sheet';
-import { deviceLabel, forgetChanges, forgetWhat } from './model';
+import { deviceLabel, forgetChanges, forgetWhat, removable } from './model';
 import { clientsQueries } from './queries';
 import type { DeviceEdits } from './use-device-edits';
 
@@ -29,7 +32,8 @@ export function DevicePanel({
   const limitsQuery = useQuery(clientsQueries.limits());
   const limits = limitsQuery.data ?? (limitsQuery.isError ? null : undefined);
   const wed = useWed();
-  const [removing, setRemoving] = useState(false);
+  const [removing, setRemoving] = useState<Device>();
+  if (removing && (!removable(device) || !evaluate(removing.hosts, device.hosts))) setRemoving(undefined);
   const limit = limits?.limits.get(device.mac);
   const what = forgetWhat(device, limit !== undefined);
   return (
@@ -46,15 +50,15 @@ export function DevicePanel({
           edits.save(changes);
         }}
         onRemove={() => {
-          setRemoving(true);
+          setRemoving(device);
         }}
       />
       {removing && (
         <ConfirmDialog
-          title={`Remove ${deviceLabel(device.name)}?`}
-          action="Remove"
+          title={tx('clients', 'devicePanel.remove', { value: deviceLabel(device.name) })}
+          action={tx('clients', 'deviceSheet.remove')}
           onClose={() => {
-            setRemoving(false);
+            setRemoving(undefined);
           }}
           onConfirm={() => {
             onClose();
@@ -62,8 +66,14 @@ export function DevicePanel({
           }}
         >
           <p>
-            The router forgets its address lease{what === undefined ? '' : ` and ${what}`}. If it comes back, it shows up again
-            {what === undefined ? '' : ' as a new device'}.
+            <T
+              ns="clients"
+              k="devicePanel.theRouterForgetsItsAddressLeaseIf"
+              values={{
+                value: what === undefined ? '' : tx('clients', 'devicePanel.and', { what }),
+                value2: what === undefined ? '' : tx('clients', 'devicePanel.asANewDevice'),
+              }}
+            />
           </p>
         </ConfirmDialog>
       )}

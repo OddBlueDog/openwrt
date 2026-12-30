@@ -10,9 +10,11 @@ import { cn } from '@/lib/utils';
 import { useDismiss } from './dismiss';
 import { PageSearch } from './page-search';
 import { Brand, LuciLink } from './sidebar';
+import { LanguagePicker } from './language-picker';
 import { ThemeToggle } from './theme-toggle';
 import { useDecorativeIcons, useNavUnderline } from '@/lib/presentation';
 import { useTheme } from '@/lib/theme';
+import { useT } from '@/i18n';
 
 const barItem =
   'flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-sm font-medium whitespace-nowrap text-sidebar-foreground transition-colors duration-fast hover:bg-sidebar-accent hover:text-sidebar-accent-foreground';
@@ -180,8 +182,9 @@ function ToolPanel({
 }
 
 function LogOut(): ReactElement {
+  const t = useT('shell');
   return (
-    <button type="button" onClick={() => void logout()} className={cn(barItem, 'px-2.5')} aria-label="Log out">
+    <button type="button" onClick={() => void logout()} className={cn(barItem, 'px-2.5')} aria-label={t('logout')}>
       <LogOutIcon className="size-4" />
     </button>
   );
@@ -204,23 +207,25 @@ export function TopBar({
   snow: boolean;
 }): ReactElement {
   const { tools } = useTheme().theme.layout;
+  const t = useT('shell');
   if (tools === 'compact') {
     return (
       <header data-slot="sidebar" className="sticky top-0 z-30 border-b border-sidebar-border bg-sidebar text-sidebar-foreground">
         {/* the window's width, not the page's: the whole menu on one row on a laptop, wrapping below that */}
         <div className="flex min-h-14 flex-wrap items-center gap-x-4 gap-y-1 px-(--mf-gutter) py-2">
           <Brand board={board} snow={snow} />
-          <nav aria-label="Main" className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
+          <nav aria-label={t('nav.main')} className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
             <MenuEntries active={active} />
           </nav>
           <div className="flex shrink-0 items-center gap-0.5">
-            <ToolPanel label="Search pages" icon={SearchIcon} shortcut>
+            <ToolPanel label={t('search.tool')} icon={SearchIcon} shortcut>
               {(close) => <PageSearch focusOnOpen onNavigate={close} className="w-72" />}
             </ToolPanel>
-            <ToolPanel label="More" icon={EllipsisIcon}>
+            <ToolPanel label={t('more')} icon={EllipsisIcon}>
               {() => (
                 <div className="flex w-56 flex-col gap-2">
                   <LuciLink />
+                  <LanguagePicker side="inline" showName />
                   <ThemeToggle />
                 </div>
               )}
@@ -238,11 +243,12 @@ export function TopBar({
         <span className="flex-1" />
         <PageSearch className="w-64 shrink-0" />
         <LuciLink className="px-2.5" />
+        <LanguagePicker side="bottom" align="end" className="w-auto shrink-0" />
         <ThemeToggle className="w-28 shrink-0" />
         <LogOut />
       </div>
       <nav
-        aria-label="Main"
+        aria-label={t('nav.main')}
         className="mx-auto flex max-w-(--mf-content-max) flex-wrap items-center gap-0.5 px-(--mf-gutter) pb-2"
       >
         <MenuEntries active={active} />

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { macVendor, useMacVendors } from '@/lib/mac-vendor';
 // The Addresses tab: who holds an address from the router now, IPv4 from
 // DHCP and IPv6 from DHCPv6, with the IPv6 addresses devices picked
 // themselves (SLAAC) that the router has seen, refreshed every 30 s.
@@ -17,13 +19,13 @@ import type { Reservation } from '../clients/import';
 import { nameError } from '../clients/model';
 import { networkOf } from '../clients/reservations';
 import { LoadError } from '@/components/page-states';
+import { MacAddress } from '@/components/mac-address';
 import { DataTable } from '@/components/data-table';
 import { useLive } from '@/lib/query/use-live';
-import { columns4, columns6, RELAY_LINE } from './leases';
+import { columns4, columns6, relayLine } from './leases';
 import { lanQueries } from './queries';
 
-export const SLAAC_LINE =
-  'SLAAC addresses are the ones the router has seen in use lately: a quiet device drops off the list, and phones change their private addresses about once a day, so one device can have several.';
+const slaacLine = (): string => tx('lan', 'addressesTab.sLAACAddressesAreTheOnesTheRouter');
 
 function Heading({ title, children }: { title: string; children: string }): ReactElement {
   return (
@@ -35,6 +37,7 @@ function Heading({ title, children }: { title: string; children: string }): Reac
 }
 
 export function AddressesTab(): ReactElement {
+  const vendors = useMacVendors();
   const clients = useQuery({ ...clientsQueries.devices(), refetchInterval: 30_000 });
   const ap = useRouterMode() === 'ap';
   const { state, apply } = useApply();
@@ -49,13 +52,17 @@ export function AddressesTab(): ReactElement {
         mac: d.mac,
         ip,
         name: d.name ?? '',
-        network: networkOf(ip, ctx.networks)?.label ?? 'Outside current networks',
+        network: networkOf(ip, ctx.networks)?.label ?? tx('lan', 'addressesTab.outsideCurrentNetworks'),
       })),
     ) ?? [];
   const matches = (s: string) => s.toLowerCase().includes(search.trim().toLowerCase());
   const { data, error, loading, refresh } = useLive(lanQueries.leases());
   if (data === undefined) {
-    return loading ? <p className="text-sm text-muted-foreground">Reading…</p> : <LoadError error={error} retry={refresh} />;
+    return loading ? (
+      <p className="text-sm text-muted-foreground">{tx('lan', 'addressesTab.reading')}</p>
+    ) : (
+      <LoadError error={error} retry={refresh} />
+    );
   }
   return (
     <div className="flex flex-col gap-6">
@@ -64,10 +71,10 @@ export function AddressesTab(): ReactElement {
       {ctx && (
         <section className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <Heading title="Reservations">
+            <Heading title={tx('lan', 'addressesTab.reservations')}>
               {ctx.lanDhcp === false
-                ? 'Local DHCP is off on the main network. Set reservations on the upstream server. Existing entries are kept here.'
-                : 'Keep the same address for a device, even after it reconnects.'}
+                ? tx('lan', 'addressesTab.localDHCPIsOffOnTheMain')
+                : tx('lan', 'addressesTab.keepTheSameAddressForADevice')}
             </Heading>
             <div className="flex flex-wrap gap-2">
               <ReservationActions
@@ -80,8 +87,8 @@ export function AddressesTab(): ReactElement {
           <Input
             type="search"
             className="sm:max-w-sm"
-            aria-label="Search reservations and leases"
-            placeholder="Search name, IP or MAC"
+            aria-label={tx('lan', 'addressesTab.searchReservationsAndLeases')}
+            placeholder={tx('lan', 'addressesTab.searchNameIPOrMAC')}
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
@@ -89,30 +96,38 @@ export function AddressesTab(): ReactElement {
           />
           {reservations.length > 0 && (
             <DataTable
-              label="Reservations"
+              label={tx('lan', 'addressesTab.reservations')}
               pageSize={12}
-              rows={reservations.filter((r) => matches([r.name, r.ip, r.mac, r.network].join(' ')))}
+              rows={reservations.filter((r) => matches([r.name, r.ip, r.mac, r.network, macVendor(r.mac, vendors)].join(' ')))}
               rowKey={(r) => r.mac + '/' + r.ip}
-              empty="No matching reservations."
+              empty={tx('lan', 'empty.NoMatchingReservations')}
               columns={[
-                { label: 'Name', cell: (r) => (r.name !== '' ? r.name : 'Unnamed device'), sort: (r) => r.name },
-                { label: 'IPv4 address', cell: (r) => <span className="font-mono text-xs">{r.ip}</span>, sort: (r) => r.ip },
-                { label: 'MAC', cell: (r) => <span className="font-mono text-xs">{r.mac}</span>, sort: (r) => r.mac },
-                { label: 'Network', cell: (r) => r.network, sort: (r) => r.network },
                 {
-                  label: 'Actions',
+                  label: tx('lan', 'addressesTab.name'),
+                  cell: (r) => (r.name !== '' ? r.name : tx('lan', 'addressesTab.unnamedDevice')),
+                  sort: (r) => r.name,
+                },
+                {
+                  label: tx('lan', 'addressesTab.iPv4Address'),
+                  cell: (r) => <span className="font-mono text-xs">{r.ip}</span>,
+                  sort: (r) => r.ip,
+                },
+                { label: 'MAC', cell: (r) => <MacAddress mac={r.mac} />, sort: (r) => r.mac },
+                { label: tx('lan', 'addressesTab.network'), cell: (r) => r.network, sort: (r) => r.network },
+                {
+                  label: tx('lan', 'addressesTab.actions'),
                   hidden: true,
                   cell: (r) => (
                     <Button
                       variant="outline"
                       size="sm"
                       disabled={state.phase === 'applying'}
-                      aria-label={'Edit reservation for ' + r.ip}
+                      aria-label={tx('lan', 'addressesTab.editReservationFor') + r.ip}
                       onClick={() => {
                         setEdit(r.mac);
                       }}
                     >
-                      Edit
+                      {tx('lan', 'addressesTab.edit')}
                     </Button>
                   ),
                 },
@@ -145,13 +160,15 @@ export function AddressesTab(): ReactElement {
         </section>
       )}
       <section className="flex flex-col gap-2">
-        <Heading title="IPv4 leases">Addresses the router's DHCP server has handed out.</Heading>
+        <Heading title={tx('lan', 'addressesTab.iPv4Leases')}>
+          {tx('lan', 'addressesTab.addressesTheRoutersDHCPServerHasHanded')}
+        </Heading>
         <DataTable
-          label="IPv4 leases"
+          label={tx('lan', 'addressesTab.iPv4Leases')}
           columns={[
             ...columns4,
             {
-              label: 'Reservation',
+              label: tx('lan', 'addressesTab.reservation'),
               cell: (r) => {
                 const ip = r.addrs[0],
                   mac = r.mac?.toLowerCase();
@@ -164,49 +181,51 @@ export function AddressesTab(): ReactElement {
                     variant={saved ? 'ghost' : 'outline'}
                     size="sm"
                     disabled={state.phase === 'applying'}
-                    aria-label={(saved ? 'Reserved at ' : 'Reserve ') + ip}
+                    aria-label={(saved ? tx('lan', 'addressesTab.reservedAt') : tx('lan', 'addressesTab.reserve')) + ip}
                     onClick={() => {
                       if (saved) setEdit(mac);
                       else setAdd({ mac, ip, name: nameError(r.name ?? '') !== undefined ? '' : (r.name ?? '') });
                     }}
                   >
-                    {saved ? 'Reserved' : 'Reserve'}
+                    {saved ? tx('lan', 'addressesTab.reserved') : tx('lan', 'addressesTab.reserve')}
                   </Button>
                 );
               },
             },
           ]}
-          rows={data.v4.filter((r) => matches([r.name, r.mac, ...r.addrs].join(' ')))}
+          rows={data.v4.filter((r) => matches([r.name, r.mac, macVendor(r.mac, vendors), ...r.addrs].join(' ')))}
           rowKey={(r) => r.key}
           empty={
             search.trim() !== ''
-              ? 'No matching IPv4 leases.'
+              ? tx('lan', 'addressesTab.noMatchingIPv4Leases')
               : ctx?.lanDhcp === false
-                ? 'The upstream DHCP server keeps the leases on the main network.'
-                : 'No device holds an IPv4 lease right now.'
+                ? tx('lan', 'addressesTab.theUpstreamDHCPServerKeepsTheLeases')
+                : tx('lan', 'addressesTab.noDeviceHoldsAnIPv4LeaseRight')
           }
         />
       </section>
       <section className="flex flex-col gap-2">
-        <Heading title="IPv6 addresses">
-          Addresses handed out by DHCPv6, and those devices picked themselves (SLAAC), as many phones do.
+        <Heading title={tx('lan', 'addressesTab.iPv6Addresses')}>
+          {tx('lan', 'addressesTab.addressesHandedOutByDHCPv6AndThose')}
         </Heading>
         <DataTable
-          label="IPv6 addresses"
+          label={tx('lan', 'addressesTab.iPv6Addresses')}
           columns={columns6}
-          rows={data.v6.filter((r) => matches([r.name, r.mac, r.duid, ...r.addrs, ...(r.slaac ?? [])].join(' ')))}
+          rows={data.v6.filter((r) =>
+            matches([r.name, r.mac, macVendor(r.mac, vendors), r.duid, ...r.addrs, ...(r.slaac ?? [])].join(' ')),
+          )}
           rowKey={(r) => r.key}
           empty={
             search.trim() !== ''
-              ? 'No matching IPv6 addresses.'
-              : 'No device holds a DHCPv6 lease or has been seen with an IPv6 address right now.'
+              ? tx('lan', 'addressesTab.noMatchingIPv6Addresses')
+              : tx('lan', 'addressesTab.noDeviceHoldsADHCPv6LeaseOr')
           }
         />
-        <p className="text-sm text-muted-foreground">{SLAAC_LINE}</p>
-        {data.dhcpv6 === 'relay' && <p className="text-sm text-muted-foreground">{RELAY_LINE}</p>}
+        <p className="text-sm text-muted-foreground">{slaacLine()}</p>
+        {data.dhcpv6 === 'relay' && <p className="text-sm text-muted-foreground">{relayLine()}</p>}
         {!ap && data.dhcpv6 === 'off' && (
           <p className="text-sm text-muted-foreground">
-            The DHCPv6 server is off, so only addresses devices picked themselves are listed. It's set on{' '}
+            {tx('lan', 'addressesTab.theDHCPv6ServerIsOffSoOnly')}{' '}
             <Link {...pageLink('ipv6')} className="font-medium link">
               IPv6
             </Link>

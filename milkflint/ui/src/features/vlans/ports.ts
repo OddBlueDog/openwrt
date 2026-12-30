@@ -19,7 +19,8 @@ export type Members = Record<string, Member>;
 
 /**
  * One entry of a bridge-vlan's `ports` list ("lan1:u*", "lan2:t", "lan3"),
- * as netifd reads it: no flag is untagged.
+ * as netifd reads it: no flag is untagged. Which VLAN is a port's primary
+ * can't be told from one entry (withPrimaries, bridge.ts).
  */
 export function parseSpec(spec: string): { port: string; member: Member } {
   const at = spec.lastIndexOf(':');

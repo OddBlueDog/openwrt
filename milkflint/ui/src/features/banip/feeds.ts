@@ -1,5 +1,6 @@
-// The banIP page's words for banIP's feed catalogue (/etc/banip/banip.feeds,
-// banIP 1.9.2): each list grouped by what it holds, said plainly, with its
+import { tx } from '@/i18n/core';
+// The banIP page's words for the feed catalogue (/etc/banip/banip.feeds).
+// Each list is grouped by what it holds and shown with its
 // chance of blocking something legitimate where that's well known, and the
 // presets built from them. Feeds not named here (the page's own, or a
 // catalogue newer than this) still show, with banIP's own description.
@@ -9,36 +10,76 @@ export type Category = 'attackers' | 'networks' | 'compilations' | 'malware' | '
 export const CATEGORIES: readonly { id: Category; title: string; text: string }[] = [
   {
     id: 'attackers',
-    title: 'Attackers and scanners',
-    text: 'Addresses seen probing for open services and guessing passwords. Blocked as they come in.',
+    get title(): string {
+      return tx('banip', 'category.attackers.title');
+    },
+    get text(): string {
+      return tx('banip', 'category.attackers.text');
+    },
   },
   {
     id: 'networks',
-    title: 'Hijacked and unused networks',
-    text: 'Address ranges run by criminals, or not given to anyone, where nothing legitimate lives.',
+    get title(): string {
+      return tx('banip', 'category.networks.title');
+    },
+    get text(): string {
+      return tx('banip', 'category.networks.text');
+    },
   },
   {
     id: 'compilations',
-    title: 'Compilations',
-    text: 'FireHOL’s lists built from many others, from the safest (level 1) to the widest (level 4).',
+    get title(): string {
+      return tx('banip', 'category.compilations.title');
+    },
+    get text(): string {
+      return tx('banip', 'category.compilations.text');
+    },
   },
   {
     id: 'malware',
-    title: 'Malware and scams',
-    text: 'Servers that spread malware or control infected devices: blocked when your devices try to reach them.',
+    get title(): string {
+      return tx('banip', 'category.malware.title');
+    },
+    get text(): string {
+      return tx('banip', 'category.malware.text');
+    },
   },
   {
     id: 'dns',
-    title: 'Other DNS servers',
-    text: 'Public DNS servers, blocked for your devices so they use the router’s DNS (and its filtering) instead.',
+    get title(): string {
+      return tx('banip', 'category.dns.title');
+    },
+    get text(): string {
+      return tx('banip', 'category.dns.text');
+    },
   },
   {
     id: 'anonymizers',
-    title: 'Tor, proxies, VPNs and data centres',
-    text: 'Addresses people hide behind. Useful for a server at home; outbound, they block a lot that’s legitimate.',
+    get title(): string {
+      return tx('banip', 'category.anonymizers.title');
+    },
+    get text(): string {
+      return tx('banip', 'category.anonymizers.text');
+    },
   },
-  { id: 'spam', title: 'Spam senders', text: 'For a mail server at home: addresses and networks that send spam.' },
-  { id: 'own', title: 'Your own feeds', text: 'Lists you added: any web address with one address or network a line.' },
+  {
+    id: 'spam',
+    get title(): string {
+      return tx('banip', 'category.spam.title');
+    },
+    get text(): string {
+      return tx('banip', 'category.spam.text');
+    },
+  },
+  {
+    id: 'own',
+    get title(): string {
+      return tx('banip', 'category.own.title');
+    },
+    get text(): string {
+      return tx('banip', 'category.own.text');
+    },
+  },
 ];
 
 export type Risk = 'low' | 'some' | 'high';
@@ -57,185 +98,340 @@ export interface FeedInfo {
 export const FEED_INFO: Readonly<Record<string, FeedInfo>> = {
   cinsscore: {
     category: 'attackers',
-    text: 'Addresses CINS Army’s sensors saw attacking, scored by how bad they are.',
+    get text(): string {
+      return tx('banip', 'feed.cinsscore.text');
+    },
     risk: 'low',
   },
   debl: {
     category: 'attackers',
-    text: 'Addresses fail2ban users reported to blocklist.de for break-in attempts, over the last two days.',
+    get text(): string {
+      return tx('banip', 'feed.debl.text');
+    },
     risk: 'low',
   },
-  turris: { category: 'attackers', text: 'Addresses Turris routers’ Sentinel network saw attacking.', risk: 'low' },
-  dshield: { category: 'attackers', text: 'The networks attacking the most, from SANS DShield’s sensors.', risk: 'low' },
-  bruteforceblock: { category: 'attackers', text: 'Addresses guessing SSH passwords, from Bruteforce Blocker.', risk: 'low' },
-  greensnow: { category: 'attackers', text: 'Addresses GreenSnow saw attacking or scanning.', risk: 'low' },
-  binarydefense: { category: 'attackers', text: 'Binary Defense’s list of attacking addresses.', risk: 'low' },
-  etcompromised: { category: 'attackers', text: 'Hosts Emerging Threats knows to be compromised.', risk: 'low' },
-  ipsum: { category: 'attackers', text: 'Addresses on at least three public blocklists at once (IPsum, level 3).', risk: 'low' },
-  threatview: { category: 'attackers', text: 'Threatview’s high-confidence malicious addresses.', risk: 'low' },
+  turris: {
+    category: 'attackers',
+    get text(): string {
+      return tx('banip', 'feed.turris.text');
+    },
+    risk: 'low',
+  },
+  dshield: {
+    category: 'attackers',
+    get text(): string {
+      return tx('banip', 'feed.dshield.text');
+    },
+    risk: 'low',
+  },
+  bruteforceblock: {
+    category: 'attackers',
+    get text(): string {
+      return tx('banip', 'feed.bruteforceblock.text');
+    },
+    risk: 'low',
+  },
+  greensnow: {
+    category: 'attackers',
+    get text(): string {
+      return tx('banip', 'feed.greensnow.text');
+    },
+    risk: 'low',
+  },
+  binarydefense: {
+    category: 'attackers',
+    get text(): string {
+      return tx('banip', 'feed.binarydefense.text');
+    },
+    risk: 'low',
+  },
+  etcompromised: {
+    category: 'attackers',
+    get text(): string {
+      return tx('banip', 'feed.etcompromised.text');
+    },
+    risk: 'low',
+  },
+  ipsum: {
+    category: 'attackers',
+    get text(): string {
+      return tx('banip', 'feed.ipsum.text');
+    },
+    risk: 'low',
+  },
+  threatview: {
+    category: 'attackers',
+    get text(): string {
+      return tx('banip', 'feed.threatview.text');
+    },
+    risk: 'low',
+  },
   abuseipdb: {
     category: 'attackers',
-    text: 'The addresses AbuseIPDB’s users reported in the last week, at its highest confidence.',
+    get text(): string {
+      return tx('banip', 'feeds.theAddressesAbuseIPDBsUsersReportedInThe');
+    },
     risk: 'low',
   },
   becyber: {
     category: 'attackers',
-    text: 'Data-Shield’s large list of malicious addresses.',
+    get text(): string {
+      return tx('banip', 'feed.becyber.text');
+    },
     risk: 'some',
-    riskText: 'A big list, from automated reports.',
+    get riskText(): string {
+      return tx('banip', 'feed.becyber.risk');
+    },
   },
   ipthreat: {
     category: 'attackers',
-    text: 'IPThreat’s hacker and botnet addresses of the last 30 days.',
+    get text(): string {
+      return tx('banip', 'feed.ipthreat.text');
+    },
     risk: 'some',
-    riskText: 'Reports from many users, checked less.',
+    get riskText(): string {
+      return tx('banip', 'feed.ipthreat.risk');
+    },
   },
   ipblackhole: {
     category: 'attackers',
-    text: 'BlackHole Monster’s daily list of attacking addresses.',
+    get text(): string {
+      return tx('banip', 'feed.ipblackhole.text');
+    },
     risk: 'some',
-    riskText: 'Gathered automatically.',
+    get riskText(): string {
+      return tx('banip', 'feed.ipblackhole.risk');
+    },
   },
   ipexdbl: {
     category: 'attackers',
-    text: 'IPEX’s lists, extracted from many public sources.',
+    get text(): string {
+      return tx('banip', 'feed.ipexdbl.text');
+    },
     risk: 'some',
-    riskText: 'Gathered automatically from many lists.',
+    get riskText(): string {
+      return tx('banip', 'feed.ipexdbl.risk');
+    },
   },
   myip: {
     category: 'attackers',
-    text: 'myip.ms’s real-time list of addresses of bad bots and crawlers.',
+    get text(): string {
+      return tx('banip', 'feed.myip.text');
+    },
     risk: 'some',
-    riskText: 'Some are crawlers rather than attackers.',
+    get riskText(): string {
+      return tx('banip', 'feed.myip.risk');
+    },
   },
   voip: {
     category: 'attackers',
-    text: 'Addresses trying fraud on internet phone (SIP) servers, from VoIPBL. For a phone system at home.',
+    get text(): string {
+      return tx('banip', 'feed.voip.text');
+    },
     risk: 'some',
-    riskText: 'Has whole networks as well as addresses.',
+    get riskText(): string {
+      return tx('banip', 'feed.voip.risk');
+    },
   },
   spamhaus: {
     category: 'networks',
-    text: 'Spamhaus DROP: networks hijacked or run by criminals. Nothing legitimate is there.',
+    get text(): string {
+      return tx('banip', 'feed.spamhaus.text');
+    },
     risk: 'low',
   },
   threat: {
     category: 'networks',
-    text: 'Emerging Threats’ list of compromised hosts and criminal networks to block.',
+    get text(): string {
+      return tx('banip', 'feed.threat.text');
+    },
     risk: 'low',
   },
   bogon: {
     category: 'networks',
-    text: 'Address space no one has been given yet, so no real traffic comes from it.',
+    get text(): string {
+      return tx('banip', 'feed.bogon.text');
+    },
     risk: 'some',
-    riskText: 'Newly given-out space is blocked until the list catches up; its IPv6 part is large.',
+    get riskText(): string {
+      return tx('banip', 'feed.bogon.risk');
+    },
   },
   firehol1: {
     category: 'compilations',
-    text: 'Level 1: the safest compilation, attacks and networks that are always bad.',
+    get text(): string {
+      return tx('banip', 'feed.firehol1.text');
+    },
     risk: 'low',
   },
-  firehol2: { category: 'compilations', text: 'Level 2: attacks of the last two days, from several lists.', risk: 'low' },
+  firehol2: {
+    category: 'compilations',
+    get text(): string {
+      return tx('banip', 'feed.firehol2.text');
+    },
+    risk: 'low',
+  },
   firehol3: {
     category: 'compilations',
-    text: 'Level 3: attacks and malware of the last month.',
+    get text(): string {
+      return tx('banip', 'feed.firehol3.text');
+    },
     risk: 'some',
-    riskText: 'Older reports, so some addresses have changed hands.',
+    get riskText(): string {
+      return tx('banip', 'feed.firehol3.risk');
+    },
   },
   firehol4: {
     category: 'compilations',
-    text: 'Level 4: the widest compilation.',
+    get text(): string {
+      return tx('banip', 'feed.firehol4.text');
+    },
     risk: 'high',
-    riskText: 'FireHOL itself says it has false positives.',
+    get riskText(): string {
+      return tx('banip', 'feed.firehol4.risk');
+    },
   },
   feodo: {
     category: 'malware',
-    text: 'Servers that abuse.ch linked to banking malware such as Emotet and Dridex.',
+    get text(): string {
+      return tx('banip', 'feeds.serversThatAbuseChLinkedToBanking');
+    },
     risk: 'some',
-    riskText: 'The list is out of date. Some addresses may have changed hands.',
+    get riskText(): string {
+      return tx('banip', 'feeds.theListIsOutOfDateSome');
+    },
   },
   urlhaus: {
     category: 'malware',
-    text: 'Servers abuse.ch’s URLhaus saw spreading malware.',
+    get text(): string {
+      return tx('banip', 'feeds.serversAbuseChsURLhausSawSpreadingMalware');
+    },
     risk: 'low',
-    keyFrom: { name: 'abuse.ch', url: 'https://auth.abuse.ch/' },
   },
   threatfox: {
     category: 'malware',
-    text: 'Servers abuse.ch’s ThreatFox users reported recently as controlling malware.',
+    get text(): string {
+      return tx('banip', 'feeds.serversAbuseChsThreatFoxUsersReportedRecently');
+    },
     risk: 'low',
     keyFrom: { name: 'abuse.ch', url: 'https://auth.abuse.ch/' },
   },
   webclient: {
     category: 'malware',
-    text: 'FireHOL’s list of addresses web browsers should never reach.',
+    get text(): string {
+      return tx('banip', 'feeds.fireHOLsListOfAddressesWebBrowsersShould');
+    },
     risk: 'low',
   },
   hagezi: {
     category: 'malware',
-    text: 'Hagezi’s threat addresses (malware, phishing, scams).',
+    get text(): string {
+      return tx('banip', 'feeds.hagezisThreatAddressesMalwarePhishingScams');
+    },
     risk: 'some',
-    riskText: 'Shared hosting can put a good site on a listed address.',
+    get riskText(): string {
+      return tx('banip', 'feed.hagezi.risk');
+    },
   },
   doh: {
     category: 'dns',
-    text: 'Public encrypted-DNS servers (DNS over HTTPS), on web ports.',
+    get text(): string {
+      return tx('banip', 'feed.doh.text');
+    },
     risk: 'some',
-    riskText: 'Apps that insist on their own DNS stop working until they give up and use the router’s.',
+    get riskText(): string {
+      return tx('banip', 'feed.doh.risk');
+    },
   },
   dns: {
     category: 'dns',
-    text: 'Public DNS servers, plain and over TLS.',
+    get text(): string {
+      return tx('banip', 'feed.dns.text');
+    },
     risk: 'high',
-    riskText: 'Devices that have a DNS server written in them (some TVs and speakers) lose their names.',
+    get riskText(): string {
+      return tx('banip', 'feed.dns.risk');
+    },
   },
   tor: {
     category: 'anonymizers',
-    text: 'Tor’s exit nodes, both ways.',
+    get text(): string {
+      return tx('banip', 'feed.tor.text');
+    },
     risk: 'some',
-    riskText: 'Blocks Tor users reaching you, and Tor for your devices.',
+    get riskText(): string {
+      return tx('banip', 'feed.tor.risk');
+    },
   },
   proxy: {
     category: 'anonymizers',
-    text: 'Open proxies, both ways.',
+    get text(): string {
+      return tx('banip', 'feed.proxy.text');
+    },
     risk: 'some',
-    riskText: 'Proxy addresses change hands often.',
+    get riskText(): string {
+      return tx('banip', 'feed.proxy.risk');
+    },
   },
   vpn: {
     category: 'anonymizers',
-    text: 'VPN providers’ addresses, both ways.',
+    get text(): string {
+      return tx('banip', 'feed.vpn.text');
+    },
     risk: 'high',
-    riskText: 'Your devices can’t use a VPN service, and VPN users can’t reach you.',
+    get riskText(): string {
+      return tx('banip', 'feed.vpn.risk');
+    },
   },
   vpndc: {
     category: 'anonymizers',
-    text: 'Data centre and cloud ranges, both ways.',
+    get text(): string {
+      return tx('banip', 'feed.vpndc.text');
+    },
     risk: 'high',
-    riskText: 'Much of the internet’s legitimate services run in data centres: outbound, many sites and apps stop working.',
+    get riskText(): string {
+      return tx('banip', 'feed.vpndc.risk');
+    },
   },
   uceprotect1: {
     category: 'spam',
-    text: 'Single addresses that sent spam to UCEPROTECT’s traps.',
+    get text(): string {
+      return tx('banip', 'feed.uceprotect1.text');
+    },
     risk: 'some',
-    riskText: 'Meant for mail servers.',
+    get riskText(): string {
+      return tx('banip', 'feed.uceprotect1.risk');
+    },
   },
   uceprotect2: {
     category: 'spam',
-    text: 'Whole networks with too much spam (UCEPROTECT level 2).',
+    get text(): string {
+      return tx('banip', 'feed.uceprotect2.text');
+    },
     risk: 'high',
-    riskText: 'Blocks whole networks, people included.',
+    get riskText(): string {
+      return tx('banip', 'feed.uceprotect2.risk');
+    },
   },
   uceprotect3: {
     category: 'spam',
-    text: 'Whole providers with too much spam (UCEPROTECT level 3).',
+    get text(): string {
+      return tx('banip', 'feed.uceprotect3.text');
+    },
     risk: 'high',
-    riskText: 'Blocks entire providers and their customers.',
+    get riskText(): string {
+      return tx('banip', 'feed.uceprotect3.risk');
+    },
   },
   backscatterer: {
     category: 'spam',
-    text: 'Mail servers that send misdirected bounces.',
+    get text(): string {
+      return tx('banip', 'feed.backscatterer.text');
+    },
     risk: 'some',
-    riskText: 'Meant for mail servers.',
+    get riskText(): string {
+      return tx('banip', 'feed.uceprotect1.risk');
+    },
   },
 };
 
@@ -254,17 +450,34 @@ export interface Preset {
 const RECOMMENDED = ['cinsscore', 'debl', 'turris', 'spamhaus'];
 
 export const PRESETS: readonly Preset[] = [
-  { id: 'off', title: 'Off', text: 'Nothing blocked. banIP doesn’t run.', feeds: [] },
+  {
+    id: 'off',
+    get title(): string {
+      return tx('banip', 'state.off.label');
+    },
+    get text(): string {
+      return tx('banip', 'preset.off.text');
+    },
+    feeds: [],
+  },
   {
     id: 'recommended',
-    title: 'Recommended',
-    text: 'Attackers from the most reliable lists, and hijacked networks. Very unlikely to block anything you use.',
+    get title(): string {
+      return tx('banip', 'preset.recommended.title');
+    },
+    get text(): string {
+      return tx('banip', 'preset.recommended.text');
+    },
     feeds: RECOMMENDED,
   },
   {
     id: 'strict',
-    title: 'Strict',
-    text: 'More lists, and malware’s servers blocked for your devices too. A little more chance that something legitimate is blocked.',
+    get title(): string {
+      return tx('banip', 'preset.strict.title');
+    },
+    get text(): string {
+      return tx('banip', 'preset.strict.text');
+    },
     feeds: [
       ...RECOMMENDED,
       'firehol1',
@@ -278,7 +491,16 @@ export const PRESETS: readonly Preset[] = [
       'hagezi',
     ],
   },
-  { id: 'custom', title: 'Custom', text: 'Your own choice of lists, countries and networks.', feeds: [] },
+  {
+    id: 'custom',
+    get title(): string {
+      return tx('banip', 'preset.custom.title');
+    },
+    get text(): string {
+      return tx('banip', 'preset.custom.text');
+    },
+    feeds: [],
+  },
 ];
 
 export function infoOf(name: string): FeedInfo | undefined {

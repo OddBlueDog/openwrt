@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { themeName, themeDescription } from './texts';
 // The Themes page's list: every theme as a card with a picture of it in
 // light and dark, the one in use marked; built-in themes first, then your
 // own. More themes only add cards: the grid takes as many as come.
@@ -25,12 +28,14 @@ function ThemeCard({
   inUse,
   busy,
   custom,
+  description,
   actions,
 }: {
   theme: Theme;
   inUse: boolean;
   busy: boolean;
   custom: boolean;
+  description: string | undefined;
   actions: CardActions;
 }): ReactElement {
   const [asking, setAsking] = useState(false);
@@ -42,22 +47,22 @@ function ThemeCard({
     >
       {/* light and dark side by side: each device picks its own */}
       <div className="grid grid-cols-2 gap-px border-b bg-border">
-        <ThemeThumbnail themeId={theme.id} dark={false} label={`${theme.name}, light`} />
-        <ThemeThumbnail themeId={theme.id} dark label={`${theme.name}, dark`} />
+        <ThemeThumbnail themeId={theme.id} dark={false} label={tx('themes', 'gallery.light', { value: themeName(theme) })} />
+        <ThemeThumbnail themeId={theme.id} dark label={tx('themes', 'gallery.dark', { value: themeName(theme) })} />
       </div>
       <div className="flex flex-1 flex-col gap-1 px-4 pt-3.5 pb-3">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <h3 id={titleId} className="font-semibold">
-            {theme.name}
+            {themeName(theme)}
           </h3>
-          {inUse && <Badge variant="success">In use</Badge>}
+          {inUse && <Badge variant="success">{tx('themes', 'card.inUse')}</Badge>}
         </div>
-        {theme.description !== undefined && <p className="text-sm text-muted-foreground">{theme.description}</p>}
+        {description !== undefined && <p className="text-sm text-muted-foreground">{description}</p>}
       </div>
       <div className="flex flex-wrap items-center gap-2 px-4 pb-4">
         {!inUse && (
           <Button size="sm" onClick={actions.onUse} disabled={busy}>
-            Use this theme
+            {tx('themes', 'card.use')}
           </Button>
         )}
         {custom && actions.edit !== undefined ? (
@@ -65,13 +70,17 @@ function ThemeCard({
             <Button size="sm" variant="outline" asChild>
               <a href={actions.edit}>
                 <PencilIcon />
-                Edit
+                {tx('themes', 'card.edit')}
               </a>
             </Button>
             {/* kept together when a narrow card wraps them */}
             <span className="flex">
               <Button size="icon" variant="ghost" className="size-8" asChild>
-                <a href={actions.customise} aria-label={`Copy ${theme.name}`} title="Copy">
+                <a
+                  href={actions.customise}
+                  aria-label={tx('themes', 'gallery.copy', { value: themeName(theme) })}
+                  title={tx('themes', 'card.copy.title')}
+                >
                   <CopyIcon />
                 </a>
               </Button>
@@ -79,8 +88,8 @@ function ThemeCard({
                 size="icon"
                 variant="ghost"
                 className="size-8"
-                aria-label={`Export ${theme.name}`}
-                title="Export"
+                aria-label={tx('themes', 'gallery.export', { value: themeName(theme) })}
+                title={tx('themes', 'gallery.export2')}
                 onClick={actions.onExport}
               >
                 <DownloadIcon />
@@ -89,8 +98,8 @@ function ThemeCard({
                 size="icon"
                 variant="ghost"
                 className="size-8 text-destructive"
-                aria-label={`Delete ${theme.name}`}
-                title="Delete"
+                aria-label={tx('themes', 'gallery.delete', { value: themeName(theme) })}
+                title={tx('themes', 'card.delete.title')}
                 disabled={busy}
                 onClick={() => {
                   setAsking(true);
@@ -102,7 +111,7 @@ function ThemeCard({
           </>
         ) : (
           <Button size="sm" variant="outline" asChild>
-            <a href={actions.customise}>Customise</a>
+            <a href={actions.customise}>{tx('themes', 'card.customise')}</a>
           </Button>
         )}
       </div>
@@ -110,10 +119,10 @@ function ThemeCard({
         <Dialog open={asking} onOpenChange={setAsking}>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Delete {theme.name}?</DialogTitle>
-              <DialogDescription>
-                {inUse ? 'It’s in use, so the default theme takes over. This can’t be undone.' : 'This can’t be undone.'}
-              </DialogDescription>
+              <DialogTitle>
+                <T ns="themes" k="gallery.delete2" values={{ value: themeName(theme) }} />
+              </DialogTitle>
+              <DialogDescription>{inUse ? tx('themes', 'delete.inUse') : tx('themes', 'delete.notInUse')}</DialogDescription>
             </DialogHeader>
             <DialogFooter>
               <Button
@@ -122,7 +131,7 @@ function ThemeCard({
                   setAsking(false);
                 }}
               >
-                Keep it
+                {tx('themes', 'delete.keep')}
               </Button>
               <Button
                 variant="destructive"
@@ -131,7 +140,7 @@ function ThemeCard({
                   actions.onDelete?.();
                 }}
               >
-                Delete
+                {tx('themes', 'card.delete.title')}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -146,18 +155,29 @@ export function ThemeGrid({
   current,
   busy,
   custom,
+  describe = themeDescription,
   actionsFor,
 }: {
   themes: readonly Theme[];
   current: string;
   busy: boolean;
   custom: boolean;
+  /** the line under its name; a built-in theme has its own */
+  describe?: (theme: Theme) => string | undefined;
   actionsFor: (theme: Theme) => CardActions;
 }): ReactElement {
   return (
     <ul className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
       {themes.map((t) => (
-        <ThemeCard key={t.id} theme={t} inUse={t.id === current} busy={busy} custom={custom} actions={actionsFor(t)} />
+        <ThemeCard
+          key={t.id}
+          theme={t}
+          inUse={t.id === current}
+          busy={busy}
+          custom={custom}
+          description={describe(t)}
+          actions={actionsFor(t)}
+        />
       ))}
     </ul>
   );

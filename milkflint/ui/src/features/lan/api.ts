@@ -1,10 +1,13 @@
 // LAN & DHCP's settings as saved: the router's address and network size
 // (network.lan) and the DHCP pool on the LAN (dhcp).
 import { getInterfaces, liveRanges, type NamedRange, prefixLength } from '@/lib/api/network';
-import { bool, getConfig, list, str } from '@/lib/api/uci';
+import { getOpenvpnConfig } from '@/lib/api/openvpn';
+import { bool, getConfig, list, missingConfig, str } from '@/lib/api/uci';
 import { localPool } from '../clients/reservations';
 import { extraLabels, isExtraNetwork } from '../networks';
 import { type EndpointContext, endpointContext } from '../priorities/priority-context';
+import { OVPN } from '../remote-access/sections';
+import { subnetTargets } from '../subnet-targets';
 import type { LanForm } from './model';
 
 /** Every other network's range as it is now, a guest network or subnet by what its page calls it: the LAN's address stays clear of them. */
@@ -27,7 +30,14 @@ export async function loadTaken(): Promise<NamedRange[]> {
 }
 
 export async function loadLan(): Promise<LanForm> {
-  const [network, dhcp] = await Promise.all([getConfig('network'), getConfig('dhcp')]);
+  const [network, dhcp, openvpn, firewall] = await Promise.all([
+    getConfig('network'),
+    getConfig('dhcp'),
+    getOpenvpnConfig(),
+    getConfig('firewall').catch(missingConfig),
+  ]);
+  const ovpnIn = openvpn?.find((s) => s['.type'] === 'openvpn' && s['.name'] === OVPN);
+  const ovpnPush = ovpnIn === undefined ? undefined : list(ovpnIn, 'push');
   const lan = network.find((s) => s['.name'] === 'lan');
   const pools = dhcp.filter((s) => s['.type'] === 'dhcp' && (str(s, 'interface') ?? s['.name']) === 'lan');
   const pool = pools[0];
@@ -50,16 +60,21 @@ export async function loadLan(): Promise<LanForm> {
       (relay !== undefined && relay['.type'] !== 'relay') ||
       dhcp.some((s) => s['.type'] === 'relay' && s !== relay && str(s, 'local_addr') === local),
     automatic,
+    targets: subnetTargets('lan', network, firewall ?? []),
     gateway: str(lan, 'gateway') ?? '',
     pool: pool?.['.name'] ?? '',
     dhcpOptions: list(pool, 'dhcp_option'),
     apServer: bool(pool, 'mf_ap_server'),
     addedOptions: list(pool, 'mf_ap_options'),
     otherIps: ips.slice(1),
+    // Editing a CIDR address leaves the separate netmask alone. Without
+    // one, netifd gives an address with no prefix a host mask.
+    aliasMask: cidr === undefined ? undefined : (str(lan, 'netmask') ?? '32'),
     v4: str(pool, 'dhcpv4') ?? '',
     start: str(pool, 'start') ?? '100',
     limit: str(pool, 'limit') ?? '150',
     leasetime: str(pool, 'leasetime') ?? '12h',
     cidrStyle: cidr !== undefined,
+    ...(ovpnPush === undefined ? {} : { ovpnPush }),
   };
 }

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Step 2: what would happen. What the router made of the image, whether the
 // settings stay, and each package the user added: brought along, already in
 // the new firmware, a choice to make, or not to be had and why.
@@ -58,15 +60,20 @@ function ChangeRows({ title, rows }: { title: string; rows: Change[] }): ReactEl
 /** What the firmware's own packages change, read when it's opened. */
 function OwnChanges({ sha256 }: { sha256: string }): ReactElement {
   const changes = useQuery(upgradeQueries.changes(sha256));
-  if (changes.data === undefined) return <p>{changes.isError ? errorMessage(changes.error) : 'Comparing…'}</p>;
+  if (changes.data === undefined)
+    return <p>{changes.isError ? errorMessage(changes.error) : tx('upgrade', 'review.comparing')}</p>;
   const { updated, added, removed, drivers } = sumUp(changes.data);
-  if (changes.data.length === 0) return <p>Nothing: every package in it has the version you run now.</p>;
+  if (changes.data.length === 0) return <p>{tx('upgrade', 'review.nothingEveryPackageInItHasThe')}</p>;
   return (
     <div className="flex max-h-72 flex-col gap-3 overflow-y-auto border-y py-3 pr-2">
-      <ChangeRows title="Updated" rows={updated} />
-      <ChangeRows title="New" rows={added} />
-      <ChangeRows title="Gone" rows={removed} />
-      {drivers > 0 && <p>{count(drivers, 'driver')} move with the kernel.</p>}
+      <ChangeRows title={tx('upgrade', 'review.updated')} rows={updated} />
+      <ChangeRows title={tx('upgrade', 'review.new')} rows={added} />
+      <ChangeRows title={tx('upgrade', 'review.gone')} rows={removed} />
+      {drivers > 0 && (
+        <p>
+          <T ns="upgrade" k="review.moveWithTheKernel" values={{ value: count(drivers, 'driver') }} />
+        </p>
+      )}
     </div>
   );
 }
@@ -86,39 +93,40 @@ export function ImageReport({ image }: { image: Image }): ReactElement {
   return (
     <div className="flex flex-col gap-3">
       {image.valid ? (
-        <Note tone="success" icon={<CheckCircle2Icon />} title="The image fits this router">
+        <Note tone="success" icon={<CheckCircle2Icon />} title={tx('upgrade', 'valid.title')}>
           {image.published
-            ? 'It’s MilkFlint’s own release: its signature and SHA-256 are right.'
-            : 'It was made for this model. Where it came from isn’t checked: compare its SHA-256 with the one on its download page.'}
+            ? tx('upgrade', 'review.itsMilkFlintsOwnReleaseItsSignatureAnd')
+            : tx('upgrade', 'review.itWasMadeForThisModelWhere')}
         </Note>
       ) : (
         <div role="alert" className="flex flex-col gap-2">
-          <Note tone="destructive" icon={<XCircleIcon />} title="This image doesn’t look right for this router">
-            {image.failed.length > 0 ? `Failed checks: ${image.failed.join(', ')}.` : 'It failed the router’s checks.'}
+          <Note tone="destructive" icon={<XCircleIcon />} title={tx('upgrade', 'invalid.title')}>
+            {image.failed.length > 0
+              ? tx('upgrade', 'review.failedChecks', { value: image.failed.join(', ') })
+              : tx('upgrade', 'review.itFailedTheRoutersChecks')}
           </Note>
           <Said>{image.output}</Said>
         </div>
       )}
       {image.direction === 'older' && (
-        <Note tone="warning" icon={<TriangleAlertIcon />} title="This goes back to an older version">
-          Settings made by the newer version may not suit it. Download a backup before you install; if something misbehaves
-          afterwards, erase the settings.
+        <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'review.thisGoesBackToAnOlderVersion')}>
+          {tx('upgrade', 'review.settingsMadeByTheNewerVersionMay')}
         </Note>
       )}
       <div className="flex flex-wrap items-start gap-x-6 gap-y-2">
-        <Fold label="File details">
+        <Fold label={tx('upgrade', 'review.fileDetails')}>
           <dl className="flex flex-col gap-1.5">
-            <Detail label="File">{image.name === '' ? '—' : image.name}</Detail>
-            <Detail label="Size">{formatBytes(image.size)}</Detail>
-            <Detail label="SHA-256">
+            <Detail label={tx('upgrade', 'detail.file')}>{image.name === '' ? '—' : image.name}</Detail>
+            <Detail label={tx('upgrade', 'detail.size')}>{formatBytes(image.size)}</Detail>
+            <Detail label={tx('upgrade', 'detail.sha')}>
               <span className="font-mono text-xs">{image.sha256}</span>{' '}
-              <CopyButton value={image.sha256} label="the SHA-256" className="align-middle" />
+              <CopyButton value={image.sha256} label={tx('upgrade', 'review.theSHA256')} className="align-middle" />
             </Detail>
           </dl>
         </Fold>
         {image.firmware !== null && (
           <Fold
-            label="Changes in its own packages"
+            label={tx('upgrade', 'review.changesInItsOwnPackages')}
             onOpen={() => {
               setCompare(true);
             }}
@@ -145,30 +153,29 @@ export function Settings({
     <div className="flex flex-col">
       <Field
         id="up-keep"
-        label="Keep settings"
+        label={tx('upgrade', 'keep.label')}
         // why it can't be kept is the switch's state, so it shows in every theme
         hint={choice.allowed ? choice.reason : undefined}
         status={choice.allowed ? undefined : choice.reason}
         why={
           <div className="flex flex-col gap-1.5">
-            <p>Kept, the router comes back with the same address, admin password and Wi-Fi. Erased: {erasedText(choice.kind)}</p>
             <p>
-              Settings kept from another firmware or version may not suit it, which is why only a MilkFlint image keeps them to
-              start with.
+              <T ns="upgrade" k="review.keptTheRouterComesBackWithThe" values={{ value: erasedText(choice.kind) }} />
             </p>
+            <p>{tx('upgrade', 'keep.why.others')}</p>
             <p className="text-muted-foreground">
-              Erasing is <code className="font-mono text-foreground">sysupgrade -n</code>.
+              {tx('upgrade', 'review.erasingIs')} <code className="font-mono text-foreground">{ERASE_COMMAND}</code>.
             </p>
           </div>
         }
       >
         <div className="flex items-center gap-3">
           <Switch id="up-keep" checked={keep} disabled={!choice.allowed} onCheckedChange={onKeep} />
-          <span className="text-sm">{keep ? 'Kept' : 'Erased'}</span>
+          <span className="text-sm">{keep ? tx('upgrade', 'keep.kept') : tx('upgrade', 'keep.erased')}</span>
         </div>
       </Field>
       {!keep && (
-        <Note tone="warning" icon={<TriangleAlertIcon />} title="Installing this erases every setting" className="pb-3.5">
+        <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'erasing.title')} className="pb-3.5">
           {erasedText(choice.kind)}
         </Note>
       )}
@@ -180,12 +187,13 @@ function Version({ now, next }: { now: string | null; next: string | null }): Re
   return (
     <span className="font-mono text-xs break-all text-muted-foreground">
       {next === now || now === null || next === null ? (next ?? now) : `${now} → ${next}`}
-      {next === now && <span className="font-sans"> (same version)</span>}
+      {next === now && <span className="font-sans"> {tx('upgrade', 'review.sameVersion')}</span>}
     </span>
   );
 }
 
-const MISSED = 'Not installed now: an earlier upgrade couldn’t bring it.';
+const ERASE_COMMAND = 'sysupgrade -n';
+const missedText = (): string => tx('upgrade', 'review.notInstalledNowAnEarlierUpgradeCouldnt');
 
 /** A package that can come along, with its box. */
 function Pick({
@@ -200,9 +208,9 @@ function Pick({
   onPick: (on: boolean) => void;
 }): ReactElement {
   const notes = [
-    ...(item.now === null ? [MISSED] : []),
+    ...(item.now === null ? [missedText()] : []),
     ...(item.ask === null ? [] : [askText(item.ask)]),
-    ...(item.service_off ? ['Its service is turned off, and stays off.'] : []),
+    ...(item.service_off ? [tx('upgrade', 'review.itsServiceIsTurnedOffAndStays')] : []),
   ];
   return (
     <li>
@@ -270,23 +278,27 @@ function Group({
 export function Names({ names }: { names: readonly string[] }): ReactElement {
   return (
     <p className="max-h-32 overflow-y-auto break-words text-foreground">
-      {names.join(', ')} <CopyButton value={names.join(' ')} label="the names" className="align-middle" />
+      {names.join(', ')} <CopyButton value={names.join(' ')} label={tx('upgrade', 'review.theNames')} className="align-middle" />
     </p>
   );
 }
 
-const OWN_INTERNET = 'If your internet connection needs one of them, keep its file on this device before you install.';
+const ownInternetText = (): string => tx('upgrade', 'review.ifYourInternetConnectionNeedsOneOf');
 
 /** Nothing can come along, for `why`. */
 export function Behind({ why, plan }: { why: ReactNode; plan: Plan }): ReactElement {
   const gone = leftBehind(plan, new Set());
   if (gone.length === 0)
-    return <p className="text-sm text-muted-foreground">The new firmware already has everything you added.</p>;
+    return <p className="text-sm text-muted-foreground">{tx('upgrade', 'review.theNewFirmwareAlreadyHasEverythingYou')}</p>;
   return (
-    <Note tone="warning" icon={<TriangleAlertIcon />} title={`${count(gone.length, 'package')} you added will be gone`}>
+    <Note
+      tone="warning"
+      icon={<TriangleAlertIcon />}
+      title={tx('upgrade', 'review.youAddedWillBeGone', { value: count(gone.length, 'package') })}
+    >
       <div className="flex flex-col gap-1.5">
         <p>
-          {why} You can add them again afterwards. {OWN_INTERNET}
+          <T ns="upgrade" k="review.youCanAddThemAgainAfterwards" values={{ why, OWN_INTERNET: ownInternetText() }} />
         </p>
         <Names names={gone} />
       </div>
@@ -301,7 +313,11 @@ function OutRow({ item, kernel }: { item: PlanPackage; kernel: string | null | u
   const { name, dropped } = item;
   const [now, other] = dropped ? [remember, forget] : [forget, remember];
   // one left behind earlier goes from the list at once; one that's here, not before the upgrade
-  const words = dropped ? 'Try again after all' : item.now === null ? 'Forget' : 'Don’t try again';
+  const words = dropped
+    ? tx('upgrade', 'review.tryAgainAfterAll')
+    : item.now === null
+      ? tx('upgrade', 'review.forget')
+      : tx('upgrade', 'review.dontTryAgain');
   return (
     <li className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1.5 py-2.5 text-sm">
       <span className="flex min-w-0 flex-1 basis-56 items-start gap-3">
@@ -309,8 +325,8 @@ function OutRow({ item, kernel }: { item: PlanPackage; kernel: string | null | u
         <span className="flex min-w-0 flex-col gap-0.5">
           <span className="font-medium break-all">{name}</span>
           <span className="text-muted-foreground">{reasonText(item.reason, kernel)}</span>
-          {item.now === null && <span className="text-muted-foreground">{MISSED}</span>}
-          {dropped && <span>This upgrade removes it, and later ones won’t look for it.</span>}
+          {item.now === null && <span className="text-muted-foreground">{missedText()}</span>}
+          {dropped && <span>{tx('upgrade', 'review.thisUpgradeRemovesItAndLaterOnes')}</span>}
           {now.isError && (
             <span role="alert" className="text-destructive">
               {errorMessage(now.error)}
@@ -350,15 +366,15 @@ function Out({ items, kernel }: { items: PlanPackage[]; kernel: string | null | 
   }, [rows]);
   return (
     <Group
-      title="Can’t come along"
+      title={tx('upgrade', 'review.cantComeAlong')}
       heading={heading}
       about={
         <>
-          The new firmware won’t have these.{' '}
+          {tx('upgrade', 'review.theNewFirmwareWontHaveThese')}{' '}
           <Link {...pageLink('packages')} className="font-medium link">
-            System → Packages
+            {tx('upgrade', 'result.systemPackages')}
           </Link>{' '}
-          keeps them on a list, and the next upgrade tries again, unless you say not to. {OWN_INTERNET}
+          {tx('upgrade', 'review.keepsThemOnAListAndThe')} {ownInternetText()}
         </>
       }
     >
@@ -389,27 +405,38 @@ function Room({
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 tabular">
         <span className="font-medium">
           {picks.size === 0
-            ? 'Nothing picked'
-            : `${count(picks.size, 'package')} picked, ${formatBytes(size.download)} to download`}
+            ? tx('upgrade', 'review.nothingPicked')
+            : tx('upgrade', 'review.pickedToDownload', {
+                value: count(picks.size, 'package'),
+                value2: formatBytes(size.download),
+              })}
         </span>
         <span className={cn('text-muted-foreground', short !== undefined && 'font-medium text-destructive')}>
-          {formatBytes(used)} of {formatBytes(room)} {short === 'memory' ? 'memory' : 'storage'}
+          <T
+            ns="upgrade"
+            k="review.of"
+            values={{
+              value: formatBytes(used),
+              value2: formatBytes(room),
+              value3: short === 'memory' ? tx('upgrade', 'review.memory') : tx('upgrade', 'review.storage'),
+            }}
+          />
         </span>
       </div>
       <Progress
         value={room === 0 ? 100 : (used / room) * 100}
-        aria-label="Room the picked packages take"
+        aria-label={tx('upgrade', 'review.roomThePickedPackagesTake')}
         className="h-1.5"
         indicatorClassName={short === undefined ? undefined : 'bg-destructive'}
       />
       {short === undefined && !all && (
-        <p className="text-muted-foreground">There isn’t room for all of them at once. Pick the ones that matter most.</p>
+        <p className="text-muted-foreground">{tx('upgrade', 'review.thereIsntRoomForAllOfThem')}</p>
       )}
       {short !== undefined && (
         <p className="text-destructive">
           {short === 'memory'
-            ? 'More than the router’s memory can hold during the restart. Pick fewer.'
-            : 'More than the new firmware has storage for. Pick fewer.'}
+            ? tx('upgrade', 'review.moreThanTheRoutersMemoryCanHold')
+            : tx('upgrade', 'review.moreThanTheNewFirmwareHasStorage')}
         </p>
       )}
     </div>
@@ -432,20 +459,20 @@ function LookAgain({
   return (
     <div className="flex flex-col items-start gap-3">
       {problem === null ? (
-        <Note tone="warning" icon={<TriangleAlertIcon />} title="Some software sources couldn’t be read">
+        <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'review.someSoftwareSourcesCouldntBeRead')}>
           {unread.length > 0 && (
             <>
               <span className="break-all">{listText(unread)}</span>.{' '}
             </>
           )}
-          Packages from there may show as unavailable.
+          {tx('upgrade', 'review.packagesFromThereMayShowAsUnavailable')}
         </Note>
       ) : (
         <ProblemNote problem={problem} />
       )}
       {unknown.length > 0 && (
         <div className="flex flex-col gap-0.5 text-sm">
-          <p className="text-muted-foreground">If you install now, these stay behind:</p>
+          <p className="text-muted-foreground">{tx('upgrade', 'review.ifYouInstallNowTheseStayBehind')}</p>
           <Names names={unknown} />
         </div>
       )}
@@ -457,8 +484,11 @@ function LookAgain({
           again.mutate();
         }}
       >
-        {again.isPending ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon />}
-        Check again
+        <T
+          ns="upgrade"
+          k="review.checkAgain"
+          values={{ value: again.isPending ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon /> }}
+        />
       </Button>
       {again.isError && (
         <p role="alert" className="text-sm text-destructive">
@@ -505,8 +535,8 @@ export function Packages({
       )}
       {offered.length > 0 && (
         <Group
-          title="Can come along"
-          about="Downloaded and checked before anything is installed, then put back at the first start, even without internet."
+          title={tx('upgrade', 'review.canComeAlong')}
+          about={tx('upgrade', 'review.about')}
           action={
             offered.length > 1 && (
               <Button
@@ -520,7 +550,7 @@ export function Packages({
                   );
                 }}
               >
-                {every ? 'Pick none' : 'Pick all'}
+                {every ? tx('upgrade', 'review.pickNone') : tx('upgrade', 'review.pickAll')}
               </Button>
             )
           }
@@ -529,20 +559,20 @@ export function Packages({
         </Group>
       )}
       {ask.length > 0 && (
-        <Group title="Your choice" about="There’s something to know about each of these, so they aren’t picked for you.">
+        <Group title={tx('upgrade', 'review.yourChoice')} about={tx('upgrade', 'review.about.ThereSSomethingToKnow')}>
           {ask.map(row)}
         </Group>
       )}
       {out.length > 0 && <Out items={out} kernel={kernel} />}
       {included.length > 0 && (
         <Note tone="success" icon={<CheckCircle2Icon />}>
-          The new firmware already has {listText(included.map((p) => p.name))}.
+          <T ns="upgrade" k="review.theNewFirmwareAlreadyHas" values={{ value: listText(included.map((p) => p.name)) }} />
         </Note>
       )}
       {offered.length + ask.length > 0 && <Room plan={plan} picks={picks} offered={offered} />}
       {plan.packages.length === 0 && (
         <Note tone="info" icon={<InfoIcon />}>
-          You haven’t added any packages, so there’s nothing to bring along.
+          {tx('upgrade', 'review.youHaventAddedAnyPackagesSoTheres')}
         </Note>
       )}
     </div>

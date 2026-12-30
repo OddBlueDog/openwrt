@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The page's settings as milkflint.priorities has them, read as the worker
 // reads them (rust/crates/milkflint-network/src/priorities/policy.rs).
 import { z } from 'zod';
@@ -91,10 +92,10 @@ function savedWhole(s: Section | undefined, of: (typeof SWARM)[keyof typeof SWAR
 }
 
 export function trustProblem(values: string[]): string | undefined {
-  if (values.length > 64) return 'Choose up to 64 exceptions.';
+  if (values.length > 64) return tx('priorities', 'priorities.chooseUpTo64Exceptions');
   if (values.some((s) => s.includes('/') || !isSourceAddress(s)))
-    return 'Choose individual IP or MAC addresses for trust exceptions.';
-  if (new Set(values.map(deviceKey)).size !== values.length) return 'Remove duplicate trust exceptions.';
+    return tx('priorities', 'priorities.chooseIndividualIPOrMACAddressesFor');
+  if (new Set(values.map(deviceKey)).size !== values.length) return tx('priorities', 'priorities.removeDuplicateTrustExceptions');
   return undefined;
 }
 

@@ -1,11 +1,9 @@
 import { RouterIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 
 export const feature = {
   id: 'system-overview',
-  title: 'About this router',
-  description: 'The router itself: hardware, firmware and resources.',
   icon: RouterIcon,
   group: 'system',
   order: 10,
@@ -13,4 +11,4 @@ export const feature = {
     () => import('./page'),
     (m) => m.SystemOverviewPage,
   ),
-} satisfies Feature;
+} satisfies FeatureDef;

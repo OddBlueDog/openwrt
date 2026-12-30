@@ -27,7 +27,8 @@ import {
   withoutVlan,
 } from '../src/features/vlans/model.ts';
 import { membersOf, parseSpec, portView, specOf, specsOf, withMember, withPortView } from '../src/features/vlans/ports.ts';
-import { freeAddress, newVnet, poolOptions, vnetWanted, withAddress } from '../src/features/vlans/vnet.ts';
+import { freeAddress, newVnet, poolOptions, type VnetForm, vnetWanted, withAddress } from '../src/features/vlans/vnet.ts';
+import { extraForward, OVPN } from '../src/features/remote-access/sections.ts';
 import { applied, section } from './uci-fixture.ts';
 
 const PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5'];
@@ -133,11 +134,12 @@ function settled(d: VlanData): void {
 function withNetwork(
   d: VlanData,
   form: VlanForm,
-  kind: 'devices' | 'cameras' | 'work' | 'custom',
+  kind: 'visitors' | 'devices' | 'cameras' | 'work' | 'custom',
   vid: string,
   ports: string[],
 ): VlanForm {
-  const id = d.freeIds.find((x) => !form.nets.some((n) => n.id === x));
+  const pool = kind === 'visitors' ? d.freeGuestIds : d.freeIds;
+  const id = pool.find((x) => !form.nets.some((n) => n.id === x));
   assert.ok(id !== undefined);
   const f = newVnet(id, kind, freeAddress(Number(vid), rangesBesides(d, form.nets, undefined)), d.ctx, { labels: [], ssids: [] });
   let vlans: VlanEntry[] = [...form.vlans, { ...vlanFor(id, form.vlans), vid }];
@@ -147,7 +149,7 @@ function withNetwork(
 
 // ---- ports ------------------------------------------------------------------
 
-test('port specs: netifd reads no flag as untagged; the page always writes the flags', () => {
+test('port specs: no flag is untagged; the page always writes the flags', () => {
   assert.deepEqual(parseSpec('lan1:u*'), { port: 'lan1', member: { tagged: false, pvid: true } });
   assert.deepEqual(parseSpec('lan2:t'), { port: 'lan2', member: { tagged: true, pvid: false } });
   assert.deepEqual(parseSpec('lan3'), { port: 'lan3', member: { tagged: false, pvid: false } });
@@ -391,6 +393,48 @@ test('removing a network takes every part of it, a forwarding made in LuCI too, 
     assert.deepEqual(left, [], `${config} keeps nothing of it`);
   }
   assert.equal(sectionOf(plain.network, 'lan')?.['device'], 'br-lan');
+});
+
+test('a power cut after the DHCP file lands: the next save reuses the pool and Remove leaves nothing behind', () => {
+  const src = flint();
+  const d = vlanDataOf(src);
+  const first = withNetwork(d, toForm(d), 'devices', '60', []);
+  first.nets = first.nets.map((n) => ({ ...n, ipv6: true, dns: '9.9.9.9', dhcp: false }));
+  const cut = after(
+    src,
+    saveChanges(first, toForm(d), d).filter((c) => c.config === 'dhcp'),
+  );
+  assert.equal(sectionOf(cut.dhcp, 'net1')?.['ra'], 'server');
+  const retry = vlanDataOf(cut);
+  assert.deepEqual(retry.nets, []);
+  assert.equal(retry.freeIds[0], 'net1');
+  const cameras = withNetwork(retry, toForm(retry), 'cameras', '30', []);
+  const saved = after(cut, saveChanges(cameras, toForm(retry), retry));
+  assert.deepEqual(saved.dhcp, after(src, saveChanges(cameras, toForm(d), d)).dhcp);
+  const loaded = vlanDataOf(saved);
+  settled(loaded);
+  const form = toForm(loaded);
+  const removed = after(saved, saveChanges(withoutNetwork(form, 'net1'), form, loaded));
+  assert.deepEqual(removed.dhcp, src.dhcp);
+  assert.deepEqual(vlanDataOf(removed).freeIds, d.freeIds);
+});
+
+test('a named pool, zone, bridge or interface from LuCI keeps its subnet name even without a label', () => {
+  const src = flint();
+  src.dhcp.push(
+    section('dhcp', 'net1', { interface: 'net1', start: '100', limit: '150', leasetime: '12h' }),
+    section('dhcp', 'net2', { interface: 'other', mf_subnet: 'net2' }),
+    section('host', 'net3', { interface: 'net3', mf_subnet: 'net3' }),
+    section('dhcp', 'cfg123', { interface: 'net4' }),
+  );
+  src.firewall.push(section('zone', 'cfg456', { name: 'net5', network: ['net6'] }));
+  src.network.push(section('device', 'cfg789', { type: 'bridge', name: 'br-net7' }));
+  const d = vlanDataOf(src);
+  assert.deepEqual(d.freeIds, ['net8']);
+  const next = after(src, saveChanges(withNetwork(d, toForm(d), 'devices', '60', []), toForm(d), d));
+  for (const config of ['network', 'dhcp', 'firewall'] as const) {
+    for (const s of src[config]) assert.deepEqual(sectionOf(next[config], s['.name']), s);
+  }
 });
 
 test('a VLAN network’s Wi-Fi: an access point per band on its own network, isolated for work', () => {
@@ -694,4 +738,374 @@ test('the DHCP pool moves with the router’s address, and to the default when i
   const wide = { ...withAddress(f, { prefix: '16' }), dhcpFrom: '192.168.0.100', dhcpTo: '192.168.3.200' };
   const narrow = withAddress(wide, { prefix: '24' });
   assert.deepEqual([narrow.dhcpFrom, narrow.dhcpTo], ['192.168.30.100', '192.168.30.249']);
+});
+
+// ---- VLANs set up in LuCI or by hand, read as netifd runs them ------------------
+
+/** A Flint 2 whose br-lan filters: `vlans` are its bridge-vlan sections' options, `more` anything else in network. */
+function filtering(vlans: Record<string, Record<string, string | string[]>>, more: Section[] = [], ports = PORTS): VlanSources {
+  const base = flint();
+  const keep = base.network.filter((s) => !['cfg030f15', 'lan'].includes(s['.name']));
+  return {
+    ...base,
+    network: [
+      section('device', 'cfg030f15', { name: 'br-lan', type: 'bridge', ports: [...ports], vlan_filtering: '1' }),
+      ...Object.entries(vlans).map(([name, v]) => section('bridge-vlan', name, { device: 'br-lan', ...v })),
+      section('interface', 'lan', { device: 'br-lan.1', proto: 'static', ipaddr: ['192.168.1.1/24'] }),
+      ...keep,
+      ...more,
+    ],
+  };
+}
+
+/** The sources after VLAN `key` gets the ID `vid` on the page. */
+function renumbered(src: VlanSources, key: string, vid: string): VlanSources {
+  const d = vlanDataOf(src);
+  const form = toForm(d);
+  return after(src, saveChanges({ ...form, vlans: form.vlans.map((v) => (v.key === key ? { ...v, vid } : v)) }, form, d));
+}
+
+test('ports with no flags, as OpenWrt’s own set-up writes them, are untagged and primary', () => {
+  const src = filtering({
+    a: { vlan: '1', ports: ['lan1', 'lan2:u', 'lan3'] },
+    b: { vlan: '20', ports: ['lan4', 'lan3:t', 'lan5'] },
+  });
+  const d = vlanDataOf(src);
+  assert.deepEqual(portView('lan1', d.l2.vlans), { mode: 'access', vlan: 'a' });
+  assert.deepEqual(portView('lan2', d.l2.vlans), { mode: 'access', vlan: 'a' });
+  assert.deepEqual(portView('lan3', d.l2.vlans), { mode: 'trunk', native: 'a', tagged: ['b'] });
+  assert.deepEqual(portView('lan4', d.l2.vlans), { mode: 'access', vlan: 'b' });
+  // read in its own words, nothing is rewritten until something changes
+  assert.deepEqual(saveChanges(toForm(d), toForm(d), d), []);
+});
+
+test('a port’s primary VLAN is netifd’s: the last one marked, else the first untagged by ID', () => {
+  const src = filtering({
+    c: { vlan: '30', ports: ['lan1', 'lan2:u*', 'lan3:t'] },
+    a: { vlan: '1', ports: ['lan1', 'lan2:u*', 'lan3:t', 'lan5'] },
+    b: { vlan: '20', ports: ['lan1', 'lan2', 'lan5:t*'] },
+  });
+  const primary = (port: string): string[] =>
+    vlanDataOf(src)
+      .l2.vlans.filter((v) => v.members[port]?.pvid === true)
+      .map((v) => v.vid);
+  assert.deepEqual(primary('lan1'), ['1']);
+  assert.deepEqual(primary('lan2'), ['30']);
+  assert.deepEqual(primary('lan3'), []);
+  assert.deepEqual(primary('lan5'), ['20']);
+});
+
+test('a new VLAN ID takes everything on the VLAN with it: IPv6 half, another bridge, the device’s own settings', () => {
+  const src = filtering({ a: { vlan: '1', ports: ['lan1:u*'] }, b: { vlan: '50', ports: ['lan4:u*'] } }, [
+    section('interface', 'iot6', { device: 'br-lan.50', proto: 'dhcpv6' }),
+    section('interface', 'iot', { device: 'br-lan.50', proto: 'static', ipaddr: ['192.168.50.1/24'] }),
+    section('device', 'iot_dev', { name: 'br-lan.50', mtu: '1400' }),
+    section('device', 'lab_dev', { name: 'br-lab', type: 'bridge', ports: ['eth9', 'br-lan.50'] }),
+  ]);
+  // the network with an address is the VLAN's, whichever comes first
+  assert.deepEqual(vlanDataOf(src).l2.vlans.find((v) => v.key === 'b')?.owner, { kind: 'iface', name: 'iot' });
+  const next = renumbered(src, 'b', '60').network;
+  assert.equal(sectionOf(next, 'b')?.['vlan'], '60');
+  assert.equal(sectionOf(next, 'iot')?.['device'], 'br-lan.60');
+  assert.equal(sectionOf(next, 'iot6')?.['device'], 'br-lan.60');
+  assert.equal(sectionOf(next, 'iot_dev')?.['name'], 'br-lan.60');
+  assert.equal(sectionOf(next, 'iot_dev')?.['mtu'], '1400');
+  assert.deepEqual(sectionOf(next, 'lab_dev')?.['ports'], ['eth9', 'br-lan.60']);
+});
+
+test('two VLANs trading IDs each keep their own network', () => {
+  const src = filtering(
+    { a: { vlan: '1', ports: ['lan1:u*'] }, b: { vlan: '20', ports: ['lan2:u*'] }, c: { vlan: '30', ports: ['lan3:u*'] } },
+    [
+      section('interface', 'iot', { device: 'br-lan.20', proto: 'static', ipaddr: ['192.168.20.1/24'] }),
+      section('interface', 'cams', { device: 'br-lan.30', proto: 'static', ipaddr: ['192.168.30.1/24'] }),
+    ],
+  );
+  const d = vlanDataOf(src);
+  const form = toForm(d);
+  const swap: Record<string, string> = { b: '30', c: '20' };
+  const next = after(src, saveChanges({ ...form, vlans: form.vlans.map((v) => ({ ...v, vid: swap[v.key] ?? v.vid })) }, form, d));
+  assert.equal(sectionOf(next.network, 'iot')?.['device'], 'br-lan.30');
+  assert.equal(sectionOf(next.network, 'cams')?.['device'], 'br-lan.20');
+});
+
+test('LuCI’s network on a bridge of its own with br-lan.50 in it is on VLAN 50, with that VLAN’s ports', () => {
+  const src = filtering({ a: { vlan: '1', ports: ['lan1:u*', 'lan5:u*'] }, b: { vlan: '50', ports: ['lan4:u*', 'lan5:t'] } }, [
+    section('device', 'iot_dev', { name: 'br-iot', type: 'bridge', ports: ['br-lan.50', 'eth9'] }),
+    section('interface', 'iot', { device: 'br-iot', proto: 'static', ipaddr: ['192.168.50.1/24'] }),
+  ]);
+  const d = vlanDataOf(src);
+  assert.deepEqual(d.l2.vlans.find((v) => v.key === 'b')?.owner, { kind: 'iface', name: 'iot' });
+  assert.deepEqual([d.luci[0]?.vlanKey, d.luci[0]?.ports], ['b', ['eth9']]);
+  // its interface stays on its bridge; the bridge's port follows the ID
+  const next = renumbered(src, 'b', '51').network;
+  assert.equal(sectionOf(next, 'iot')?.['device'], 'br-iot');
+  assert.deepEqual(sectionOf(next, 'iot_dev')?.['ports'], ['br-lan.51', 'eth9']);
+});
+
+test('the internet port shows once it’s in the bridge, by its name, and not before', () => {
+  const vlans = { a: { vlan: '1', ports: ['lan1:u*'] }, tv: { vlan: '100', ports: ['eth1:t', 'lan5:u*'], local: '0' } };
+  const inBridge = vlanDataOf(filtering(vlans, [], [...PORTS, 'eth1'])).l2;
+  assert.deepEqual(inBridge.ports.at(-1), { device: 'eth1', label: 'WAN' });
+  assert.deepEqual(portView('eth1', inBridge.vlans), { mode: 'trunk', native: undefined, tagged: ['tv'] });
+  assert.ok(!vlanDataOf(flint()).l2.ports.some((p) => p.device === 'eth1'));
+});
+
+test('a VLAN named by its alias is that VLAN', () => {
+  const src = filtering(
+    { a: { vlan: '1', ports: ['lan1:u*'], alias: ['home'] }, b: { vlan: '50', ports: ['lan4:u*'], alias: ['iot'] } },
+    [section('interface', 'things', { device: 'br-lan.iot', proto: 'static', ipaddr: ['192.168.50.1/24'] })],
+  );
+  const lan = sectionOf(src.network, 'lan');
+  if (lan !== undefined) lan['device'] = 'br-lan.home';
+  const d = vlanDataOf(src);
+  assert.equal(mainVlan(d.l2.vlans)?.key, 'a');
+  assert.deepEqual(d.l2.vlans.find((v) => v.key === 'b')?.owner, { kind: 'iface', name: 'things' });
+  assert.equal(d.luci[0]?.vlanKey, 'b');
+});
+
+test('a VLAN LuCI has with no port on it survives a save of another', () => {
+  const src = filtering({
+    a: { vlan: '1', ports: ['lan1:u*'] },
+    b: { vlan: '40' },
+    c: { vlan: '50', ports: ['lan4:t'], local: '0' },
+  });
+  assert.equal(sectionOf(renumbered(src, 'c', '51').network, 'b')?.['vlan'], '40');
+  // one emptied here goes, as before
+  const d = vlanDataOf(src);
+  const form = toForm(d);
+  const emptied = { ...form, vlans: form.vlans.map((v) => (v.key === 'c' ? { ...v, members: {} } : v)) };
+  const vlan1 = emptied.vlans.map((v) => (v.key === 'a' ? { ...v, vid: '2' } : v));
+  assert.equal(sectionOf(after(src, saveChanges({ ...emptied, vlans: vlan1 }, form, d)).network, 'c'), undefined);
+});
+
+test('removing a subnet takes its extra Wi-Fi passwords, and says so', () => {
+  const src = flint();
+  const d = vlanDataOf(src);
+  const added = after(src, saveChanges(withNetwork(d, toForm(d), 'cameras', '30', []), toForm(d), d));
+  const both = ['default_radio0', 'default_radio1'];
+  added.wireless = [
+    ...added.wireless,
+    section('wifi-vlan', 'ppsk_net1_1', { iface: both, name: 'net1', vid: '1', network: ['net1'] }),
+    section('wifi-station', 'ppsk_net1_2', { iface: both, vid: '1', key: 'camera password' }),
+  ];
+  const d2 = vlanDataOf(added);
+  const without = withoutNetwork(toForm(d2), 'net1');
+  assert.equal(saveWarnings(without, toForm(d2), d2).filter((w) => w.includes('extra Wi-Fi passwords')).length, 1);
+  const gone = after(added, saveChanges(without, toForm(d2), d2));
+  assert.deepEqual(
+    gone.wireless.filter((s) => s['.type'] === 'wifi-vlan' || s['.type'] === 'wifi-station'),
+    [],
+  );
+});
+
+test('removing a subnet also deletes firewall NAT rules, static routes, outbound policy rules and stale Tailscale blocks', () => {
+  const src = flint();
+  const d = vlanDataOf(src);
+  const added = after(src, saveChanges(withNetwork(d, toForm(d), 'cameras', '30', ['lan3']), toForm(d), d));
+  added.firewall = [
+    ...added.firewall,
+    section('nat', 'cam_nat', { name: 'Cam NAT', src: 'net1', target: 'MASQUERADE' }),
+    section('nat', 'tailscale_nat', { name: 'Tailscale: ipv4', src: '*', src_ip: '100.64.0.0/10', target: 'MASQUERADE' }),
+    section('nat', 'tailscale_nat6', { name: 'Tailscale: ipv6', src: '*', src_ip: 'fd7a:115c:a1e0::/48', target: 'MASQUERADE' }),
+  ];
+  added.network = [
+    ...added.network,
+    section('route', 'cam_route', { interface: 'net1', target: '10.30.0.0/24', gateway: '192.168.30.254' }),
+    section('route6', 'cam_route6', { interface: 'net1', target: 'fd30::/64', gateway: 'fd30::254' }),
+    section('rule', 'cam_out_rule', { out: 'net1', lookup: 'main' }),
+    section('rule', 'tailscale_rest', { goto: '5300', priority: '5250' }),
+    section('rule6', 'tailscale_rest6', { goto: '5300', priority: '5250' }),
+  ];
+  added.milkflint = [
+    ...added.milkflint,
+    section('tailscale', 'tailscale', {
+      enabled: '1',
+      share: '1',
+      share_net: ['net1'],
+      reach: '1',
+      reach_net: ['net1'],
+      use_exit: '1',
+      exit_net: ['net1'],
+      exit_router: '0',
+      offer_exit: '0',
+    }),
+  ];
+  const d2 = vlanDataOf(added);
+  const gone = after(added, saveChanges(withoutNetwork(toForm(d2), 'net1'), toForm(d2), d2));
+  assert.equal(sectionOf(gone.firewall, 'cam_nat'), undefined);
+  assert.equal(sectionOf(gone.firewall, 'tailscale_nat'), undefined);
+  assert.equal(sectionOf(gone.firewall, 'tailscale_nat6'), undefined);
+  assert.equal(sectionOf(gone.network, 'cam_route'), undefined);
+  assert.equal(sectionOf(gone.network, 'cam_route6'), undefined);
+  assert.equal(sectionOf(gone.network, 'cam_out_rule'), undefined);
+  assert.equal(sectionOf(gone.network, 'tailscale_rest'), undefined);
+  assert.equal(sectionOf(gone.network, 'tailscale_rest6'), undefined);
+  const ts = sectionOf(gone.milkflint, 'tailscale');
+  assert.equal(ts?.['share'], '0');
+  assert.equal(ts['reach'], '0');
+  assert.equal(ts['use_exit'], '0');
+});
+
+test('adding a guest network after Device control enabled Guest Wi-Fi blocking creates its guest rules', () => {
+  const src = flint();
+  src.milkflint = [section('person', 'devctl_s4m0', { name: 'Sam', device: ['aa:00:00:00:00:01'], guest: '1' })];
+  src.firewall = [
+    ...src.firewall,
+    section('rule', 'devctl_s4m0_w1', {
+      name: 'Sam: Bedtime',
+      src: '*',
+      dest: '*',
+      src_mac: ['aa:00:00:00:00:01'],
+      ipset: '!devctl_extra',
+      proto: ['all'],
+      target: 'REJECT',
+      start_time: '21:00:00',
+      stop_time: '23:59:59',
+    }),
+    section('rule', 'devctl_s4m0_w1_am', {
+      name: 'Sam: Bedtime (morning)',
+      src: '*',
+      dest: '*',
+      src_mac: ['aa:00:00:00:00:01'],
+      ipset: '!devctl_extra',
+      proto: ['all'],
+      target: 'REJECT',
+      start_time: '00:00:00',
+      stop_time: '07:00:00',
+    }),
+  ];
+  const d = vlanDataOf(src);
+  const next = after(src, saveChanges(withNetwork(d, toForm(d), 'visitors', '9', []), toForm(d), d));
+  const eve = sectionOf(next.firewall, 'devctl_s4m0_w1_guest');
+  const am = sectionOf(next.firewall, 'devctl_s4m0_w1_guest_am');
+  assert.equal(eve?.['src'], 'guest');
+  assert.equal(eve['start_time'], '21:00:00');
+  assert.equal(am?.['src'], 'guest');
+  assert.equal(am['stop_time'], '07:00:00');
+});
+
+test('a subnet with extra passwords and its own Wi-Fi off: kept apart or not as last chosen, and shown so', () => {
+  const src = flint();
+  const d0 = vlanDataOf(src);
+  const router = after(src, saveChanges(withNetwork(d0, toForm(d0), 'cameras', '30', ['lan3']), toForm(d0), d0));
+  const ifaces = ['default_radio0', 'default_radio1'];
+  router.wireless.push(
+    section('wifi-vlan', 'ppsk_net1_1', { iface: ifaces, name: 'net1', vid: '1', network: ['net1'], bridge_isolate: '1' }),
+    section('wifi-station', 'ppsk_net1_2', { iface: ifaces, vid: '1', key: 'camera-secret' }),
+  );
+  const saved = (from: typeof router, wifi: Partial<VnetForm['wifi']>) => {
+    const d = vlanDataOf(from);
+    const f = toForm(d);
+    const nets = f.nets.map((n) => (n.id === 'net1' ? { ...n, wifi: { ...n.wifi, ...wifi } } : n));
+    return after(from, saveChanges({ ...f, nets }, f, d));
+  };
+  const apart = (from: typeof router) => [
+    sectionOf(from.wireless, 'ppsk_net1_1')?.['bridge_isolate'],
+    toForm(vlanDataOf(from)).nets.find((n) => n.id === 'net1')?.wifi.isolate,
+  ];
+  assert.deepEqual(apart(router), ['1', true]);
+  // its own Wi-Fi on with them apart, then off: the passwords' devices stay so
+  const on = saved(router, { enabled: true, isolate: true });
+  assert.deepEqual(apart(on), ['1', true]);
+  const off = saved(on, { enabled: false });
+  assert.deepEqual(apart(off), ['1', true]);
+  // changed while it's off: it stays changed, whatever the access points last had
+  const together = saved(off, { isolate: false });
+  assert.deepEqual(apart(together), [undefined, false]);
+  assert.deepEqual(apart(saved(together, { isolate: true })), ['1', true]);
+});
+
+/** A cameras subnet on LAN 3 (192.168.30.0/24), with what leads into it: a port forward, a route and OpenVPN's push. */
+function withCameras(): VlanSources {
+  const src = flint();
+  const d = vlanDataOf(src);
+  const router = after(src, saveChanges(withNetwork(d, toForm(d), 'cameras', '30', ['lan3']), toForm(d), d));
+  const forward = (name: string, dest: string, dest_ip: string, over = {}) =>
+    section('redirect', name, { src: 'wan', dest, dest_ip, src_dport: '8000', target: 'DNAT', ...over });
+  const route = (name: string, iface: string, gateway: string, over = {}) =>
+    section('route', name, { interface: iface, target: '10.9.0.0/16', gateway, ...over });
+  router.firewall.push(
+    forward('to_recorder', 'net1', '192.168.30.10'),
+    forward('to_low', 'net1', '192.168.30.2'),
+    forward('to_router', 'net1', '192.168.30.1'),
+    forward('was_off', 'net1', '192.168.30.11', { enabled: '0' }),
+    forward('to_lan', 'lan', '192.168.1.10'),
+    section('forwarding', extraForward(OVPN, 'net1'), { src: 'vpn', dest: 'net1' }),
+  );
+  router.network.push(route('via_recorder', 'net1', '192.168.30.10'), route('via_lan', 'lan', '192.168.1.10'));
+  const push = ['route 192.168.1.0 255.255.255.0', 'route 192.168.30.0 255.255.255.0', 'dhcp-option DNS 192.168.1.1'];
+  return { ...router, openvpn: [section('openvpn', OVPN, { enabled: '1', push })] };
+}
+
+/** What saving `net1` at another address changes, beside the subnet's own parts. */
+function moved(ipaddr: string, prefix = '24', src = withCameras()): Record<string, unknown> {
+  const d = vlanDataOf(src);
+  const f = toForm(d);
+  const nets = f.nets.map((n) => (n.id === 'net1' ? withAddress(n, { ipaddr, prefix }) : n));
+  const parts = ['net1', 'net1_dev'];
+  return Object.fromEntries(
+    saveChanges({ ...f, nets }, f, d).flatMap((c) =>
+      c.op === 'set' && !parts.includes(c.section) ? [[c.section, c.values] as const] : [],
+    ),
+  );
+}
+
+test('a subnet given another range: port forwards and routes to its old addresses go off, OpenVPN’s route follows', () => {
+  const push = (range: string) => ['route 192.168.1.0 255.255.255.0', range, 'dhcp-option DNS 192.168.1.1'];
+  assert.deepEqual(moved('192.168.31.1'), {
+    to_recorder: { enabled: '0' },
+    to_low: { enabled: '0' },
+    via_recorder: { disabled: '1' },
+    [OVPN]: { push: push('route 192.168.31.0 255.255.255.0') },
+  });
+  // another address in the same range moves nothing but a forward that would now end at the router itself
+  assert.deepEqual(moved('192.168.30.2'), { to_low: { enabled: '0' } });
+  // smaller: what no longer fits
+  assert.deepEqual(moved('192.168.30.1', '29'), {
+    to_recorder: { enabled: '0' },
+    via_recorder: { disabled: '1' },
+    [OVPN]: { push: push('route 192.168.30.0 255.255.255.248') },
+  });
+  // not a subnet OpenVPN's devices may reach: its settings stay as they are
+  const src = withCameras();
+  const closed = { ...src, firewall: src.firewall.filter((s) => s['.name'] !== extraForward(OVPN, 'net1')) };
+  assert.equal(OVPN in moved('192.168.31.1', '24', closed), false);
+});
+
+test('a disabled zone reserves its name but cannot hide the active zone during a subnet move', () => {
+  const src = withCameras();
+  src.firewall.unshift(
+    section('zone', 'unused', { name: 'old', network: ['wan', 'lan', 'net1', 'net2'], enabled: 'off' }),
+    section('zone', 'broken', { name: 'bad', network: ['wan', 'lan', 'net1'], masq6: 'maybe' }),
+  );
+  const data = vlanDataOf(src);
+  assert.equal(data.ctx.wanZone, 'wan');
+  assert.equal(data.ctx.lanZone, 'lan');
+  assert.ok(!data.freeIds.includes('net2'));
+  assert.deepEqual(moved('192.168.31.1', '24', src), moved('192.168.31.1'));
+});
+
+test('a LAN port that is an internet connection is no port for VLANs, however its line is set up', () => {
+  const others = ['lan1', 'lan2', 'lan3', 'lan5'];
+  const ports = (network: readonly Section[], nets: string[]) => {
+    // Multi-WAN takes the port out of the home network
+    const src = after(flint(), [
+      { op: 'set', config: 'network', section: 'cfg030f15', values: { ports: others } },
+      { op: 'set', config: 'firewall', section: 'wan_zone', values: { network: ['wan', 'wan6', ...nets] } },
+    ]);
+    return vlanDataOf({ ...src, network: [...src.network, ...network] })
+      .l2.ports.map((p) => p.device)
+      .sort();
+  };
+  const line = (device: string | string[]) => section('interface', 'mfwan_lan4', { proto: 'dhcp', device });
+  assert.deepEqual(ports([line('lan4')], ['mfwan_lan4']), others);
+  assert.deepEqual(ports([line('lan4.35')], ['mfwan_lan4']), others);
+  const tagged = section('device', 'provider', { type: '8021q', name: 'provider', ifname: 'lan4', vid: '35' });
+  assert.deepEqual(ports([line('provider'), tagged], ['mfwan_lan4']), others);
+  // twice tagged
+  const outer = section('device', 'outer', { type: '8021ad', name: 'outer', ifname: 'lan4.35', vid: '7' });
+  assert.deepEqual(ports([line('outer'), outer], ['mfwan_lan4']), others);
+  // the same interface outside the internet's zone keeps the port here
+  assert.deepEqual(ports([line('lan4')], []), PORTS);
 });

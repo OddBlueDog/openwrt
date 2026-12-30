@@ -1,10 +1,28 @@
-// The page's two tabs: Subnets first (#/subnets), for everyone; VLANs
-// (#/subnets/vlans) for the ports' VLAN IDs, trunks and LuCI's table.
+import { tx } from '@/i18n/core';
+// The page's three tabs: Subnets first (#/subnets), for everyone; the map
+// (#/subnets/map) of how they all join up; VLANs (#/subnets/vlans) for the
+// ports' VLAN IDs, trunks and LuCI's table.
 import type { TabItem } from '@/components/ui/tabs';
 
-export type SubnetsTab = 'subnets' | 'vlans';
+export type SubnetsTab = 'subnets' | 'map' | 'vlans';
 
 export const subnetTabs: readonly TabItem<SubnetsTab>[] = [
-  { id: 'subnets', label: 'Subnets' },
-  { id: 'vlans', label: 'VLANs' },
+  {
+    id: 'subnets',
+    get label(): string {
+      return tx('vlans', 'subnetsTab.subnets');
+    },
+  },
+  {
+    id: 'map',
+    get label(): string {
+      return tx('vlans', 'tabs.map');
+    },
+  },
+  {
+    id: 'vlans',
+    get label(): string {
+      return tx('vlans', 'tabs.vLANs');
+    },
+  },
 ];

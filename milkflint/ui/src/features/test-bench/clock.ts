@@ -41,6 +41,11 @@ export class Clock {
   private samples: ClockSample[] = [];
   private current: ClockEstimate | undefined;
 
+  reset(): void {
+    this.samples = [];
+    this.current = undefined;
+  }
+
   add(sample: ClockSample): void {
     this.samples.push(sample);
     if (this.samples.length > KEEP) this.samples.splice(0, this.samples.length - KEEP);

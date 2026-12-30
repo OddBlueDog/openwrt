@@ -1,34 +1,24 @@
 // The router's packet steering run for real against a pretend /proc and /sys as
 // on the GL-MT6000 with four RX rings, which no VM has (mtk_eth is hardware):
-// where each interrupt and thread goes, in each layout. The pretend files are
-// what the router has; ethtool, taskset and rtprio are logged, not run.
+// where each interrupt and Wi-Fi thread goes, in each layout. The Ethernet's NAPI
+// has no threads: it runs where its interrupts do. The pretend files are what
+// the router has; ethtool and taskset are logged, not run.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { test } from 'node:test';
+import { dirname, join } from 'node:path';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../../../package/milkflint/milkflint-ui/files/packet-steering.sh', import.meta.url));
 
-// NAPI ids around 9 and 10 too: they're sorted as numbers, TX's first
 const THREADS: Record<string, string> = {
-  '699': 'napi/mtk_eth-9',
-  '700': 'napi/mtk_eth-10',
-  '701': 'napi/mtk_eth-11',
-  '702': 'napi/mtk_eth-12',
-  '703': 'napi/mtk_eth-13',
   '1156': 'napi/phy0-10',
   '1157': 'napi/phy0-15',
   '1183': 'mt76-tx phy0',
   '900': 'kworker/0:1',
 };
-const TX = '699';
-const RING0 = '700';
-const RING1 = '701';
-const RING2 = '702';
-const RING3 = '703';
 const WIFI = ['1156', '1157', '1183'];
 
 const INTERRUPTS = `           CPU0       CPU1       CPU2       CPU3
@@ -39,13 +29,25 @@ const INTERRUPTS = `           CPU0       CPU1       CPU2       CPU3
 123:    3991841          0          0          0     GICv3 229 Level     15100000.ethernet
 130:          1          0          0          0     GICv3 230 Level     other.device
 `;
-const IRQS = ['119', '120', '121', '122'];
+const IRQS = ['119', '120', '121', '122', '123', '130'];
+/** the affinity a run leaves: rings 0-3, what was sent (GIC 229), and another device's, never touched */
+const irqs = (rings: [string, string, string, string], tx: string): Record<string, string> => ({
+  '119': rings[0],
+  '120': rings[1],
+  '121': rings[2],
+  '122': rings[3],
+  '123': tx,
+  '130': 'untouched',
+});
+/** ring N on CPU N, what was sent on CPU0 */
+const RSS_IRQS = irqs(['1', '2', '4', '8'], '1');
+/** every flow on ring 0, on CPU0 */
+const RPS_IRQS = irqs(['1', '1', '1', '1'], '1');
+const ANY_CPU = irqs(['f', 'f', 'f', 'f'], 'f');
 
 interface Result {
   /** each thread's CPU mask, from taskset */
   mask: Record<string, string>;
-  /** rtprio calls, as "<pid> <policy> [prio]" */
-  rtprio: string[];
   /** ethtool's -X calls */
   rss: string[];
   affinity: Record<string, string>;
@@ -66,7 +68,8 @@ interface Setup {
   /** ethtool -X refuses */
   rssRefused?: boolean;
   noEthtool?: boolean;
-  threads?: Record<string, string>;
+  /** how many CPUs /proc/cpuinfo has (4) */
+  cpus?: number;
   interrupts?: string;
   /** devices on top of another (802.1Q VLANs, as netifd names them): name → the device under it */
   vlans?: Record<string, string>;
@@ -82,31 +85,56 @@ interface Setup {
   vlanIfb?: string;
   /** lan1 a DSA port of eth0, as on the router: lan1's lower is eth0, which has DSA's tagging attribute */
   dsa?: boolean;
-  /** mtk_eth's parameters the image has (pdma_stag, dsa_gro), with what they hold before the run */
+  /** mtk_eth's parameters the image has (pdma_stag, dsa_gro), with what they hold before the run: dsa_gro on, as the driver has it */
   ethParams?: Record<string, string>;
 }
+
+// The router's programs, once for every run (macOS takes its time over an
+// executable it hasn't seen): $ROOT is the run's folder, with its log and its uci
+const tools = mkdtempSync(join(tmpdir(), 'steering-tools-'));
+after(() => {
+  rmSync(tools, { recursive: true, force: true });
+});
+for (const [name, text] of Object.entries({
+  'bin/uci': `if [ "$2" = show ]; then grep "^$3\\." "$ROOT/uci.show"; exit 0; fi
+while IFS= read -r l; do case "$l" in "$3="*) echo "\${l#"$3="}"; exit 0 ;; esac; done < "$ROOT/uci.get"
+exit 1`,
+  'bin/taskset': 'echo "taskset $*" >> "$ROOT/log"',
+  'ethtool/ethtool': `case "$1" in
+-x) echo "RX flow hash indirection table for $2 with $RINGS RX ring(s):" ;;
+-X) echo "ethtool $*" >> "$ROOT/log"; exit "$RSS_REFUSED" ;;
+esac`,
+  'libexec/milkflint/ports': 'echo eth1',
+  'libexec/network/packet-steering.uc': `echo "openwrt $*" >> "$ROOT/log"
+[ -n "$OPENWRT_RPS" ] || exit 0
+eval "last=\\\${$#}"; [ "$last" = 0 ] && m=0 || m=f
+echo $m > "$ROOT/sys/class/net/eth1/queues/rx-0/rps_cpus"`,
+})) {
+  mkdirSync(dirname(join(tools, name)), { recursive: true });
+  writeFileSync(join(tools, name), `#!/bin/sh\n${text}\n`);
+  chmodSync(join(tools, name), 0o755);
+}
+
+// the Ethernet driver's own switches (990-18, 990-19)
+const ETH_PARAMS = { pdma_stag: 'N', dsa_gro: 'Y' };
 
 function run(setup: Setup = {}): Result {
   const root = mkdtempSync(join(tmpdir(), 'steering-'));
   try {
-    const bin = join(root, 'bin');
     const log = join(root, 'log');
-    mkdirSync(bin);
-    for (const name of ['proc', 'sys/class/net', 'usr/libexec/milkflint', 'usr/libexec/network'])
-      mkdirSync(join(root, name), { recursive: true });
-    const exe = (path: string, text: string): void => {
-      writeFileSync(path, `#!/bin/sh\n${text}\n`);
-      chmodSync(path, 0o755);
-    };
+    for (const name of ['proc', 'sys/class/net']) mkdirSync(join(root, name), { recursive: true });
     writeFileSync(join(root, 'proc/interrupts'), setup.interrupts ?? INTERRUPTS);
-    writeFileSync(join(root, 'proc/cpuinfo'), 'processor : 0\nprocessor : 1\nprocessor : 2\nprocessor : 3\n');
-    for (const [pid, comm] of Object.entries(setup.threads ?? THREADS)) {
+    writeFileSync(
+      join(root, 'proc/cpuinfo'),
+      Array.from({ length: setup.cpus ?? 4 }, (_, n) => `processor : ${String(n)}\n`).join(''),
+    );
+    for (const [pid, comm] of Object.entries(THREADS)) {
       mkdirSync(join(root, 'proc', pid));
       writeFileSync(join(root, 'proc', pid, 'comm'), `${comm}\n`);
     }
     for (const irq of IRQS) {
       mkdirSync(join(root, 'proc/irq', irq), { recursive: true });
-      writeFileSync(join(root, 'proc/irq', irq, 'smp_affinity'), '0\n');
+      writeFileSync(join(root, 'proc/irq', irq, 'smp_affinity'), 'untouched\n');
     }
     // eth1: the MAC with RSS; lan1: the switch's; phy1-ap0: Wi-Fi, no driver link
     const driver = join(root, 'drivers/mtk_soc_eth');
@@ -133,7 +161,7 @@ function run(setup: Setup = {}): Result {
     }
     const ethParams = join(root, 'sys/module/mtk_eth/parameters');
     mkdirSync(ethParams, { recursive: true });
-    for (const [name, v] of Object.entries(setup.ethParams ?? {})) writeFileSync(join(ethParams, name), `${v}\n`);
+    for (const [name, v] of Object.entries(setup.ethParams ?? ETH_PARAMS)) writeFileSync(join(ethParams, name), `${v}\n`);
     for (const [vlan, under] of Object.entries(setup.vlans ?? {})) {
       mkdirSync(join(root, 'sys/class/net', vlan, 'queues/rx-0'), { recursive: true });
       writeFileSync(join(root, 'sys/class/net', vlan, 'queues/rx-0/rps_cpus'), 'unset\n');
@@ -160,44 +188,31 @@ function run(setup: Setup = {}): Result {
       }
       writeFileSync(join(root, 'sys/class/net', ifb, 'type'), '1\n');
     }
-    // uci -q get <key>, and uci -q show <config> (each key='value')
-    const uci = Object.entries(setup.uci ?? {})
-      .map(([k, v]) => `[ "$3" = "${k}" ] && { echo "${v}"; exit 0; }`)
-      .join('\n');
-    const show = Object.entries(setup.uci ?? {})
-      .map(([k, v]) => `[ "$3" = "${k.split('.')[0] ?? ''}" ] && echo "${k}='${v}'"`)
-      .join('\n');
-    exe(join(bin, 'uci'), `if [ "$2" = show ]; then\n${show}\nexit 0\nfi\n${uci}\nexit 1`);
-    if (setup.noEthtool !== true) {
-      exe(
-        join(bin, 'ethtool'),
-        `case "$1" in
--x) ${setup.rings === false ? 'echo "RX flow hash indirection table for $2 with 1 RX ring(s):"' : 'echo "RX flow hash indirection table for $2 with 4 RX ring(s):"'} ;;
--X) echo "ethtool $*" >> ${log}; exit ${setup.rssRefused === true ? '1' : '0'} ;;
-esac`,
-      );
-    }
-    exe(join(bin, 'taskset'), `echo "taskset $*" >> ${log}`);
-    exe(join(root, 'usr/libexec/milkflint/rtprio'), `echo "rtprio $*" >> ${log}`);
-    exe(join(root, 'usr/libexec/milkflint/ports'), 'echo eth1');
-    exe(
-      join(root, 'usr/libexec/network/packet-steering.uc'),
-      `echo "openwrt $*" >> ${log}` +
-        (setup.openwrtRps === true
-          ? `\neval "last=\\\${$#}"; [ "$last" = 0 ] && m=0 || m=f; echo $m > ${root}/sys/class/net/eth1/queues/rx-0/rps_cpus`
-          : ''),
+    // what uci -q get and uci -q show print
+    const settings = Object.entries(setup.uci ?? {});
+    writeFileSync(join(root, 'uci.get'), settings.map(([k, v]) => `${k}=${v}\n`).join(''));
+    // (show prints a section's type without quotes)
+    writeFileSync(
+      join(root, 'uci.show'),
+      settings.map(([k, v]) => `${k}=${k.split('.').length === 2 ? v : `'${v}'`}\n`).join(''),
     );
 
     const text = readFileSync(script, 'utf8')
       .replaceAll('/proc/', `${root}/proc/`)
       .replaceAll('/sys/class/net', `${root}/sys/class/net`)
       .replaceAll('/sys/module/', `${root}/sys/module/`)
-      .replaceAll('/usr/libexec/', `${root}/usr/libexec/`);
+      .replaceAll('/usr/libexec/', `${tools}/libexec/`);
     const scriptCopy = join(root, 'steer.sh');
     writeFileSync(scriptCopy, text);
     writeFileSync(log, '');
     execFileSync('/bin/sh', [scriptCopy, ...(setup.arg === undefined ? [] : [setup.arg])], {
-      env: { PATH: `${bin}:/usr/bin:/bin` },
+      env: {
+        PATH: `${setup.noEthtool === true ? '' : `${tools}/ethtool:`}${tools}/bin:/usr/bin:/bin`,
+        ROOT: root,
+        RINGS: setup.rings === false ? '1' : '4',
+        RSS_REFUSED: setup.rssRefused === true ? '1' : '0',
+        OPENWRT_RPS: setup.openwrtRps === true ? '1' : '',
+      },
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -226,7 +241,6 @@ esac`,
     }
     return {
       mask,
-      rtprio: lines.filter((l) => l.startsWith('rtprio ')).map((l) => l.slice(7)),
       rss: lines.filter((l) => l.startsWith('ethtool ')).map((l) => l.slice(8)),
       affinity: Object.fromEntries(
         IRQS.map((irq) => [irq, readFileSync(join(root, 'proc/irq', irq, 'smp_affinity'), 'utf8').trim()]),
@@ -242,7 +256,7 @@ esac`,
         ),
       ),
       ethParams: Object.fromEntries(
-        Object.keys(setup.ethParams ?? {}).map((name) => [name, readFileSync(join(ethParams, name), 'utf8').trim()]),
+        Object.keys(setup.ethParams ?? ETH_PARAMS).map((name) => [name, readFileSync(join(ethParams, name), 'utf8').trim()]),
       ),
     };
   } finally {
@@ -251,171 +265,306 @@ esac`,
 }
 
 const NO_RPS = { 'eth0/0': '0', 'eth0/1': '0', 'eth1/0': '0', 'eth1/3': '0', 'lan1/0': '0', 'phy1-ap0/0': '0' };
-// RSS can't hash the switch's packets. Only its first receive queue needs RPS.
-const LAN_ONLY = { ...NO_RPS, 'eth0/0': 'e' };
+/** the RPS layout's: what the WAN port receives, over CPUs 1-3 */
+const WAN_RPS = { ...NO_RPS, 'eth1/0': 'e', 'eth1/3': 'e' };
+/** RSS chosen with PPPoE on the WAN port: its ring 0 only */
+const PPPOE_RPS = { ...NO_RPS, 'eth1/0': 'e' };
+const SPREAD = '-X eth1 weight 0 1 1 1';
+const ONE_RING = '-X eth1 weight 0 1 0 0';
+const RING0 = '-X eth1 equal 1';
+const ETHERNET_FIRST = { 'milkflint.steering.priority': 'ethernet' };
+// RSS chosen on the page, whatever the line, or turned off
+const RSS = { 'milkflint.steering.rss': '1' };
+const NO_RSS = { 'milkflint.steering.rss': '0' };
+const OPENWRT = { 'milkflint.steering.layout': 'openwrt' };
+// RSS can't hash inside PPPoE: a PPPoE session's packets all arrive on its
+// port's ring 0, on CPU0, as the switch's (eth0's) do anyway
+const PPPOE = { 'network.wan.proto': 'pppoe', 'network.wan.device': 'eth1' };
 
-test('with four rings by default: WAN flows on rings 1-3, each on its own CPU, and RPS on LAN ring 0', () => {
-  const r = run();
-  assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1']);
-  assert.deepEqual(r.affinity, { '119': '1', '120': '2', '121': '4', '122': '8' });
-  assert.equal(r.mask[TX], '1');
-  assert.equal(r.mask[RING0], '1');
-  assert.equal(r.mask[RING1], '2');
-  assert.equal(r.mask[RING2], '4');
-  assert.equal(r.mask[RING3], '8');
-  assert.deepEqual(r.rps, LAN_ONLY);
+function assertWifi(r: Result, mask: string, why?: string): void {
+  for (const pid of WIFI) assert.equal(r.mask[pid], mask, why ?? pid);
+  assert.equal(r.mask['900'], undefined, 'only the Wi-Fi threads move');
+}
+
+/** a queue of sqm's, as uci has it: 300 Mbit/s down on eth1 with one CAKE unless told otherwise */
+const queue = (name: string, options: Record<string, string> = {}): Record<string, string> =>
+  Object.fromEntries([
+    [`sqm.${name}`, 'queue'],
+    ...Object.entries({ enabled: '1', interface: 'eth1', download: '300000', use_mq: '0', ...options }).map(([k, v]) => [
+      `sqm.${name}.${k}`,
+      v,
+    ]),
+  ]) as Record<string, string>;
+
+test('with four rings by default: WAN flows on rings 1-3, each on its own CPU, the LAN ports’ and what is sent on CPU0', () => {
+  const r = run({ dsa: true });
+  assert.deepEqual(r.rss, [SPREAD]);
+  assert.deepEqual(r.affinity, RSS_IRQS);
+  assert.deepEqual(r.rps, NO_RPS);
+  assertWifi(r, 'f');
   assert.equal(r.openwrt, undefined);
 });
 
-test('with four rings: rings 1-3 at SCHED_FIFO, TX’s and ring 0’s left alone', () => {
-  assert.deepEqual(run().rtprio, [`${RING1} fifo 1`, `${RING2} fifo 1`, `${RING3} fifo 1`]);
+test('RSS needs no Ethernet NAPI threads: none are there, and none are looked for', () => {
+  assert.ok(!Object.values(THREADS).some((t) => t.includes('mtk_eth')));
+  assert.doesNotMatch(readFileSync(script, 'utf8'), /napi\/mtk_eth|rtprio/);
 });
 
-test('with four rings: the Wi-Fi threads may use every CPU, and only they and the rings move', () => {
-  const r = run();
-  for (const pid of WIFI) assert.equal(r.mask[pid], 'f', pid);
-  assert.equal(r.mask['900'], undefined);
-});
-
-test('the Performance Tuning switches: Wi-Fi on CPUs 1-3, rings at normal priority', () => {
-  const wifi = run({ uci: { 'milkflint.steering.wifi_all': '0' } });
-  for (const pid of WIFI) assert.equal(wifi.mask[pid], 'e', pid);
-  assert.equal(wifi.mask[RING1], '2');
-  const rt = run({ uci: { 'milkflint.steering.rings_rt': '0' } });
-  assert.deepEqual(rt.rtprio, [`${RING1} other`, `${RING2} other`, `${RING3} other`]);
-  assert.equal(rt.mask[RING1], '2', 'still on their CPUs');
-});
-
-function assertRpsLayout(r: Result): void {
-  assert.deepEqual(r.rss, ['-X eth1 equal 1']);
-  assert.deepEqual(r.affinity, { '119': 'f', '120': 'f', '121': 'f', '122': 'f' });
-  for (const pid of [TX, RING0, RING1, RING2, RING3]) assert.equal(r.mask[pid], '1', 'the Ethernet NAPI on CPU0');
-  for (const pid of WIFI) assert.equal(r.mask[pid], 'e', pid);
-  // received packets spread over CPUs 1-3, on the Ethernet's ports only
-  assert.deepEqual(r.rps, { 'eth0/0': 'e', 'eth0/1': 'e', 'eth1/0': 'e', 'eth1/3': 'e', 'lan1/0': '0', 'phy1-ap0/0': '0' });
-  assert.deepEqual(r.rtprio, [`${RING1} other`, `${RING2} other`, `${RING3} other`]);
+function assertRpsLayout(r: Result, wifi = 'f'): void {
+  assert.deepEqual(r.rss, [RING0]);
+  assert.deepEqual(r.affinity, RPS_IRQS);
+  assertWifi(r, wifi);
+  // what the WAN port receives over CPUs 1-3, and nothing of the LAN ports'
+  assert.deepEqual(r.rps, WAN_RPS);
 }
 
-test('RSS turned off: the RPS layout, every flow on ring 0', () => {
-  assertRpsLayout(run({ uci: { 'milkflint.steering.rss': '0' } }));
+test('RSS turned off: the RPS layout, every flow on ring 0, on CPU0', () => {
+  assertRpsLayout(run({ uci: NO_RSS }));
+  assertRpsLayout(run({ uci: NO_RSS, dsa: true }));
 });
 
 test('an Ethernet without the rings: the RPS layout', () => {
-  const r = run({ rings: false });
-  assertRpsLayout(r);
+  assertRpsLayout(run({ rings: false }));
 });
 
 test('RSS the driver refuses: the RPS layout, not half of each', () => {
   const r = run({ rssRefused: true });
-  assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1', '-X eth1 equal 1']);
-  assert.deepEqual(r.affinity, { '119': 'f', '120': 'f', '121': 'f', '122': 'f' });
-  assert.equal(r.rps['eth1/0'], 'e');
+  assert.deepEqual(r.rss, [SPREAD, RING0]);
+  assert.deepEqual(r.affinity, RPS_IRQS);
+  assert.deepEqual(r.rps, WAN_RPS);
+  // with one CAKE too, and then the Wi-Fi threads get CPU1 back where Ethernet comes first
+  const one = run({ rssRefused: true, uci: { ...ETHERNET_FIRST, ...queue('wan') } });
+  assert.deepEqual(one.rss, [ONE_RING, RING0]);
+  assert.deepEqual(one.affinity, RPS_IRQS);
+  assert.deepEqual(one.rps, WAN_RPS);
+  assertWifi(one, 'e');
 });
 
-test('too few NAPI threads, or no fourth ring’s interrupt: no RSS', () => {
-  const threads = { ...THREADS };
-  Reflect.deleteProperty(threads, RING3);
-  assert.ok(!run({ threads }).rss.includes('-X eth1 weight 0 1 1 1'));
+test('no fourth ring’s interrupt: no RSS', () => {
   const interrupts = INTERRUPTS.split('\n')
     .filter((l) => !l.includes(' 224 '))
     .join('\n');
-  assert.ok(!run({ interrupts }).rss.includes('-X eth1 weight 0 1 1 1'));
+  const r = run({ interrupts });
+  assert.deepEqual(r.rss, [RING0]);
+  assert.deepEqual(r.affinity, { ...RPS_IRQS, '122': 'untouched' });
+});
+
+test('no interrupt for what was sent (another image’s): the rest of the layout as usual', () => {
+  const interrupts = INTERRUPTS.split('\n')
+    .filter((l) => !l.includes(' 229 '))
+    .join('\n');
+  const r = run({ interrupts });
+  assert.deepEqual(r.rss, [SPREAD]);
+  assert.deepEqual(r.affinity, { ...RSS_IRQS, '123': 'untouched' });
 });
 
 test('no ethtool in the image: the RPS layout, no failure', () => {
   const r = run({ noEthtool: true });
   assert.equal(r.rss.length, 0);
-  assert.equal(r.rps['eth1/0'], 'e');
+  assert.deepEqual(r.rps, WAN_RPS);
+  assert.deepEqual(r.affinity, RPS_IRQS);
 });
 
-test('off: every thread on every CPU, no RPS, one ring', () => {
-  const r = run({ arg: '0' });
-  assert.deepEqual(r.rss, ['-X eth1 equal 1']);
-  assert.deepEqual(r.affinity, { '119': 'f', '120': 'f', '121': 'f', '122': 'f' });
-  for (const pid of [TX, RING0, RING1, RING2, RING3, ...WIFI]) assert.equal(r.mask[pid], 'f', pid);
-  assert.deepEqual(r.rps, NO_RPS);
-  assert.deepEqual(r.rtprio, [`${RING1} other`, `${RING2} other`, `${RING3} other`]);
-});
-
-// RSS can't hash inside PPPoE: a PPPoE session's packets all arrive on its
-// port's ring 0, on CPU0, as the switch's (eth0's) do anyway
-const PPPOE = { 'network.wan.proto': 'pppoe', 'network.wan.device': 'eth1' };
-// RSS chosen on the page, whatever the line
-const RSS = { 'milkflint.steering.rss': '1' };
-
-const LAN_RPS_OFF = { 'milkflint.steering.lan_rps': '0' };
-
-test('LAN ports’ RPS with RSS: an upgrade keeps an explicit on or off without changing WAN steering', () => {
-  assert.deepEqual(run({ uci: { 'milkflint.steering.lan_rps': '1' } }).rps, LAN_ONLY);
-  const r = run({ uci: LAN_RPS_OFF });
-  assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1']);
-  assert.deepEqual(r.affinity, { '119': '1', '120': '2', '121': '4', '122': '8' });
-  assert.deepEqual(r.rps, NO_RPS);
-  assert.deepEqual(r.rtprio, [`${RING1} fifo 1`, `${RING2} fifo 1`, `${RING3} fifo 1`]);
-});
-
-test('turning LAN spreading off for RSS leaves the RPS layout alone', () => {
-  assertRpsLayout(run({ uci: { ...LAN_RPS_OFF, 'milkflint.steering.rss': '0' } }));
-  assertRpsLayout(run({ uci: LAN_RPS_OFF, rings: false }));
-});
-
-test('turning LAN spreading off with RSS leaves PPPoE’s ring 0 spread', () => {
-  const r = run({ uci: { ...PPPOE, ...RSS, ...LAN_RPS_OFF } });
-  assert.deepEqual(r.rps, { ...NO_RPS, 'eth1/0': 'e' });
-});
-
-// the Ethernet driver's experimental switches (990-18, 990-19), set by the script
-const ETH_PARAMS = { pdma_stag: 'N', dsa_gro: 'N' };
-const DSA_GRO = { 'milkflint.steering.dsa_gro': '1' };
-
-test('the Ethernet driver’s switches: on only with "1", as the page writes it, off otherwise, in every layout', () => {
-  assert.deepEqual(run({ ethParams: ETH_PARAMS, uci: { 'milkflint.steering.pdma_stag': '1' } }).ethParams, {
-    pdma_stag: 'Y',
-    dsa_gro: 'N',
-  });
-  assert.deepEqual(run({ ethParams: ETH_PARAMS, uci: DSA_GRO }).ethParams, { pdma_stag: 'N', dsa_gro: 'Y' });
-  for (const v of ['0', 'yes', 'on', 'Y', '']) {
-    const both = { 'milkflint.steering.pdma_stag': v, 'milkflint.steering.dsa_gro': v };
-    assert.deepEqual(run({ ethParams: { pdma_stag: 'Y', dsa_gro: 'Y' }, uci: both }).ethParams, ETH_PARAMS, v);
+test('off: every interrupt and Wi-Fi thread on any CPU, no RPS, one ring, whoever comes first', () => {
+  for (const uci of [{}, ETHERNET_FIRST, queue('wan'), PPPOE]) {
+    const r = run({ arg: '0', uci });
+    assert.deepEqual(r.rss, [RING0]);
+    assert.deepEqual(r.affinity, ANY_CPU);
+    assertWifi(r, 'f');
+    assert.deepEqual(r.rps, NO_RPS);
   }
-  // set whatever the layout, steering off and OpenWrt's included
-  const on = { 'milkflint.steering.pdma_stag': '1', ...DSA_GRO };
-  assert.deepEqual(run({ ethParams: ETH_PARAMS, uci: on, arg: '0' }).ethParams, { pdma_stag: 'Y', dsa_gro: 'Y' });
-  assert.deepEqual(run({ ethParams: ETH_PARAMS, uci: { ...on, 'milkflint.steering.layout': 'openwrt' } }).ethParams, {
-    pdma_stag: 'Y',
-    dsa_gro: 'Y',
+});
+
+// --- one CAKE, one CPU -------------------------------------------------------
+
+test('Smart Queue with one CAKE on the WAN port: its downloads on ring 1 alone', () => {
+  const r = run({ uci: queue('wan') });
+  assert.deepEqual(r.rss, [ONE_RING]);
+  assert.deepEqual(r.affinity, RSS_IRQS, 'the interrupts stay where they are, so multi-queue needs only the table');
+  assert.deepEqual(r.rps, NO_RPS);
+  assertWifi(r, 'f');
+  // with Ethernet first the Wi-Fi threads leave it that CPU, and nothing else differs
+  const eth = run({ uci: { ...ETHERNET_FIRST, ...queue('wan') } });
+  assertWifi(eth, 'c');
+  assert.deepEqual([eth.rss, eth.affinity, eth.rps], [r.rss, r.affinity, r.rps]);
+});
+
+test('Smart Queue with multi-queue: rings 1-3, one for each sub-queue', () => {
+  const r = run({ uci: queue('wan', { use_mq: '1' }) });
+  assert.deepEqual(r.rss, [SPREAD]);
+  assertWifi(r, 'f');
+  assertWifi(run({ uci: { ...ETHERNET_FIRST, ...queue('wan', { use_mq: '1' }) } }), 'e');
+});
+
+test('a queue without use_mq set is one CAKE, as sqm reads it', () => {
+  const uci = queue('wan');
+  Reflect.deleteProperty(uci, 'sqm.wan.use_mq');
+  assert.deepEqual(run({ uci }).rss, [ONE_RING]);
+});
+
+test('an unnamed queue (LuCI’s own) counts as a named one does', () => {
+  assert.deepEqual(run({ uci: queue('@queue[0]') }).rss, [ONE_RING]);
+  assert.deepEqual(run({ uci: queue('@queue[0]', { use_mq: '1' }) }).rss, [SPREAD]);
+});
+
+test('nothing shapes the download: rings 1-3', () => {
+  const off: Record<string, Record<string, string>> = {
+    'no queue': {},
+    'a queue that is off': queue('wan', { enabled: '0' }),
+    'upload only (no download rate)': queue('wan', { download: '0' }),
+    'upload only (an empty one)': queue('wan', { download: '' }),
+    'no device': queue('wan', { interface: '' }),
+  };
+  for (const [why, uci] of Object.entries(off)) {
+    const r = run({ uci: { ...ETHERNET_FIRST, ...uci } });
+    assert.deepEqual(r.rss, [SPREAD], why);
+    assertWifi(r, 'e', why);
+  }
+});
+
+test('a guest network’s, a VPN’s or a LAN port’s queue says nothing about the WAN’s downloads', () => {
+  for (const dev of ['br-guest', 'br-net3', 'wg_out1', 'ovpn_out2', 'ifb4eth1', 'lan1', 'eth0', 'phy1-ap0']) {
+    const r = run({ dsa: true, uci: { ...ETHERNET_FIRST, ...queue('other', { interface: dev }) } });
+    assert.deepEqual(r.rss, [SPREAD], dev);
+    assertWifi(r, 'e', dev);
+  }
+  // before or after the WAN's own, and whatever their use_mq
+  for (const [guest, wan] of [
+    ['a_guest', 'b_wan'],
+    ['b_guest', 'a_wan'],
+  ] as const) {
+    assert.deepEqual(
+      run({ uci: { ...queue(guest, { interface: 'br-guest', use_mq: '1' }), ...queue(wan) } }).rss,
+      [ONE_RING],
+      guest,
+    );
+    assert.deepEqual(
+      run({ uci: { ...queue(guest, { interface: 'br-guest' }), ...queue(wan, { use_mq: '1' }) } }).rss,
+      [SPREAD],
+      guest,
+    );
+  }
+});
+
+test('an old queue left off before the one that runs: only the one that runs counts', () => {
+  assert.deepEqual(run({ uci: { ...queue('a', { enabled: '0', use_mq: '1' }), ...queue('b') } }).rss, [ONE_RING]);
+  assert.deepEqual(run({ uci: { ...queue('a', { enabled: '0' }), ...queue('b', { use_mq: '1' }) } }).rss, [SPREAD]);
+});
+
+test('two lines on VLANs of the WAN port: one ring only when neither has multi-queue', () => {
+  const vlans = { 'eth1.10': 'eth1', 'eth1.20': 'eth1' };
+  const both = (mq: string): Record<string, string> => ({
+    ...queue('a', { interface: 'eth1.10' }),
+    ...queue('b', { interface: 'eth1.20', use_mq: mq }),
   });
+  assert.deepEqual(run({ vlans, uci: both('0') }).rss, [ONE_RING]);
+  assert.deepEqual(run({ vlans, uci: both('1') }).rss, [SPREAD]);
 });
 
-test('an image without the Ethernet driver’s switches: nothing made, the LAN ports’ RPS as before', () => {
-  const r = run({ dsa: true, ethParams: { pdma_stag: 'N' }, uci: DSA_GRO });
-  assert.deepEqual(r.ethParams, { pdma_stag: 'N' });
-  assert.deepEqual(r.rps, LAN_ONLY);
+test('one CAKE on a VLAN of the WAN port, by any name, or before netifd has made it: ring 1', () => {
+  assert.deepEqual(run({ vlans: { 'eth1.10': 'eth1' }, uci: queue('wan', { interface: 'eth1.10' }) }).rss, [ONE_RING]);
+  assert.deepEqual(run({ vlans: { wan_vlan: 'eth1' }, uci: queue('wan', { interface: 'wan_vlan' }) }).rss, [ONE_RING]);
+  assert.deepEqual(run({ uci: queue('wan', { interface: 'eth1.10' }) }).rss, [ONE_RING]);
 });
 
-test('one-pass LAN receive (dsa_gro) with the LAN ports’ RPS: the LAN port’s rx-0 is handed on, not the switch port’s', () => {
-  const r = run({ dsa: true, ethParams: ETH_PARAMS, uci: DSA_GRO });
-  assert.deepEqual(r.rps, { ...NO_RPS, 'lan1/0': 'e' });
-  // off, as before
-  assert.deepEqual(run({ dsa: true, ethParams: ETH_PARAMS }).rps, LAN_ONLY);
+test('RSS chosen with PPPoE: one CAKE leaves the rings and the Wi-Fi threads alone, as RPS spreads its packets', () => {
+  for (const dev of ['pppoe-wan', 'eth1']) {
+    const r = run({ uci: { ...ETHERNET_FIRST, ...PPPOE, ...RSS, ...queue('wan', { interface: dev }) }, pppIfb: true });
+    assert.deepEqual(r.rss, [SPREAD], dev);
+    assert.deepEqual(r.rps, PPPOE_RPS, dev);
+    assertWifi(r, 'e', dev);
+  }
 });
 
-test('one-pass LAN receive respects the LAN spreading opt-out with RSS', () => {
-  assert.deepEqual(run({ dsa: true, ethParams: ETH_PARAMS, uci: { ...DSA_GRO, ...LAN_RPS_OFF } }).rps, NO_RPS);
+test('one CAKE in the RPS layout: nothing changes there', () => {
+  assertRpsLayout(run({ uci: { ...queue('wan'), ...NO_RSS } }));
+  assertRpsLayout(run({ uci: { ...queue('wan', { interface: 'pppoe-wan' }), ...PPPOE } }));
 });
 
-test('one-pass LAN receive in the RPS layout: the LAN port gets the switch port’s rx-0 mask, which gets none', () => {
-  const r = run({ dsa: true, ethParams: ETH_PARAMS, uci: { ...DSA_GRO, 'milkflint.steering.rss': '0' } });
-  assert.deepEqual(r.rps, { 'eth0/0': '0', 'eth0/1': 'e', 'eth1/0': 'e', 'eth1/3': 'e', 'lan1/0': 'e', 'phy1-ap0/0': '0' });
-  assert.deepEqual(run({ dsa: true, ethParams: ETH_PARAMS, uci: DSA_GRO, arg: '0' }).rps, NO_RPS);
+// --- who comes first ---------------------------------------------------------
+
+test('Ethernet first: the Wi-Fi threads off CPU0 in every layout, and nothing else moves', () => {
+  for (const uci of [{}, NO_RSS, PPPOE, queue('wan', { use_mq: '1' })] as Record<string, string>[]) {
+    const wifi = run({ uci });
+    const eth = run({ uci: { ...uci, ...ETHERNET_FIRST } });
+    assertWifi(wifi, 'f');
+    assertWifi(eth, 'e');
+    assert.deepEqual([eth.rss, eth.affinity, eth.rps], [wifi.rss, wifi.affinity, wifi.rps]);
+  }
+  assertRpsLayout(run({ uci: { ...ETHERNET_FIRST, ...NO_RSS } }), 'e');
+  assertRpsLayout(run({ uci: { ...ETHERNET_FIRST, ...PPPOE } }), 'e');
+});
+
+test('Wi-Fi first: unset, as the page writes it, or anything unknown', () => {
+  for (const v of ['wifi', '', 'Ethernet', '1'])
+    assertWifi(run({ uci: { 'milkflint.steering.priority': v, ...queue('wan') } }), 'f', v);
+});
+
+test('fewer CPUs than the MT7986’s four (a VM): no mask names one that isn’t there', () => {
+  const two = run({ cpus: 2, uci: { ...ETHERNET_FIRST, ...queue('wan') } });
+  assertWifi(two, '2');
+  assertWifi(run({ cpus: 2 }), '3');
+  assertWifi(run({ cpus: 2, arg: '0' }), '3');
+  assert.equal(run({ cpus: 2, uci: NO_RSS }).rps['eth1/0'], '2');
+});
+
+// --- the retired switches ----------------------------------------------------
+
+test('switches earlier versions kept in the config change nothing any more', () => {
+  const plain = run({ dsa: true });
+  for (const option of ['wifi_all', 'rings_rt', 'lan_rps', 'dsa_gro'])
+    for (const v of ['0', '1'])
+      assert.deepEqual(run({ dsa: true, uci: { [`milkflint.steering.${option}`]: v } }), plain, `${option}=${v}`);
+});
+
+// --- the Ethernet driver's switches ------------------------------------------
+
+test('the special tag (pdma_stag): on only with "1", as the page writes it, in every layout', () => {
+  const on = { 'milkflint.steering.pdma_stag': '1' };
+  assert.equal(run({ uci: on }).ethParams['pdma_stag'], 'Y');
+  assert.equal(run({ uci: on, arg: '0' }).ethParams['pdma_stag'], 'Y');
+  assert.equal(run({ uci: { ...on, ...OPENWRT } }).ethParams['pdma_stag'], 'Y');
+  for (const v of ['0', 'yes', 'on', 'Y', ''])
+    assert.equal(
+      run({ ethParams: { pdma_stag: 'Y', dsa_gro: 'Y' }, uci: { 'milkflint.steering.pdma_stag': v } }).ethParams['pdma_stag'],
+      'N',
+      v,
+    );
+});
+
+test('one-pass LAN receive (dsa_gro) is the driver’s own: read, never written', () => {
+  for (const v of ['Y', 'N'])
+    for (const uci of [{}, { 'milkflint.steering.dsa_gro': v === 'Y' ? '0' : '1' }, OPENWRT])
+      assert.equal(run({ dsa: true, uci, ethParams: { pdma_stag: 'N', dsa_gro: v } }).ethParams['dsa_gro'], v);
+});
+
+test('an image without the Ethernet driver’s switches: nothing made, the same layout', () => {
+  const r = run({ dsa: true, ethParams: {}, uci: { 'milkflint.steering.pdma_stag': '1' } });
+  assert.deepEqual(r.ethParams, {});
+  assert.deepEqual(r.rps, NO_RPS);
+  assert.deepEqual(r.rss, [SPREAD]);
+});
+
+// PPPoE over a port of the switch: what it receives comes in on eth0's ring 0
+const LAN_PPPOE = { 'network.wan.proto': 'pppoe', 'network.wan.device': 'lan1' };
+
+test('PPPoE on a LAN port: RPS there with one-pass receive, on the switch port without', () => {
+  for (const uci of [LAN_PPPOE, { ...LAN_PPPOE, ...RSS }, { ...LAN_PPPOE, ...NO_RSS }]) {
+    const wan = (uci as Record<string, string>)['milkflint.steering.rss'] === '1' ? '0' : 'e';
+    const rps = { ...NO_RPS, 'eth1/0': wan, 'eth1/3': wan };
+    assert.deepEqual(run({ dsa: true, uci }).rps, { ...rps, 'lan1/0': 'e' });
+    assert.deepEqual(run({ dsa: true, uci, ethParams: { pdma_stag: 'N', dsa_gro: 'N' } }).rps, { ...rps, 'eth0/0': 'e' });
+    assert.deepEqual(run({ dsa: true, uci, arg: '0' }).rps, NO_RPS);
+  }
 });
 
 test('one-pass LAN receive: a device that isn’t a DSA port keeps its own mask', () => {
-  // lan1 without a switch port under it (no DSA tagging on eth0)
-  const r = run({ ethParams: ETH_PARAMS, uci: { ...DSA_GRO, 'milkflint.steering.rss': '0' } });
-  assert.equal(r.rps['lan1/0'], '0');
-  assert.equal(r.rps['eth0/0'], 'e');
+  // lan1 without a switch port under it (no DSA tagging on eth0): a port of its own
+  assert.deepEqual(run({ uci: LAN_PPPOE }).rps, { ...WAN_RPS, 'lan1/0': 'e' });
+  assert.equal(run({ uci: NO_RSS }).rps['lan1/0'], '0');
 });
+
+// --- PPPoE -------------------------------------------------------------------
 
 test('a PPPoE WAN, automatic: the RPS layout, as RSS would spread nothing', () => {
   assertRpsLayout(run({ uci: PPPOE }));
@@ -429,16 +578,16 @@ test('a PPPoE interface by another name than wan, or on a VLAN device: the RPS l
 test('a DHCP WAN, automatic or RSS chosen: RSS', () => {
   for (const uci of [{ 'network.wan.proto': 'dhcp', 'network.wan.device': 'eth1' }, RSS]) {
     const r = run({ uci });
-    assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1']);
-    assert.deepEqual(r.rps, LAN_ONLY);
+    assert.deepEqual(r.rss, [SPREAD]);
+    assert.deepEqual(r.rps, NO_RPS);
   }
 });
 
 test('RSS chosen on a PPPoE WAN: RSS, with its port’s ring 0 spread over CPUs 1-3, rings 1-3 still without RPS', () => {
   const r = run({ uci: { ...PPPOE, ...RSS } });
-  assert.deepEqual(r.rss, ['-X eth1 weight 0 1 1 1']);
-  assert.deepEqual(r.affinity, { '119': '1', '120': '2', '121': '4', '122': '8' });
-  assert.deepEqual(r.rps, { ...LAN_ONLY, 'eth1/0': 'e' });
+  assert.deepEqual(r.rss, [SPREAD]);
+  assert.deepEqual(r.affinity, RSS_IRQS);
+  assert.deepEqual(r.rps, PPPOE_RPS);
 });
 
 test('RSS chosen on a PPPoE WAN on a VLAN: the port under the VLAN', () => {
@@ -447,14 +596,14 @@ test('RSS chosen on a PPPoE WAN on a VLAN: the port under the VLAN', () => {
 
 test('RSS chosen on a PPPoE WAN on a VLAN device with a name of its own: the port under it', () => {
   const r = run({ uci: { ...PPPOE, ...RSS, 'network.wan.device': 'wan_vlan' }, vlans: { wan_vlan: 'eth1' } });
-  assert.deepEqual(r.rps, { ...LAN_ONLY, 'eth1/0': 'e' });
+  assert.deepEqual(r.rps, PPPOE_RPS);
 });
 
 test('RSS chosen, a PPPoE interface by another name than wan: its port too', () => {
   const r = run({
     uci: { 'network.fttp.proto': 'pppoe', 'network.fttp.device': 'eth1', 'network.wan.proto': 'dhcp', ...RSS },
   });
-  assert.deepEqual(r.rps, { ...LAN_ONLY, 'eth1/0': 'e' });
+  assert.deepEqual(r.rps, PPPOE_RPS);
 });
 
 /** an ifb's four queues' xps_cpus: a sub-queue per CPU, or each "0" (the kernel's choice by receive queue) */
@@ -522,7 +671,7 @@ test('a device without RPS (WireGuard’s): its ifb keeps the kernel’s choice 
   }
 });
 
-test('a PPPoE WAN in the RPS layout: as every Ethernet queue', () => {
+test('a PPPoE WAN with RSS turned off: the RPS layout', () => {
   assertRpsLayout(run({ uci: { ...PPPOE, 'milkflint.steering.rss': '0' } }));
 });
 
@@ -530,14 +679,19 @@ test('a PPPoE WAN, steering off: no RPS', () => {
   assert.deepEqual(run({ uci: PPPOE, arg: '0' }).rps, NO_RPS);
 });
 
-test('OpenWrt’s layout: handed over, one ring, normal priority', () => {
-  const r = run({ uci: { 'milkflint.steering.layout': 'openwrt' }, arg: '1' });
+// OpenWrt's script knows the Ethernet's NAPI by its threads: without them it puts
+// the ports' packets on CPU0, and Wi-Fi on CPUs 1 and 2
+test('OpenWrt’s layout: handed over, one ring, the Ethernet’s interrupts on the CPU it leaves free', () => {
+  const r = run({ uci: { ...OPENWRT, ...queue('wan') }, arg: '1' });
   assert.equal(r.openwrt, '1');
-  assert.deepEqual(r.rss, ['-X eth1 equal 1']);
+  assert.deepEqual(r.rss, [RING0]);
+  assert.deepEqual(r.affinity, irqs(['8', '8', '8', '8'], '8'));
   assert.deepEqual(r.mask, {}, 'nothing of ours moved');
-  assert.deepEqual(r.rtprio, [`${RING1} other`, `${RING2} other`, `${RING3} other`]);
-  assert.deepEqual(
-    run({ uci: { 'milkflint.steering.layout': 'openwrt', 'network.@globals[0].steering_flows': '128' }, arg: '2' }).openwrt,
-    '-l 128 2',
-  );
+  assert.deepEqual(run({ uci: { ...OPENWRT, 'network.@globals[0].steering_flows': '128' }, arg: '2' }).openwrt, '-l 128 2');
+});
+
+test('OpenWrt’s layout, off: every interrupt on any CPU', () => {
+  const r = run({ uci: OPENWRT, arg: '0' });
+  assert.equal(r.openwrt, '0');
+  assert.deepEqual(r.affinity, ANY_CPU);
 });

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // banIP, AdGuard Home and Filtered Milk (the DNS filter) on Home: what each is doing, and what it blocked.
 // Each reads its own status, only while it's on Home, every 30 s (the same
 // call as the notes above the grid).
@@ -48,7 +49,7 @@ export function BanipCard(): ReactElement {
   if (data === undefined) {
     return (
       <Widget aside={error === undefined ? undefined : link}>
-        <OffNote action={null}>{error === undefined ? 'Reading banIP’s state…' : 'banIP didn’t answer.'}</OffNote>
+        <OffNote action={null}>{error === undefined ? tx('dashboard', 'banip.loading') : tx('dashboard', 'banip.error')}</OffNote>
       </Widget>
     );
   }
@@ -56,10 +57,10 @@ export function BanipCard(): ReactElement {
   if (!data.installed || data.enabled !== true || data.state === 'off' || data.state === 'ap') {
     return (
       <Widget aside={<StateBadge tone={tone(words.tone)}>{words.label}</StateBadge>}>
-        <OffNote action={data.state === 'ap' ? null : <WidgetLink to={pageLink('banip')}>Turn on banIP</WidgetLink>}>
-          {data.state === 'ap'
-            ? 'In access point mode the main router faces the internet.'
-            : 'Blocks addresses on lists of known attackers, coming in and going out.'}
+        <OffNote
+          action={data.state === 'ap' ? null : <WidgetLink to={pageLink('banip')}>{tx('dashboard', 'banip.turnOn')}</WidgetLink>}
+        >
+          {data.state === 'ap' ? tx('dashboard', 'banip.ap') : tx('dashboard', 'banip.intro')}
         </OffNote>
       </Widget>
     );
@@ -77,9 +78,13 @@ export function BanipCard(): ReactElement {
       }
     >
       <Headline
-        label="Addresses on its lists"
+        label={tx('dashboard', 'banip.addresses')}
         value={data.elements === null || data.elements === undefined ? '—' : formatNumber(data.elements)}
-        note={drops === undefined ? undefined : `${formatNumber(drops.hour)} blocked in the last hour`}
+        note={
+          drops === undefined
+            ? undefined
+            : tx('dashboard', 'securityCards.blockedInTheLastHour', { value: formatNumber(drops.hour) })
+        }
       />
       {series.length > 1 && drops !== undefined && (
         // what it blocked, step by step: takes the rest of the widget's height
@@ -89,8 +94,8 @@ export function BanipCard(): ReactElement {
           slots={series.length}
           step={drops.step}
           color="var(--chart-1)"
-          label="Blocked"
-          format={(n) => `${formatNumber(Math.round(n))} blocked`}
+          label={tx('dashboard', 'banip.spark')}
+          format={(n) => tx('dashboard', 'security.blocked', { count: Math.round(n) })}
           timeOf={end === undefined ? undefined : (slot) => end - (series.length - 1 - slot) * drops.step}
           className="-mb-5 h-auto min-h-10 flex-1 overflow-hidden rounded-b-[calc(var(--mf-radius-xl)-1px)]"
         />
@@ -107,7 +112,9 @@ function useAdGuard(): { data: AdGuardStatus; aside: ReactElement } | { off: Rea
     return {
       off: (
         <Widget aside={error === undefined ? undefined : link}>
-          <OffNote action={null}>{error === undefined ? 'Reading AdGuard Home’s state…' : 'AdGuard Home didn’t answer.'}</OffNote>
+          <OffNote action={null}>
+            {error === undefined ? tx('dashboard', 'adguard.loading') : tx('dashboard', 'adguard.error')}
+          </OffNote>
         </Widget>
       ),
     };
@@ -119,11 +126,13 @@ function useAdGuard(): { data: AdGuardStatus; aside: ReactElement } | { off: Rea
       off: (
         <Widget aside={badge}>
           <OffNote
-            action={data.mode === 'ap' ? null : <WidgetLink to={pageLink('adguardhome')}>Turn on AdGuard Home</WidgetLink>}
+            action={
+              data.mode === 'ap' ? null : (
+                <WidgetLink to={pageLink('adguardhome')}>{tx('dashboard', 'adguard.turnOn')}</WidgetLink>
+              )
+            }
           >
-            {data.mode === 'ap'
-              ? 'In access point mode the main router answers your devices’ lookups.'
-              : 'Blocks ads and trackers for every device, by their lookups.'}
+            {data.mode === 'ap' ? tx('dashboard', 'adguard.ap') : tx('dashboard', 'adguard.intro')}
           </OffNote>
         </Widget>
       ),
@@ -149,18 +158,22 @@ export function AdGuardCard(): ReactElement {
   return (
     <Widget aside={aside}>
       <Headline
-        label="Lookups blocked"
+        label={tx('dashboard', 'adguard.blocked')}
         value={share ?? '—'}
         note={
           stats === null || stats === undefined
-            ? 'No lookups counted yet'
-            : `${formatNumber(stats.blocked)} of ${formatNumber(stats.queries)} in ${String(stats.hours)}\u00a0h`
+            ? tx('dashboard', 'adguard.none')
+            : tx('dashboard', 'securityCards.ofInH', {
+                value: formatNumber(stats.blocked),
+                value2: formatNumber(stats.queries),
+                hours: String(stats.hours),
+              })
         }
       />
       {stats?.avg_ms !== null && stats?.avg_ms !== undefined && (
         <p data-fit className="mt-auto px-5 text-sm text-muted-foreground tabular">
           {/* one line in one column */}
-          {`Average answer ${formatNumber(stats.avg_ms, stats.avg_ms < 10 ? 1 : 0)}\u00a0ms`}
+          {tx('dashboard', 'adguard.average', { value: formatNumber(stats.avg_ms, stats.avg_ms < 10 ? 1 : 0) })}
         </p>
       )}
     </Widget>
@@ -177,7 +190,10 @@ export function AdGuardInsightsCard(): ReactElement {
 function InsightsWidget({ aside }: { aside: ReactElement }): ReactElement {
   const insights = useInsights();
   return (
-    <Widget aside={aside} status={insights.span === undefined ? undefined : `Last ${insights.span}`}>
+    <Widget
+      aside={aside}
+      status={insights.span === undefined ? undefined : tx('dashboard', 'security.span', { span: insights.span })}
+    >
       <div className="flex flex-col gap-4 px-5">
         <InsightsBody insights={insights} widget />
       </div>
@@ -194,14 +210,16 @@ const filterTones = { good: 'success', busy: 'info', warn: 'warning', bad: 'dest
  */
 function useFilter(): { on: true; aside: ReactElement } | { on: false; off: ReactElement } {
   const { data, error } = useLive(dnsFilterQueries.statusEvery15s());
-  const link = <WidgetLink to={pageLink('dnsfilter')}>Filtered Milk</WidgetLink>;
+  const link = <WidgetLink to={pageLink('dnsfilter')}>{tx('dashboard', 'securityCards.filteredMilk')}</WidgetLink>;
   if (data === undefined) {
     return {
       on: false,
       off: (
         <Widget aside={error === undefined ? undefined : link}>
           <OffNote action={null}>
-            {error === undefined ? 'Reading Filtered Milk’s state…' : 'Filtered Milk didn’t answer.'}
+            {error === undefined
+              ? tx('dashboard', 'securityCards.readingFilteredMilksState')
+              : tx('dashboard', 'securityCards.filteredMilkDidntAnswer')}
           </OffNote>
         </Widget>
       ),
@@ -217,13 +235,13 @@ function useFilter(): { on: true; aside: ReactElement } | { on: false; off: Reac
           <OffNote
             action={
               data.installed && !data.access_point ? (
-                <WidgetLink to={pageLink('dnsfilter')}>Turn on Filtered Milk</WidgetLink>
+                <WidgetLink to={pageLink('dnsfilter')}>{tx('dashboard', 'securityCards.turnOnFilteredMilk')}</WidgetLink>
               ) : null
             }
           >
             {data.access_point
-              ? 'In access point mode the main router answers your devices’ lookups.'
-              : 'Blocks ads, trackers and harmful sites for every device, from lists you choose.'}
+              ? tx('dashboard', 'adguard.ap')
+              : tx('dashboard', 'securityCards.blocksAdsTrackersAndHarmfulSitesFor')}
           </OffNote>
         </Widget>
       ),
@@ -250,16 +268,20 @@ export function DnsFilterCard(): ReactElement {
   return (
     <Widget aside={state.aside}>
       <Headline
-        label="Lookups blocked today"
+        label={tx('dashboard', 'securityCards.lookupsBlockedToday')}
         value={t.asked === 0 ? '—' : t.share}
-        note={t.asked === 0 ? 'No lookups counted yet' : `${formatNumber(t.blocked)} of ${formatNumber(t.asked)}`}
+        note={
+          t.asked === 0
+            ? tx('dashboard', 'adguard.none')
+            : tx('dashboard', 'securityCards.of', { value: formatNumber(t.blocked), value2: formatNumber(t.asked) })
+        }
       />
     </Widget>
   );
 }
 
 /** A part of the lookups widget whose switch on the page is off: which, and where it's turned on. */
-const partOff = (what: string): string => `${what} is off. Turn it on under Updates and what it does, on Filtered Milk’s page.`;
+const partOff = (what: string): string => tx('dashboard', 'securityCards.isOffTurnItOnUnderUpdates', { what });
 
 /**
  * Filtered Milk's lookups and blocks over the day, as on its page, the
@@ -284,25 +306,30 @@ export function DnsFilterInsightsCard({ size }: { size: Size }): ReactElement {
       <Widget aside={state.aside}>
         <OffNote action={null}>
           {parts.lists
-            ? 'Count lookups and Keep the busiest names and devices are off. Turn them on under Updates and what it does, on Filtered Milk’s page.'
-            : partOff('Count lookups')}
+            ? tx('dashboard', 'securityCards.countLookupsAndKeepTheBusiestNames')
+            : partOff(tx('dashboard', 'securityCards.countLookups'))}
         </OffNote>
       </Widget>
     );
   return (
-    <Widget aside={state.aside} status={counting && lookups.view !== undefined ? `Last ${lookups.view.last}` : undefined}>
+    <Widget
+      aside={state.aside}
+      status={counting && lookups.view !== undefined ? tx('dashboard', 'security.span', { span: lookups.view.last }) : undefined}
+    >
       <div className="flex flex-1 flex-col gap-4 px-5">
         {counting ? (
           <LookupsBody lookups={lookups} widget alone={parts.chartAlone} />
         ) : (
-          <p className="text-sm text-muted-foreground">{partOff('Count lookups')}</p>
+          <p className="text-sm text-muted-foreground">{partOff(tx('dashboard', 'securityCards.countLookups'))}</p>
         )}
         {parts.lists &&
           known &&
           (busiest ? (
             <BusiestLists />
           ) : (
-            <p className="text-sm text-muted-foreground">{partOff('Keep the busiest names and devices')}</p>
+            <p className="text-sm text-muted-foreground">
+              {partOff(tx('dashboard', 'securityCards.keepTheBusiestNamesAndDevices'))}
+            </p>
           ))}
       </div>
     </Widget>

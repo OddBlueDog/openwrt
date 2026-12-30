@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T, useT } from '@/i18n';
 // UPnP: letting games and apps open ports on the internet address
 // themselves (miniupnpd: UPnP IGD and NAT-PMP/PCP). It opens on the answer:
 // on or off, secure mode, and the ports devices have open now (IPv4 ones,
@@ -41,10 +43,9 @@ function Cell({ title, status, children }: { title: string; status: ReactNode; c
   );
 }
 
-const plural = (n: number, one: string, many: string): string => `${String(n)} ${n === 1 ? one : many}`;
-
 /** The answer: on or off as saved, secure mode, and the ports devices have open now. */
 function Answer({ saved, mappings }: { saved: UpnpForm; mappings: readonly Mapping[] | undefined }): ReactElement {
+  const t = useT('upnp');
   const open = mappings?.length;
   // a device's IPv4 and IPv6 ports count once when it has a name
   const devices = new Set(mappings?.map((m) => m.device ?? m.int_addr)).size;
@@ -52,44 +53,48 @@ function Answer({ saved, mappings }: { saved: UpnpForm; mappings: readonly Mappi
     <Card className="gap-0 py-0">
       <div className="grid divide-y md:grid-cols-3 md:divide-x md:divide-y-0">
         <Cell
-          title="Automatic port opening"
-          status={saved.enabled ? <Badge variant="success">On</Badge> : <Badge variant="secondary">Off</Badge>}
-        >
-          {saved.enabled
-            ? 'Devices on your network can open ports on your internet address to themselves for a while; the router closes each when the device lets go of it or its time runs out.'
-            : 'Devices can’t open ports themselves, so games and consoles may report a strict NAT type. Ports you open by hand still work.'}
-        </Cell>
-        <Cell
-          title="Secure mode"
+          title={t('answer.enabled.title')}
           status={
-            saved.secure ? (
-              <Badge variant="success">On</Badge>
+            saved.enabled ? (
+              <Badge variant="success">{t('answer.on')}</Badge>
             ) : (
-              <Badge variant={saved.enabled ? 'warning' : 'secondary'}>Off</Badge>
+              <Badge variant="secondary">{t('answer.off')}</Badge>
             )
           }
         >
-          {saved.secure
-            ? 'A device can only open ports to itself.'
-            : 'Any device can open ports to any other device on your network.'}
+          {saved.enabled ? t('answer.enabled.on') : t('answer.enabled.off')}
         </Cell>
         <Cell
-          title="Open now"
+          title={t('answer.secure.title')}
           status={
-            <span className="text-lg font-semibold tabular">{open === undefined ? '–' : plural(open, 'port', 'ports')}</span>
+            saved.secure ? (
+              <Badge variant="success">{t('answer.on')}</Badge>
+            ) : (
+              <Badge variant={saved.enabled ? 'warning' : 'secondary'}>{t('answer.off')}</Badge>
+            )
+          }
+        >
+          {saved.secure ? t('answer.secure.on') : t('answer.secure.off')}
+        </Cell>
+        <Cell
+          title={t('answer.open.title')}
+          status={
+            <span className="text-lg font-semibold tabular">
+              {open === undefined ? '–' : t('answer.open.count', { count: open })}
+            </span>
           }
         >
           <p>
             {open === undefined
-              ? 'Asking the router…'
+              ? t('answer.open.asking')
               : open === 0
                 ? saved.enabled
-                  ? 'No device has opened a port.'
-                  : 'None: UPnP is off.'
-                : `Opened by ${plural(devices, 'device', 'devices')}, listed below.`}
+                  ? t('answer.open.none')
+                  : t('answer.open.upnpOff')
+                : t('answer.open.byDevices', { count: devices })}
           </p>
           <Link {...pageLink('port-forwards')} className={link}>
-            Port forwards, which lists them too
+            {tx('upnp', 'answer.open.portForwards')}
             <ChevronRightIcon className="size-4" />
           </Link>
         </Cell>
@@ -98,8 +103,11 @@ function Answer({ saved, mappings }: { saved: UpnpForm; mappings: readonly Mappi
   );
 }
 
-const expires = (m: Mapping): string => (m.remaining === null ? 'when UPnP restarts' : `in ${formatDuration(m.remaining)}`);
-const app = (m: Mapping): string => (m.description === '' ? 'No description' : m.description);
+const expires = (m: Mapping): string =>
+  m.remaining === null
+    ? tx('upnp', 'ports.closes.restart')
+    : tx('upnp', 'leases.remaining', { time: formatDuration(m.remaining) });
+const app = (m: Mapping): string => (m.description === '' ? tx('upnp', 'ports.noDescription') : m.description);
 const port = (m: Mapping): string => `${m.proto.toLowerCase()} ${String(m.ext_port)}${m.family === 'ipv6' ? ' (IPv6)' : ''}`;
 const where = (m: Mapping): string =>
   m.family === 'ipv6' ? `[${m.int_addr}]:${String(m.int_port)}` : `${m.int_addr}:${String(m.int_port)}`;
@@ -107,15 +115,26 @@ const where = (m: Mapping): string =>
 /** Each column sorts: the port as a number, a device by its name (else its address), and those that close only on a restart last. */
 const portColumns: readonly Column<Mapping>[] = [
   // cut short when long, whole in its tooltip
-  { label: 'App', cell: (m) => <span title={m.description}>{app(m)}</span>, sort: app, className: 'max-w-56 truncate' },
   {
-    label: 'Internet port',
+    get label(): string {
+      return tx('upnp', 'ports.column.app');
+    },
+    cell: (m) => <span title={m.description}>{app(m)}</span>,
+    sort: app,
+    className: 'max-w-56 truncate',
+  },
+  {
+    get label(): string {
+      return tx('upnp', 'ports.column.port');
+    },
     cell: port,
     sort: (m) => m.ext_port,
     className: 'whitespace-nowrap',
   },
   {
-    label: 'Device',
+    get label(): string {
+      return tx('upnp', 'ports.column.device');
+    },
     cell: (m) =>
       m.device === undefined ? (
         <span className="font-mono text-xs break-all">{where(m)}</span>
@@ -128,10 +147,14 @@ const portColumns: readonly Column<Mapping>[] = [
     sort: (m) => m.device ?? m.int_addr,
   },
   {
-    label: 'Closes',
+    get label(): string {
+      return tx('upnp', 'ports.column.closes');
+    },
     cell: expires,
     sort: (m) => m.remaining ?? undefined,
-    sortLabel: 'Closing soonest first',
+    get sortLabel(): string {
+      return tx('upnp', 'page.closingSoonestFirst');
+    },
     className: 'text-muted-foreground',
   },
 ];
@@ -149,31 +172,34 @@ function OpenPorts({
   /** a Clear all that failed */
   error: Error | null;
 }): ReactElement {
+  const t = useT('upnp');
   const rows = mappings ?? [];
   return (
     <Card className="pb-0">
       <CardHeading
-        title="Ports devices opened"
-        description={error === null ? 'Live. To open one yourself, use Port forwards.' : `Couldn’t clear them: ${error.message}`}
+        title={tx('upnp', 'ports.title')}
+        description={
+          error === null ? tx('upnp', 'ports.description') : tx('upnp', 'page.couldntClearThem', { message: error.message })
+        }
         action={
           <Button variant="outline" size="sm" disabled={rows.length === 0} onClick={onClear}>
-            <EraserIcon /> Clear all
+            <EraserIcon /> {t('ports.clear')}
           </Button>
         }
       />
       <DataTable
-        label="Ports devices opened"
+        label={tx('upnp', 'ports.title')}
         columns={portColumns}
         rows={rows}
         rowKey={(m) => `${m.family}-${m.proto}-${m.family === 'ipv6' ? `${m.int_addr}-` : ''}${String(m.ext_port)}`}
         empty={
           mappings === undefined
-            ? 'Asking the router…'
+            ? tx('upnp', 'answer.open.asking')
             : enabled
-              ? 'No device has opened a port right now.'
-              : 'None: UPnP is off.'
+              ? tx('upnp', 'ports.none')
+              : tx('upnp', 'answer.open.upnpOff')
         }
-        defaultOrder="As the router lists them"
+        defaultOrder={tx('upnp', 'defaultOrder.AsTheRouterListsThem')}
         framed={false}
         inset
         wide="md"
@@ -185,7 +211,7 @@ function OpenPorts({
 export function UpnpPage(): ReactElement {
   return (
     <>
-      <PageHeader title="UPnP" description="Let games and apps open ports themselves (UPnP and NAT-PMP)." />
+      <PageHeader title="UPnP" description={tx('upnp', 'page.letGamesAndAppsOpenPortsThemselves')} />
       <PageBoundary>
         <UpnpBody />
       </PageBoundary>
@@ -205,16 +231,12 @@ function NotAdvised(): ReactElement {
   return (
     <Alert variant="warning">
       <ShieldAlertIcon />
-      <AlertTitle>UPnP isn’t secure: we advise leaving it off</AlertTitle>
+      <AlertTitle>{tx('upnp', 'page.uPnPIsntSecureWeAdviseLeavingIt')}</AlertTitle>
       <AlertDescription>
-        <p>
-          With it on, any app on any device on your network can open ports from the internet to that device, without a password
-          and without asking you. Malware and hacked smart devices use it to let the internet in. Open the ports a game or a
-          console needs by hand instead.
-        </p>
+        <p>{tx('upnp', 'page.withItOnAnyAppOnAny')}</p>
         <Button variant="outline" size="sm" className="mt-2" asChild>
           <Link {...pageLink('port-forwards')}>
-            Port forwards <ChevronRightIcon />
+            {tx('upnp', 'missing.portForwards')} <ChevronRightIcon />
           </Link>
         </Button>
       </AlertDescription>
@@ -226,15 +248,12 @@ function NotInFirmware(): ReactElement {
   return (
     <Alert variant="warning">
       <ShieldAlertIcon />
-      <AlertTitle>Not in this firmware</AlertTitle>
+      <AlertTitle>{tx('upnp', 'missing.title')}</AlertTitle>
       <AlertDescription>
-        <p>
-          The miniupnpd package isn’t installed, so devices can’t open ports themselves. Open the ports a game or a console needs
-          by hand instead.
-        </p>
+        <p>{tx('upnp', 'missing.body')}</p>
         <Button variant="outline" size="sm" className="mt-2" asChild>
           <Link {...pageLink('port-forwards')}>
-            Port forwards <ChevronRightIcon />
+            {tx('upnp', 'missing.portForwards')} <ChevronRightIcon />
           </Link>
         </Button>
       </AlertDescription>
@@ -248,7 +267,10 @@ function UpnpSettings({ saved, mappings }: { saved: UpnpForm; mappings: readonly
   const { form } = settings;
   const values = useFormValues(form);
   const clear = useClearUpnpMappings();
-  const unusual = [!values.upnp && 'UPnP IGD off', !values.natpmp && 'NAT-PMP off'].filter((x) => x !== false);
+  const unusual = [
+    !values.upnp && tx('upnp', 'more.summary.igdOff'),
+    !values.natpmp && tx('upnp', 'more.summary.natpmpOff'),
+  ].filter((x) => x !== false);
 
   return (
     <>
@@ -258,7 +280,7 @@ function UpnpSettings({ saved, mappings }: { saved: UpnpForm; mappings: readonly
         <Answer saved={saved} mappings={mappings} />
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,30rem)_minmax(0,1fr)]">
           <Card>
-            <CardHeading title="Settings" />
+            <CardHeading title={tx('upnp', 'settings.title')} />
             <CardContent className="flex flex-col">
               <div className="divide-y border-t">
                 <form.Field name="enabled">
@@ -266,8 +288,8 @@ function UpnpSettings({ saved, mappings }: { saved: UpnpForm; mappings: readonly
                     <SwitchField
                       field={field}
                       id="upnp-enabled"
-                      label="Automatic port opening"
-                      hint="Not advised. Without it, some consoles and games report a strict NAT type."
+                      label={tx('upnp', 'answer.enabled.title')}
+                      hint={tx('upnp', 'page.notAdvisedWithoutItSomeConsolesAnd')}
                     />
                   )}
                 </form.Field>
@@ -276,37 +298,27 @@ function UpnpSettings({ saved, mappings }: { saved: UpnpForm; mappings: readonly
                     <SwitchField
                       field={field}
                       id="upnp-secure"
-                      label="Secure mode"
-                      hint="A device can only open ports to itself. Keep this on."
-                      why={
-                        <>
-                          Without it, any device on your network can open a port on your internet address to any other device, a
-                          camera or a printer say. It’s miniupnpd’s <span className="font-mono">secure_mode</span> option.
-                        </>
-                      }
+                      label={tx('upnp', 'answer.secure.title')}
+                      hint={tx('upnp', 'secure.hint')}
+                      why={<T ns="upnp" k="secure.why" values={{ option: <code className="font-mono">secure_mode</code> }} />}
                     />
                   )}
                 </form.Field>
               </div>
               {values.enabled && !values.secure && (
                 <Note tone="warning" icon={<ShieldAlertIcon />} className="pb-3">
-                  Without secure mode, any device can open ports to any other device.
+                  {tx('upnp', 'secure.warning')}
                 </Note>
               )}
-              <MoreSettings summary={unusual.length > 0 ? unusual.join(', ') : 'Both protocols on'}>
+              <MoreSettings summary={unusual.length > 0 ? unusual.join(', ') : tx('upnp', 'more.summary.bothOn')}>
                 <form.Field name="upnp">
                   {(field) => (
                     <SwitchField
                       field={field}
                       id="upnp-upnp"
-                      label="UPnP IGD"
-                      hint="Used by most consoles, games and apps."
-                      why={
-                        <>
-                          The UPnP Internet Gateway Device protocol. It’s miniupnpd’s{' '}
-                          <span className="font-mono">enable_upnp</span> option.
-                        </>
-                      }
+                      label={tx('upnp', 'igd.label')}
+                      hint={tx('upnp', 'igd.hint')}
+                      why={<T ns="upnp" k="igd.why" values={{ option: <code className="font-mono">enable_upnp</code> }} />}
                     />
                   )}
                 </form.Field>
@@ -315,14 +327,9 @@ function UpnpSettings({ saved, mappings }: { saved: UpnpForm; mappings: readonly
                     <SwitchField
                       field={field}
                       id="upnp-natpmp"
-                      label="NAT-PMP / PCP"
-                      hint="Used by Apple devices and some apps."
-                      why={
-                        <>
-                          NAT Port Mapping Protocol and the Port Control Protocol that followed it. It’s miniupnpd’s{' '}
-                          <span className="font-mono">enable_natpmp</span> option.
-                        </>
-                      }
+                      label={tx('upnp', 'natpmp.label')}
+                      hint={tx('upnp', 'natpmp.hint')}
+                      why={<T ns="upnp" k="natpmp.why" values={{ option: <code className="font-mono">enable_natpmp</code> }} />}
                     />
                   )}
                 </form.Field>

@@ -1,0 +1,18 @@
+{
+  "choose.title": "Language for this router",
+  "choose.description": "Every device that opens these pages shows the language picked here. Automatic shows each device its browser’s language, when it’s one of these.",
+  "choose.label": "Language",
+  "auto.label": "Automatic",
+  "auto.hint": "Each device’s browser language. On this device: {name}.",
+  "partial": "{share, number, percent} translated. The rest shows in English.",
+  "luci.title": "LuCI",
+  "luci.description": "The advanced settings in LuCI follow this language when LuCI has it. LuCI’s languages come as packs, added with the package manager.",
+  "luci.following": "LuCI is in {name}.",
+  "luci.auto": "LuCI shows each browser’s language, from the packs it has: {list}.",
+  "luci.autoNone": "LuCI has no language packs, so it shows English.",
+  "luci.missing": "LuCI has no {name} pack, so it shows English. To add one, run <code>apk update && apk add luci-i18n-base-{pack}</code> on the router, then pick {name} here again.",
+  "luci.none": "LuCI has no {name} translation, so it shows English.",
+  "about.title": "About the translations",
+  "about.body": "The original interface is in English. We used AI and machine translation to prepare the other languages. If you spot a mistake, corrections are welcome. Anything still untranslated appears in English.",
+  "error.notSaved": "The router didn’t save the language ({error})."
+}

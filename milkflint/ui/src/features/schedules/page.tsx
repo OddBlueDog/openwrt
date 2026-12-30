@@ -1,3 +1,6 @@
+import { T } from '@/i18n/react';
+import { midSentence } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // Scheduled tasks: what root's crontab runs, by the router's clock. The
 // router's own cron runs it, and LuCI's Scheduled Tasks edits the same file.
 // Two views of one draft of it: Tasks, each job in words (restart the
@@ -10,7 +13,7 @@ import { Link } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { MoonIcon, PlusIcon, RotateCwIcon, Trash2Icon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useMemo, useRef, useState } from 'react';
-import { ApplyStatus } from '@/components/apply-status';
+import { MutationApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
 import { PageHeader } from '@/components/layout/page-header';
 import { FormSkeleton, LoadError } from '@/components/page-states';
@@ -21,10 +24,9 @@ import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import type { ApplyState } from '@/hooks/use-apply';
 import { formErrors } from '@/lib/form/errors';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
-import { cn, errorMessage } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import { CRONTAB } from './api';
 import { crontabText, parseCrontab } from './cron';
 import { schedulesQueries, useSaveCrontab } from './queries';
@@ -99,7 +101,7 @@ function DayButtons({ task, name, onChange }: { task: Task; name: string; onChan
     <div
       className="col-span-3 row-start-3 flex flex-wrap gap-1 lg:col-span-1 lg:row-start-auto"
       role="group"
-      aria-label={`${name}: days`}
+      aria-label={tx('schedules', 'task.days', { name })}
     >
       {days.map((d) => (
         <button
@@ -137,7 +139,7 @@ function TaskRow({
   onDelete: () => void;
   onCrontab: () => void;
 }): ReactElement {
-  const name = `Task ${String(n)}`;
+  const name = tx('schedules', 'task.name', { n: String(n) });
   const banip = task.kind === 'banip';
   const what: ReactNode = isAction(task.kind) ? (
     <Select
@@ -146,7 +148,7 @@ function TaskRow({
         if (isAction(v)) onChange({ action: v });
       }}
     >
-      <SelectTrigger className="w-full" aria-label={`${name}: what it does`}>
+      <SelectTrigger className="w-full" aria-label={tx('schedules', 'task.what', { name })}>
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
@@ -161,7 +163,7 @@ function TaskRow({
     <span className="text-sm font-medium">{label(task)}</span>
   ) : (
     <span className="flex min-w-0 flex-col">
-      <span className="text-xs text-muted-foreground">Runs</span>
+      <span className="text-xs text-muted-foreground">{tx('schedules', 'task.runs')}</span>
       <code className="truncate font-mono text-xs" title={task.job.command}>
         {task.job.command}
       </code>
@@ -175,7 +177,7 @@ function TaskRow({
         <>
           <TimeInput
             value={task.simple.time}
-            label={`${name}: time`}
+            label={tx('schedules', 'task.time', { name })}
             onChange={(time) => {
               onChange({ time });
             }}
@@ -195,16 +197,16 @@ function TaskRow({
           <span className="block text-xs text-muted-foreground">
             {banip ? (
               <>
-                Set on the{' '}
+                {tx('schedules', 'page.setOnThe')}{' '}
                 <Link {...pageLink('banip')} className="font-medium link">
-                  banIP page
+                  {tx('schedules', 'page.banIPPage')}
                 </Link>
               </>
             ) : (
               <>
-                Change these times in the{' '}
+                {tx('schedules', 'page.changeTheseTimesInThe')}{' '}
                 <button type="button" className="cursor-pointer font-medium link" onClick={onCrontab}>
-                  crontab
+                  {tx('schedules', 'page.crontab')}
                 </button>
               </>
             )}
@@ -213,7 +215,7 @@ function TaskRow({
       )}
       {banip ? (
         <span className="col-start-2 row-start-2 text-sm text-muted-foreground lg:col-start-auto lg:row-start-auto">
-          {task.job.enabled ? 'On' : 'Off'}
+          {task.job.enabled ? tx('schedules', 'task.on') : tx('schedules', 'task.off')}
         </span>
       ) : (
         <label className="col-start-2 row-start-2 flex items-center gap-2 text-sm lg:col-start-auto lg:row-start-auto">
@@ -222,9 +224,11 @@ function TaskRow({
             onCheckedChange={(v) => {
               onChange({ enabled: v });
             }}
-            aria-label={`${name}: on`}
+            aria-label={tx('schedules', 'task.switch', { name })}
           />
-          <span className={task.job.enabled ? undefined : 'text-muted-foreground'}>{task.job.enabled ? 'On' : 'Off'}</span>
+          <span className={task.job.enabled ? undefined : 'text-muted-foreground'}>
+            {task.job.enabled ? tx('schedules', 'task.on') : tx('schedules', 'task.off')}
+          </span>
         </label>
       )}
       {banip ? (
@@ -234,7 +238,7 @@ function TaskRow({
           variant="ghost"
           size="icon"
           onClick={onDelete}
-          aria-label={`Delete ${name.toLowerCase()}`}
+          aria-label={tx('schedules', 'page.delete', { value: midSentence(name) })}
           className="col-start-3 row-start-2 justify-self-end lg:col-start-auto lg:row-start-auto"
         >
           <Trash2Icon />
@@ -244,11 +248,11 @@ function TaskRow({
   );
 }
 
-const timeZoneNote = (
+const TimeZoneNote = (): ReactElement => (
   <>
-    Times are the router’s clock, in the time zone set on{' '}
+    {tx('schedules', 'page.timesAreTheRoutersClockInThe')}{' '}
     <Link {...pageLink('time')} className="font-medium link">
-      Name &amp; time
+      {tx('schedules', 'page.nameTime')}
     </Link>
     .
   </>
@@ -276,62 +280,57 @@ function TasksView({
         add('reboot', '04:00');
       }}
     >
-      <PlusIcon /> Add task
+      <PlusIcon /> {tx('schedules', 'addTask')}
     </Button>
   );
 
   if (tasks.length === 0) {
     return (
       <Card>
-        <CardHeading
-          title="Nothing is scheduled"
-          description="A task runs at the same time on the days you pick, by the router’s clock."
-        />
+        <CardHeading title={tx('schedules', 'empty.title')} description={tx('schedules', 'empty.description')} />
         <CardContent className="flex flex-col gap-5">
           <ul className="flex flex-col gap-2 text-sm">
             <li>
-              <span className="font-medium">Restart the router</span>
-              <span className="text-muted-foreground">
-                : the internet and Wi-Fi drop for about a minute, then come back with the same settings.
-              </span>
+              <span className="font-medium">{tx('schedules', 'action.reboot')}</span>
+              <span className="text-muted-foreground">{tx('schedules', 'page.theInternetAndWiFiDropFor')}</span>
             </li>
             <li>
-              <span className="font-medium">Turn Wi-Fi off, and on again</span>
-              <span className="text-muted-foreground">
-                : wireless devices lose the network until it’s back on; wired ones keep it.
-              </span>
+              <span className="font-medium">{tx('schedules', 'page.turnWiFiOffAndOnAgain')}</span>
+              <span className="text-muted-foreground">{tx('schedules', 'page.wirelessDevicesLoseTheNetworkUntilIts')}</span>
             </li>
           </ul>
           <div className="flex flex-col gap-2 border-t pt-4">
-            <h3 className="text-sm font-medium">Start from a common one</h3>
+            <h3 className="text-sm font-medium">{tx('schedules', 'empty.common')}</h3>
             <div className="flex flex-wrap gap-2">
               <Button
                 variant="secondary"
                 size="sm"
+                className="h-auto min-h-8 max-w-full py-1 whitespace-normal"
                 onClick={() => {
                   add('reboot', '04:00');
                 }}
               >
-                <RotateCwIcon /> Restart every night at 04:00
+                <RotateCwIcon /> {tx('schedules', 'page.restartEveryNightAt0400')}
               </Button>
               <Button
                 variant="secondary"
                 size="sm"
+                className="h-auto min-h-8 max-w-full py-1 whitespace-normal"
                 onClick={() => {
                   setText((t) => addTask(addTask(t, 'wifi_off', '23:30'), 'wifi_on', '07:00'));
                 }}
               >
-                <MoonIcon /> Wi-Fi off overnight (23:30–07:00)
+                <MoonIcon /> {tx('schedules', 'page.wiFiOffOvernight233007')}
               </Button>
               {addButton}
             </div>
           </div>
           <p className="text-sm text-muted-foreground">
-            Your own commands go in the{' '}
+            {tx('schedules', 'page.yourOwnCommandsGoInThe')}{' '}
             <button type="button" className="cursor-pointer font-medium link" onClick={onCrontab}>
-              crontab
+              {tx('schedules', 'page.crontab')}
             </button>
-            . {timeZoneNote}
+            . <TimeZoneNote />
           </p>
         </CardContent>
       </Card>
@@ -341,13 +340,13 @@ function TasksView({
   return (
     <Card>
       <CardHeading
-        title="Tasks"
+        title={tx('schedules', 'view.tasks')}
         status={
           on.length === 0
-            ? 'All turned off: nothing will run.'
+            ? tx('schedules', 'tasks.allOff')
             : on.length <= 3
               ? `${on.map(sentence).join('. ')}.`
-              : `${String(on.length)} of ${String(tasks.length)} turned on.`
+              : tx('schedules', 'page.ofTurnedOn', { length: String(on.length), length2: String(tasks.length) })
         }
         action={addButton}
       />
@@ -356,10 +355,10 @@ function TasksView({
           className={cn('hidden gap-x-4 border-b pb-2 text-xs font-medium text-muted-foreground lg:grid', columns)}
           aria-hidden
         >
-          <span>Task</span>
-          <span>Time</span>
-          <span>Days</span>
-          <span>On</span>
+          <span>{tx('schedules', 'column.task')}</span>
+          <span>{tx('schedules', 'column.time')}</span>
+          <span>{tx('schedules', 'column.days')}</span>
+          <span>{tx('schedules', 'task.on')}</span>
           <span />
         </div>
         <ul className="divide-y">
@@ -380,9 +379,9 @@ function TasksView({
           ))}
         </ul>
         <p className="border-t pt-4 text-sm text-muted-foreground">
-          {timeZoneNote} Your own commands go in the{' '}
+          <TimeZoneNote /> {tx('schedules', 'page.yourOwnCommandsGoInThe')}{' '}
           <button type="button" className="cursor-pointer font-medium link" onClick={onCrontab}>
-            crontab
+            {tx('schedules', 'page.crontab')}
           </button>
           .
         </p>
@@ -400,12 +399,13 @@ function CrontabView({ text, setText, before }: { text: string; setText: (text: 
   return (
     <Card>
       <CardHeading
-        title="Crontab"
+        title={tx('schedules', 'view.crontab')}
         description={
           <>
-            <code className="font-mono text-xs">{CRONTAB}</code>, as cron reads it: a line per job, its minute, hour, day of the
-            month, month and day of the week (<code className="font-mono text-xs">*</code> for any), then the command. A line
-            starting with <code className="font-mono text-xs">#</code> is a note, or a job switched off.
+            <code className="font-mono text-xs">{CRONTAB}</code>
+            {tx('schedules', 'page.asCronReadsItALinePer')}
+            <code className="font-mono text-xs">*</code> {tx('schedules', 'page.forAnyThenTheCommandALine')}{' '}
+            <code className="font-mono text-xs">#</code> {tx('schedules', 'page.isANoteOrAJobSwitched')}
           </>
         }
       />
@@ -429,7 +429,7 @@ function CrontabView({ text, setText, before }: { text: string; setText: (text: 
             ))}
           </div>
           <textarea
-            aria-label="The crontab, a job a line"
+            aria-label={tx('schedules', 'crontab.label')}
             value={text}
             spellCheck={false}
             wrap="off"
@@ -444,43 +444,53 @@ function CrontabView({ text, setText, before }: { text: string; setText: (text: 
           />
         </div>
         {problems.length > 0 && (
-          <ul className="flex flex-col gap-1 text-xs" aria-label="Lines cron won’t read">
+          <ul className="flex flex-col gap-1 text-xs" aria-label={tx('schedules', 'crontab.problems')}>
             {problems.slice(0, 6).map((p) => (
               <li key={p.n} className={p.old ? 'text-muted-foreground' : 'text-destructive'}>
-                Line {p.n}: {p.error}
-                {p.old && ' (it was there already: cron skips it)'}
+                {tx('schedules', 'page.line')} {p.n}: {p.error}
+                {p.old && tx('schedules', 'page.itWasThereAlreadyCronSkipsIt')}
               </li>
             ))}
-            {problems.length > 6 && <li className="text-muted-foreground">and {problems.length - 6} more</li>}
+            {problems.length > 6 && (
+              <li className="text-muted-foreground">
+                {tx('schedules', 'page.and')} {problems.length - 6} {tx('schedules', 'page.more')}
+              </li>
+            )}
           </ul>
         )}
         <p className="text-sm text-muted-foreground">
           {lines.some((l) => l.text.startsWith('# milkflint-banip begin')) && (
             <>
-              banIP’s update, between its <code className="font-mono text-xs"># milkflint-banip</code> lines, is set on the{' '}
-              <Link {...pageLink('banip')} className="font-medium link">
-                banIP page
-              </Link>
-              : a change to it here comes back.{' '}
+              <T
+                ns="schedules"
+                k="page.banipUpdate"
+                values={{
+                  marker: <code className="font-mono text-xs">{'# milkflint-banip'}</code>,
+                  link: (words) => (
+                    <Link {...pageLink('banip')} className="font-medium link">
+                      {words}
+                    </Link>
+                  ),
+                }}
+              />{' '}
             </>
           )}
-          {timeZoneNote}
+          <TimeZoneNote />
         </p>
       </CardContent>
     </Card>
   );
 }
 
-const TITLE = 'Scheduled tasks';
-const DESCRIPTION =
-  'Restart the router, turn Wi-Fi off and on, or run your own commands, at set times on the router’s clock. They’re root’s crontab, which LuCI’s Scheduled Tasks edits too.';
+const titleText = (): string => tx('schedules', 'page.scheduledTasks');
+const descriptionText = (): string => tx('schedules', 'description');
 
 export function SchedulesPage(): ReactElement {
   const { data, error, refetch } = useQuery(schedulesQueries.crontab());
   if (data !== undefined) return <Schedules before={data} />;
   return (
     <>
-      <PageHeader title={TITLE} description={DESCRIPTION} />
+      <PageHeader title={titleText()} description={descriptionText()} />
       <div className="flex flex-col gap-4">
         {error === null ? (
           <FormSkeleton />
@@ -520,33 +530,26 @@ function Schedules({ before }: { before: string }): ReactElement {
   const { form } = settings;
   const { text } = useFormValues(form);
   const invalid = formErrors(schema, { text })['text'] !== undefined;
-  const state: ApplyState = saveCrontab.isPending
-    ? { phase: 'applying' }
-    : saveCrontab.isError
-      ? { phase: 'failed', message: errorMessage(saveCrontab.error) }
-      : saveCrontab.isSuccess
-        ? { phase: 'done', nothingChanged: false }
-        : { phase: 'idle' };
 
   return (
     <>
       <PageHeader
-        title={TITLE}
-        description={DESCRIPTION}
+        title={titleText()}
+        description={descriptionText()}
         actions={
           <Segmented<View>
-            label="Show"
+            label={tx('schedules', 'view.label')}
             value={view}
             options={[
-              { value: 'tasks', label: 'Tasks' },
-              { value: 'crontab', label: 'Crontab' },
+              { value: 'tasks', label: tx('schedules', 'view.tasks') },
+              { value: 'crontab', label: tx('schedules', 'view.crontab') },
             ]}
             onChange={setView}
           />
         }
       />
       <div className="flex flex-col gap-4">
-        <ApplyStatus state={state} />
+        <MutationApplyStatus mutation={saveCrontab} />
         {view === 'tasks' ? (
           <TasksView
             text={text}

@@ -14,6 +14,7 @@ import type { Client, Dashboard, Radio, Sample } from '@/features/dashboard/use-
 import type { Port } from '@/features/dashboard/ports';
 import { HISTORY, POLL_MS } from '@/features/dashboard/use-dashboard';
 import { NO_OTHER_SHAPERS } from '@/features/sqm/cake';
+import type { UpsStatus } from '@/features/ups/api';
 
 export type Scenario = 'busy' | 'quiet' | 'ap';
 export const SCENARIOS: readonly Scenario[] = ['busy', 'quiet', 'ap'];
@@ -206,6 +207,7 @@ export function dashboard(s: Scenario): Dashboard {
           route: busy ? [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1' }] : [],
           'dns-server': busy ? ['198.51.100.53', '198.51.100.54'] : [],
         },
+    wanUsb: undefined,
     wan6: busy
       ? {
           interface: 'wan6',
@@ -248,6 +250,10 @@ export function dashboard(s: Scenario): Dashboard {
     ],
     clients: list,
     wired: busy ? 2 : ap ? 1 : 0,
+    wiredClients: [
+      { mac: '02:aa:bb:00:00:51', name: 'nas', ip: '192.168.1.51' },
+      { mac: '02:aa:bb:00:00:52', name: undefined, ip: '192.168.1.52' },
+    ].slice(0, busy ? 2 : ap ? 1 : 0),
     answering: undefined,
     ports: ports(s),
     cake: busy
@@ -307,4 +313,28 @@ export function live(s: Scenario): Polled<Live> {
     samples: [],
   };
   return { data: { status, samples }, error: undefined, loading: false, refresh: () => undefined };
+}
+
+/** On battery and low when busy, on the mains behind another router, none on a quiet one. */
+export function ups(scenario: Scenario): UpsStatus | null {
+  if (scenario === 'quiet') return null;
+  const low = scenario === 'busy';
+  return {
+    source: 'usb',
+    link: 'connected',
+    name: 'American Power Conversion Back-UPS ES 700G',
+    serial: '5B0000T00000',
+    power: low ? 'low' : 'mains',
+    since: 1080,
+    charging: !low,
+    replace: low,
+    overload: low,
+    charge: low ? 14 : 100,
+    runtime: low ? 7380 : 12_600,
+    load: low ? 112 : 8,
+    watts: low ? 454 : 32,
+    input_volts: low ? 0 : 231.4,
+    battery_volts: low ? 11.9 : 13.6,
+    drives_unmounted: low,
+  };
 }

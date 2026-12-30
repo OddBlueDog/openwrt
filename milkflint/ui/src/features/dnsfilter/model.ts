@@ -1,3 +1,5 @@
+import { formatLocale } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // The DNS filter page's settings (milkflint.dnsfilter and a dnsfilter_list
 // section a list), what it says about the filter's state and memory, and the
 // changes a save writes. The router side reads the same options
@@ -12,14 +14,30 @@ export const SCHEDULES = ['1h', '2h', '3h', '6h', '12h', 'daily', 'weekly', 'nev
 export type Schedule = (typeof SCHEDULES)[number];
 
 export const SCHEDULE_LABELS: Record<Schedule, string> = {
-  '1h': 'Every hour',
-  '2h': 'Every 2 hours',
-  '3h': 'Every 3 hours',
-  '6h': 'Every 6 hours',
-  '12h': 'Every 12 hours',
-  daily: 'Daily',
-  weekly: 'Weekly',
-  never: 'Never (only when you ask)',
+  get '1h'(): string {
+    return tx('dnsfilter', 'model.everyHour');
+  },
+  get '2h'(): string {
+    return tx('dnsfilter', 'model.every2Hours');
+  },
+  get '3h'(): string {
+    return tx('dnsfilter', 'model.every3Hours');
+  },
+  get '6h'(): string {
+    return tx('dnsfilter', 'model.every6Hours');
+  },
+  get '12h'(): string {
+    return tx('dnsfilter', 'model.every12Hours');
+  },
+  get daily(): string {
+    return tx('dnsfilter', 'model.daily');
+  },
+  get weekly(): string {
+    return tx('dnsfilter', 'model.weekly');
+  },
+  get never(): string {
+    return tx('dnsfilter', 'model.neverOnlyWhenYouAsk');
+  },
 };
 
 /** A list as the catalog has it, with what its last update made of it. */
@@ -96,12 +114,18 @@ export function listsError(ids: readonly string[], own: readonly string[], catal
   const mine = ownOn(own, catalog).length;
   if (ids.length + mine <= LISTS_MOST) return undefined;
   return mine === 0
-    ? `At most ${String(LISTS_MOST)} lists can be on: turn some off.`
-    : `At most ${String(LISTS_MOST)} lists can be on, your own ${String(mine)} among them: turn some off.`;
+    ? tx('dnsfilter', 'model.atMostListsCanBeOnTurn', { LISTS_MOST: String(LISTS_MOST) })
+    : tx('dnsfilter', 'model.atMostListsCanBeOnYour', { LISTS_MOST: String(LISTS_MOST), mine: String(mine) });
 }
 
-/** The form's schema: what the router would refuse, the lists counted with your own that are on. */
-export function formSchema(catalog: Catalog): z.ZodType<DnsFilterForm, DnsFilterForm> {
+/** The lists some have on top of everyone's, and who has each. */
+export type Theirs = ReadonlyMap<string, readonly string[]>;
+
+/** Every catalog list the router fetches and holds in memory: everyone's, and those only some have. */
+export const heldLists = (lists: readonly string[], theirs: Theirs): string[] => [...new Set([...lists, ...theirs.keys()])];
+
+/** The form's schema: what the router would refuse, every list it would hold counted, your own that are on too. */
+export function formSchema(catalog: Catalog, theirs: Theirs = new Map()): z.ZodType<DnsFilterForm, DnsFilterForm> {
   return z
     .object({
       lists: z.array(z.string()),
@@ -109,19 +133,20 @@ export function formSchema(catalog: Catalog): z.ZodType<DnsFilterForm, DnsFilter
       mode: z.enum(['block', 'observe']),
       fallback: z.enum(['open', 'block']),
       answer: z.enum(['null', 'nxdomain']),
-      ttl: z.string().regex(/^\d{1,4}$/, 'A number of seconds, 0 to 3600.'),
+      ttl: z.string().regex(/^\d{1,4}$/, tx('dnsfilter', 'model.aNumberOfSeconds0To3600')),
       stats: z.boolean(),
       statsNames: z.boolean(),
       recent: z.boolean(),
       schedule: z.enum(SCHEDULES),
-      time: z.string().regex(TIME, 'A time of day, as 03:30.'),
+      time: z.string().regex(TIME, tx('dnsfilter', 'model.aTimeOfDayAs0330')),
       day: z.string().regex(/^[0-6]$/),
       canaryFirefox: z.boolean(),
       canaryRelay: z.boolean(),
     })
     .superRefine((f, ctx) => {
-      if (Number(f.ttl) > 3600) ctx.addIssue({ code: 'custom', path: ['ttl'], message: 'At most 3600 seconds.' });
-      const tooMany = listsError(f.lists, f.own, catalog);
+      if (Number(f.ttl) > 3600)
+        ctx.addIssue({ code: 'custom', path: ['ttl'], message: tx('dnsfilter', 'model.atMost3600Seconds') });
+      const tooMany = listsError(heldLists(f.lists, theirs), f.own, catalog);
       if (tooMany !== undefined) ctx.addIssue({ code: 'custom', path: ['lists'], message: tooMany });
     });
 }
@@ -261,19 +286,24 @@ export interface Using {
 export function usingText(using: Using | null | undefined): string | undefined {
   if (using === null || using === undefined) return undefined;
   const parts = [
-    { kb: using.index_kb, what: 'for the lists in use' },
-    { kb: using.kept_kb, what: 'for the ones before them, kept in case the new ones fail' },
-    { kb: using.programs_kb, what: 'for the filter’s programs' },
+    { kb: using.index_kb, what: tx('dnsfilter', 'model.forTheListsInUse') },
+    { kb: using.kept_kb, what: tx('dnsfilter', 'model.forTheOnesBeforeThemKeptIn') },
+    { kb: using.programs_kb, what: tx('dnsfilter', 'model.forTheFiltersPrograms') },
   ].filter((p) => p.kb > 0);
   const total = parts.reduce((a, p) => a + p.kb, 0);
   const [only] = parts;
   if (only === undefined) return undefined;
-  if (parts.length === 1) return `Using about ${MB(total)} of memory, ${only.what}.`;
+  if (parts.length === 1) return tx('dnsfilter', 'model.usingAboutOfMemory', { value: MB(total), what: only.what });
   const named = parts.map((p) => `${MB(p.kb)} ${p.what}`);
   const head = named.slice(0, -1);
   // a comma before "and" when a part before it holds one of its own
   const comma = head.some((n) => n.includes(',')) ? ',' : '';
-  return `Using about ${MB(total)} of memory: ${head.join(', ')}${comma} and ${named.at(-1) ?? ''}.`;
+  return tx('dnsfilter', 'model.usingAboutOfMemoryAnd', {
+    value: MB(total),
+    value2: head.join(', '),
+    comma,
+    value3: named.at(-1) ?? '',
+  });
 }
 
 /** The catalog's lists, those of `ids` first, each part in the catalog's order. */
@@ -299,16 +329,18 @@ export function listsSentence(ids: readonly string[], own: readonly string[], ca
     ...catalog.lists.filter((l) => on.has(l.id)),
     ...ownOn(own, catalog).map((l) => ({ id: l.id, name: l.id, home: '', rules: null })),
   ];
-  if (used.length === 0) return ['No lists are on yet: turn them on with the switches below.'];
+  if (used.length === 0) return [tx('dnsfilter', 'model.noListsAreOnYetTurnThem')];
   const named = used.length > NAMED ? used.slice(0, NAMED - 1) : used;
   const more = used.length - named.length;
-  const parts: ListsPart[] = [used.length === 1 ? '1 list is on: ' : `${String(used.length)} lists are on: `];
+  const parts: ListsPart[] = [
+    used.length === 1 ? tx('dnsfilter', 'model.1ListIsOn') : tx('dnsfilter', 'model.listsAreOn', { length: String(used.length) }),
+  ];
   named.forEach((l, i) => {
-    if (i > 0) parts.push(i === named.length - 1 && more === 0 ? ' and ' : ', ');
+    if (i > 0) parts.push(i === named.length - 1 && more === 0 ? tx('dnsfilter', 'model.and') : ', ');
     parts.push({ id: l.id, name: l.name, home: l.home });
-    if (l.rules !== null) parts.push(` (${l.rules.toLocaleString('en')} rules)`);
+    if (l.rules !== null) parts.push(tx('dnsfilter', 'model.rules', { value: l.rules.toLocaleString(formatLocale()) }));
   });
-  parts.push(more > 0 ? ` and ${String(more)} more.` : '.');
+  parts.push(more > 0 ? tx('dnsfilter', 'model.andMore', { more: String(more) }) : '.');
   return parts;
 }
 
@@ -334,60 +366,77 @@ export function describe(s: {
   /** none from callers that don't say */
   access_point?: boolean;
 }): Described {
-  if (!s.installed) return { title: 'Not in this firmware', sentence: 'Filtered Milk’s program isn’t installed.', tone: 'off' };
-  if (!s.enabled) return { title: 'Off', sentence: 'Your devices’ lookups go straight to the router’s DNS.', tone: 'off' };
+  if (!s.installed)
+    return {
+      title: tx('dnsfilter', 'model.notInThisFirmware'),
+      sentence: tx('dnsfilter', 'model.filteredMilksProgramIsntInstalled'),
+      tone: 'off',
+    };
+  if (!s.enabled)
+    return {
+      title: tx('dnsfilter', 'model.off'),
+      sentence: tx('dnsfilter', 'model.yourDevicesLookupsGoStraightToThe'),
+      tone: 'off',
+    };
   // stopped on purpose there (no state to read): not a filter that went down
   if (s.access_point === true)
     return {
-      title: 'Not used in access point mode',
-      sentence: 'In access point mode the main router answers DNS, so Filtered Milk stays stopped.',
+      title: tx('dnsfilter', 'model.notUsedInAccessPointMode'),
+      sentence: tx('dnsfilter', 'model.inAccessPointModeTheMainRouter'),
       tone: 'off',
     };
   const state = s.state?.state ?? 'down';
   if (state === 'yielded')
     return {
-      title: 'Waiting for AdGuard Home to be off',
-      sentence: 'AdGuard Home is filtering your devices’ lookups. Turn one of them off.',
+      title: tx('dnsfilter', 'model.waitingForAdGuardHomeToBeOff'),
+      sentence: tx('dnsfilter', 'model.adGuardHomeIsFilteringYourDevicesLookups'),
       tone: 'warn',
     };
   if (state === 'crash-loop')
     return {
-      title: 'Stopped after it failed three times',
-      sentence:
-        'The filter stopped three times in a minute, so your devices’ lookups go to the router’s DNS unfiltered. Save the settings again, or turn it off and on, to try again.',
+      title: tx('dnsfilter', 'model.stoppedAfterItFailedThreeTimes'),
+      sentence: tx('dnsfilter', 'model.theFilterStoppedThreeTimesInA'),
       tone: 'bad',
     };
   if (state === 'down')
     return s.fallback === 'block'
       ? {
-          title: 'Not answering: lookups fail',
-          sentence: 'The filter isn’t answering. As you chose, lookups fail until it’s back.',
+          title: tx('dnsfilter', 'model.notAnsweringLookupsFail'),
+          sentence: tx('dnsfilter', 'model.theFilterIsntAnsweringAsYouChose'),
           tone: 'bad',
         }
       : {
-          title: 'Not answering',
-          sentence: 'The filter isn’t answering, so your devices get answers from the router unfiltered until it is.',
+          title: tx('dnsfilter', 'model.notAnswering'),
+          sentence: tx('dnsfilter', 'model.theFilterIsntAnsweringSoYourDevices'),
           tone: 'warn',
         };
   if (state === 'starting') {
     const refused = s.update?.result === 'refused';
     return {
-      title: 'Starting: not filtering yet',
+      title: tx('dnsfilter', 'model.startingNotFilteringYet'),
       sentence: refused
-        ? 'Not enough memory for the lists you turned on. DNS works, unfiltered: turn some of them off.'
-        : 'DNS works, unfiltered, while the lists are fetched for the first time. Filtering starts by itself.',
+        ? tx('dnsfilter', 'model.notEnoughMemoryForTheListsYou')
+        : tx('dnsfilter', 'model.dNSWorksUnfilteredWhileTheListsAre'),
       tone: refused ? 'warn' : 'busy',
     };
   }
   if ((s.front?.paused ?? 0) > 0)
-    return { title: 'Paused', sentence: 'Everything is let through until the pause ends.', tone: 'warn' };
+    return {
+      title: tx('dnsfilter', 'model.paused'),
+      sentence: tx('dnsfilter', 'model.everythingIsLetThroughUntilThePause'),
+      tone: 'warn',
+    };
   if (s.mode === 'observe')
     return {
-      title: 'Watching only',
-      sentence: 'It counts what it would block but lets everything through.',
+      title: tx('dnsfilter', 'model.watchingOnly'),
+      sentence: tx('dnsfilter', 'model.itCountsWhatItWouldBlockBut'),
       tone: 'good',
     };
-  return { title: 'Filtering', sentence: 'Your devices’ lookups go through the filter.', tone: 'good' };
+  return {
+    title: tx('dnsfilter', 'model.filtering'),
+    sentence: tx('dnsfilter', 'model.yourDevicesLookupsGoThroughTheFilter'),
+    tone: 'good',
+  };
 }
 
 /** A round of updates under way, as the router's status has it: when it began, why, its stage, and its lists done of all. */
@@ -401,35 +450,47 @@ export interface Updating {
 
 /** What the round of updates under way is doing, in words: the top of the status card while it runs. */
 export function updatingText(u: Updating): string {
-  if (u.stage === 'fetching') return `Updating the lists: fetching them (${String(u.fetched)} of ${String(u.lists)})…`;
-  if (u.stage === 'building') return 'Updating the lists: building the new index…';
-  if (u.stage === 'loading') return 'Updating the lists: putting it in use…';
-  return 'Updating the lists…';
+  if (u.stage === 'fetching')
+    return tx('dnsfilter', 'model.updatingTheListsFetchingThemOf', { fetched: String(u.fetched), lists: String(u.lists) });
+  if (u.stage === 'building') return tx('dnsfilter', 'model.updatingTheListsBuildingTheNewIndex');
+  if (u.stage === 'loading') return tx('dnsfilter', 'model.updatingTheListsPuttingItInUse');
+  return tx('dnsfilter', 'model.updatingTheLists');
 }
 
 /** ", 12 lines not understood", when the router said how many. */
 const notUnderstood = (r: ListResult, before: string, after: string): string => {
   const n = r.not_understood ?? 0;
-  return n === 0 ? '' : `${before}${n.toLocaleString('en')} ${n === 1 ? 'line' : 'lines'} not understood${after}`;
+  return n === 0
+    ? ''
+    : tx('dnsfilter', 'model.linesNotUnderstood', {
+        before,
+        count: n,
+        after,
+      });
 };
 
-/** Distinguish a rejected list from a failed download. */
+/** Distinguish a rejected list, or a pasted one that's gone, from a failed download. */
 const failedText = (r: ListResult): string => {
-  if (r.reason === 'rule-limit') return reasonText(r.reason);
-  if (r.reason === 'no-rules') return `nothing in it could be used${notUnderstood(r, ' (', ')')}`;
-  return `couldn’t fetch it${r.reason === null ? '' : ` (${reasonText(r.reason)})`}`;
+  if (r.reason === 'rule-limit' || r.reason === 'unreadable') return reasonText(r.reason);
+  if (r.reason === 'no-rules') return tx('dnsfilter', 'model.nothingInItCouldBeUsed', { value: notUnderstood(r, ' (', ')') });
+  return tx('dnsfilter', 'model.couldntFetchIt', { value: r.reason === null ? '' : ` (${reasonText(r.reason)})` });
 };
 
 /** A list's last result, in words. */
 export function resultText(r: ListResult | null, leftOutSince: number | null): string {
   if (leftOutSince !== null)
-    return `Not in use: ${r?.verdict === 'failed' ? failedText(r) : 'it didn’t work at an earlier update'}`;
-  if (r === null) return 'Not fetched yet';
-  if (r.verdict === 'good') return r.rules === null ? 'Fine' : `${r.rules.toLocaleString('en')} rules`;
+    return tx('dnsfilter', 'model.notInUse', {
+      value: r?.verdict === 'failed' ? failedText(r) : tx('dnsfilter', 'model.itDidntWorkAtAnEarlierUpdate'),
+    });
+  if (r === null) return tx('dnsfilter', 'model.notFetchedYet');
+  if (r.verdict === 'good')
+    return r.rules === null ? tx('dnsfilter', 'model.fine') : tx('dnsfilter', 'model.ruleCount', { count: r.rules });
   // mostly not understood rather than shrunk: what came, as it is
   if (r.verdict === 'suspect' && r.reason === 'garbled')
-    return r.rules === null ? 'Mostly not understood' : `${r.rules.toLocaleString('en')} rules${notUnderstood(r, ', ', '')}`;
-  if (r.verdict === 'suspect') return 'Much smaller than before: kept the last good one';
+    return r.rules === null
+      ? tx('dnsfilter', 'model.mostlyNotUnderstood')
+      : tx('dnsfilter', 'model.ruleCount', { count: r.rules }) + notUnderstood(r, ', ', '');
+  if (r.verdict === 'suspect') return tx('dnsfilter', 'model.muchSmallerThanBeforeKeptTheLast');
   const text = failedText(r);
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
@@ -458,28 +519,53 @@ export function listUpdate(
 
 /** A moment in words: 9 Dec at 04:17 (epoch seconds, this browser's clock). */
 export const whenText = (at: number): string =>
-  `${new Date(at * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} at ${clockText(at, false)}`;
+  tx('dnsfilter', 'model.when', {
+    date: new Date(at * 1000).toLocaleDateString(formatLocale(), { day: 'numeric', month: 'short' }),
+    time: clockText(at, false),
+  });
 
 /** A list's last update, in words: what happened, and when. */
 export function lastUpdateText(r: ListResult | null, leftOutSince: number | null, at: number | undefined): string {
   const what = resultText(r, leftOutSince);
-  if (leftOutSince !== null) return `${what}, since ${whenText(leftOutSince)}`;
+  if (leftOutSince !== null) return tx('dnsfilter', 'model.since', { what, value: whenText(leftOutSince) });
   if (r === null || at === undefined) return what;
-  if (r.verdict === 'good') return `Fetched on ${whenText(at)}${r.rules === null ? '' : `: ${what}`}`;
-  return `${what}, on ${whenText(at)}`;
+  if (r.verdict === 'good')
+    return tx('dnsfilter', 'model.fetchedOn', { value: whenText(at), value2: r.rules === null ? '' : `: ${what}` });
+  return tx('dnsfilter', 'model.on', { what, value: whenText(at) });
 }
 
 /** Why a list didn't come (its fetch's word), or came with nothing usable. */
 const REASONS: Record<string, string> = {
-  start: 'the router’s fetching program didn’t run',
-  network: 'no answer from its address',
-  html: 'a web page, not a list',
-  'no-rules': 'no rules in it',
-  'rule-limit': 'too many rules to load the whole list',
-  'too-large': 'too large',
-  'too-slow': 'too slow',
-  ratio: 'not a plain list',
-  gzip: 'damaged',
+  get start(): string {
+    return tx('dnsfilter', 'model.theRoutersFetchingProgramDidntRun');
+  },
+  get network(): string {
+    return tx('dnsfilter', 'model.noAnswerFromItsAddress');
+  },
+  get html(): string {
+    return tx('dnsfilter', 'model.aWebPageNotAList');
+  },
+  get 'no-rules'(): string {
+    return tx('dnsfilter', 'model.noRulesInIt');
+  },
+  get 'rule-limit'(): string {
+    return tx('dnsfilter', 'model.tooManyRulesToLoadTheWhole');
+  },
+  get 'too-large'(): string {
+    return tx('dnsfilter', 'model.tooLarge');
+  },
+  get 'too-slow'(): string {
+    return tx('dnsfilter', 'model.tooSlow');
+  },
+  get ratio(): string {
+    return tx('dnsfilter', 'model.notAPlainList');
+  },
+  get gzip() {
+    return tx('dnsfilter', 'model.damaged');
+  },
+  get unreadable(): string {
+    return tx('dnsfilter', 'model.itCouldntBeRead');
+  },
 };
 
 export const reasonText = (reason: string): string => REASONS[reason] ?? reason;
@@ -497,29 +583,57 @@ export interface TrialOutcome {
  */
 export function unkeepable(t: TrialOutcome): string | undefined {
   if (t.result === null) {
-    const why = t.failed === null ? 'it couldn’t be read' : reasonText(t.failed);
+    const why = t.failed === null ? tx('dnsfilter', 'model.itCouldntBeRead') : reasonText(t.failed);
     return `${why.charAt(0).toUpperCase()}${why.slice(1)}.`;
   }
-  if (t.result.rules === 0) return 'There’s no rule in it the filter can use, so it would fail at every update.';
+  if (t.result.rules === 0) return tx('dnsfilter', 'model.theresNoRuleInItTheFilter');
   return undefined;
 }
 
 /** What a line of your own rules wasn't taken for, in words. */
 const SKIPS: Record<string, string> = {
-  'rule-limit': 'the 10,000 rule limit was reached',
-  'top-level': 'a whole top-level name (.com, .net…) can’t be blocked',
-  regex: 'patterns (/…/) aren’t supported',
-  cosmetic: 'page-element rules are for browsers, not DNS',
-  path: 'a rule on a page’s path can’t apply to DNS',
-  address: 'an address, not a name',
-  'inner-wildcard': '* only at the start of a name',
-  'invalid-name': 'not a name',
-  option: 'an option DNS can’t follow',
-  syntax: 'not understood',
-  'too-long': 'too long',
-  'non-ascii': 'write the name in plain letters (xn--…)',
-  rewrite: 'rewrites aren’t supported',
-  protected: 'this name can’t be blocked',
+  get 'rule-limit'(): string {
+    return tx('dnsfilter', 'model.the10000RuleLimitWasReached');
+  },
+  get 'top-level'(): string {
+    return tx('dnsfilter', 'model.aWholeTopLevelNameComNet');
+  },
+  get regex(): string {
+    return tx('dnsfilter', 'model.patternsArentSupported');
+  },
+  get cosmetic(): string {
+    return tx('dnsfilter', 'model.pageElementRulesAreForBrowsersNot');
+  },
+  get path() {
+    return tx('dnsfilter', 'model.pathRule');
+  },
+  get address(): string {
+    return tx('dnsfilter', 'model.anAddressNotAName');
+  },
+  get 'inner-wildcard'(): string {
+    return tx('dnsfilter', 'model.onlyAtTheStartOfAName');
+  },
+  get 'invalid-name'(): string {
+    return tx('dnsfilter', 'model.notAName');
+  },
+  get option(): string {
+    return tx('dnsfilter', 'model.anOptionDNSCantFollow');
+  },
+  get syntax(): string {
+    return tx('dnsfilter', 'model.notUnderstood2');
+  },
+  get 'too-long'(): string {
+    return tx('dnsfilter', 'model.tooLong');
+  },
+  get 'non-ascii'(): string {
+    return tx('dnsfilter', 'model.writeTheNameInPlainLettersXn');
+  },
+  get rewrite(): string {
+    return tx('dnsfilter', 'model.rewritesArentSupported');
+  },
+  get protected(): string {
+    return tx('dnsfilter', 'model.thisNameCantBeBlocked');
+  },
 };
 
 export const skipText = (reason: string): string => SKIPS[reason] ?? reason;
@@ -538,9 +652,7 @@ export const sentBytes = (text: string): number => new TextEncoder().encode(JSON
 /** Why a text can't be sent, your own rules or a list's: too long; undefined when it can. */
 export function tooLongText(text: string, what: 'rules' | 'list'): string | undefined {
   if (sentBytes(text) <= SEND_MOST) return undefined;
-  return what === 'list'
-    ? 'Too long to send to the router: a list pasted or from a file can be about 60 KB at most. Give its address instead.'
-    : 'Too long to send to the router: your own rules can be about 60 KB at most.';
+  return what === 'list' ? tx('dnsfilter', 'model.tooLongToSendToTheRouter') : tx('dnsfilter', 'model.tooLongToSendToTheRouter2');
 }
 
 /**
@@ -654,7 +766,7 @@ export function lookupsSeries(
   const five = hours.five_minutes;
   if (five === undefined) {
     const series = hourSeries(hours, readAt);
-    return { ...series, step: 3600, span: '24 hours', dots: series.asked.length < FEW_HOURS };
+    return { ...series, step: 3600, span: tx('dnsfilter', 'model.24Hours'), dots: series.asked.length < FEW_HOURS };
   }
   const spanHours = Math.min(24, Math.max(1, Math.ceil(five.now / 3600)));
   const newest = Math.floor(five.now / five.secs);
@@ -671,7 +783,7 @@ export function lookupsSeries(
     asked,
     blocked,
     step: five.secs,
-    span: spanHours === 1 ? '1 hour' : `${String(spanHours)} hours`,
+    span: tx('dnsfilter', 'model.hours', { count: spanHours }),
     dots: asked.length < FEW_FIVES,
   };
 }
@@ -704,7 +816,10 @@ export function lookupsView(hours: Parameters<typeof lookupsSeries>[0], readAt: 
     totals,
     blockedFigure: totals.asked === 0 ? formatNumber(totals.blocked) : `${formatNumber(totals.blocked)} · ${totals.share}`,
     last,
-    label: `Lookups and blocked lookups ${series.step >= 3600 ? 'per hour' : 'every five minutes'} over the last ${last}`,
+    label: tx('dnsfilter', 'model.lookupsAndBlockedLookupsOverTheLast', {
+      value: series.step >= 3600 ? tx('dnsfilter', 'model.perHour') : tx('dnsfilter', 'model.everyFiveMinutes'),
+      last,
+    }),
     since: countingSince(hours.now, readAt, series.step),
   };
 }
@@ -721,7 +836,11 @@ export function insightsParts(size: { w: number; h: number }): { lists: boolean;
 
 /** How often the chart gains a point, in words: `step` seconds apart. */
 const everyText = (step: number): string =>
-  step >= 3600 ? 'each hour' : step === 300 ? 'every five minutes' : `every ${String(step / 60)} minutes`;
+  step >= 3600
+    ? tx('dnsfilter', 'model.eachHour')
+    : step === 300
+      ? tx('dnsfilter', 'model.everyFiveMinutes')
+      : tx('dnsfilter', 'model.everyMinutes', { value: String(step / 60) });
 
 /**
  * Under the chart while the front has counted for less than a day (`now`,
@@ -733,7 +852,11 @@ export function countingSince(now: number, readAt: number, step: number): string
   if (now >= DAY) return undefined;
   const start = frontTime(0, now, readAt);
   const today = new Date(start * 1000).toDateString() === new Date(readAt * 1000).toDateString();
-  return `Counting since ${clockText(start, false)} ${today ? 'today' : 'yesterday'}, when the filter last started. The chart gains a point ${everyText(step)}, and starts again when the filter restarts.`;
+  return tx('dnsfilter', 'model.countingSinceWhenTheFilterLastStarted', {
+    value: clockText(start, false),
+    value2: today ? tx('dnsfilter', 'model.today') : tx('dnsfilter', 'model.yesterday'),
+    value3: everyText(step),
+  });
 }
 
 /** Named selectors in mfdns-types, with the common lookups first in Check a name. */
@@ -777,19 +900,37 @@ const TYPES = new Map<number, string>(CHECK_TYPES);
 export const typeName = (type: number): string => TYPES.get(type) ?? String(type);
 
 const OUTCOMES: Record<string, string> = {
-  blocked: 'Blocked',
-  observed: 'Would be blocked',
-  allowed: 'Let through',
-  forwarded: 'Looked up',
-  paused: 'Let through, paused',
-  special: 'Answered by the router',
-  failed: 'Couldn’t be looked up',
+  get blocked(): string {
+    return tx('dnsfilter', 'insights.blocked');
+  },
+  get observed(): string {
+    return tx('dnsfilter', 'model.wouldBeBlocked');
+  },
+  get allowed(): string {
+    return tx('dnsfilter', 'model.letThrough');
+  },
+  get forwarded(): string {
+    return tx('dnsfilter', 'model.lookedUp');
+  },
+  get paused(): string {
+    return tx('dnsfilter', 'model.letThroughPaused');
+  },
+  get special(): string {
+    return tx('dnsfilter', 'model.answeredByTheRouter');
+  },
+  get rewritten(): string {
+    return tx('dnsfilter', 'model.safeResults');
+  },
+  get failed(): string {
+    return tx('dnsfilter', 'model.couldntBeLookedUp');
+  },
 };
 
-/** What became of a lookup, in words, with the lists that blocked it (or let it through). */
-export function outcomeText(outcome: string, lists: readonly string[]): string {
+/** What became of a lookup, in words, with the lists that blocked it (or let it through), or the apps. */
+export function outcomeText(outcome: string, lists: readonly string[], apps: readonly string[] = []): string {
+  if (outcome === 'app') return tx('dnsfilter', 'model.appBlocked', { apps: apps.join(', ') });
   const what = OUTCOMES[outcome] ?? outcome;
-  return lists.length > 0 ? `${what} by ${lists.join(', ')}` : what;
+  return lists.length > 0 ? tx('dnsfilter', 'model.byLists', { what, lists: lists.join(', ') }) : what;
 }
 
 /** How long an answer took: 0.4 ms, 12 ms, 1.2 s. */

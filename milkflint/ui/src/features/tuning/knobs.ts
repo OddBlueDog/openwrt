@@ -1,12 +1,7 @@
+import { tx } from '@/i18n/core';
 // MilkFlint's latency settings on the Performance Tuning page, as milkflint
 // options (router side: features/tuning/init and the scripts it runs).
 // Unset is what the image does:
-// - steering.wifi_all "0": with RSS, the Wi-Fi driver's threads keep to
-//   CPUs 1-3 (unset: every CPU);
-// - steering.rings_rt "0": the RSS rings' receive threads at normal priority
-//   (unset: real-time);
-// - steering.lan_rps "0": with RSS, the switch port's ring 0 stays on
-//   CPU 0 (unset or an older image's "1": handed on to CPUs 1-3);
 // - steering.pdma_stag "1": the frame engine reads the switch's tag (its
 //   CDMP special tag), so RSS may spread what the LAN ports receive over the
 //   rings too (mtk_eth's pdma_stag; unset: off);
@@ -36,10 +31,6 @@
 import { z } from 'zod';
 
 export const knobFields = z.object({
-  wifiAll: z.boolean(),
-  ringsRt: z.boolean(),
-  /** With RSS, the LAN ports' packets handed on to CPUs 1-3 */
-  lanRps: z.boolean(),
   /** experimental: the frame engine reads the switch's tag, so RSS may spread the LAN ports */
   pdmaStag: z.boolean(),
   /** experimental: each receive ring picks its own interrupt delay */
@@ -62,9 +53,6 @@ export const knobFields = z.object({
 export type Knobs = z.infer<typeof knobFields>;
 
 export const knobDefaults: Knobs = {
-  wifiAll: true,
-  ringsRt: true,
-  lanRps: true,
   pdmaStag: false,
   rxDimPerRing: false,
   qdmaTxDim: false,
@@ -139,9 +127,6 @@ function voAggrOf(value: string | undefined): string {
 /** The settings as the router's scripts read them: whatever they'd ignore is the default. */
 export function readKnobs(get: Get): Knobs {
   return {
-    wifiAll: get('steering', 'wifi_all') !== '0',
-    ringsRt: get('steering', 'rings_rt') !== '0',
-    lanRps: get('steering', 'lan_rps') !== '0',
     // only "1", as packet-steering.sh and eth-dim take them
     pdmaStag: get('steering', 'pdma_stag') === '1',
     rxDimPerRing: get('steering', 'rx_dim_per_ring') === '1',
@@ -158,9 +143,6 @@ export function readKnobs(get: Get): Knobs {
 /** The milkflint options for the settings, by section; undefined is unset, the default. */
 export interface KnobOptions {
   steering: {
-    wifi_all: string | undefined;
-    rings_rt: string | undefined;
-    lan_rps: string | undefined;
     pdma_stag: string | undefined;
     rx_delay: string | undefined;
     rx_dim_per_ring: string | undefined;
@@ -173,9 +155,6 @@ export interface KnobOptions {
 export function knobOptions(k: Knobs): KnobOptions {
   return {
     steering: {
-      wifi_all: k.wifiAll ? undefined : '0',
-      rings_rt: k.ringsRt ? undefined : '0',
-      lan_rps: k.lanRps ? undefined : '0',
       pdma_stag: k.pdmaStag ? '1' : undefined,
       rx_delay: k.rxDelay === '' ? undefined : k.rxDelay,
       rx_dim_per_ring: k.rxDimPerRing ? '1' : undefined,
@@ -204,18 +183,18 @@ export function knobSectionsChanged(a: Knobs, b: Knobs): Set<'steering' | 'cake'
 /** "80 µs", "No limit (up to 260 µs)" */
 export function rxDelayLabel(value: string | number): string {
   const us = value === '' ? RX_DELAY_DEFAULT : Number(value);
-  return us === 0 ? 'No limit (up to 260 µs)' : `${String(us)} µs`;
+  return us === 0 ? tx('tuning', 'knob.rxDelay.noLimit') : `${String(us)} µs`;
 }
 
 /** A choice of voice queue aggregation */
 export function voAggrLabel(value: string): string {
-  return value === '0' ? 'Off, as stock OpenWrt' : 'On (default)';
+  return value === '0' ? tx('tuning', 'knob.voAggr.off') : tx('tuning', 'knob.voAggr.on');
 }
 
 /** "15 sends" */
 export function retriesLabel(value: string | number): string {
   const n = value === '' ? RETRIES_DEFAULT : Number(value);
-  return `${String(n)} send${n === 1 ? '' : 's'}`;
+  return tx('tuning', 'knob.retries', { n });
 }
 
 /** How long a download ignores the marks before it's dropped from, at CAKE's
@@ -223,13 +202,15 @@ export function retriesLabel(value: string | number): string {
  * 2 * rtt * sqrt(n) of marks, "about 0.6 s" for 8 */
 function ecnDropTime(n: number): string {
   const s = 0.2 * Math.sqrt(n);
-  return `about ${s < 10 ? s.toFixed(1) : String(Math.round(s))} s`;
+  return tx('tuning', 'knobs.aboutS', { value: s < 10 ? s.toFixed(1) : String(Math.round(s)) });
 }
 
 /** "After 8 ignored marks, about 0.6 s", "Never: always marks" */
 export function ecnDropLabel(value: string | number): string {
   const n = value === '' ? ECN_DROP_DEFAULT : Number(value);
-  return n === 0 ? 'Never: always marks' : `After ${String(n)} ignored marks, ${ecnDropTime(n)}`;
+  return n === 0
+    ? tx('tuning', 'knob.ecnDrop.never')
+    : tx('tuning', 'knobs.afterIgnoredMarks', { n: String(n), value: ecnDropTime(n) });
 }
 
 /** "2.5", with no more decimals than it needs */
@@ -243,36 +224,21 @@ function msText(ms: number): string {
  */
 export function l4sLabel(value: string | number, targetMs: number | null): string {
   const percent = value === '' ? L4S_DEFAULT : Number(value);
-  if (percent === 0) return 'Off: only CAKE’s classic marks';
-  if (targetMs === null) return `From ${String(percent)}% of Smart Queue’s target, every packet by twice that`;
+  if (percent === 0) return tx('tuning', 'knob.l4s.off');
+  if (targetMs === null) return tx('tuning', 'knobs.fromOfSmartQueuesTargetEveryPacket', { percent: String(percent) });
   const from = (targetMs * percent) / 100;
-  return `From ${msText(from)} ms, every packet by ${msText(2 * from)} ms`;
+  return tx('tuning', 'knobs.fromMsEveryPacketByMs', { value: msText(from), value2: msText(2 * from) });
 }
 
 /** What sch_cake does with L4S traffic now, from its l4s_ramp (null: not loaded, or without the parameter) */
 export function l4sNow(ramp: number | null, loaded: boolean, targetMs: number | null): string {
-  if (ramp === null) return loaded ? 'Not in this image' : 'Smart Queue hasn’t run since the router started';
-  return ramp === 0 ? 'Only CAKE’s classic marks (as CAKE upstream)' : l4sLabel(ramp, targetMs);
+  if (ramp === null) return loaded ? tx('tuning', 'now.notInImage') : tx('tuning', 'knob.notRun');
+  return ramp === 0 ? tx('tuning', 'knob.l4s.upstream') : l4sLabel(ramp, targetMs);
 }
 
 /** What an experimental on/off driver setting does now: null where the image lacks it */
 export function switchNow(on: boolean | null): string {
-  return on === null ? 'Not in this image' : on ? 'On' : 'Off';
-}
-
-/** Where what the LAN ports receive goes now, from the CPUs the switch port hands it on to (null: no switch port) */
-export function lanRpsNow(cpus: readonly number[] | null): string {
-  if (cpus === null) return 'No switch port in this image';
-  if (cpus.length === 0) return 'Stays on the CPU it arrives on';
-  const ranges: string[] = [];
-  let i = 0;
-  while (i < cpus.length) {
-    let j = i;
-    while (j + 1 < cpus.length && (cpus[j + 1] ?? 0) === (cpus[j] ?? 0) + 1) j++;
-    ranges.push(i === j ? String(cpus[i]) : `${String(cpus[i])}–${String(cpus[j])}`);
-    i = j + 1;
-  }
-  return `Handed on to ${cpus.length === 1 ? 'CPU' : 'CPUs'} ${ranges.join(', ')}`;
+  return on === null ? tx('tuning', 'now.notInImage') : on ? tx('common', 'enabled') : tx('tuning', 'now.offload.off');
 }
 
 /** mac80211's own total for a radio's AQL, µs */
@@ -301,15 +267,15 @@ export function aqlAutoTotal(high: number, ownLimits: boolean): number {
 /** What's wrong with a total under this high limit; undefined if nothing is */
 export function aqlTotalError(total: AqlTotal, custom: string, high: number): string | undefined {
   if (total === 'auto') return undefined;
-  if (total === 'own') return high > AQL_OWN_TOTAL ? 'At least the high limit.' : undefined;
-  if (!/^\d{1,6}$/.test(custom) || Number(custom) > 50_000) return 'Whole microseconds, up to 50,000.';
-  return Number(custom) < high ? 'At least the high limit: less would hold back a device on its own.' : undefined;
+  if (total === 'own') return high > AQL_OWN_TOTAL ? tx('tuning', 'error.totalAtLeastHigh') : undefined;
+  if (!/^\d{1,6}$/.test(custom) || Number(custom) > 50_000) return tx('tuning', 'error.totalRange');
+  return Number(custom) < high ? tx('tuning', 'error.totalBelowHigh') : undefined;
 }
 
 /** What sch_cake does now, from its ecn_fail_count (null: not loaded, or without the parameter) */
 export function ecnNow(count: number | null, loaded: boolean): string {
-  if (count === null) return loaded ? 'Not in this image' : 'Smart Queue hasn’t run since the router started';
+  if (count === null) return loaded ? tx('tuning', 'now.notInImage') : tx('tuning', 'knob.notRun');
   return count === 0
-    ? 'Marks every ECN download (as CAKE upstream)'
-    : `Drops from ECN downloads after ${String(count)} ignored marks (${ecnDropTime(count)})`;
+    ? tx('tuning', 'knob.ecn.marks')
+    : tx('tuning', 'knobs.dropsFromECNDownloadsAfterIgnoredMarks', { count: String(count), value: ecnDropTime(count) });
 }

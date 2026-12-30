@@ -1,0 +1,17 @@
+{
+  "byte": "{value} o",
+  "kilobyte": "{value} ko",
+  "megabyte": "{value} Mo",
+  "gigabyte": "{value} Go",
+  "terabyte": "{value} To",
+  "rate.bit": "{value} bit/s",
+  "rate.kbit": "{value} kbit/s",
+  "rate.mbit": "{value} Mbit/s",
+  "rate.gbit": "{value} Gbit/s",
+  "rateOf.bit": "{value} sur {limit} bit/s",
+  "rateOf.kbit": "{value} sur {limit} kbit/s",
+  "rateOf.mbit": "{value} sur {limit} Mbit/s",
+  "rateOf.gbit": "{value} sur {limit} Gbit/s",
+  "label.mbit": "Mbit/s",
+  "second": "{value} s"
+}

@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { useMacVendor } from '@/lib/mac-vendor';
+import { T } from '@/i18n/react';
 // Busiest devices: all of them, those on the Wi-Fi or those on a cable,
 // busiest first: what each is downloading and uploading now, and for the
 // Wi-Fi ones their signal, link speeds and how long they've been connected.
@@ -5,7 +8,8 @@
 // figures. Which devices is a switch in its heading (busy.ts keeps it).
 import { EthernetPortIcon, MonitorSmartphoneIcon } from 'lucide-react';
 import { type ReactElement, useMemo } from 'react';
-import { SignalBars, SNR_HINT } from '@/components/charts/signal-bars';
+import { snrHint } from '@/lib/snr';
+import { SignalBars } from '@/components/charts/signal-bars';
 import { CopyButton } from '@/components/copy-button';
 import { type Column, DataTable } from '@/components/data-table';
 import { Segmented } from '@/components/ui/segmented';
@@ -15,7 +19,7 @@ import { pageLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
 import { deviceLabel } from '../clients/model';
 import { busyFilter, useBusyDevices } from './busy';
-import type { BusyDevice, BusyFilter } from './model';
+import { type BusyDevice, type BusyFilter, displayBand } from './model';
 import type { Client, Dashboard } from './use-dashboard';
 import { useFit } from './fit';
 import { OffNote, Way, Widget, WidgetLink } from './widget';
@@ -29,20 +33,19 @@ const label = (c: Client): string => deviceLabel(c.name);
 function whereTheNameIsFrom(c: Client): string {
   switch (c.nameFrom) {
     case 'you':
-      return 'You named it on All devices.';
+      return tx('dashboard', 'clients.from.you');
     case 'device':
-      return 'It sent this name when it asked for an address.';
+      return tx('dashboard', 'clients.from.device');
     case 'router':
-      return 'The router knows it by this name.';
+      return tx('dashboard', 'clients.from.router');
     case undefined:
-      return c.privateMac
-        ? 'It sent no name, and its private address doesn’t say who made it. You can name it on All devices.'
-        : 'It sent no name. You can name it on All devices.';
+      return c.privateMac ? tx('dashboard', 'clients.from.nonePrivate') : tx('dashboard', 'clients.from.none');
   }
 }
 
 /** What the row doesn't already show. */
 function Details({ c }: { c: Client }): ReactElement {
+  const vendor = useMacVendor(c.mac);
   return (
     <TooltipContent side="bottom" align="start" className="max-w-sm text-pretty">
       <p className="font-medium">{label(c)}</p>
@@ -52,10 +55,16 @@ function Details({ c }: { c: Client }): ReactElement {
         <dd className="flex flex-wrap items-center gap-x-1">
           <span className="inline-flex items-center gap-1">
             <span className="font-mono">{c.mac}</span>
-            <CopyButton value={c.mac} label="MAC address" tone="inverted" />
+            <CopyButton value={c.mac} label={tx('dashboard', 'clientsCard.mACAddress')} tone="inverted" />
           </span>
-          {c.privateMac && <span className="opacity-70">· private</span>}
+          {c.privateMac && <span className="opacity-70">{tx('dashboard', 'clientsCard.private')}</span>}
         </dd>
+        {vendor !== undefined && (
+          <>
+            <dt className="opacity-70">{tx('diagnostics', 'neighboursPanel.vendor')}</dt>
+            <dd className="wrap-anywhere">{vendor}</dd>
+          </>
+        )}
         {c.generation !== undefined && c.generation > 0 && (
           <>
             <dt className="opacity-70">Wi-Fi</dt>
@@ -64,28 +73,34 @@ function Details({ c }: { c: Client }): ReactElement {
         )}
         {c.ssid !== undefined && (
           <>
-            <dt className="opacity-70">Network</dt>
+            <dt className="opacity-70">{tx('dashboard', 'clients.network')}</dt>
             <dd>{c.ssid}</dd>
           </>
         )}
         {c.reservedIps.length === 1 && (
           <>
-            <dt className="opacity-70">Address</dt>
+            <dt className="opacity-70">{tx('dashboard', 'clients.address')}</dt>
             <dd className="flex flex-wrap items-center gap-1">
-              <span>Reserved: always gets {c.reservedIps[0]}</span>
-              <CopyButton value={c.reservedIps[0] ?? ''} label="reserved IP address" tone="inverted" />
+              <span>
+                <T ns="dashboard" k="clientsCard.reservedAlwaysGets" values={{ value: c.reservedIps[0] }} />
+              </span>
+              <CopyButton
+                value={c.reservedIps[0] ?? ''}
+                label={tx('dashboard', 'clientsCard.reservedIPAddress')}
+                tone="inverted"
+              />
             </dd>
           </>
         )}
         {c.reservedIps.length > 1 && (
           <>
-            <dt className="opacity-70">Addresses</dt>
+            <dt className="opacity-70">{tx('dashboard', 'clientsCard.addresses')}</dt>
             <dd className="flex flex-col gap-0.5">
-              <span>Reserved, one on each network:</span>
+              <span>{tx('dashboard', 'clientsCard.reservedOneOnEachNetwork')}</span>
               {c.reservedIps.map((ip) => (
                 <span key={ip} className="flex items-center gap-1">
                   <span className="font-mono">{ip}</span>
-                  <CopyButton value={ip} label={`reserved IP address ${ip}`} tone="inverted" />
+                  <CopyButton value={ip} label={tx('dashboard', 'clientsCard.reservedIPAddress2', { ip })} tone="inverted" />
                 </span>
               ))}
             </dd>
@@ -98,7 +113,7 @@ function Details({ c }: { c: Client }): ReactElement {
               {c.ipv6.map((a) => (
                 <div key={a} className="flex items-start gap-1">
                   <span className="min-w-0 break-all">{a}</span>
-                  <CopyButton value={a} label="IPv6 address" tone="inverted" className="mt-0.5" />
+                  <CopyButton value={a} label={tx('dashboard', 'clientsCard.iPv6Address')} tone="inverted" className="mt-0.5" />
                 </div>
               ))}
             </dd>
@@ -106,9 +121,13 @@ function Details({ c }: { c: Client }): ReactElement {
         )}
         {c.txBytes !== undefined && c.rxBytes !== undefined && (
           <>
-            <dt className="opacity-70">Since joining</dt>
+            <dt className="opacity-70">{tx('dashboard', 'clients.sinceJoining')}</dt>
             <dd className="tabular">
-              {formatBytes(c.txBytes)} down · {formatBytes(c.rxBytes)} up
+              <T
+                ns="dashboard"
+                k="clientsCard.downUp"
+                values={{ value: formatBytes(c.txBytes), value2: formatBytes(c.rxBytes) }}
+              />
             </dd>
           </>
         )}
@@ -119,18 +138,17 @@ function Details({ c }: { c: Client }): ReactElement {
 
 /** A wired device's tooltip: where its figures come from. */
 function WiredDetails({ d }: { d: BusyDevice }): ReactElement {
+  const vendor = useMacVendor(d.key);
   return (
     <TooltipContent side="bottom" align="start" className="max-w-sm text-pretty">
       <p className="font-medium">{deviceLabel(d.name)}</p>
-      <p className="mt-0.5 opacity-80">
-        On Ethernet. Its figures are what passes through the router, from its connections: traffic to another device on your
-        network doesn’t count.
-      </p>
+      <p className="mt-0.5 opacity-80">{tx('dashboard', 'clientsCard.onEthernetItsFiguresAreWhatPasses')}</p>
+      {vendor !== undefined && <p className="mt-1 wrap-anywhere">{vendor}</p>}
       {d.key !== d.ip && (
         <p className="mt-2 flex items-center gap-1">
           <span className="opacity-70">MAC</span>
           <span className="font-mono">{d.key}</span>
-          <CopyButton value={d.key} label="MAC address" tone="inverted" />
+          <CopyButton value={d.key} label={tx('dashboard', 'clientsCard.mACAddress')} tone="inverted" />
         </p>
       )}
     </TooltipContent>
@@ -147,7 +165,7 @@ function Name({ d }: { d: BusyDevice }): ReactElement {
     <div className="flex min-w-0 items-center gap-3">
       <Tooltip>
         <TooltipTrigger
-          aria-label={`About ${label}`}
+          aria-label={tx('dashboard', 'clientsCard.about', { label })}
           className="flex size-8 shrink-0 cursor-default items-center justify-center rounded-full bg-secondary"
         >
           {/* the kind of device isn't known: a neutral one, not a phone for everything */}
@@ -171,9 +189,16 @@ function Name({ d }: { d: BusyDevice }): ReactElement {
         </Tooltip>
         <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground tabular">
           <span className="truncate">
-            {c === undefined ? 'Ethernet' : (c.band ?? 'Wi-Fi')} · {d.ip ?? d.key}
+            {c === undefined ? tx('dashboard', 'clientsCard.ethernet') : displayBand(c.band ?? 'Wi-Fi')} · {d.ip ?? d.key}
           </span>
-          <CopyButton value={d.ip ?? d.key} label={d.ip !== undefined ? `${label} IP address` : `${label} MAC address`} />
+          <CopyButton
+            value={d.ip ?? d.key}
+            label={
+              d.ip !== undefined
+                ? tx('dashboard', 'clientsCard.iPAddress', { label })
+                : tx('dashboard', 'clientsCard.mACAddress2', { label })
+            }
+          />
         </div>
       </div>
     </div>
@@ -206,8 +231,8 @@ function Signal({ c }: { c: Client }): ReactElement {
       <span className="flex flex-col text-xs leading-tight whitespace-nowrap">
         <span>{c.signal === undefined ? '—' : `${String(c.signal)} dBm`}</span>
         {c.snr !== undefined && (
-          <span className="cursor-help text-muted-foreground" title={SNR_HINT}>
-            SNR {String(c.snr)} dB
+          <span className="cursor-help text-muted-foreground" title={snrHint()}>
+            <T ns="dashboard" k="clients.snr" values={{ snr: String(c.snr) }} />
           </span>
         )}
       </span>
@@ -234,8 +259,12 @@ function Link({ c, stacked = false }: { c: Client; stacked?: boolean }): ReactEl
         </span>
       </TooltipTrigger>
       <TooltipContent>
-        <div>To device: {c.txDescription ?? 'unknown'}</div>
-        <div>From device: {c.rxDescription ?? 'unknown'}</div>
+        <div>
+          {tx('dashboard', 'clientsCard.toDevice')} {c.txDescription ?? tx('dashboard', 'clients.link.unknown')}
+        </div>
+        <div>
+          {tx('dashboard', 'clientsCard.fromDevice')} {c.rxDescription ?? tx('dashboard', 'clients.link.unknown')}
+        </div>
       </TooltipContent>
     </Tooltip>
   );
@@ -254,32 +283,30 @@ const onWifi = (d: BusyDevice, show: (c: Client) => ReactElement | string): Reac
  */
 function columnsFor(most: number, filter: BusyFilter): Column<BusyDevice>[] {
   const all: Column<BusyDevice>[] = [
-    { label: 'Device', cell: (d) => <Name d={d} />, className: 'w-full max-w-0' },
-    { label: 'Now', cell: (d) => <Traffic c={d} most={most} />, className: 'w-32 min-w-32' },
+    { label: tx('dashboard', 'clients.col.device'), cell: (d) => <Name d={d} />, className: 'w-full max-w-0' },
+    { label: tx('dashboard', 'chart.now'), cell: (d) => <Traffic c={d} most={most} />, className: 'w-32 min-w-32' },
   ];
   if (filter === 'lan') return all;
   return [
     ...all,
-    { label: 'Signal', cell: (d) => onWifi(d, (c) => <Signal c={c} />) },
+    { label: tx('dashboard', 'clients.col.signal'), cell: (d) => onWifi(d, (c) => <Signal c={c} />) },
     {
-      label: 'Link',
+      label: tx('dashboard', 'clients.col.link'),
       header: (
         <>
-          Link <Way dir="down" /> / <Way dir="up" />
+          {tx('dashboard', 'clients.col.link')} <Way dir="down" /> / <Way dir="up" />
         </>
       ),
-      title: 'The link speeds the radios negotiated, to the device and from it',
+      title: tx('dashboard', 'clients.col.linkHint'),
       cell: (d) => onWifi(d, (c) => <Link c={c} />),
     },
     {
-      label: 'Connected',
+      label: tx('dashboard', 'state.connected'),
       cell: (d) => onWifi(d, connected),
       className: 'text-right text-xs whitespace-nowrap text-muted-foreground tabular',
     },
   ];
 }
-
-const devices = (n: number): string => `${formatNumber(n)} ${n === 1 ? 'device' : 'devices'}`;
 
 /** The foot of the card: how many are online, on the Wi-Fi (by band) and on a cable, for the filter. */
 function Totals({ d, filter }: { d: Dashboard; filter: BusyFilter }): ReactElement {
@@ -287,24 +314,28 @@ function Totals({ d, filter }: { d: Dashboard; filter: BusyFilter }): ReactEleme
   const wired = d.wired;
   const lead =
     filter === 'wifi'
-      ? `${devices(wifi)} on Wi-Fi now`
+      ? tx('dashboard', 'clients.onWifi', { count: wifi })
       : filter === 'lan'
         ? wired === undefined
-          ? 'Wired devices'
-          : `${devices(wired)} on Ethernet now`
+          ? tx('dashboard', 'clientsCard.wiredDevices')
+          : tx('dashboard', 'clients.onEthernet', { count: wired })
         : wired === undefined
-          ? `${devices(wifi)} on Wi-Fi now`
-          : `${devices(wifi + wired)} online now`;
+          ? tx('dashboard', 'clients.onWifi', { count: wifi })
+          : tx('dashboard', 'clients.online', { count: wifi + wired });
   return (
     <p className="flex flex-wrap gap-x-3 gap-y-1 border-t px-5 pt-4 text-sm text-muted-foreground">
       <span className="font-medium text-foreground">{lead}</span>
       {filter !== 'lan' &&
         perBand(d.clients).map(([band, n]) => (
           <span key={band}>
-            {band} · {formatNumber(n)}
+            {displayBand(band)} · {formatNumber(n)}
           </span>
         ))}
-      {filter === 'all' && wired !== undefined && <span>Ethernet · {formatNumber(wired)}</span>}
+      {filter === 'all' && wired !== undefined && (
+        <span>
+          <T ns="dashboard" k="clientsCard.ethernet2" values={{ value: formatNumber(wired) }} />
+        </span>
+      )}
     </p>
   );
 }
@@ -312,20 +343,35 @@ function Totals({ d, filter }: { d: Dashboard; filter: BusyFilter }): ReactEleme
 /** Devices per band, in band order. */
 function perBand(clients: Dashboard['clients']): [string, number][] {
   const bands = new Map<string, number>();
-  for (const c of clients) bands.set(c.band ?? 'Other', (bands.get(c.band ?? 'Other') ?? 0) + 1);
+  for (const c of clients)
+    bands.set(
+      c.band ?? tx('dashboard', 'clients.otherBand'),
+      (bands.get(c.band ?? tx('dashboard', 'clients.otherBand')) ?? 0) + 1,
+    );
   return [...bands].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));
 }
 
 const FILTERS: readonly { value: BusyFilter; label: string }[] = [
-  { value: 'all', label: 'All' },
+  {
+    value: 'all',
+    get label(): string {
+      return tx('dashboard', 'clientsCard.all');
+    },
+  },
   { value: 'wifi', label: 'Wi-Fi' },
   { value: 'lan', label: 'LAN' },
 ];
 
 const EMPTY: Readonly<Record<BusyFilter, string>> = {
-  all: 'No devices are online right now.',
-  wifi: 'No devices are connected to the Wi-Fi right now.',
-  lan: 'No wired device has traffic through the router right now.',
+  get all(): string {
+    return tx('dashboard', 'clientsCard.noDevicesAreOnlineRightNow');
+  },
+  get wifi(): string {
+    return tx('dashboard', 'clients.none');
+  },
+  get lan(): string {
+    return tx('dashboard', 'clientsCard.noWiredDeviceHasTrafficThroughThe');
+  },
 };
 
 export function BusiestCard({ d, rows }: { d: Dashboard; rows: 1 | 2 }): ReactElement {
@@ -337,32 +383,38 @@ export function BusiestCard({ d, rows }: { d: Dashboard; rows: 1 | 2 }): ReactEl
   const list = useFit<HTMLDivElement>();
   return (
     <Widget
-      description="Wi-Fi figures come from the radios every 2 s; wired ones from their connections through the router, every 10 s or so."
+      description={tx('dashboard', 'clientsCard.wiFiFiguresComeFromTheRadios')}
       aside={
         <>
           <Segmented
             size="xs"
-            label="Which devices"
+            label={tx('dashboard', 'clientsCard.whichDevices')}
             value={busy.filter}
             options={FILTERS}
             onChange={(f) => {
               busyFilter.save(f);
             }}
           />
-          <WidgetLink to={pageLink('clients')}>All devices</WidgetLink>
+          <WidgetLink to={pageLink('clients')}>{tx('dashboard', 'clients.allDevices')}</WidgetLink>
         </>
       }
     >
       {shown.length === 0 ? (
-        <OffNote action={busy.filter === 'wifi' ? <WidgetLink to={pageLink('wifi')}>Wi-Fi settings</WidgetLink> : null}>
-          {busy.waiting ? 'Reading the wired devices’ connections…' : EMPTY[busy.filter]}
+        <OffNote
+          action={
+            busy.filter === 'wifi' ? (
+              <WidgetLink to={pageLink('wifi')}>{tx('dashboard', 'clients.wifiSettings')}</WidgetLink>
+            ) : null
+          }
+        >
+          {busy.waiting ? tx('dashboard', 'clientsCard.readingTheWiredDevicesConnections') : EMPTY[busy.filter]}
         </OffNote>
       ) : (
         <>
           <div {...list} className="flex min-h-0 flex-1 flex-col">
             {/* a table on a wide card; on a narrow one (a phone), a card per device, every figure kept */}
             <DataTable
-              label="Busiest devices"
+              label={tx('dashboard', 'tile.busiest.title')}
               columns={columns}
               rows={shown}
               rowKey={(c) => c.key}
@@ -378,19 +430,19 @@ export function BusiestCard({ d, rows }: { d: Dashboard; rows: 1 | 2 }): ReactEl
                   {c.wifi !== undefined && (
                     <dl className="grid grid-cols-3 gap-x-3 gap-y-1">
                       <div className="flex min-w-0 flex-col gap-0.5">
-                        <dt className="text-xs text-muted-foreground">Signal</dt>
+                        <dt className="text-xs text-muted-foreground">{tx('dashboard', 'clients.col.signal')}</dt>
                         <dd>
                           <Signal c={c.wifi} />
                         </dd>
                       </div>
                       <div className="flex min-w-0 flex-col gap-0.5">
-                        <dt className="text-xs text-muted-foreground">Link</dt>
+                        <dt className="text-xs text-muted-foreground">{tx('dashboard', 'clients.col.link')}</dt>
                         <dd className="leading-tight">
                           <Link c={c.wifi} stacked />
                         </dd>
                       </div>
                       <div className="flex min-w-0 flex-col gap-0.5">
-                        <dt className="text-xs text-muted-foreground">Connected</dt>
+                        <dt className="text-xs text-muted-foreground">{tx('dashboard', 'state.connected')}</dt>
                         <dd className="text-xs tabular">{connected(c.wifi)}</dd>
                       </div>
                     </dl>

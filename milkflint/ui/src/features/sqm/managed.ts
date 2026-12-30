@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Traffic priorities (../priorities) is a page of its own and works without
 // Smart Queue. While it's on, though, the internet's queue has to sort by
 // mark, so it sets some of that queue's options and remembers what they were.
@@ -61,9 +62,7 @@ function bindingIssue(sqm: readonly Section[], line: Section | undefined, s: Sec
   if (line === undefined || (name === undefined && dev === undefined)) return undefined;
   const queues = sqm.filter((q) => q['.type'] === 'queue');
   const bound = queues.find((q) => q['.name'] === name) ?? queues.find((q) => dev !== undefined && str(q, 'interface') === dev);
-  return bound === line
-    ? undefined
-    : 'Traffic priorities refer to a different or missing queue. Check milkflint.priorities and the internet queue in LuCI.';
+  return bound === line ? undefined : tx('sqm', 'managed.trafficPrioritiesReferToADifferentOr');
 }
 
 /** `lines`: the queues that could be the internet's, the one this page edits first. */
@@ -85,8 +84,7 @@ export function prioritiesFor(
 }
 
 /** Why priorities can't be on together with a queue that shapes, while several could be the internet's. */
-export const SEVERAL_QUEUES =
-  'Several internet queues are configured, and traffic priorities work with one. Turn traffic priorities off, or check the queues’ interfaces in LuCI.';
+export const severalQueuesText = (): string => tx('sqm', 'managed.severalInternetQueuesAreConfiguredAndTraffic');
 
 const diffserv = ['besteffort', 'diffserv3', 'diffserv4', 'diffserv8', 'precedence'];
 const wash = ['wash', 'nowash'];

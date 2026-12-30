@@ -9,6 +9,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { cleanup } from 'vitest-browser-react';
 import type { ScannedNetwork } from '@/features/wifi-scan/api';
+import { NetworkSheet } from '@/features/wifi-scan/detail';
 import { NetworkList } from '@/features/wifi-scan/list';
 import type { Blip } from '@/features/wifi-scan/radar';
 import { renderWithProviders } from './render';
@@ -39,6 +40,17 @@ const blips = [
 ];
 
 afterEach(cleanup);
+
+test('a nearby access point shows its registered vendor when WPS does not name one', async () => {
+  const network = { ...net(1, 'Neighbour', 44, -70).network, bssid: 'b8:27:eb:12:34:56' };
+  const screen = await renderWithProviders(<NetworkSheet network={network} radios={[]} onClose={vi.fn()} />);
+  await expect.element(screen.getByText('Raspberry Pi Foundation')).toBeVisible();
+  await screen.rerender(
+    <NetworkSheet network={{ ...network, wps: { manufacturer: 'Acme', model: 'Model B' } }} radios={[]} onClose={vi.fn()} />,
+  );
+  await expect.element(screen.getByText('Acme Model B')).toBeVisible();
+  expect(screen.getByText('Raspberry Pi Foundation').elements()).toHaveLength(0);
+});
 
 const names = (): string[] =>
   [...document.querySelectorAll('table[aria-label="Networks"] tbody tr')].map(

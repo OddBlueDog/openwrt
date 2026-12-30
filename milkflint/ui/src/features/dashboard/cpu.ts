@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import type { ChartLine } from '@/components/charts/time-chart';
 import { CHART_SERIES } from '@/theme/contract';
 import type { Dashboard } from './readings';
@@ -15,10 +16,10 @@ export function cpuLines({ history, cores }: Pick<Dashboard, 'history' | 'cores'
   if (cores.length < 2) return [{ label: 'CPU', color: 'var(--chart-1)', points: average, area: true }];
   return [
     ...cores.map((_, i) => ({
-      label: `Core ${String(i + 1)}`,
+      label: tx('dashboard', 'cpu.core2', { value: String(i + 1) }),
       color: coreColor(i),
       points: history.map((s) => [s.t, s.cores?.[i] ?? null] as const),
     })),
-    { label: 'Average', color: AVERAGE_COLOR, points: average, primary: true },
+    { label: tx('dashboard', 'cpu.average'), color: AVERAGE_COLOR, points: average, primary: true },
   ];
 }

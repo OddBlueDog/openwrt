@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A device's panel on a page that doesn't read the devices itself (Home's
 // traffic map): they're read while it's open, and how a save went stays on
 // the page after it. Loaded when the first device is opened.
@@ -54,11 +55,11 @@ function OpenDevice({
   return (
     <EditorSheet
       title={deviceLabel(opened.name)}
-      description="How it’s connected, and its settings."
+      description={tx('clients', 'deviceOpener.howItsConnectedAndItsSettings')}
       onClose={onClose}
       actions={
         <Button variant="ghost" onClick={onClose}>
-          Close
+          {tx('common', 'close')}
         </Button>
       }
     >
@@ -66,7 +67,7 @@ function OpenDevice({
         {now === undefined ? (
           <LoadError error={error} retry={() => void refetch()} />
         ) : (
-          <p className="text-muted-foreground">The router doesn’t list this device any more: it has left the network.</p>
+          <p className="text-muted-foreground">{tx('clients', 'deviceOpener.theRouterDoesntListThisDeviceAny')}</p>
         )}
       </div>
     </EditorSheet>

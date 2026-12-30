@@ -1,15 +1,11 @@
-// Remote access: servers on the router that phones and laptops connect to
-// from anywhere, WireGuard (wg_in) and OpenVPN (ovpn_in), either or both. It
-// opens on the answer (which servers are on and on which ports, the devices
-// connected, whether the internet can reach the router at all), then one
-// list of devices, a side sheet each with its QR code or its file, then the
-// settings: each server's switch, the address devices connect to and one set
-// of switches for what both servers' devices may reach; ports, protocol and
-// tunnels under More settings. "What this sets up" says in words what a save
-// will do; the save result says what it did.
-import { pageLink } from '@/lib/router';
-import { Link } from '@tanstack/react-router';
-import { TriangleAlertIcon, Trash2Icon, Undo2Icon } from 'lucide-react';
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
+// Remote access has a tab per server, with one form and one save for both
+// tabs. The address devices dial and what they can reach are shared.
+import { pageLink, useSubPath } from '@/lib/router';
+import { Link, useNavigate } from '@tanstack/react-router';
+import { InfoIcon, TriangleAlertIcon, Trash2Icon, Undo2Icon } from 'lucide-react';
 import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
 import { evaluate } from '@tanstack/react-form';
 import { type ReactElement, type ReactNode, useCallback, useMemo, useRef, useState } from 'react';
@@ -17,7 +13,6 @@ import { ApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
 import { Field } from '@/components/field';
 import { PageHeader } from '@/components/layout/page-header';
-import { MoreSettings } from '@/components/more-settings';
 import { Note } from '@/components/note';
 import { PageBoundary } from '@/components/page-boundary';
 import { SaveBar } from '@/components/save-bar';
@@ -27,27 +22,30 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Segmented } from '@/components/ui/segmented';
 import { Switch } from '@/components/ui/switch';
+import { TabPanel, Tabs, type TabItem } from '@/components/ui/tabs';
+import { newAwg, validAwg, type Awg } from '@/lib/api/amneziawg';
+import { ServerSettings } from './server-settings';
 import { explain } from '@/components/explain';
 import { type ApplyState, useApply } from '@/hooks/use-apply';
-import { deviceNew, type OvpnInstance, type OvpnProblem, type OvpnStatus, serverSetup } from '@/lib/api/openvpn';
-import { isConnected, type WgInterface, type WgPeer } from '@/lib/api/wireguard';
+import { deviceNew, type OvpnProblem, type OvpnStatus, serverSetup } from '@/lib/api/openvpn';
+import { isConnected, type WgPeer } from '@/lib/api/wireguard';
 import { formatDuration } from '@/lib/format';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { useLive } from '@/lib/query/use-live';
-import { errorMessage } from '@/lib/utils';
-import { OtherVpnsNote } from '../other-vpns-note';
+import { cn, errorMessage } from '@/lib/utils';
 import type { RunningVpn } from '../vpn-running';
 import { AddSheet, Devices, OvpnDeviceSheet, WgDeviceSheet } from './devices';
-import { type DeviceState, hostOf, ovpnMessage, type Row } from './rows';
+import { type DeviceState, hostOf, KIND_NAME, ovpnMessage, type Row } from './rows';
 import {
+  activeDdnsHosts,
   describe,
   drift,
+  endpointChoices,
   endpointHost,
+  endpointNotices,
+  isFixedAddress,
   type Kind,
-  moveOvpnTo,
-  moveTo,
   needsOvpnSetup,
   newOvpnSection,
   newPeerSection,
@@ -66,7 +64,6 @@ import {
   serverErrors,
   serverFormKeys,
   serverFormSchema,
-  subnetOf,
   summary,
   toChanges,
   wgPortText,
@@ -75,44 +72,62 @@ import { Cell, CheckItem, NoWireGuard } from './parts';
 import { forgetOvpnFiles, remoteAccessQueries, useNewKeys } from './queries';
 import { OVPN, SERVER } from './sections';
 
-const WG_VPN: RunningVpn = { id: SERVER, name: 'WireGuard remote access', kind: 'wireguard' };
-const OVPN_VPN: RunningVpn = { id: OVPN, name: 'OpenVPN remote access', kind: 'openvpn' };
+const WG_VPN: RunningVpn = {
+  id: SERVER,
+  get name(): string {
+    return tx('remote-access', 'page.wireGuardRemoteAccess');
+  },
+  kind: 'wireguard',
+};
+const OVPN_VPN: RunningVpn = {
+  id: OVPN,
+  get name(): string {
+    return tx('remote-access', 'page.openVPNRemoteAccess');
+  },
+  kind: 'openvpn',
+};
 
 /** A WireGuard device's state from the running interface, on the router's clock. */
-function wgState(peer: PeerForm, status: WgPeer | undefined, now: number, running: boolean): DeviceState {
-  if (!running) return { tone: 'off', text: 'WireGuard is off' };
-  if (!peer.enabled || status === undefined) return { tone: 'paused', text: 'Paused' };
-  if (status.latest_handshake === 0) return { tone: 'never', text: 'Never connected yet' };
+function wgState(peer: PeerForm, status: WgPeer | undefined, now: number, running: boolean | undefined): DeviceState {
+  if (running === undefined) return { tone: 'never', text: tx('remote-access', 'page.cantTellYet') };
+  if (!running) return { tone: 'off', text: tx('remote-access', 'page.wireGuardIsOff') };
+  if (!peer.enabled) return { tone: 'paused', text: tx('remote-access', 'state.paused') };
+  if (status === undefined) return { tone: 'never', text: tx('remote-access', 'page.cantTellYet') };
+  if (status.latest_handshake === 0) return { tone: 'never', text: tx('remote-access', 'state.never') };
   const from = status.endpoint === null ? undefined : hostOf(status.endpoint);
-  if (isConnected(status, now)) return { tone: 'connected', text: 'Connected', ...(from === undefined ? {} : { from }) };
-  return { tone: 'seen', text: `Last connected ${formatDuration(now - status.latest_handshake)} ago` };
+  if (isConnected(status, now))
+    return { tone: 'connected', text: tx('remote-access', 'state.connected'), ...(from === undefined ? {} : { from }) };
+  return {
+    tone: 'seen',
+    text: tx('remote-access', 'page.lastConnectedAgo', { value: formatDuration(now - status.latest_handshake) }),
+  };
 }
 
 /** An OpenVPN device's state from the server's list of connected devices; the server says nothing of the rest. */
 function ovpnState(device: OvpnDeviceForm, on: boolean, live: OvpnStatus | undefined): DeviceState {
-  if (!on) return { tone: 'off', text: 'OpenVPN is off' };
-  if (!device.enabled) return { tone: 'paused', text: 'Paused' };
-  if (live?.installed !== true) return { tone: 'never', text: 'Can’t tell yet' };
+  if (!on) return { tone: 'off', text: tx('remote-access', 'page.openVPNIsOff') };
+  if (!device.enabled) return { tone: 'paused', text: tx('remote-access', 'state.paused') };
+  if (live?.installed !== true) return { tone: 'never', text: tx('remote-access', 'page.cantTellYet') };
   const client = live.instances[OVPN]?.server?.clients.find((c) => c.name === device.section);
-  if (client === undefined) return { tone: 'never', text: 'Not connected' };
-  return { tone: 'connected', text: 'Connected', from: hostOf(client.real) };
+  if (client === undefined) return { tone: 'never', text: tx('remote-access', 'page.notConnected') };
+  return { tone: 'connected', text: tx('remote-access', 'state.connected'), from: hostOf(client.real) };
 }
 
 /** What went wrong on the server, as a device's owner would read it. */
 function serverProblemText(code: OvpnProblem): string {
   switch (code) {
     case 'tls':
-      return 'A device’s secure connection didn’t complete: an old file, or one from another router.';
+      return tx('remote-access', 'page.aDevicesSecureConnectionDidntCompleteAn');
     case 'cert':
-      return 'A device’s certificate wasn’t accepted.';
+      return tx('remote-access', 'page.aDevicesCertificateWasntAccepted');
     case 'cipher':
-      return 'A device had no encryption in common with the router.';
+      return tx('remote-access', 'page.aDeviceHadNoEncryptionInCommon');
     case 'auth':
-      return 'A device was turned away.';
+      return tx('remote-access', 'page.aDeviceWasTurnedAway');
     case 'resolve':
     case 'connect':
     case 'other':
-      return 'OpenVPN reported an error.';
+      return tx('remote-access', 'page.openVPNReportedAnError');
   }
 }
 
@@ -124,49 +139,101 @@ function reachText(form: ServerForm, data: ServerData): { badge: ReactElement; t
   switch (reach) {
     case 'public':
       return {
-        badge: <Badge variant="success">Reachable</Badge>,
+        badge: <Badge variant="success">{tx('remote-access', 'reach.public.badge')}</Badge>,
         text: (
           <>
-            Devices connect to <span className="font-mono">{host ?? data.wan.ipv4}</span>, the router’s own public address
-            {form.endpoint.trim() === '' ? '' : ' (by its name)'}. Nothing needs forwarding anywhere else.
+            {tx('remote-access', 'page.devicesConnectTo')} <span className="font-mono">{host ?? data.wan.ipv4}</span>
+            {tx('remote-access', 'page.theRoutersOwnPublicAddress')}
+            {form.endpoint.trim() === '' ? '' : tx('remote-access', 'page.byItsName')}
+            {tx('remote-access', 'page.nothingNeedsForwardingAnywhereElse')}
           </>
         ),
       };
     case 'private':
       return {
-        badge: <Badge variant="warning">Behind another router</Badge>,
-        text: `On that router${data.wan.gateway === undefined ? '' : ` (${data.wan.gateway})`}, forward ${ports} to ${data.wan.ipv4 ?? 'this router'}, or devices can’t connect from outside.`,
+        badge: <Badge variant="warning">{tx('remote-access', 'reach.private.badge')}</Badge>,
+        text: tx('remote-access', 'page.onThatRouterForwardToOrDevices', {
+          value: data.wan.gateway === undefined ? '' : ` (${data.wan.gateway})`,
+          ports,
+          value2: data.wan.ipv4 ?? tx('remote-access', 'reach.private.thisRouter'),
+        }),
       };
     case 'shared':
       return {
-        badge: <Badge variant="warning">Not reachable</Badge>,
-        text: `Your provider shares one public address between customers (CGNAT: the internet port has ${data.wan.ipv4 ?? 'a shared address'}), so nothing outside can start a connection to this router. Ask your provider for a public IPv4 address${data.wan.ipv6 === undefined ? '' : `, or set the address devices connect to to this router’s IPv6 address (${data.wan.ipv6}) for devices that have IPv6`}.`,
+        badge: <Badge variant="warning">{tx('remote-access', 'reach.shared.badge')}</Badge>,
+        text: tx('remote-access', 'page.yourProviderSharesOnePublicAddressBetween', {
+          value: data.wan.ipv4 ?? tx('remote-access', 'reach.shared.address'),
+          value2:
+            data.wan.ipv6 === undefined
+              ? ''
+              : tx('remote-access', 'page.orSetTheAddressDevicesConnectTo', { ipv6: data.wan.ipv6 }),
+        }),
       };
     case 'none':
-      return { badge: <Badge variant="warning">No address</Badge>, text: 'The internet port has no IPv4 address right now.' };
+      return {
+        badge: <Badge variant="warning">{tx('remote-access', 'reach.none.badge')}</Badge>,
+        text: tx('remote-access', 'reach.none.text'),
+      };
   }
 }
 
-/** "WireGuard on UDP 51820 · OpenVPN on TCP 443", with a word on one that isn't up yet. */
-function serversLine(saved: ServerForm, wg: WgInterface | undefined, ovpn: OvpnInstance | undefined, live: boolean): string {
-  const parts: string[] = [];
-  if (saved.enabled) parts.push(`WireGuard on ${wgPortText(saved)}${wg === undefined ? ' (starting)' : ''}`);
-  if (saved.ovpnEnabled) parts.push(`OpenVPN on ${ovpnPortText(saved)}${live && ovpn?.running !== true ? ' (not running)' : ''}`);
-  return parts.join(' · ');
+function serverTab(
+  id: Kind,
+  {
+    on,
+    installed,
+    running,
+    changed,
+    invalid,
+    port,
+  }: {
+    on: boolean;
+    installed: boolean;
+    running: boolean | undefined;
+    changed: boolean;
+    invalid: boolean;
+    port: string;
+  },
+): TabItem<Kind> {
+  const ready = installed && on && running === true;
+  const warn = invalid || (on && !ready);
+  const state =
+    !installed || (on && running === undefined)
+      ? tx('shell', 'glance.unavailable')
+      : !on
+        ? tx('remote-access', 'answer.off')
+        : ready
+          ? tx('remote-access', 'answer.on')
+          : tx('vpn-client', 'conn.down.badge');
+  const info = invalid ? tx('remote-access', 'more.fix') : changed ? tx('remote-access', 'state.unsaved') : on ? port : '';
+  return {
+    id,
+    label: KIND_NAME[id],
+    summary: {
+      icon: (
+        <span
+          aria-hidden
+          className={cn('size-2 shrink-0 rounded-full', warn ? 'bg-warning' : ready ? 'bg-success' : 'bg-muted-foreground/50')}
+        />
+      ),
+      text: info === '' ? state : [state, info].join(' · '),
+    },
+  };
 }
 
-/** The answer: which servers are on, how many devices are connected, and whether the internet can reach the router. */
 function Answer({
+  tab,
   saved,
   data,
   rows,
-  wg,
+  ready,
   ovpnLive,
 }: {
+  tab: Kind;
   saved: ServerForm;
   data: ServerData;
   rows: readonly Row[];
-  wg: WgInterface | undefined;
+  ready: boolean;
   ovpnLive: OvpnStatus | undefined;
 }): ReactElement {
   const ovpn = ovpnLive?.instances[OVPN];
@@ -179,18 +246,20 @@ function Answer({
         : saved.ovpnEnabled && saved.ovpnDevices.some((p) => p.section === r.section)) && r.enabled,
   );
   const connected = known.filter((r) => r.state.tone === 'connected').length;
-  const on = saved.enabled || saved.ovpnEnabled;
-  const exists = data.exists || data.ovpnExists;
+  const wg = tab === 'wireguard';
+  const on = wg ? saved.enabled : saved.ovpnEnabled;
+  const exists = wg ? data.exists : data.ovpnExists;
+  const protocol = wg && saved.awg !== undefined ? 'AmneziaWG' : KIND_NAME[tab];
   const reach = reachText(saved, data);
   const extras = reachedExtras(saved, data);
   const allowed = [
-    saved.internet && 'the internet through home',
-    saved.lan && 'your home network',
+    saved.internet && tx('remote-access', 'answer.reach.internet'),
+    saved.lan && tx('remote-access', 'answer.reach.lan'),
     ...extras.map((x) => x.label),
-    saved.admin && 'this router’s settings',
-    saved.between && 'each other',
+    saved.admin && tx('remote-access', 'answer.reach.admin'),
+    saved.between && tx('remote-access', 'answer.reach.between'),
   ].filter((x) => x !== false);
-  const problem = saved.ovpnEnabled ? ovpn?.problem : null;
+  const problem = !wg && saved.ovpnEnabled ? ovpn?.problem : null;
   return (
     <Card className="gap-0 py-0">
       <div className="flex flex-col gap-1.5 p-5">
@@ -198,62 +267,69 @@ function Answer({
           <h2 className="text-lg font-semibold tracking-tight">
             {!on
               ? exists
-                ? 'No port is open'
-                : 'Not set up yet'
+                ? [protocol, tx('remote-access', 'answer.off')].join(' · ')
+                : tx('remote-access', 'answer.heading.notSetUp')
               : known.length === 0
-                ? 'No devices yet'
+                ? tx('remote-access', 'answer.heading.noDevices')
                 : connected === 0
-                  ? `No device connected now, ${String(known.length)} set up`
-                  : `${String(connected)} of ${String(known.length)} ${known.length === 1 ? 'device' : 'devices'} connected`}
+                  ? tx('remote-access', 'page.noDeviceConnectedNowSetUp', { length: String(known.length) })
+                  : tx('remote-access', 'answer.heading.connected', { connected, count: known.length })}
           </h2>
           {/* the heading already says when it isn't set up */}
-          {exists && (on ? <Badge variant="success">On</Badge> : <Badge variant="secondary">Off</Badge>)}
+          {exists &&
+            (on ? (
+              <Badge variant={ready ? 'success' : 'secondary'}>
+                {ready ? tx('remote-access', 'answer.on') : tx('vpn-client', 'conn.down.badge')}
+              </Badge>
+            ) : (
+              <Badge variant="secondary">{tx('remote-access', 'answer.off')}</Badge>
+            ))}
         </div>
         <p className="max-w-prose text-sm text-muted-foreground">
           {on
-            ? `${serversLine(saved, wg, ovpn, live)}.`
+            ? [protocol, wg ? wgPortText(saved) : ovpnPortText(saved)].join(' · ')
             : exists
-              ? 'No device can connect. Turn a server on under Settings to open its port again; the devices keep their keys.'
-              : 'Add a phone or a laptop and save. Then scan its QR code in the WireGuard app, or open its file in OpenVPN’s.'}
+              ? tx('vpn', 'server.off')
+              : tx('vpn', 'server.first', { protocol })}
         </p>
         {problem !== null && problem !== undefined && (
           <Note
             tone="warning"
             icon={<TriangleAlertIcon />}
-            title={`OpenVPN: ${serverProblemText(problem.code)}`}
+            title={tx('remote-access', 'page.openVPN', { value: serverProblemText(problem.code) })}
             className="mt-2"
           >
             <span className="font-mono text-xs break-all">{problem.line}</span>
           </Note>
         )}
-        {saved.ovpnEnabled && live && ovpn !== undefined && !ovpn.running && (
+        {!wg && saved.ovpnEnabled && live && ovpn !== undefined && !ovpn.running && (
           <Note tone="warning" icon={<TriangleAlertIcon />} className="mt-2">
-            OpenVPN isn’t running.{' '}
+            {tx('remote-access', 'page.openVPNIsntRunning')}{' '}
             <Link {...pageLink('logs')} className="font-medium link underline-offset-4">
-              Its log
+              {tx('remote-access', 'page.itsLog')}
             </Link>{' '}
-            says why.
+            {tx('remote-access', 'page.saysWhy')}
           </Note>
         )}
       </div>
       {on && (
         <div className="grid divide-y border-t md:grid-cols-2 md:divide-x md:divide-y-0">
-          <Cell title="From outside" status={reach.badge}>
+          <Cell title={tx('remote-access', 'answer.outside.title')} status={reach.badge}>
             <p>{reach.text}</p>
           </Cell>
           <Cell
-            title="Devices can reach"
+            title={tx('remote-access', 'answer.reach.title')}
             status={
               <span className="text-sm font-medium">
                 {allowed.length === 0
-                  ? 'Only DNS on the router'
-                  : `${String(allowed.length)} of ${String(4 + data.extras.length)}`}
+                  ? tx('remote-access', 'answer.reach.onlyDns')
+                  : tx('remote-access', 'page.of', { length: String(allowed.length), value: String(4 + data.extras.length) })}
               </span>
             }
           >
             <p>
               {allowed.length === 0
-                ? 'Nothing else: each switch under Settings is off.'
+                ? tx('remote-access', 'answer.reach.nothing')
                 : `${allowed.join(', ').replace(/^./, (c) => c.toUpperCase())}.`}
             </p>
           </Cell>
@@ -267,8 +343,8 @@ export function RemoteAccessPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Remote access"
-        description="Reach home from anywhere: phones and laptops connect to this router with WireGuard or OpenVPN."
+        title={tx('remote-access', 'page.title')}
+        description={tx('remote-access', 'page.reachHomeFromAnywherePhonesAndLaptops')}
       />
       <PageBoundary>
         <RemoteAccess />
@@ -277,47 +353,13 @@ export function RemoteAccessPage(): ReactElement {
   );
 }
 
-/** A server's switch, with the note about the VPNs already running while it's being turned on. */
-function ServerSwitch({
-  id,
-  label,
-  hint,
-  why,
-  status,
-  checked,
-  turningOn,
-  disabled,
-  others,
-  kind,
-  onChange,
-}: {
-  id: string;
-  label: string;
-  hint: string;
-  why: ReactNode;
-  status?: ReactNode;
-  checked: boolean;
-  turningOn: boolean;
-  disabled: boolean;
-  others: readonly RunningVpn[];
-  kind: Kind;
-  onChange: (v: boolean) => void;
-}): ReactElement {
-  return (
-    <div>
-      <Field id={id} label={label} hint={hint} why={why} status={status}>
-        <Switch id={id} checked={checked} disabled={disabled} onCheckedChange={onChange} />
-      </Field>
-      {turningOn && <OtherVpnsNote others={others} kind={kind} className="pb-3.5" />}
-    </div>
-  );
-}
-
 function RemoteAccess(): ReactElement {
   const { data } = useSuspenseQuery(remoteAccessQueries.settings());
   const client = useQueryClient();
-  // a static IP from the provider doesn't change; DHCP and PPPoE addresses can
-  const fixedAddress = data.wan.proto === 'static';
+  // a static IP from the provider doesn't change on single-WAN; Multi-WAN failover can switch IPs
+  const fixedAddress = isFixedAddress(data);
+  const ddnsChoices = useMemo(() => endpointChoices(data), [data]);
+  const ddnsActive = useMemo(() => activeDdnsHosts(data), [data]);
   const [open, setOpen] = useState<string>();
   const [adding, setAdding] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -330,11 +372,21 @@ function RemoteAccess(): ReactElement {
     showAfter.current = undefined;
   }, []);
   const { state, apply } = useApply(onApplied);
-  const status = useLive(remoteAccessQueries.status()).data;
+  const wgQuery = useLive(remoteAccessQueries.status());
+  const status = wgQuery.error === undefined ? wgQuery.data : undefined;
   // OpenVPN's state only while it's set up
-  const ovpnLive = useLive({ ...remoteAccessQueries.ovpnStatus(), enabled: data.ovpnExists }).data;
+  const ovpnQuery = useLive({ ...remoteAccessQueries.ovpnStatus(), enabled: data.ovpnExists });
+  const ovpnLive = ovpnQuery.error === undefined ? ovpnQuery.data : undefined;
 
   const saved = data.form;
+  const navigate = useNavigate();
+  const sub = useSubPath();
+  const tab: Kind =
+    sub === 'openvpn' || (sub !== 'wireguard' && !saved.enabled && (saved.ovpnEnabled || !data.installed))
+      ? 'openvpn'
+      : 'wireguard';
+  const wgTab = tab === 'wireguard';
+  const generated = useRef<Awg | undefined>(undefined);
   const schema = useMemo(() => serverFormSchema(data), [data]);
   const settings = useSettingsForm({
     schema,
@@ -376,7 +428,7 @@ function RemoteAccess(): ReactElement {
       try {
         f = { ...f, privateKey: (await makeKeys()).privateKey };
       } catch (err) {
-        setSaveError({ title: 'Couldn’t save', message: errorMessage(err) });
+        setSaveError({ title: tx('remote-access', 'error.keys'), message: errorMessage(err) });
         return undefined;
       }
     }
@@ -385,7 +437,10 @@ function RemoteAccess(): ReactElement {
       try {
         await serverSetup(OVPN);
       } catch (err) {
-        setSaveError({ title: 'Couldn’t turn OpenVPN on', message: ovpnMessage(err, 'make the OpenVPN server’s certificates') });
+        setSaveError({
+          title: tx('remote-access', 'page.couldntTurnOpenVPNOn'),
+          message: ovpnMessage(err, tx('remote-access', 'page.makeTheOpenVPNServersCertificates')),
+        });
         return undefined;
       }
     }
@@ -402,7 +457,7 @@ function RemoteAccess(): ReactElement {
   const addDevice = async (name: string, kind: Kind): Promise<void> => {
     if (kind === 'wireguard') {
       const ip = nextPeerIp(form);
-      if (ip === undefined) throw new Error('WireGuard’s tunnel has no address left.');
+      if (ip === undefined) throw new Error(tx('remote-access', 'page.wireGuardsTunnelHasNoAddressLeft'));
       const keys = await makeKeys();
       const peer: PeerForm = {
         section: newPeerSection(form, data),
@@ -419,7 +474,7 @@ function RemoteAccess(): ReactElement {
       return;
     }
     const ip = nextOvpnIp(form);
-    if (ip === undefined) throw new Error('OpenVPN’s tunnel has no address left.');
+    if (ip === undefined) throw new Error(tx('remote-access', 'page.openVPNsTunnelHasNoAddressLeft'));
     const section = newOvpnSection(form, data);
     // its certificate, signed by the server's own authority (made first, once); a save never made leaves it for the router to clear
     await serverSetup(OVPN);
@@ -431,20 +486,27 @@ function RemoteAccess(): ReactElement {
   const rows: Row[] = [
     ...form.peers.map((p): Row => {
       const st = running?.peers.find((x) => x.public_key === p.publicKey);
-      const base = { kind: 'wireguard' as const, section: p.section, label: peerLabel(p), ip: p.ip, enabled: p.enabled };
+      const base = {
+        kind: 'wireguard' as const,
+        amneziawg: saved.awg !== undefined,
+        section: p.section,
+        label: peerLabel(p),
+        ip: p.ip,
+        enabled: p.enabled,
+      };
       // added here and not saved yet: nothing to say about it
       if (!saved.peers.some((x) => x.section === p.section))
-        return { ...base, state: { tone: 'never', text: 'Not saved yet' }, traffic: undefined };
+        return { ...base, state: { tone: 'never', text: tx('remote-access', 'state.unsaved') }, traffic: undefined };
       return {
         ...base,
-        state: wgState(p, st, now, running !== undefined),
+        state: wgState(p, st, now, saved.enabled && status === undefined ? undefined : running !== undefined),
         traffic: st === undefined || st.latest_handshake === 0 ? undefined : { down: st.tx_bytes, up: st.rx_bytes },
       };
     }),
     ...form.ovpnDevices.map((p): Row => {
       const base = { kind: 'openvpn' as const, section: p.section, label: peerLabel(p), ip: p.ip, enabled: p.enabled };
       if (!saved.ovpnDevices.some((x) => x.section === p.section))
-        return { ...base, state: { tone: 'never', text: 'Not saved yet' }, traffic: undefined };
+        return { ...base, state: { tone: 'never', text: tx('remote-access', 'state.unsaved') }, traffic: undefined };
       const c = ovpnLive?.instances[OVPN]?.server?.clients.find((x) => x.name === p.section);
       return {
         ...base,
@@ -456,21 +518,30 @@ function RemoteAccess(): ReactElement {
   ];
   const openPeer = form.peers.find((p) => p.section === open);
   const openOvpn = form.ovpnDevices.find((p) => p.section === open);
-  const dco = ovpnLive?.instances[OVPN]?.dco;
-
-  const moreSummary =
-    errors['port'] !== undefined ||
-    errors['address'] !== undefined ||
-    errors['ovpnPort'] !== undefined ||
-    errors['ovpnAddress'] !== undefined
-      ? 'Something to fix here'
-      : [
-          // the servers that are on; with neither, what turning one on would use
-          ...(form.enabled || !form.ovpnEnabled ? [`WireGuard ${wgPortText(form)}, ${subnetOf(form.address, form.prefix)}`] : []),
-          ...((data.ovpnInstalled || data.ovpnExists) && (form.ovpnEnabled || !form.enabled)
-            ? [`OpenVPN ${ovpnPortText(form)}, ${subnetOf(form.ovpnAddress, form.ovpnPrefix)}`]
-            : []),
-        ].join(' · ');
+  const visible = rows.filter((r) => r.kind === tab);
+  const wgReady =
+    status?.installed === true ? running !== undefined && (running.amneziawg === true) === (saved.awg !== undefined) : undefined;
+  const ovpnReady = ovpnLive?.installed === true ? ovpnLive.instances[OVPN]?.running === true : undefined;
+  const edited = (...keys: (keyof ServerForm)[]): boolean => keys.some((k) => !evaluate(saved[k], form[k]));
+  const tabs = [
+    serverTab('wireguard', {
+      on: saved.enabled,
+      installed: data.installed && (saved.awg === undefined || data.amneziawg === true),
+      running: wgReady,
+      changed: edited('enabled', 'awg', 'port', 'address', 'peers'),
+      invalid: Object.keys(errors).some((k) => k === 'port' || k === 'address' || k === 'awg' || k.startsWith('peer-')),
+      port: saved.awg !== undefined ? 'AmneziaWG' : wgPortText(saved),
+    }),
+    serverTab('openvpn', {
+      on: saved.ovpnEnabled,
+      installed: data.ovpnInstalled,
+      running: ovpnReady,
+      changed: edited('ovpnEnabled', 'ovpnPort', 'ovpnAddress', 'ovpnTcp', 'ovpnDevices'),
+      invalid: Object.keys(errors).some((k) => k.startsWith('ovpn')),
+      port: ovpnPortText(saved),
+    }),
+  ];
+  const available = wgTab ? data.installed : data.ovpnInstalled;
 
   return (
     <>
@@ -487,152 +558,222 @@ function RemoteAccess(): ReactElement {
           <NoWireGuard />
         ) : (
           <>
-            <Answer saved={saved} data={data} rows={rows} wg={running} ovpnLive={ovpnLive} />
+            <Tabs
+              label={tx('remote-access', 'page.title')}
+              prefix="remote"
+              items={tabs}
+              value={tab}
+              onChange={(next) => {
+                void navigate(pageLink('remote-access', next));
+              }}
+            />
+            {saved.enabled && saved.ovpnEnabled && form.enabled && form.ovpnEnabled && (
+              <Note tone="info" icon={<InfoIcon />}>
+                {tx('vpn', 'server.resources')}
+              </Note>
+            )}
             {fix.length > 0 && (
               <Alert variant="warning">
                 <TriangleAlertIcon />
-                <AlertTitle>Changed outside this page</AlertTitle>
+                <AlertTitle>{tx('remote-access', 'drift.title')}</AlertTitle>
                 <AlertDescription>
-                  Some of its parts were edited in LuCI or on the Firewall page (
-                  {[...new Set(fix.map((c) => ('section' in c ? c.section : c.config)))].join(', ')}). Saving here puts them back
-                  as this page sets them.
+                  {tx('remote-access', 'page.someOfItsPartsWereEditedIn')}
+                  {[...new Set(fix.map((c) => ('section' in c ? c.section : c.config)))].join(', ')}
+                  {tx('remote-access', 'page.savingHerePutsThemBackAsThis')}
                   <Button
                     variant="outline"
                     size="sm"
                     className="mt-2"
                     disabled={state.phase === 'applying'}
                     onClick={() => {
-                      void apply(fix, { note: 'Put its parts back as this page sets them.' });
+                      void apply(fix, { note: tx('remote-access', 'drift.note') });
                     }}
                   >
                     <Undo2Icon />
-                    Put back
+                    {tx('remote-access', 'drift.button')}
                   </Button>
                 </AlertDescription>
               </Alert>
             )}
             <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
               <div className="flex min-w-0 flex-col gap-4">
-                <Devices
-                  rows={rows}
-                  onOpen={setOpen}
-                  onAdd={() => {
-                    setAdding(true);
-                  }}
-                />
+                {tabs.map(({ id }) => (
+                  <TabPanel key={id} id={id} value={tab} prefix="remote">
+                    {tab === id && (
+                      <div className="flex min-w-0 flex-col gap-4">
+                        <ServerSettings
+                          tab={tab}
+                          data={data}
+                          form={form}
+                          errors={errors}
+                          ovpnLive={ovpnLive}
+                          others={others(tab)}
+                          update={update}
+                          parameters={() => {
+                            if (saved.awg !== undefined && validAwg(saved.awg)) return saved.awg;
+                            generated.current ??= newAwg();
+                            return generated.current;
+                          }}
+                        />
+                        <Answer
+                          tab={tab}
+                          saved={saved}
+                          data={data}
+                          rows={visible}
+                          ready={(wgTab ? wgReady : ovpnReady) === true}
+                          ovpnLive={ovpnLive}
+                        />
+                        <Devices
+                          rows={visible}
+                          disabled={!available || (wgTab && form.awg !== undefined && data.amneziawg !== true)}
+                          onOpen={setOpen}
+                          onAdd={() => {
+                            setAdding(true);
+                          }}
+                        />
+                      </div>
+                    )}
+                  </TabPanel>
+                ))}
                 <Card>
-                  <CardHeading
-                    title="Settings"
-                    description="Which servers run, where devices find the router, and what they may reach once connected."
-                  />
+                  <CardHeading title={tx('remote-access', 'settings.title')} description={tx('vpn', 'server.shared')} />
                   <CardContent className="flex flex-col">
                     <div className="divide-y border-t">
-                      <ServerSwitch
-                        id="server-wireguard"
-                        label="WireGuard"
-                        hint="Fast and light on the router. Devices use the WireGuard app and scan a QR code."
-                        why={
-                          <>
-                            OpenWrt’s own WireGuard interface, <span className="font-mono">network.{SERVER}</span>, with a peer
-                            per device. Off keeps every part, turned off, and closes its port.
-                          </>
-                        }
-                        status={data.installed ? undefined : 'Not in this router’s image: upgrade MilkFlint to get it.'}
-                        checked={form.enabled}
-                        turningOn={form.enabled && !saved.enabled}
-                        disabled={!data.installed && !form.enabled}
-                        others={others('wireguard')}
-                        kind="wireguard"
-                        onChange={(v) => {
-                          set('enabled', v);
-                        }}
-                      />
-                      <ServerSwitch
-                        id="server-openvpn"
-                        label="OpenVPN"
-                        hint="For OpenVPN’s apps, or a network that blocks WireGuard. It can run over TCP."
-                        why={
-                          <>
-                            OpenWrt’s own OpenVPN, <span className="font-mono">openvpn.{OVPN}</span>, with its certificates made
-                            on this router. It costs the router more than WireGuard. Off keeps every part, turned off, and closes
-                            its port.
-                          </>
-                        }
-                        status={
-                          data.ovpnInstalled || data.ovpnExists
-                            ? undefined
-                            : 'Not on this router yet: upgrade MilkFlint to get it.'
-                        }
-                        checked={form.ovpnEnabled}
-                        turningOn={form.ovpnEnabled && !saved.ovpnEnabled}
-                        disabled={!data.ovpnInstalled && !form.ovpnEnabled}
-                        others={others('openvpn')}
-                        kind="openvpn"
-                        onChange={(v) => {
-                          set('ovpnEnabled', v);
-                        }}
-                      />
                       <Field
                         id="endpoint"
-                        label="Address devices connect to"
+                        label={tx('remote-access', 'endpoint.label')}
                         {...explain(
-                          `Empty: this router’s internet address${data.wan.ipv4 === undefined ? '' : ` (${data.wan.ipv4})`}. ${data.ovpnInstalled || data.ovpnExists ? 'Both servers put it in' : 'It goes in'} each device’s config (its file or QR code), so it’s the address devices dial. ${
-                            fixedAddress
-                              ? 'Your provider gives this router a fixed address, so devices can rely on it.'
-                              : 'Your provider hands this address out and can change it, and devices then stop connecting until they get a new config: use Dynamic DNS (below) or a static IP from your provider.'
-                          } OpenWrt has no option for this, so MilkFlint saves it in its own settings.`,
+                          tx('remote-access', 'page.emptyThisRoutersInternetAddressEachDevices', {
+                            value: data.wan.ipv4 === undefined ? '' : ` (${data.wan.ipv4})`,
+                            value2:
+                              data.ovpnInstalled || data.ovpnExists
+                                ? tx('remote-access', 'page.bothServersPutItIn')
+                                : tx('remote-access', 'page.itGoesIn'),
+                            value3: fixedAddress
+                              ? tx('remote-access', 'endpoint.fixed')
+                              : tx('remote-access', 'page.yourProviderHandsThisAddressOutAnd'),
+                          }),
                           ['milkflint.remote_access.endpoint'],
                         )}
                         error={errors['endpoint']}
                       >
-                        <Input
-                          id="endpoint"
-                          value={form.endpoint}
-                          placeholder={data.wan.ipv4 ?? 'home.example.com'}
-                          aria-invalid={errors['endpoint'] !== undefined}
-                          onChange={(e) => {
-                            set('endpoint', e.target.value);
-                          }}
-                        />
+                        <div className="flex flex-col gap-2">
+                          <Input
+                            id="endpoint"
+                            value={form.endpoint}
+                            placeholder={data.wan.ipv4 ?? 'home.example.com'}
+                            aria-invalid={errors['endpoint'] !== undefined}
+                            onChange={(e) => {
+                              set('endpoint', e.target.value);
+                            }}
+                          />
+                          {ddnsChoices.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {ddnsChoices.map((choice) => {
+                                const selected = form.endpoint.trim().toLowerCase() === choice.hostname.toLowerCase();
+                                return (
+                                  <Button
+                                    key={choice.hostname}
+                                    type="button"
+                                    size="sm"
+                                    variant={selected ? 'secondary' : 'outline'}
+                                    aria-pressed={selected}
+                                    className="h-7 font-mono text-xs"
+                                    onClick={() => {
+                                      set('endpoint', choice.hostname);
+                                    }}
+                                  >
+                                    {choice.hostname}
+                                  </Button>
+                                );
+                              })}
+                              {form.endpoint.trim() !== '' && data.wan.ipv4 !== undefined && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 text-xs"
+                                  onClick={() => {
+                                    set('endpoint', '');
+                                  }}
+                                >
+                                  {tx('remote-access', 'endpoint.useActive')} ({data.wan.ipv4})
+                                </Button>
+                              )}
+                            </div>
+                          )}
+                          {endpointNotices(form, data).map((notice) => (
+                            <Note key={notice.kind} tone="warning" icon={<TriangleAlertIcon />}>
+                              {notice.message}{' '}
+                              <Link {...pageLink('ddns')} className="font-medium link underline-offset-4">
+                                {tx('remote-access', 'ddns.manage')}
+                              </Link>
+                            </Note>
+                          ))}
+                        </div>
                       </Field>
                       <div className="@container">
                         <div className="grid gap-2 py-3.5 @min-[40rem]:grid-cols-[minmax(10rem,15rem)_minmax(0,1fr)] @min-[40rem]:gap-8">
-                          <p className="flex flex-wrap items-center gap-2 text-sm font-medium @min-[40rem]:pt-2">Dynamic DNS</p>
+                          <p className="flex flex-wrap items-center gap-2 text-sm font-medium @min-[40rem]:pt-2">
+                            {tx('remote-access', 'ddns.title')}
+                          </p>
                           <p className="max-w-prose text-sm text-muted-foreground @min-[40rem]:pt-2">
-                            Keeps a hostname pointing at your internet address, so devices still find home after your provider
-                            changes it.{' '}
-                            {fixedAddress ? (
-                              'Your address is fixed, so you don’t need it.'
+                            {ddnsActive.length > 0 ? (
+                              <>
+                                {tx('remote-access', 'ddns.active', { hosts: ddnsActive.join(', ') })}{' '}
+                                <Link {...pageLink('ddns')} className="font-medium link underline-offset-4">
+                                  {tx('remote-access', 'ddns.manage')}
+                                </Link>
+                              </>
+                            ) : (data.ddns?.length ?? 0) > 0 ? (
+                              <>
+                                {tx('remote-access', 'ddns.paused')}{' '}
+                                <Link {...pageLink('ddns')} className="font-medium link underline-offset-4">
+                                  {tx('remote-access', 'ddns.manage')}
+                                </Link>
+                              </>
+                            ) : data.multiWan?.enabled === true ? (
+                              <>
+                                {tx('remote-access', 'ddns.multiWan')}{' '}
+                                <Link {...pageLink('ddns')} className="font-medium link underline-offset-4">
+                                  {tx('remote-access', 'page.setUpDynamicDNS')}
+                                </Link>
+                              </>
                             ) : (
-                              <Link {...pageLink('ddns')} className="font-medium link underline-offset-4">
-                                Set up Dynamic DNS
-                              </Link>
+                              <T
+                                ns="remote-access"
+                                k="page.keepsAHostnamePointingAtYourInternet"
+                                values={{
+                                  value: fixedAddress ? (
+                                    tx('remote-access', 'ddns.fixed')
+                                  ) : (
+                                    <Link {...pageLink('ddns')} className="font-medium link underline-offset-4">
+                                      {tx('remote-access', 'page.setUpDynamicDNS')}
+                                    </Link>
+                                  ),
+                                }}
+                              />
                             )}
                           </p>
                         </div>
                       </div>
                       <section aria-labelledby="reach-heading" className="flex flex-col gap-1 pt-5 pb-1.5">
                         <h3 id="reach-heading" className="text-sm font-semibold">
-                          What devices can reach
+                          {tx('remote-access', 'page.whatDevicesCanReach')}
                         </h3>
                         <p className="text-xs text-muted-foreground">
-                          For every device, whichever server it connects to. They get DNS from the router either way.
+                          {tx('remote-access', 'page.forEveryDeviceWhicheverServerItConnects')}
                         </p>
                       </section>
                       {(
                         [
                           [
                             'internet',
-                            'Internet through home',
-                            'For devices whose config sends all their traffic home: safe browsing on any Wi-Fi.',
+                            tx('remote-access', 'access.internet.label'),
+                            tx('remote-access', 'access.internet.hint'),
                             'wan',
                           ],
-                          [
-                            'lan',
-                            'Your home network',
-                            'Devices, printers and drives at home, as if the device were there.',
-                            'lan',
-                          ],
+                          ['lan', tx('remote-access', 'access.lan.label'), tx('remote-access', 'access.lan.hint'), 'lan'],
                         ] as const
                       ).map(([key, label, hint, to]) => (
                         <Field
@@ -642,7 +783,8 @@ function RemoteAccess(): ReactElement {
                           hint={hint}
                           why={
                             <>
-                              In the firewall: the forwardings <span className="font-mono">{`${SERVER}_${to}`}</span> and{' '}
+                              {tx('remote-access', 'page.inTheFirewallTheForwardings')}{' '}
+                              <span className="font-mono">{`${SERVER}_${to}`}</span> {tx('remote-access', 'page.and')}{' '}
                               <span className="font-mono">{`${OVPN}_${to}`}</span>.
                             </>
                           }
@@ -661,12 +803,14 @@ function RemoteAccess(): ReactElement {
                           key={x.id}
                           id={`access-${x.id}`}
                           label={x.label}
-                          hint="Its devices, from anywhere, as if the phone or laptop were on it."
+                          hint={tx('remote-access', 'page.itsDevicesFromAnywhereAsIfThe')}
                           why={
                             <>
-                              In the firewall: the forwardings <span className="font-mono">{`${SERVER}_${x.id}`}</span> and{' '}
-                              <span className="font-mono">{`${OVPN}_${x.id}`}</span> into zone {x.id}; OpenVPN sends devices a
-                              route to it, and WireGuard’s “home networks only” config includes it.
+                              {tx('remote-access', 'page.inTheFirewallTheForwardings')}{' '}
+                              <span className="font-mono">{`${SERVER}_${x.id}`}</span> {tx('remote-access', 'page.and')}{' '}
+                              <span className="font-mono">{`${OVPN}_${x.id}`}</span>
+                              {carryOn(tx('remote-access', 'page.intoZone'))} {x.id}
+                              {tx('remote-access', 'page.openVPNSendsDevicesARouteToIt')}
                             </>
                           }
                         >
@@ -684,13 +828,13 @@ function RemoteAccess(): ReactElement {
                       ))}
                       {(
                         [
+                          ['admin', tx('remote-access', 'access.admin.label'), tx('remote-access', 'access.admin.hint'), 'input'],
                           [
-                            'admin',
-                            'This router’s settings',
-                            'These pages, LuCI and SSH, from anywhere. Off, devices still get DNS from it.',
-                            'input',
+                            'between',
+                            tx('remote-access', 'access.between.label'),
+                            tx('remote-access', 'page.devicesConnectedEitherWayReachOneAnother'),
+                            'forward',
                           ],
-                          ['between', 'Each other', 'Devices connected either way reach one another.', 'forward'],
                         ] as const
                       ).map(([key, label, hint, policy]) => (
                         <Field
@@ -700,7 +844,7 @@ function RemoteAccess(): ReactElement {
                           hint={hint}
                           why={
                             <>
-                              In the firewall: the {policy} policy of zones {SERVER} and {OVPN}.
+                              <T ns="remote-access" k="page.inTheFirewallThePolicyOfZones" values={{ policy, SERVER, OVPN }} />
                             </>
                           }
                         >
@@ -714,171 +858,16 @@ function RemoteAccess(): ReactElement {
                         </Field>
                       ))}
                     </div>
-                    <MoreSettings
-                      summary={moreSummary}
-                      forceOpen={
-                        errors['port'] !== undefined ||
-                        errors['address'] !== undefined ||
-                        errors['ovpnPort'] !== undefined ||
-                        errors['ovpnAddress'] !== undefined
-                      }
-                    >
-                      <Field
-                        id="port"
-                        label="WireGuard port"
-                        hint="UDP. Devices’ configs carry it."
-                        why={
-                          <>
-                            Changing it means giving each WireGuard device its config again. It’s{' '}
-                            <span className="font-mono">listen_port</span> on interface {SERVER}, and the rule{' '}
-                            <span className="font-mono">{SERVER}_port</span> that opens it.
-                          </>
-                        }
-                        error={errors['port']}
-                      >
-                        <Input
-                          id="port"
-                          inputMode="numeric"
-                          value={form.port}
-                          className="max-w-32 tabular"
-                          aria-invalid={errors['port'] !== undefined}
-                          onChange={(e) => {
-                            set('port', e.target.value.trim());
-                          }}
-                        />
-                      </Field>
-                      <Field
-                        id="address"
-                        label="WireGuard tunnel"
-                        hint={`The router’s address inside it; devices get others in ${subnetOf(form.address, form.prefix) === '' ? 'its network' : subnetOf(form.address, form.prefix)}.`}
-                        why={
-                          <>
-                            Changing it renumbers WireGuard’s devices, and each needs its config again. It’s{' '}
-                            <span className="font-mono">addresses</span> on interface {SERVER}.
-                          </>
-                        }
-                        error={errors['address']}
-                      >
-                        <Input
-                          id="address"
-                          value={form.address}
-                          className="max-w-48 font-mono"
-                          aria-invalid={errors['address'] !== undefined}
-                          onChange={(e) => {
-                            update(moveTo(form, e.target.value.trim()));
-                          }}
-                        />
-                      </Field>
-                      {(data.ovpnInstalled || data.ovpnExists) && (
-                        <>
-                          <Field
-                            id="ovpn-proto"
-                            label="OpenVPN protocol"
-                            hint={
-                              form.ovpnTcp
-                                ? 'TCP gets through networks that let little else out, but it’s slower on a poor line.'
-                                : 'UDP is faster. Choose TCP for networks that block it.'
-                            }
-                            why={
-                              <>
-                                Changing it means giving each OpenVPN device its file again. It’s{' '}
-                                <span className="font-mono">proto</span> of <span className="font-mono">openvpn.{OVPN}</span>{' '}
-                                (udp6 or tcp6-server, which take IPv4 too) and the rule{' '}
-                                <span className="font-mono">{OVPN}_port</span>.
-                              </>
-                            }
-                          >
-                            <Segmented
-                              id="ovpn-proto"
-                              label="OpenVPN protocol"
-                              value={form.ovpnTcp ? 'tcp' : 'udp'}
-                              options={[
-                                { value: 'udp', label: 'UDP' },
-                                { value: 'tcp', label: 'TCP' },
-                              ]}
-                              onChange={(v) => {
-                                set('ovpnTcp', v === 'tcp');
-                              }}
-                            />
-                          </Field>
-                          <Field
-                            id="ovpn-port"
-                            label="OpenVPN port"
-                            hint={`${form.ovpnTcp ? 'TCP' : 'UDP'}. Devices’ files carry it.`}
-                            why={
-                              <>
-                                Changing it means giving each OpenVPN device its file again. It’s{' '}
-                                <span className="font-mono">port</span> of <span className="font-mono">openvpn.{OVPN}</span>, and
-                                the rule <span className="font-mono">{OVPN}_port</span> that opens it.
-                              </>
-                            }
-                            error={errors['ovpnPort']}
-                          >
-                            <Input
-                              id="ovpn-port"
-                              inputMode="numeric"
-                              value={form.ovpnPort}
-                              className="max-w-32 tabular"
-                              aria-invalid={errors['ovpnPort'] !== undefined}
-                              onChange={(e) => {
-                                set('ovpnPort', e.target.value.trim());
-                              }}
-                            />
-                          </Field>
-                          <Field
-                            id="ovpn-address"
-                            label="OpenVPN tunnel"
-                            hint={`The router’s address inside it, the first of its network; devices get others in ${subnetOf(form.ovpnAddress, form.ovpnPrefix) === '' ? 'its network' : subnetOf(form.ovpnAddress, form.ovpnPrefix)}.`}
-                            why={
-                              <>
-                                Changing it renumbers OpenVPN’s devices; they get their new addresses when they next connect. It’s{' '}
-                                <span className="font-mono">server</span> of <span className="font-mono">openvpn.{OVPN}</span>,
-                                and each device’s <span className="font-mono">ip</span>.
-                              </>
-                            }
-                            error={errors['ovpnAddress']}
-                          >
-                            <Input
-                              id="ovpn-address"
-                              value={form.ovpnAddress}
-                              className="max-w-48 font-mono"
-                              aria-invalid={errors['ovpnAddress'] !== undefined}
-                              onChange={(e) => {
-                                update(moveOvpnTo(form, e.target.value.trim()));
-                              }}
-                            />
-                          </Field>
-                          <Field
-                            id="ovpn-dco"
-                            label="OpenVPN kernel offload"
-                            why={
-                              <>
-                                With its data channel offload (DCO), the kernel’s <span className="font-mono">ovpn</span> module
-                                carries OpenVPN’s traffic rather than the openvpn program, which costs the router less. OpenVPN
-                                uses it by itself where its settings allow; there’s nothing to set.
-                              </>
-                            }
-                          >
-                            <span id="ovpn-dco" className="py-2 text-sm text-muted-foreground">
-                              {ovpnLive?.installed === true && !ovpnLive.dco_available
-                                ? 'Not available: this router’s kernel has no OpenVPN module.'
-                                : dco === true
-                                  ? 'On: the kernel carries its traffic.'
-                                  : dco === false
-                                    ? 'Off: the openvpn program carries its traffic.'
-                                    : 'Shows while OpenVPN runs.'}
-                            </span>
-                          </Field>
-                        </>
-                      )}
-                    </MoreSettings>
                   </CardContent>
                 </Card>
               </div>
 
               <div className="flex flex-col gap-4">
                 <Card>
-                  <CardHeading title="What this sets up" status={dirty ? 'Once saved.' : 'As saved.'} />
+                  <CardHeading
+                    title={tx('remote-access', 'setsUp.title')}
+                    status={dirty ? tx('remote-access', 'setsUp.once') : tx('remote-access', 'setsUp.as')}
+                  />
                   <CardContent className="flex flex-col gap-4">
                     <ul className="flex flex-col gap-2">
                       {describe(form, data).map((l) => (
@@ -888,15 +877,17 @@ function RemoteAccess(): ReactElement {
                       ))}
                     </ul>
                     <p className="border-t pt-3 text-xs text-muted-foreground">
-                      It’s OpenWrt’s own WireGuard and OpenVPN setup, so LuCI shows it too: Network → Interfaces ({SERVER}, with a
-                      peer per device, and {OVPN}) and Network → Firewall; OpenVPN’s server and devices are in
-                      /etc/config/openvpn. On the{' '}
+                      {tx('remote-access', 'page.itsOpenWrtsOwnWireGuardAndOpenVPNSetup')}
+                      {SERVER}
+                      {tx('remote-access', 'page.withAPeerPerDeviceAnd')} {OVPN}
+                      {tx('remote-access', 'page.andNetworkFirewallOpenVPNsServerAndDevices')}{' '}
                       <Link {...pageLink('firewall', 'zones')} className="font-medium link underline-offset-4">
-                        Firewall page
+                        {tx('remote-access', 'page.firewallPage')}
                       </Link>{' '}
-                      they’re zones {SERVER} and {OVPN}; DNS follows the{' '}
+                      {tx('remote-access', 'page.theyreZones')} {SERVER} {tx('remote-access', 'page.and')} {OVPN}
+                      {tx('remote-access', 'page.dNSFollowsThe')}{' '}
                       <Link {...pageLink('dns')} className="font-medium link underline-offset-4">
-                        DNS page
+                        {tx('remote-access', 'page.dNSPage')}
                       </Link>
                       .
                     </p>
@@ -912,7 +903,7 @@ function RemoteAccess(): ReactElement {
                     }}
                   >
                     <Trash2Icon />
-                    Remove remote access
+                    {data.exists && data.ovpnExists ? tx('vpn', 'server.removeBoth') : tx('remote-access', 'remove.button')}
                   </Button>
                 )}
               </div>
@@ -987,7 +978,7 @@ function RemoteAccess(): ReactElement {
       {adding && (
         <AddSheet
           form={form}
-          data={data}
+          kind={tab}
           others={others}
           onClose={() => {
             setAdding(false);
@@ -998,14 +989,14 @@ function RemoteAccess(): ReactElement {
       <Dialog open={confirmRemove} onOpenChange={setConfirmRemove}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Remove remote access?</DialogTitle>
+            <DialogTitle>{tx('remote-access', 'remove.title')}</DialogTitle>
             <DialogDescription>
               {data.exists && data.ovpnExists
-                ? 'Both servers go, with every device, their firewall zones and rules, here and in LuCI, and every device’s config stops working. OpenVPN’s certificates stay on the router, but no removed device can connect with them again. To only pause a server, turn it off instead.'
+                ? tx('remote-access', 'page.bothServersGoWithEveryDeviceTheir')
                 : data.ovpnExists
-                  ? 'The OpenVPN server goes, with every device, its firewall zone and rules, here and in LuCI, and every device’s file stops working. Its certificates stay on the router, but no removed device can connect with them again. To only pause it, turn it off instead.'
-                  : 'The WireGuard server goes, with every device, its firewall zone and rules, here and in LuCI, and every device’s config stops working. To only pause it, turn it off instead.'}
-              {dirty ? ' Changes you haven’t saved are dropped too.' : ''}
+                  ? tx('remote-access', 'page.theOpenVPNServerGoesWithEveryDevice')
+                  : tx('remote-access', 'page.theWireGuardServerGoesWithEveryDevice')}
+              {dirty ? tx('remote-access', 'page.changesYouHaventSavedAreDroppedToo') : ''}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1015,7 +1006,7 @@ function RemoteAccess(): ReactElement {
                 setConfirmRemove(false);
               }}
             >
-              Cancel
+              {tx('remote-access', 'add.cancel')}
             </Button>
             <Button
               variant="destructive"
@@ -1024,17 +1015,17 @@ function RemoteAccess(): ReactElement {
                 settings.discard();
                 const ports = openPorts(data.form);
                 void apply(removal(data), {
-                  note: `${ports === '' ? 'Nothing was open.' : `Closed ${ports}.`} ${
+                  note: `${ports === '' ? tx('remote-access', 'page.nothingWasOpen') : tx('remote-access', 'page.closed', { ports })} ${
                     data.exists && data.ovpnExists
-                      ? 'Deleted both servers, their devices and their firewall zones and rules. OpenVPN’s certificates stay on the router.'
+                      ? tx('remote-access', 'page.deletedBothServersTheirDevicesAndTheir')
                       : data.ovpnExists
-                        ? 'Deleted the OpenVPN server, its devices and its firewall zone and rules. Its certificates stay on the router.'
-                        : 'Deleted the WireGuard server, its devices and its firewall zone and rules.'
+                        ? tx('remote-access', 'page.deletedTheOpenVPNServerItsDevicesAnd')
+                        : tx('remote-access', 'page.deletedTheWireGuardServerItsDevicesAnd')
                   }`,
                 });
               }}
             >
-              Remove
+              {tx('remote-access', 'sheet.remove')}
             </Button>
           </DialogFooter>
         </DialogContent>

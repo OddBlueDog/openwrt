@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { type ApplyState, REFRESH_WAIT_MS, useApply } from '@/hooks/use-apply';
 import type { Change } from '@/lib/api/uci';
 import { settingsQuery } from '@/lib/query/options';
-import { call } from '@/lib/ubus';
+import { call, getSessionId, setSessionId } from '@/lib/ubus';
 import { renderWithProviders } from './render';
 
 const rpcRequest = z.object({
@@ -109,6 +109,26 @@ test('two saves started together stage one after the other', async () => {
   expect(calls.filter((c) => c.startsWith('uci.changes'))).toHaveLength(2);
 });
 
+test('a sign-in change stops both a partially staged save and the one waiting behind it', async () => {
+  const original = getSessionId();
+  try {
+    setSessionId('first');
+    const calls = fakeUbus((body) => {
+      if (body.includes('"uci","set"')) setSessionId('second');
+      return false;
+    });
+    await renderWithProviders(<Harness />);
+    const first = hook?.apply([change('network', 'a'), change('wireless', 'b')]);
+    const second = hook?.applyAndMove([change('dhcp', 'c')], 'http://192.168.2.1/');
+    expect((await first)?.phase).toBe('failed');
+    expect((await second)?.phase).toBe('failed');
+    expect(calls.filter((c) => c.startsWith('uci.set'))).toHaveLength(1);
+    expect(calls.some((c) => c.startsWith('uci.apply'))).toBe(false);
+  } finally {
+    setSessionId(original);
+  }
+});
+
 test('state goes idle, applying, done; a failure carries its message', async () => {
   fakeUbus();
   const screen = await renderWithProviders(<Harness />);
@@ -121,8 +141,8 @@ test('state goes idle, applying, done; a failure carries its message', async () 
     Promise.resolve(Response.json([{ jsonrpc: '2.0', id: 0, error: { code: -32000, message: 'Object not found' } }])),
   );
   await hook?.apply([change('system', 'b')]);
-  // replies that answer no call: stage() tolerates uci.changes and uci.revert failing, not uci.set
-  await expect.element(screen.getByText('uci.set: unknownError')).toBeVisible();
+  // A reply that answers no call fails before any settings are staged.
+  await expect.element(screen.getByText('uci.changes: unknownError')).toBeVisible();
   expect(states.at(-1)).toBe('failed');
 });
 
@@ -138,11 +158,10 @@ test('applyAndMove ends at the new address', async () => {
 test('an unreachable router fails the save after one request, without retrying', async () => {
   const fetch = vi.spyOn(window, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
   const screen = await renderWithProviders(<Harness />);
-  // stage() tolerates uci.changes and uci.revert failing: uci.set, the third request, is the one that fails it
   await hook?.apply([change('system', 'a')]);
   await expect.element(screen.getByText('The router is not responding')).toBeVisible();
   const posts = fetch.mock.calls.length;
   await new Promise((resolve) => setTimeout(resolve, 100));
   expect(fetch.mock.calls.length).toBe(posts);
-  expect(posts).toBe(3);
+  expect(posts).toBe(1);
 });

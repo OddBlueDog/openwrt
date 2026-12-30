@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What a save on Subnets & VLANs could break, said before it does. Two kinds:
 // ways to lose this page (lockouts: the save asks "Save anyway?") and ways
 // to leave devices with no address, no router or no working DNS (warnings).
@@ -12,7 +13,7 @@ import { listText } from '@/lib/format';
 import { isPrivateIpv4 } from '@/lib/schemas';
 import type { PortLink } from './api';
 import { mainVlan, type VlanEntry } from './bridge';
-import { saveWarnings, type VlanData, type VlanForm } from './model';
+import { leavingMainText, saveWarnings, type VlanData, type VlanForm } from './model';
 import { portView } from './ports';
 import type { Creds, Radio } from '../wifi-guest/model';
 import { dnsList, type VnetForm } from './vnet';
@@ -71,15 +72,20 @@ export function wifiChange(f: VnetForm, before: VnetForm | undefined, radios: re
   // a new subnet, or one whose Wi-Fi is off, has no devices on it to drop
   if (before?.wifi.enabled !== true) return undefined;
   const label = labelOf(f);
-  if (!f.wifi.enabled) return `${label}’s Wi-Fi goes off the air: its devices lose it.`;
+  if (!f.wifi.enabled) return tx('vlans', 'risks.sWiFiGoesOffTheAir', { label });
   const was = bandsOf(before, radios);
   const now = bandsOf(f, radios);
   const kept = [...now].filter(([r]) => was.has(r));
   const renamed = kept.some(([r, c]) => c.ssid !== was.get(r)?.ssid);
   const rekeyed = kept.some(([r, c]) => c.encryption !== 'none' && c.key !== was.get(r)?.key);
   if (renamed || rekeyed) {
-    const what = renamed && rekeyed ? 'name and password' : renamed ? 'name' : 'password';
-    return `Devices on ${label} have to join again with its new ${what}.`;
+    const what =
+      renamed && rekeyed
+        ? tx('vlans', 'risks.nameAndPassword')
+        : renamed
+          ? tx('vlans', 'risks.nameOnly')
+          : tx('vlans', 'risks.passwordOnly');
+    return tx('vlans', 'risks.devicesOnHaveToJoinAgainWith', { label, what });
   }
   const restarted =
     now.size !== was.size ||
@@ -88,7 +94,7 @@ export function wifiChange(f: VnetForm, before: VnetForm | undefined, radios: re
     f.wifi.isolate !== before.wifi.isolate ||
     f.wifi.hidden !== before.wifi.hidden ||
     f.wifi.standard !== before.wifi.standard;
-  return restarted ? `${label}’s Wi-Fi restarts where it changes: its devices reconnect within a few seconds.` : undefined;
+  return restarted ? tx('vlans', 'risks.sWiFiRestartsWhereItChanges', { label }) : undefined;
 }
 
 /** Everything a save of `form` (from `saved`) could break, beside what saveWarnings says it does. */
@@ -106,15 +112,13 @@ export function saveRisks(form: VlanForm, saved: VlanForm, d: VlanData, env: Ris
     if (mainPorts.length === 0 && hadPorts)
       lockouts.push(
         d.main.ssids.length > 0
-          ? 'No Ethernet port is on your main network any more: a computer on a cable loses the router and this page, and only its Wi-Fi reaches it.'
-          : 'No Ethernet port is on your main network any more: a computer on a cable loses the router and this page.',
+          ? tx('vlans', 'risks.noEthernetPortIsOnYourMain')
+          : tx('vlans', 'risks.noEthernetPortIsOnYourMain2'),
       );
 
     // 2. the router off its own main network's VLAN (LuCI's Local, in the table)
     if (!main.local && wasMain?.local !== false)
-      lockouts.push(
-        `The router leaves its own main network (VLAN ${main.vid} isn’t local): every device on it, wired or Wi-Fi, loses the router and this page.`,
-      );
+      lockouts.push(tx('vlans', 'risks.theRouterLeavesItsOwnMainNetwork', { vid: main.vid }));
 
     // 3. ports untagged on a VLAN the router isn't on: no address, no router there
     for (const v of form.vlans) {
@@ -129,22 +133,27 @@ export function saveRisks(form: VlanForm, saved: VlanForm, d: VlanData, env: Ris
       if (fresh.length === 0) continue;
       const fromMain = fresh.filter((p) => wasMain?.members[p]?.tagged === false && wasMain.members[p].pvid);
       const others = fresh.filter((p) => !fromMain.includes(p));
-      const what = v.owner.kind === 'none' && v.label.trim() !== '' ? `${v.label.trim()} (VLAN ${v.vid})` : `VLAN ${v.vid}`;
+      const what =
+        v.owner.kind === 'none' && v.label.trim() !== ''
+          ? tx('vlans', 'risks.vLAN', { value: v.label.trim(), vid: v.vid })
+          : `VLAN ${v.vid}`;
       if (fromMain.length > 0)
         lockouts.push(
-          `${portsOf(d, fromMain)} ${fromMain.length === 1 ? 'goes' : 'go'} onto ${what}, which the router isn’t on: anything plugged in there gets no address from it and loses this page.`,
+          tx('vlans', 'risks.leavingMain', {
+            value: portsOf(d, fromMain),
+            count: fromMain.length,
+            what,
+          }),
         );
       if (others.length > 0)
-        warnings.push(
-          `Devices plugged into ${portsOf(d, others)} get no address from the router: ${what} only passes frames between ports.`,
-        );
+        warnings.push(tx('vlans', 'risks.devicesPluggedIntoGetNoAddressFrom', { value: portsOf(d, others), what }));
     }
 
     // 4. a subnet's own VLAN no longer local: its ports reach none of its addresses
     for (const v of form.vlans) {
       if (v.owner.kind !== 'extra' || v.local || Object.keys(v.members).length === 0) continue;
       if (saved.vlans.find((x) => x.key === v.key)?.local === false) continue;
-      warnings.push(`VLAN ${v.vid} isn’t local: devices on its ports get no address or router from ${d.labels[v.owner.id]}.`);
+      warnings.push(tx('vlans', 'risks.vLANIsntLocalDevicesOnItsPorts', { vid: v.vid, value: d.labels[v.owner.id] }));
     }
 
     // 5. ports that lose what they had untagged: a plain device there is cut off
@@ -155,11 +164,9 @@ export function saveRisks(form: VlanForm, saved: VlanForm, d: VlanData, env: Ris
       const hadNative = was.mode === 'access' || (was.mode === 'trunk' && was.native !== undefined);
       const plugged = env.links?.[p]?.up === true;
       if (now.mode === 'off' && hadNative && plugged)
-        warnings.push(`${portsOf(d, [p])} carries no network now: what’s plugged in there is cut off.`);
+        warnings.push(tx('vlans', 'risks.carriesNoNetworkNowWhatsPluggedIn', { value: portsOf(d, [p]) }));
       else if (now.mode === 'trunk' && now.native === undefined && hadNative)
-        warnings.push(
-          `${portsOf(d, [p])} carries tagged VLANs only now: a plain device plugged in there, not a switch or access point, is cut off.`,
-        );
+        warnings.push(tx('vlans', 'risks.carriesTaggedVLANsOnlyNowAPlain', { value: portsOf(d, [p]) }));
     }
   }
 
@@ -169,8 +176,7 @@ export function saveRisks(form: VlanForm, saved: VlanForm, d: VlanData, env: Ris
     const label = labelOf(f);
     const wifi = wifiChange(f, before, d.ctx.radios);
     if (wifi !== undefined) warnings.push(wifi);
-    if (!f.dhcp && before?.dhcp !== false)
-      warnings.push(`${label} hands out no addresses: each of its devices needs one set by hand.`);
+    if (!f.dhcp && before?.dhcp !== false) warnings.push(tx('vlans', 'risks.handsOutNoAddressesEachOfIts', { label }));
     const reachChanged =
       before?.dns !== f.dns || before.toLan !== f.toLan || before.internet !== f.internet || !evaluate(before.others, f.others);
     if (reachChanged) {
@@ -179,31 +185,29 @@ export function saveRisks(form: VlanForm, saved: VlanForm, d: VlanData, env: Ris
         if (ip === undefined || server === f.ipaddr) continue;
         const inRange = rangeName(server, d, form.nets);
         if (inRange?.kind === 'main' && !f.toLan)
-          warnings.push(
-            `${label}’s DNS server ${server} is on your main network, which ${label} can’t reach: its lookups fail. Turn on “It can reach your devices”, or leave DNS to the router.`,
-          );
+          warnings.push(tx('vlans', 'risks.sDNSServerIsOnYourMain', { label, server, label2: label }));
         else if (inRange?.kind === 'net' && inRange.f.id !== f.id && !f.others.includes(inRange.f.id))
           warnings.push(
-            `${label}’s DNS server ${server} is on ${labelOf(inRange.f)}, which ${label} can’t reach: its lookups fail.`,
+            tx('vlans', 'risks.sDNSServerIsOnWhichCant', { label, server, value: labelOf(inRange.f), label2: label }),
           );
         else if (inRange === undefined && !isPrivateIpv4(ip) && f.internet === 'none')
-          warnings.push(`${label} has no internet, so its DNS server ${server} can’t be reached: leave DNS to the router.`);
+          warnings.push(tx('vlans', 'risks.hasNoInternetSoItsDNSServer', { label, server }));
       }
     }
     // this page was opened on it
     if (env.here !== undefined && env.here === before?.ipaddr) {
       if (f.ipaddr !== before.ipaddr)
-        lockouts.push(`You’re on ${label} now: its new address takes this page away; open it again at ${f.ipaddr}.`);
-      else if (!f.router && before.router)
-        lockouts.push(`You’re on ${label} now: without the router’s pages its devices, this one too, lose this page.`);
+        lockouts.push(tx('vlans', 'risks.youreOnNowItsNewAddressTakes', { label, ipaddr: f.ipaddr }));
+      else if (!f.router && before.router) lockouts.push(tx('vlans', 'risks.youreOnNowWithoutTheRoutersPages', { label }));
     }
   }
   if (env.here !== undefined) {
     const gone = saved.nets.find((s) => s.ipaddr === env.here && !form.nets.some((f) => f.id === s.id));
-    if (gone !== undefined) lockouts.push(`You’re on ${labelOf(gone)} now: removing it takes this page away.`);
+    if (gone !== undefined) lockouts.push(tx('vlans', 'risks.youreOnNowRemovingItTakesThis', { value: labelOf(gone) }));
   }
 
   // a port's move off the main network is said once: by the lockout that covers it
-  const said = lockouts.length > 0 ? warnings.filter((w) => !/ leaves? the main network: /.test(w)) : warnings;
+  const leaving = leavingMainText(form, saved, d);
+  const said = lockouts.length > 0 ? warnings.filter((w) => w !== leaving) : warnings;
   return { lockouts, warnings: said };
 }

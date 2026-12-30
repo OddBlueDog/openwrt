@@ -21,8 +21,7 @@ const context: PriorityContext = {
     { prefix: '192.168.2.0/24', network: 'guest', main: false },
   ],
   routeSkips: [],
-  zones: { lan: 'lan', guest: 'guest' },
-  hasMarkRules: false,
+  zones: { lan: ['lan'], guest: ['guest'] },
   hasDscpRules: false,
 };
 const game: PriorityRule = { ...newRule(mac), name: 'Game', protocol: 'udp', ports: '3074', priority: 'gaming', matchDscp: 0 };
@@ -35,7 +34,12 @@ test('a silent rule names the first cause the settings establish, and none when 
 
   // Send through a VPN names the device: by its MAC, whatever the rule names it by
   const vpn = { ...context, routeSkips: [{ zone: 'lan', only: [mac], except: [] }] };
-  assert.equal(silentReason(game, console_, true, vpn)?.kind, 'route');
+  const markedRoute = silentReason(game, console_, true, vpn);
+  assert.equal(markedRoute?.kind, 'route');
+  assert.equal(markedRoute.policy, 'vpn-client');
+  const exit = silentReason(game, console_, true, { ...context, routeSkips: [{ exit: 'lan' }] });
+  assert.equal(exit?.kind, 'route');
+  assert.equal(exit.policy, 'tailscale');
   assert.equal(silentReason({ ...game, device: '192.168.1.50' }, console_, true, vpn)?.kind, 'route');
   assert.equal(silentReason({ ...game, device: tablet.mac }, tablet, true, vpn), undefined);
   // a subnet or Any device still reaches the other devices

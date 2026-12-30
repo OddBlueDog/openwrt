@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { midSentence } from '@/i18n/intl';
 // Airtime fairness on each band now: who is using the air, what the policy
 // makes of each device's link and the share it gives it, and the last minute.
 // Its switches are above it, on the Wi-Fi driver page's Airtime fairness card.
@@ -103,8 +105,12 @@ function mbit(rate: number): string {
 type Segment = AirtimeSegment<AirtimeDevice>;
 
 function segmentTitle(s: Segment): string {
-  if (s.kind !== 'device') return `${s.label}: ${percent(s.share)} of the last second`;
-  return `${s.label}: ${percent(s.share)} of the last second (${airtimeLabel(s.device.class, s.device.paced).toLowerCase()})`;
+  if (s.kind !== 'device') return tx('wifi', 'airtimeCard.ofTheLastSecond', { label: s.label, value: percent(s.share) });
+  return tx('wifi', 'airtimeCard.ofTheLastSecond2', {
+    label: s.label,
+    value: percent(s.share),
+    value2: midSentence(airtimeLabel(s.device.class, s.device.paced)),
+  });
 }
 
 /** The whole bar in words, for a screen reader: devices that used the air, then the rest */
@@ -113,10 +119,10 @@ function barLabel(band: string, segments: readonly Segment[]): string {
     .filter((s) => s.kind !== 'device' || s.share >= 0.005)
     .map((s) =>
       s.kind === 'device'
-        ? `${s.label} ${percent(s.share)}, ${airtimeLabel(s.device.class, s.device.paced).toLowerCase()}`
-        : `${s.label.toLowerCase()} ${percent(s.share)}`,
+        ? `${s.label} ${percent(s.share)}, ${midSentence(airtimeLabel(s.device.class, s.device.paced))}`
+        : `${midSentence(s.label)} ${percent(s.share)}`,
     );
-  return `The air on ${band} in the last second: ${parts.join('; ')}.`;
+  return tx('wifi', 'airtimeCard.theAirOnInTheLastSecond', { band, value: parts.join('; ') });
 }
 
 /**
@@ -230,7 +236,7 @@ function ClassBadge({ cls, paced, applied }: { cls: AirtimeClass; paced: boolean
       <Badge
         variant="outline"
         className="border-dashed font-normal text-muted-foreground"
-        title="What the policy would make of its link. It’s off on this band."
+        title={tx('wifi', 'airtime.badge.off')}
       >
         {label}
       </Badge>
@@ -308,8 +314,8 @@ function DeviceRow({
   const SignalBars = d.signal === null ? undefined : signalIcons[airtimeSignalLevel(d.signal)];
   const link = [
     ...(describeRate(d.tx_phy ?? undefined)?.split(' · ') ?? []),
-    d.rx_rate > 0 ? `it sends at ${mbit(d.rx_rate)}` : undefined,
-    d.connected === null ? undefined : `connected ${formatDuration(d.connected)}`,
+    d.rx_rate > 0 ? tx('wifi', 'airtimeCard.itSendsAt', { value: mbit(d.rx_rate) }) : undefined,
+    d.connected === null ? undefined : tx('wifi', 'airtime.connected', { time: formatDuration(d.connected) }),
   ].filter((part) => part !== undefined);
   return (
     <li
@@ -340,19 +346,19 @@ function DeviceRow({
             {d.asleep > 0.5 && (
               <span
                 className="flex items-center gap-1 text-xs text-muted-foreground"
-                title="In power save for most of the last second"
+                title={tx('wifi', 'airtime.device.asleepTitle')}
               >
                 <MoonIcon className="size-3" aria-hidden />
-                asleep
+                {tx('wifi', 'airtime.device.asleep')}
               </span>
             )}
             {held !== undefined && d.held > 0.5 && (
               <span
                 className="flex items-center gap-1 text-xs text-muted-foreground"
-                title="Its traffic waited for most of the last second, so that devices with a good link could use the air"
+                title={tx('wifi', 'airtime.device.heldTitle')}
               >
                 <HourglassIcon className="size-3" aria-hidden />
-                held back
+                {tx('wifi', 'airtime.device.held')}
               </span>
             )}
           </div>
@@ -360,11 +366,17 @@ function DeviceRow({
             className="text-xs text-muted-foreground tabular"
             title={
               d.rate > 0
-                ? `The router sends to it at ${mbit(d.rate)} and ${formatPercent(d.delivery)} of what it sends gets a frame through, which is worth ${mbit(d.useful)}.`
+                ? tx('wifi', 'airtimeCard.theRouterSendsToItAtAnd', {
+                    value: mbit(d.rate),
+                    value2: formatPercent(d.delivery),
+                    value3: mbit(d.useful),
+                  })
                 : undefined
             }
           >
-            {d.rate > 0 ? `${mbit(d.rate)} · ${mbit(d.useful)} useful` : 'Rate not known yet'}
+            {d.rate > 0
+              ? tx('wifi', 'airtimeCard.useful', { value: mbit(d.rate), value2: mbit(d.useful) })
+              : tx('wifi', 'airtime.device.noRate')}
           </p>
           {(signal !== undefined || link.length > 0) && (
             // each part stays whole and keeps its dot behind it, so a line that wraps never starts with one
@@ -395,12 +407,15 @@ function DeviceRow({
       <div className="order-3 col-span-2 flex flex-col gap-1 @min-[36rem]:order-none @min-[36rem]:col-span-1">
         <div
           role="meter"
-          aria-label={`Share of the air for ${d.name ?? d.mac}`}
+          aria-label={tx('wifi', 'airtimeCard.shareOfTheAirFor', { value: d.name ?? d.mac })}
           aria-valuemin={0}
           aria-valuemax={AIRTIME_FULL_WEIGHT}
           aria-valuenow={d.weight}
           aria-valuetext={words}
-          title={`Airtime weight ${String(d.weight)} of ${String(AIRTIME_FULL_WEIGHT)}`}
+          title={tx('wifi', 'airtimeCard.airtimeWeightOf', {
+            weight: String(d.weight),
+            AIRTIME_FULL_WEIGHT: String(AIRTIME_FULL_WEIGHT),
+          })}
           className={cn('h-1.5 overflow-hidden rounded-full', applied ? track[d.class] : 'bg-muted')}
         >
           <div
@@ -415,7 +430,7 @@ function DeviceRow({
       </div>
       <div className="order-2 flex flex-col items-end @min-[36rem]:order-none">
         <span className="text-sm font-semibold tabular">{percent(airtimeShare(d))}</span>
-        <span className="text-xs leading-tight text-muted-foreground">of the air</span>
+        <span className="text-xs leading-tight text-muted-foreground">{tx('wifi', 'airtime.device.ofTheAir')}</span>
       </div>
     </li>
   );
@@ -438,8 +453,8 @@ function LastMinute({ band, history, now }: { band: string; history: AirtimeRadi
   if (idle)
     return (
       <div className="flex flex-col gap-1.5">
-        <h5 className={heading}>The last minute</h5>
-        <p className="text-sm text-muted-foreground">No traffic on this band in the last minute.</p>
+        <h5 className={heading}>{tx('wifi', 'airtime.minute.title')}</h5>
+        <p className="text-sm text-muted-foreground">{tx('wifi', 'airtime.minute.idle')}</p>
       </div>
     );
   const bars = columns.map(({ second: s }) =>
@@ -453,17 +468,17 @@ function LastMinute({ band, history, now }: { band: string; history: AirtimeRadi
   );
   return (
     <div className="flex flex-col gap-1.5">
-      <h5 className={heading}>The last minute</h5>
+      <h5 className={heading}>{tx('wifi', 'airtime.minute.title')}</h5>
       <BarChart
         bars={bars}
         max={1}
         gap={0.12}
         scale={{ ticks: AIRTIME_STRIP_MARKS, format: formatPercent }}
         labels={[
-          { at: 0, text: 'A minute ago', align: 'start' },
-          { at: SECONDS - 1, text: 'Now', align: 'end' },
+          { at: 0, text: tx('wifi', 'airtime.minute.start'), align: 'start' },
+          { at: SECONDS - 1, text: tx('wifi', 'live.now'), align: 'end' },
         ]}
-        label={`The air on ${band} in each of the last ${String(SECONDS)} seconds, on a scale of all of it: this band’s devices by class, then other networks and noise. The most this band’s devices took in one second: ${percent(peak)}.`}
+        label={tx('wifi', 'airtimeCard.theAirOnInEachOfThe', { band, SECONDS: String(SECONDS), value: percent(peak) })}
         card={(at) => {
           const column = columns[at];
           const second = column?.second;
@@ -472,7 +487,7 @@ function LastMinute({ band, history, now }: { band: string; history: AirtimeRadi
             // the second in full, in the order of the bar above; what isn't known (the channel unread) a dash
             rows:
               second === undefined
-                ? [{ label: 'Not measured', value: '' }]
+                ? [{ label: tx('wifi', 'airtime.minute.notMeasured'), value: '' }]
                 : airtimeSecondParts(second).map((part) => ({
                     label: part.label,
                     value: part.share === null ? '–' : percent(part.share),
@@ -522,28 +537,20 @@ function RadioPanel({ radio, now }: { radio: AirtimeRadio; now: number }): React
             <Badge variant={applied ? 'success' : 'outline'}>{AIRTIME_STATE_LABELS[state]}</Badge>
           </div>
         </div>
-        {state === 'watching' && (
-          <p className="text-xs text-muted-foreground">
-            The policy is off on this band, so the router’s own airtime fairness applies: an equal share for every busy device,
-            however slow its link. Each device’s class is what the policy would make of its link.
-          </p>
-        )}
-        {state === 'unsupported' && (
-          <p className="text-xs text-muted-foreground">
-            The policy is on for this band, but this radio’s driver doesn’t share the air by weight, so there is nothing for it to
-            set. Each device’s class is what the policy makes of its link.
-          </p>
-        )}
+        {state === 'watching' && <p className="text-xs text-muted-foreground">{tx('wifi', 'airtime.panel.watching')}</p>}
+        {state === 'unsupported' && <p className="text-xs text-muted-foreground">{tx('wifi', 'airtime.panel.unsupported')}</p>}
       </div>
 
-      {radio.devices.length === 0 && <p className="text-sm text-muted-foreground">No devices connected on this band.</p>}
+      {radio.devices.length === 0 && <p className="text-sm text-muted-foreground">{tx('wifi', 'airtime.panel.noDevices')}</p>}
 
       {(radio.devices.length > 0 || radio.busy !== null) && (
         <div className="flex flex-col gap-2">
           <div className="flex items-baseline justify-between gap-2">
-            <h5 className={heading}>The air right now</h5>
+            <h5 className={heading}>{tx('wifi', 'airtime.panel.now')}</h5>
             <span className="text-xs text-muted-foreground tabular">
-              {radio.busy === null ? `${percent(Math.min(1, ours))} used by this band’s devices` : `${percent(1 - free)} in use`}
+              {radio.busy === null
+                ? tx('wifi', 'airtimeCard.usedByThisBandsDevices', { value: percent(Math.min(1, ours)) })
+                : tx('wifi', 'airtimeCard.inUse', { value: percent(1 - free) })}
             </span>
           </div>
           <AirBar band={band} segments={segments} active={active} onActive={setActive} />
@@ -553,7 +560,7 @@ function RadioPanel({ radio, now }: { radio: AirtimeRadio; now: number }): React
 
       {radio.devices.length > 0 && (
         <div className="flex flex-col gap-1">
-          <h5 className={heading}>Devices, most airtime first</h5>
+          <h5 className={heading}>{tx('wifi', 'airtime.panel.devices')}</h5>
           <ul className="flex flex-col divide-y">
             {listed.map((d) => (
               <DeviceRow
@@ -578,7 +585,7 @@ function RadioPanel({ radio, now }: { radio: AirtimeRadio; now: number }): React
                 setAll((a) => !a);
               }}
             >
-              {all ? 'Show fewer' : `Show all ${String(sorted.length)}`}
+              {all ? tx('wifi', 'showFewer') : tx('wifi', 'airtimeCard.showAll', { length: String(sorted.length) })}
             </Button>
           )}
         </div>
@@ -603,21 +610,13 @@ export function AirtimeLive(): ReactElement {
 
   return (
     <div className="@container flex flex-col gap-4">
-      {wed.on && (
-        <WedNotice title="Hardware offloading (WED) passes most of this by">
-          The Wi-Fi chip sends the connections WED forwards its own way: a device’s share, queue limit, tries and pacing reach
-          only what still goes through the router’s software. With WED on the policy also can’t tell delivered frames from failed
-          ones, so it judges a link by its rate alone.
-        </WedNotice>
-      )}
+      {wed.on && <WedNotice title={tx('wifi', 'airtime.wed.title')}>{tx('wifi', 'airtime.wed.body')}</WedNotice>}
       {data === undefined ? (
-        <p className="text-sm text-muted-foreground">Reading the air…</p>
+        <p className="text-sm text-muted-foreground">{tx('wifi', 'airtime.reading')}</p>
       ) : !data.running ? (
-        <p className="text-sm text-muted-foreground">
-          Nothing to show yet: the measuring has only just started, or the airtime service isn’t running.
-        </p>
+        <p className="text-sm text-muted-foreground">{tx('wifi', 'airtime.notRunning')}</p>
       ) : radios.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No band is on air.</p>
+        <p className="text-sm text-muted-foreground">{tx('wifi', 'airtime.noBand')}</p>
       ) : (
         <div className="flex flex-col divide-y">
           {radios.map((r) => (

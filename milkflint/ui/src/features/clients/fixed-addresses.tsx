@@ -1,15 +1,17 @@
+import { tx } from '@/i18n/core';
 // A device's fixed addresses in its sheet, under "Always give it the same
 // address": a line for each network, named as the other pages name it and
 // with its range, the address in a box beside a button that removes it
-// (while there's more than one), and what the line's address means under it
+// and what the line's address means under it
 // (what's wrong, a warning, when it applies). Under them, a way to add one
 // on a network it has none on yet, the box filled with an address to start
 // from. With only the main network, one plain box, as the sheet always had.
-import { PlusIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
+import { ArrowRightLeftIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, useEffect, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { clientMac } from '@/lib/api/network';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { firstError } from '@/lib/form/errors';
 import type { SettingsFormApi } from '@/lib/form/use-settings-form';
@@ -33,16 +35,16 @@ type Form = SettingsFormApi<DeviceForm>;
 /** What a line is called: its network's name, or (its network gone) the one with DHCP off its address is on, or that it's on none. */
 function lineTitle(l: AddressLine, data: ClientsData): { title: string; range: string | undefined } {
   const n = lineNetwork(l, data.networks) ?? data.unserved.find((u) => lineNetwork({ network: '', ip: l.ip }, [u]) !== undefined);
-  return n === undefined ? { title: 'Not on any network now', range: undefined } : { title: n.label, range: rangeText(n) };
+  return n === undefined
+    ? { title: tx('clients', 'fixedAddresses.notOnAnyNetworkNow'), range: undefined }
+    : { title: n.label, range: rangeText(n) };
 }
 
 /** Who else a section shared with other MACs is: their names where the router knows them, else their MACs. */
 function sharedWith(l: AddressLine, device: Pick<Device, 'mac' | 'hosts'>, data: ClientsData): string | undefined {
   const host = device.hosts.find((h) => h['.name'] === l.section);
   if (host === undefined) return undefined;
-  const others = othersIn(host, device.mac).map(
-    (m) => data.devices.find((d) => d.mac === m.toLowerCase())?.name ?? m.toLowerCase(),
-  );
+  const others = othersIn(host, device.mac).map((m) => data.devices.find((d) => d.mac === clientMac(m))?.name ?? clientMac(m));
   return others.length === 0 ? undefined : others.join(', ');
 }
 
@@ -73,9 +75,7 @@ function LineMessage({
     );
   const notes = [
     state.note,
-    shared === undefined
-      ? undefined
-      : `Shared with ${shared}, as LuCI set it up: a new name is theirs too, and they keep this address if you change or remove it here.`,
+    shared === undefined ? undefined : tx('clients', 'fixedAddresses.sharedWithAsLuCISetItUp', { shared }),
   ].filter((n) => n !== undefined);
   if (notes.length === 0) return null;
   return (
@@ -95,6 +95,7 @@ function Line({
   state,
   compact,
   removable,
+  onMove,
   onRemove,
 }: {
   form: Form;
@@ -106,6 +107,7 @@ function Line({
   /** the one box of a router with only the main network: labelled as it always was */
   compact: boolean;
   removable: boolean;
+  onMove: ((line: AddressLine) => void) | undefined;
   onRemove: () => void;
 }): ReactElement {
   const id = compact ? 'dev-ip' : `dev-ip-${line.key}`;
@@ -121,7 +123,7 @@ function Line({
         return (
           <li className="grid content-start gap-1.5">
             <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
-              <Label htmlFor={id}>{compact ? 'IP address' : title}</Label>
+              <Label htmlFor={id}>{compact ? tx('clients', 'sheet.ip.label') : title}</Label>
               {!compact && range !== undefined && (
                 <span id={`${id}-range`} className="font-mono text-xs text-muted-foreground">
                   {range}
@@ -146,22 +148,43 @@ function Line({
                 }}
                 onBlur={field.handleBlur}
               />
-              {removable && (
+            </div>
+            {removable && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                {line.section !== undefined && line.network !== '' && shared === undefined && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="link"
+                    disabled={!onMove}
+                    aria-label={tx('clients', 'move.address', { ip: line.ip })}
+                    onClick={() => onMove?.(line)}
+                  >
+                    <ArrowRightLeftIcon />
+                    {tx('clients', 'move.title')}
+                  </Button>
+                )}
                 <Button
-                  variant="ghost"
-                  size="icon"
-                  className="shrink-0 text-muted-foreground hover:text-foreground"
+                  type="button"
+                  size="sm"
+                  variant="link"
+                  className="text-destructive"
                   aria-label={
                     lineNetwork(line, data.networks) === undefined
-                      ? `Remove ${line.ip === '' ? 'this address' : line.ip}`
-                      : `Remove the address on ${title}`
+                      ? tx('clients', 'fixedAddresses.remove', {
+                          value: line.ip === '' ? tx('clients', 'fixedAddresses.thisAddress') : line.ip,
+                        })
+                      : compact
+                        ? tx('clients', 'move.remove')
+                        : tx('clients', 'fixedAddresses.removeTheAddressOn', { title })
                   }
                   onClick={onRemove}
                 >
                   <Trash2Icon />
+                  {tx('clients', 'move.remove')}
                 </Button>
-              )}
-            </div>
+              </div>
+            )}
             {said && <LineMessage id={`${id}-msg`} state={state} error={error} shared={shared} />}
           </li>
         );
@@ -186,7 +209,7 @@ function AddLine({ free, onAdd }: { free: readonly Network[]; onAdd: (n: Network
           onAdd(only);
         }}
       >
-        <PlusIcon /> Add an address on {only.label}
+        <PlusIcon /> {tx('clients', 'fixedAddresses.addAnAddressOn')} {only.label}
       </Button>
     );
   return (
@@ -200,12 +223,12 @@ function AddLine({ free, onAdd }: { free: readonly Network[]; onAdd: (n: Network
       }}
     >
       <SelectTrigger
-        aria-label="Add an address on another network"
+        aria-label={tx('clients', 'fixedAddresses.addAnAddressOnAnotherNetwork')}
         // as an outline button: it adds, it doesn't hold a choice
         className="h-8 w-auto max-w-full gap-1.5 self-start border-rule px-3 font-medium hover:border-input hover:bg-accent data-[placeholder]:text-foreground"
       >
         <PlusIcon className="size-4" aria-hidden="true" />
-        <SelectValue placeholder="Add an address on another network" />
+        <SelectValue placeholder={tx('clients', 'fixedAddresses.addAnAddressOnAnotherNetwork')} />
       </SelectTrigger>
       <SelectContent
         align="start"
@@ -239,9 +262,11 @@ export function FixedAddresses({
   lines,
   device,
   data,
+  onMove,
 }: {
   form: Form;
   lines: readonly AddressLine[];
+  onMove: ((line: AddressLine) => void) | undefined;
   device: Device;
   data: ClientsData;
 }): ReactElement {
@@ -266,7 +291,7 @@ export function FixedAddresses({
       {(list) => (
         <div
           role={compact ? undefined : 'group'}
-          aria-label={compact ? undefined : 'Its fixed addresses'}
+          aria-label={compact ? undefined : tx('clients', 'fixedAddresses.itsFixedAddresses')}
           // no box round them: in this design a dashed outline means "can't be changed"
           className="flex flex-col gap-4"
         >
@@ -281,14 +306,14 @@ export function FixedAddresses({
                 data={data}
                 state={states[i] ?? {}}
                 compact={compact}
-                // the only line goes with the switch, unless it's on no network now: its warning says to remove it
-                removable={lines.length > 1 || lineNetwork(l, data.networks) === undefined}
+                removable={l.section !== undefined || lines.length > 1}
+                onMove={onMove}
                 onRemove={() => {
                   const next = lines[i + 1] ?? lines[i - 1];
                   if (next === undefined) {
                     // the last one: no fixed address, the switch off, and a fresh line for when it's on again
                     form.setFieldValue('reserve', false);
-                    form.setFieldValue('lines', [firstLine(device, data)]);
+                    if (l.section === undefined) form.setFieldValue('lines', [firstLine(device, data)]);
                     document.getElementById('dev-reserve')?.focus();
                     return;
                   }
@@ -298,6 +323,9 @@ export function FixedAddresses({
               />
             ))}
           </ul>
+          {!onMove && lines.some((l) => l.section !== undefined) && (
+            <p className="text-xs text-muted-foreground">{tx('clients', 'move.unsaved')}</p>
+          )}
           <AddLine
             free={free}
             onAdd={(n) => {

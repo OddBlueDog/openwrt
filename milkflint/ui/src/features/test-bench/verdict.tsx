@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { ChevronDownIcon, RotateCcwIcon, SlidersHorizontalIcon } from 'lucide-react';
 import { type ReactElement, useId, useState } from 'react';
 import { NumberInput } from '@/components/number-input';
@@ -24,7 +26,7 @@ import { saveThresholds, useThresholds } from './thresholds';
 function ThresholdRow({ k, t }: { k: ThresholdKey; t: Thresholds }): ReactElement {
   const d: ThresholdDef = THRESHOLDS[k];
   const level = t[k];
-  const word = d.better === 'lower' ? 'up to' : 'at least';
+  const word = d.better === 'lower' ? tx('test-bench', 'verdict.upTo') : tx('test-bench', 'verdict.atLeast');
   const set = (part: 'pass' | 'warn', v: number): void => {
     saveThresholds({ ...t, [k]: { ...level, [part]: v } });
   };
@@ -35,7 +37,7 @@ function ThresholdRow({ k, t }: { k: ThresholdKey; t: Thresholds }): ReactElemen
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
         <span className="flex items-center gap-2">
           <Label htmlFor={`th-${k}-pass`} className="font-normal text-muted-foreground">
-            Pass {word}
+            <T ns="test-bench" k="verdict.pass" values={{ word }} />
           </Label>
           <NumberInput
             id={`th-${k}-pass`}
@@ -51,7 +53,7 @@ function ThresholdRow({ k, t }: { k: ThresholdKey; t: Thresholds }): ReactElemen
         {level.warn !== null && (
           <span className="flex items-center gap-2">
             <Label htmlFor={`th-${k}-warn`} className="font-normal text-muted-foreground">
-              Warn {word}
+              <T ns="test-bench" k="verdict.warn" values={{ word }} />
             </Label>
             <NumberInput
               id={`th-${k}-warn`}
@@ -66,12 +68,8 @@ function ThresholdRow({ k, t }: { k: ThresholdKey; t: Thresholds }): ReactElemen
           </span>
         )}
       </div>
-      {d.warn === undefined && <span className="text-xs text-muted-foreground">Short of it is only noted, not a warning.</span>}
-      {wrongWay && (
-        <span className="text-xs text-warning">
-          The warning level is on the passing side, so nothing warns: past the pass level fails.
-        </span>
-      )}
+      {d.warn === undefined && <span className="text-xs text-muted-foreground">{tx('test-bench', 'verdict.onlyNoted')}</span>}
+      {wrongWay && <span className="text-xs text-warning">{tx('test-bench', 'verdict.wrongWay')}</span>}
     </div>
   );
 }
@@ -85,10 +83,8 @@ export function ThresholdsSheet({ open, onOpenChange }: { open: boolean; onOpenC
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent>
         <div className="flex flex-col gap-1 border-b px-5 py-4 pr-12">
-          <SheetTitle>Thresholds</SheetTitle>
-          <SheetDescription>
-            What each check passes and warns at. They’re kept in this browser, and saved with the checks in an export.
-          </SheetDescription>
+          <SheetTitle>{tx('test-bench', 'thresholds.title')}</SheetTitle>
+          <SheetDescription>{tx('test-bench', 'thresholds.description')}</SheetDescription>
         </div>
         <div className="flex-1 overflow-y-auto px-5">
           {thresholdKeys.map((k) => (
@@ -104,7 +100,7 @@ export function ThresholdsSheet({ open, onOpenChange }: { open: boolean; onOpenC
               saveThresholds(undefined);
             }}
           >
-            <RotateCcwIcon /> Back to the defaults
+            <RotateCcwIcon /> {tx('test-bench', 'thresholds.reset')}
           </Button>
         </div>
       </SheetContent>
@@ -119,11 +115,41 @@ const statusLook: Record<
   Status,
   { text: string; variant: 'success' | 'warning' | 'destructive' | 'info' | 'outline'; tone: string }
 > = {
-  pass: { text: 'Pass', variant: 'success', tone: 'text-success' },
-  warn: { text: 'Warning', variant: 'warning', tone: 'text-warning' },
-  fail: { text: 'Fail', variant: 'destructive', tone: 'text-destructive' },
-  info: { text: 'Note', variant: 'info', tone: 'text-info' },
-  skip: { text: 'Not measured', variant: 'outline', tone: 'text-muted-foreground' },
+  pass: {
+    get text(): string {
+      return tx('test-bench', 'verdict.status.pass');
+    },
+    variant: 'success',
+    tone: 'text-success',
+  },
+  warn: {
+    get text(): string {
+      return tx('test-bench', 'verdict.status.warn');
+    },
+    variant: 'warning',
+    tone: 'text-warning',
+  },
+  fail: {
+    get text(): string {
+      return tx('test-bench', 'verdict.status.fail');
+    },
+    variant: 'destructive',
+    tone: 'text-destructive',
+  },
+  info: {
+    get text(): string {
+      return tx('test-bench', 'verdict.status.info');
+    },
+    variant: 'info',
+    tone: 'text-info',
+  },
+  skip: {
+    get text(): string {
+      return tx('test-bench', 'verdict.status.skip');
+    },
+    variant: 'outline',
+    tone: 'text-muted-foreground',
+  },
 };
 
 export function StatusBadge({ status, children }: { status: Status; children?: string }): ReactElement {
@@ -131,12 +157,12 @@ export function StatusBadge({ status, children }: { status: Status; children?: s
   return <Badge variant={look.variant}>{children ?? look.text}</Badge>;
 }
 
-const countWords: Record<Status, (n: number) => string> = {
-  fail: () => 'failed',
-  warn: (n) => (n === 1 ? 'warning' : 'warnings'),
-  pass: () => 'passed',
-  info: (n) => (n === 1 ? 'note' : 'notes'),
-  skip: () => 'not measured',
+const counted: Record<Status, (n: number) => string> = {
+  fail: (count) => tx('test-bench', 'verdict.countFailed', { count }),
+  warn: (count) => tx('test-bench', 'verdict.countWarnings', { count }),
+  pass: (count) => tx('test-bench', 'verdict.countPassed', { count }),
+  info: (count) => tx('test-bench', 'verdict.countNotes', { count }),
+  skip: (count) => `${String(count)} ${tx('test-bench', 'verdict.notMeasured')}`,
 };
 
 function CheckRow({ c }: { c: Check }): ReactElement {
@@ -165,7 +191,7 @@ function CheckRow({ c }: { c: Check }): ReactElement {
                 }}
                 className="inline-flex cursor-pointer items-center gap-0.5 rounded-sm font-medium link"
               >
-                Why?
+                {tx('test-bench', 'verdict.why')}
                 <ChevronDownIcon className={cn('size-3 transition-transform duration-fast', open && 'rotate-180')} />
               </button>
             </>
@@ -210,10 +236,12 @@ export function Verdict({ checks }: { checks: readonly Check[] }): ReactElement 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <h3 id={heading} className="mr-1 text-sm font-semibold">
-            Checks
+            {tx('test-bench', 'verdict.checks')}
           </h3>
           {counts.map(({ s, n }) => (
-            <StatusBadge key={s} status={s}>{`${String(n)} ${countWords[s](n)}`}</StatusBadge>
+            <StatusBadge key={s} status={s}>
+              {counted[s](n)}
+            </StatusBadge>
           ))}
         </div>
         <Button
@@ -224,7 +252,7 @@ export function Verdict({ checks }: { checks: readonly Check[] }): ReactElement 
             setOpen(true);
           }}
         >
-          <SlidersHorizontalIcon /> Thresholds
+          <SlidersHorizontalIcon /> {tx('test-bench', 'thresholds.title')}
         </Button>
       </div>
       <ul className="divide-y border-y">

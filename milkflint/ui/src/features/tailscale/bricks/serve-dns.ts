@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // DNS for the tailnet: its devices may ask this router, so ad blocking and
 // home names work away from home. Which DNS server they ask is set in the
 // tailnet's admin console, not here.
@@ -8,9 +9,13 @@ export const serveDns: Brick = {
   id: 'serve-dns',
   side: 'in',
   key: 'serveDns',
-  title: 'DNS for my tailnet',
-  description: 'Your ad blocking and your home devices’ names work away from home too.',
-  adds: () => 'Your tailnet may ask this router for names (DNS), so its DNS no longer answers the home networks only.',
+  get title(): string {
+    return tx('tailscale', 'serveDns.dNSForMyTailnet');
+  },
+  get description(): string {
+    return tx('tailscale', 'serveDns.yourAdBlockingAndYourHomeDevices');
+  },
+  adds: () => tx('tailscale', 'serveDns.yourTailnetMayAskThisRouterFor'),
   // dnsmasq answers only the router's own networks until it's told otherwise: build.ts
   sections: () => [
     firewall('rule', `${TAILSCALE}_dns`, {

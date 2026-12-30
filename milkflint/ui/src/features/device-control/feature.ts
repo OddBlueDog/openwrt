@@ -1,12 +1,10 @@
 import { ShieldUserIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 import { deviceControlQueries } from './queries';
 
 export const feature = {
   id: 'device-control',
-  title: 'Device control',
-  description: 'When each person’s devices may use the internet: bedtimes, school hours, a pause for dinner.',
   icon: ShieldUserIcon,
   group: 'devices',
   order: 15,
@@ -18,4 +16,4 @@ export const feature = {
   prefetch: (client) => {
     client.query(deviceControlQueries.settings()).catch(() => undefined);
   },
-} satisfies Feature;
+} satisfies FeatureDef;

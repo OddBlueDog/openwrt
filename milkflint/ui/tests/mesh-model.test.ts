@@ -207,8 +207,9 @@ test('toChanges writes mesh11sd.setup + milkflint.mesh, forces auto_config=0 whe
 
 test('meshFormSchema validates mesh ID, mesh key, gate SSID length, and gate key', () => {
   const base = toForm([], dualBandWireless(), []);
-  // Disabled default with empty gateKey is valid so user can keep mesh off.
+  // Disabled default with empty gateKey is valid so user can keep mesh off (even if autoConfig was previously on).
   assert.deepEqual(formErrors(meshFormSchema, base), {});
+  assert.deepEqual(formErrors(meshFormSchema, { ...base, enabled: false, autoConfig: true, gateKey: '' }), {});
 
   // Enabling with WPA2/WPA3 gate encryption requires an 8–63 char gate password.
   const on = { ...base, enabled: true, autoMeshKey: 'backhaul-pass' };

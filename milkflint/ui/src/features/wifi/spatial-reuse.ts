@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Spatial reuse (802.11ax OBSS PD): sending while another network is heard only
 // weakly, rather than waiting for it. The radio's own part is the Wi-Fi
 // driver's mode (milkflint.wifi.spr_<band>, features/wifi/bin/wifi-spr); what
@@ -21,10 +22,18 @@ export const SPR_THRESHOLDS = [-77, -72, -67, -62] as const;
 export const SPR_DEFAULT_THRESHOLD = -72;
 
 export const SPR_MODE_LABELS: Record<SprMode, string> = {
-  auto: 'Automatic',
-  devices: 'Automatic, devices too',
-  fixed: 'Fixed threshold, devices too',
-  off: 'Off',
+  get auto(): string {
+    return tx('wifi', 'spr.auto');
+  },
+  get devices(): string {
+    return tx('wifi', 'spr.devices');
+  },
+  get fixed(): string {
+    return tx('wifi', 'spr.fixed');
+  },
+  get off(): string {
+    return tx('wifi', 'status.off');
+  },
 };
 
 /** The modes to offer: only a driver with the setting can have a fixed threshold, or none. */
@@ -35,15 +44,15 @@ export function sprModes(driverHasModes: boolean): SprMode[] {
 export function sprHint(mode: SprMode | 'custom'): string {
   switch (mode) {
     case 'auto':
-      return 'The radio’s firmware decides for itself; devices are told not to.';
+      return tx('wifi', 'spr.auto.hint');
     case 'devices':
-      return 'The radio’s firmware decides for itself; Wi-Fi 6 devices that can may do it too, up to the threshold.';
+      return tx('wifi', 'spr.devices.hint');
     case 'fixed':
-      return 'The radio uses the threshold instead of deciding for itself, and Wi-Fi 6 devices that can may too.';
+      return tx('wifi', 'spr.fixed.hint');
     case 'off':
-      return 'Neither the radio nor its devices do it.';
+      return tx('wifi', 'spr.off.hint');
     case 'custom':
-      return 'Set some other way (he_spr_sr_control), and left as it is.';
+      return tx('wifi', 'spr.custom.hint');
   }
 }
 
@@ -91,22 +100,31 @@ export function sprNow(
   now: { running: boolean; mode: string | null; control: number | null; offset: number | null } | undefined,
 ): string {
   if (now?.running !== true) return '';
-  const radio = now.mode === 'fixed' ? 'a fixed threshold' : now.mode === 'off' ? 'off' : 'the firmware’s choice';
+  const radio =
+    now.mode === 'fixed'
+      ? tx('wifi', 'spatialReuse.aFixedThreshold')
+      : now.mode === 'off'
+        ? tx('wifi', 'spatialReuse.off')
+        : tx('wifi', 'spatialReuse.theFirmwaresChoice');
   // he_spr_sr_control bit 1: reuse by threshold not allowed; with no element in the beacons at all, it's up to them
   const devices =
     now.control === null
-      ? 'free to choose'
+      ? tx('wifi', 'spatialReuse.freeToChoose')
       : (now.control & 2) !== 0
-        ? 'not allowed'
+        ? tx('wifi', 'spatialReuse.notAllowed')
         : now.offset === null
-          ? 'allowed'
-          : `allowed up to ${String(PD_MIN_DBM + now.offset)} dBm`;
-  return `In use now: radio ${radio}, devices ${devices}.`;
+          ? tx('wifi', 'spatialReuse.allowed')
+          : tx('wifi', 'spatialReuse.allowedUpToDBm', { value: String(PD_MIN_DBM + now.offset) });
+  return tx('wifi', 'spatialReuse.inUseNowRadioDevices', { radio, devices });
 }
 
 /** "-72 dBm", with what each end of the choices means */
 export function sprThresholdLabel(dbm: number): string {
   const note =
-    dbm === SPR_THRESHOLDS[0] ? ' (cautious)' : dbm === SPR_THRESHOLDS[SPR_THRESHOLDS.length - 1] ? ' (most reuse)' : '';
+    dbm === SPR_THRESHOLDS[0]
+      ? tx('wifi', 'spatialReuse.cautious')
+      : dbm === SPR_THRESHOLDS[SPR_THRESHOLDS.length - 1]
+        ? tx('wifi', 'spatialReuse.mostReuse')
+        : '';
   return `${String(dbm)} dBm${note}`;
 }

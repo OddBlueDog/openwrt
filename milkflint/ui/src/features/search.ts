@@ -1,8 +1,12 @@
 // Finding a page by name, by its group, or by another word for what it does;
 // and a part of a page (a tab such as the radar log, a card such as HTTPS) the
-// same way, which opens that part.
+// same way, which opens that part. In the language shown, and in English too
+// (a page's keywords carry its English words), in any script: case and
+// accents don't matter ("reseau" finds "Réseau"), and a word in a script
+// without spaces (Chinese, Japanese) is found inside a title.
+import { activeLocale, searchWords } from '@/i18n';
+import { collator } from '@/i18n/intl';
 import { href } from '@/lib/router';
-import { keywords } from './keywords';
 import { type Section, sections as allSections } from './sections';
 import type { Feature, Group } from './types';
 
@@ -15,13 +19,19 @@ export interface PageMatch {
   href: string;
 }
 
-/** Lower case, a hyphen inside a word dropped: "Wi-Fi" is found as "wifi" too. */
-const flat = (text: string): string => text.toLowerCase().replace(/([a-z0-9])-(?=[a-z0-9])/g, '$1');
+/** Lower case in the language shown, without accents. */
+const fold = (text: string): string =>
+  text.toLocaleLowerCase(activeLocale()).normalize('NFD').replace(/\p{M}/gu, '').normalize('NFC');
+
+/** Folded, a hyphen inside a word dropped: "Wi-Fi" is found as "wifi" too. */
+const flat = (text: string): string => fold(text).replace(/([\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, '$1');
+
+const SPLIT = /[^\p{L}\p{N}.]+/u;
 
 /** A text's words, both ways for a hyphenated one: "wi-fi" gives "wi", "fi" and "wifi". */
 const words = (text: string): string[] => {
-  const lower = text.toLowerCase();
-  return [...new Set([...lower.split(/[^a-z0-9.]+/), ...flat(lower).split(/[^a-z0-9.]+/)].filter(Boolean))];
+  const lower = fold(text);
+  return [...new Set([...lower.split(SPLIT), ...flat(lower).split(SPLIT)].filter(Boolean))];
 };
 
 /** What a query's words are matched against: a title, then words that count less and less. */
@@ -84,13 +94,13 @@ export function searchPages(
   const scored: { match: PageMatch; title: string; score: number }[] = [];
   for (const feature of pages) {
     const group = groupOf(feature);
-    const groupWords = words(group?.title ?? '');
+    const groupWords = group === undefined ? [] : words(searchWords('menu', `group.${group.id}`));
     const page = scoreOf(
       terms,
       {
         title: feature.title,
         near: groupWords,
-        other: words(keywords[feature.id] ?? ''),
+        other: words(feature.keywords),
         weak: words(feature.description),
       },
       false,
@@ -101,7 +111,12 @@ export function searchPages(
       if (section.page !== feature.id) continue;
       const score = scoreOf(
         terms,
-        { title: section.title, near: [...words(feature.title), ...groupWords], other: words(section.keywords), weak: [] },
+        {
+          title: section.title,
+          near: [...words(searchWords('menu', `page.${feature.id}.title`)), ...groupWords],
+          other: words(section.keywords),
+          weak: [],
+        },
         true,
       );
       if (score !== undefined)
@@ -115,7 +130,7 @@ export function searchPages(
   return scored
     .sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
-      const cmp = a.title.localeCompare(b.title);
+      const cmp = collator().compare(a.title, b.title);
       if (cmp !== 0) return cmp;
       // a page comes before a card or tab with the same name
       return (a.match.section === undefined ? 0 : 1) - (b.match.section === undefined ? 0 : 1);

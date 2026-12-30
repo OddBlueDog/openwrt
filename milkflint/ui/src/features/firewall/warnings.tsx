@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What fw4's own check says it leaves out of the firewall (so it does
 // nothing): shown on the Firewall and Port forwards pages, both of which
 // edit what it checks.
@@ -14,11 +15,11 @@ export function CheckWarnings({ warnings }: { warnings: readonly string[] | unde
       <TriangleAlertIcon />
       <AlertTitle>
         {sections === 1
-          ? 'The firewall skips a setting it can’t use'
-          : `The firewall skips ${String(sections)} settings it can’t use`}
+          ? tx('firewall', 'warnings.theFirewallSkipsASettingItCant')
+          : tx('firewall', 'warnings.theFirewallSkipsSettingsItCantUse', { sections: String(sections) })}
       </AlertTitle>
       <AlertDescription>
-        OpenWrt’s firewall leaves these out, so they do nothing. Edit or delete them here or in LuCI. What it says:
+        {tx('firewall', 'warnings.body')}
         <ul className="mt-1 flex flex-col gap-0.5 font-mono text-xs break-words">
           {warnings.map((w) => (
             <li key={w}>{w}</li>

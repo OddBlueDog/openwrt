@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // A device's speed limit in its sheet (./limits.ts): a download and an upload
 // box, empty for no limit that way, with what they cover, the limit of the
 // subnet the device is on (its own sits inside it), and what a save turns off
@@ -12,12 +14,13 @@ import { speedOk } from '../speed-limit';
 import { SpeedInput } from '../vlans/speed-fields';
 import { limitText, type SubnetLimit } from './limits';
 
-const WHAT = [
-  'For its internet and VPN traffic, Wi-Fi or wired; leave a box empty for no limit that way.',
-  'Traffic between it and the router or your other devices, on its own network or another subnet, isn’t limited.',
-  'The device gets a queue of its own (CAKE) at the limit each way, which its traffic reaches from every local port and Wi-Fi network, so the limit follows it from one network to another and holds whichever way its traffic leaves: the internet port or a VPN.',
-  'It goes by the device’s MAC address: one that changes its address (a private or rotating one) comes back without it.',
-].join(' ');
+const speedLimitHelp = (): string =>
+  [
+    tx('clients', 'speedLimit.forItsInternetAndVPNTrafficWi'),
+    tx('clients', 'speedLimit.trafficBetweenItAndTheRouterOr'),
+    tx('clients', 'speedLimit.theDeviceGetsAQueueOfIts'),
+    tx('clients', 'speedLimit.itGoesByTheDevicesMACAddress'),
+  ].join(' ');
 
 export function DeviceSpeedLimit({
   section,
@@ -50,14 +53,14 @@ export function DeviceSpeedLimit({
     <div className="flex flex-col gap-3">
       <Field
         id="dev-limit-down"
-        label="Speed limit"
+        label={tx('clients', 'devicesList.speedLimit')}
         error={error}
-        {...explain(WHAT, [`milkflint.${section}.download`, `milkflint.${section}.upload`])}
+        {...explain(speedLimitHelp(), [`milkflint.${section}.download`, `milkflint.${section}.upload`])}
       >
         <div className="grid grid-cols-2 gap-2">
           <SpeedInput
             id="dev-limit-down"
-            label="Download"
+            label={tx('clients', 'speedLimit.download')}
             way="down"
             value={down}
             invalid={error !== undefined && !speedOk(down)}
@@ -67,7 +70,7 @@ export function DeviceSpeedLimit({
           />
           <SpeedInput
             id="dev-limit-up"
-            label="Upload"
+            label={tx('clients', 'speedLimit.upload')}
             way="up"
             value={up}
             invalid={error !== undefined && !speedOk(up)}
@@ -79,19 +82,23 @@ export function DeviceSpeedLimit({
       </Field>
       {subnet !== undefined && (
         <p className="text-sm text-muted-foreground">
-          {subnet.label} has a limit of its own, {limitText(subnet)} for all its devices together: this device’s sits inside it.
+          <T ns="clients" k="speedLimit.hasALimitOfItsOwnFor" values={{ label: subnet.label, value: limitText(subnet) }} />
         </p>
       )}
       {limited && wedOn && (
         <Note
           tone={changed ? 'warning' : 'info'}
           icon={<ZapIcon />}
-          title={changed ? 'Saving turns hardware offloading (WED) off' : 'Off while hardware offloading (WED) is on'}
+          title={
+            changed
+              ? tx('clients', 'speedLimit.savingTurnsHardwareOffloadingWEDOff')
+              : tx('clients', 'speedLimit.offWhileHardwareOffloadingWEDIsOn')
+          }
         >
           <p>
             {changed
-              ? 'A speed limit and WED can’t both run: the connections WED forwards in hardware never reach the limit’s queue.'
-              : 'The router’s chip forwards established connections by itself, past the limit’s queue, so the limit is kept but not applied. Changing it here turns WED off.'}
+              ? tx('clients', 'speedLimit.aSpeedLimitAndWEDCantBoth')
+              : tx('clients', 'speedLimit.theRoutersChipForwardsEstablishedConnectionsBy')}
           </p>
         </Note>
       )}
@@ -99,12 +106,16 @@ export function DeviceSpeedLimit({
         <Note
           tone="warning"
           icon={<ZapIcon />}
-          title={changed ? 'Saving turns hardware flow offloading off' : 'Hardware flow offloading passes this limit by'}
+          title={
+            changed
+              ? tx('clients', 'speedLimit.savingTurnsHardwareFlowOffloadingOff')
+              : tx('clients', 'speedLimit.hardwareFlowOffloadingPassesThisLimitBy')
+          }
         >
           <p>
             {changed
-              ? 'Once a wired connection is offloaded in hardware its packets never reach the limit’s queue. Software offloading stays on: the limit sees what it forwards.'
-              : 'Once a wired connection is offloaded in hardware its packets never reach the limit’s queue. Changing the limit here turns hardware offloading off.'}
+              ? tx('clients', 'speedLimit.onceAWiredConnectionIsOffloadedIn')
+              : tx('clients', 'speedLimit.onceAWiredConnectionIsOffloadedIn2')}
           </p>
         </Note>
       )}

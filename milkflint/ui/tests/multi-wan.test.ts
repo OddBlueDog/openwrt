@@ -75,6 +75,20 @@ test('Failover takes an unused LAN port out of the bridge, puts it in WAN and re
   assert.deepEqual(off.firewall, c.firewall);
   assert.deepEqual(readPlan(off), { ...plan, enabled: false });
 });
+test('a route pinned to a secondary port keeps its WAN interface when Multi-WAN stops', () => {
+  for (const type of ['route', 'route6']) {
+    const on = save(config(), plan);
+    on.network.push(section(type, 'office', { interface: 'mfwan_lan2', target: type === 'route' ? '10.0.0.0/8' : 'fd00::/64' }));
+    const off = save(on, { ...plan, enabled: false });
+    const wan = off.network.find((s) => s['.name'] === 'mfwan_lan2');
+    assert.equal(str(wan, 'device'), 'lan2');
+    assert.equal(str(wan, 'mf_managed'), undefined);
+    assert.deepEqual(list(off.network[1], 'ports'), ['lan1']);
+    assert.ok(list(off.firewall[0], 'network').includes('mfwan_lan2'));
+    assert.deepEqual(changes(readPlan(off), off), []);
+  }
+});
+
 test('Load balance, custom priority, both address families and first-match policy order round-trip', () => {
   const p: Plan = {
     ...plan,
@@ -154,7 +168,10 @@ test('Multi-WAN follows the primary firewall zone and leaves VPN routing alone',
   for (const opts of [{ priority: '6001' }, { lookup: '30002' }]) {
     assert.match(planError(plan, { ...c, network: [...c.network, section('rule', 'taken', opts)] }) ?? '', /conflict/);
   }
-  assert.throws(() => save({ ...c, firewall: [section('zone', 'same', { network: ['lan', 'wan'] })] }, plan), /missing/);
+  assert.throws(
+    () => save({ ...c, firewall: [section('zone', 'same', { name: 'same', network: ['lan', 'wan'] })] }, plan),
+    /missing/,
+  );
   assert.throws(() => save(c, { ...plan, links: [newLine('wan', 'ipv4'), newLine('wan6', 'ipv4')] }), /IPv6/i);
 });
 test('A WAN socket cannot become a VLAN port and never rejoins a changed bridge on disable', () => {
@@ -173,6 +190,104 @@ test('A WAN socket cannot become a VLAN port and never rejoins a changed bridge 
   c.network.push(section('interface', 'manual', { device: 'lan2.100' }));
   assert.throws(() => save(c, plan), /missing/);
 });
+// mfwan_lan2 as Multi-WAN made it, then changed in LuCI
+const edited = (values: Record<string, string>, over: Partial<Config> = {}): Config => {
+  const on = save(config(), plan);
+  const { network = [] } = applied({ network: on.network }, [{ op: 'set', config: 'network', section: 'mfwan_lan2', values }]);
+  return { ...on, network, ...over };
+};
+const own: Plan = { ...plan, links: [newLine('wan', 'ipv4'), newLine('mfwan_lan2', 'ipv4')] };
+
+test('a port’s interface edited in LuCI stays a link, and is the user’s own from the next save', () => {
+  const vlan = section('device', 'vlan35', { type: '8021q', ifname: 'lan2', vid: '35', name: 'lan2.35' });
+  for (const [values, extra] of [
+    [{ device: 'lan2.35' }, []],
+    [{ device: 'lan2.35' }, [vlan]],
+    [{ device: 'lan2.35' }, [section('bridge-vlan', 'tagged', { device: 'br-lan', vlan: '5' })]],
+    [{ proto: 'pppoe' }, []],
+    [{ proto: 'static' }, []],
+    [{ device: 'lan2.35', proto: 'pppoe' }, []],
+  ] as const) {
+    const c = edited(values);
+    c.network.push(...extra);
+    const what = JSON.stringify([values, extra]);
+    // once, and not as a spare port too
+    assert.deepEqual(
+      candidates(c)
+        .filter((l) => l.name === 'mfwan_lan2')
+        .map((l) => l.port),
+      [''],
+      what,
+    );
+    assert.deepEqual(readPlan(c), own, what);
+    assert.equal(planError(own, c), undefined, what);
+    const saved = save(c, own);
+    const link = saved.network.find((s) => s['.name'] === 'mfwan_lan2');
+    assert.deepEqual(
+      ['mf_managed', 'mf_bridge', 'mf_metric', 'metric'].map((o) => str(link, o)),
+      [undefined, undefined, '20', '20'],
+      what,
+    );
+    assert.equal(
+      str(
+        saved.mwan3.find((s) => s['.name'] === 'mfwan_lan2'),
+        'mf_port',
+      ),
+      undefined,
+      what,
+    );
+    assert.deepEqual(changes(own, saved), [], what);
+  }
+});
+
+test('turning Multi-WAN off, or taking the link out, leaves an edited interface where it is', () => {
+  const c = edited({ device: 'lan2.35' });
+  const kept = (s: Config): void => {
+    assert.equal(
+      str(
+        s.network.find((n) => n['.name'] === 'mfwan_lan2'),
+        'device',
+      ),
+      'lan2.35',
+    );
+    assert.deepEqual(list(s.network[1], 'ports'), ['lan1']);
+    assert.ok(list(s.firewall[0], 'network').includes('mfwan_lan2'));
+  };
+  for (const before of [c, save(c, own)]) {
+    const off = save(before, { ...own, enabled: false });
+    kept(off);
+    assert.deepEqual(readPlan(off), { ...own, enabled: false });
+    assert.deepEqual(readPlan(save(off, own)), own);
+    const without = save(before, { ...own, links: [newLine('wan', 'ipv4'), newLine('usb', 'ipv4')] });
+    kept(without);
+    assert.equal(
+      without.mwan3.some((s) => s['.name'] === 'mfwan_lan2'),
+      false,
+    );
+  }
+  // put back as Multi-WAN made it, it's a port of Multi-WAN's again
+  assert.deepEqual(readPlan(edited({})), plan);
+});
+
+test('an edited interface that can’t be a link is still reported', () => {
+  for (const values of [{ disabled: '1' }, { defaultroute: '0' }, { proto: 'none' }]) {
+    const c = edited({ device: 'lan2.35', ...values });
+    assert.match(planError(readPlan(c), c) ?? '', /missing link mfwan_lan2/, JSON.stringify(values));
+  }
+  const unzoned = edited({ device: 'lan2.35' }, { firewall: config().firewall });
+  assert.match(planError(readPlan(unzoned), unzoned) ?? '', /missing link mfwan_lan2/);
+  const v6 = edited({ proto: 'dhcpv6' });
+  assert.match(planError(readPlan(v6), v6) ?? '', /IPV6/);
+  // an interface another page keeps is no link, whatever its zone
+  const c = config();
+  c.network.push(section('interface', 'tunnel', { proto: 'dhcp', mf_managed: '1' }));
+  c.firewall = [section('zone', 'outside', { name: 'wan', network: ['wan', 'tunnel'] })];
+  assert.deepEqual(
+    candidates(c).flatMap((l) => (l.port === '' ? [l.name] : [])),
+    ['wan'],
+  );
+});
+
 test('Confirmation requires active monitors and installed rules but accepts a disconnected modem', () => {
   const up = {
     running: true,
@@ -305,4 +420,55 @@ test('a port already assigned to another zone, a private routing table or a cust
     applied({ network: c.network }, [{ op: 'set', config: 'network', section: 'wan', values: { ip4table: '42' } }])['network'] ??
     [];
   assert.throws(() => changes(plan, { ...c, network }), /separate routing table/);
+});
+
+test('releasing a LAN port restores canonical board order on br-lan and updates DDNS services referencing it', () => {
+  const base = config();
+  const fivePorts = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5'];
+  const c: Config = {
+    ...base,
+    ports: [{ role: 'wan', device: 'eth1' }, ...fivePorts.map((device) => ({ role: 'lan', device }))],
+    network: base.network.map((s) =>
+      s['.name'] === 'bridge' ? section('device', 'bridge', { name: 'br-lan', type: 'bridge', ports: [...fivePorts] }) : s,
+    ),
+    ddns: [
+      section('service', 'pinned_bak', {
+        enabled: '1',
+        ip_source: 'network',
+        interface: 'mfwan_lan2',
+        ip_network: 'mfwan_lan2',
+      }),
+      section('service', 'web_follow', {
+        enabled: '1',
+        ip_source: 'web',
+        interface: 'mfwan_lan2',
+      }),
+    ],
+  };
+  const on = save(c, plan);
+  assert.deepEqual(
+    list(
+      on.network.find((s) => s['.name'] === 'bridge'),
+      'ports',
+    ),
+    ['lan1', 'lan3', 'lan4', 'lan5'],
+  );
+  const offOps = changes({ ...plan, enabled: false }, on);
+  const off = applied({ network: on.network, firewall: on.firewall, mwan3: on.mwan3, ddns: on.ddns ?? [] }, offOps);
+  // lan2 returned in canonical board position, not appended at the end
+  assert.deepEqual(
+    list(
+      off['network']?.find((s) => s['.name'] === 'bridge'),
+      'ports',
+    ),
+    fivePorts,
+  );
+  // pinned DDNS disabled and repointed to wan; web DDNS kept enabled and repointed to wan
+  const pinned = off['ddns']?.find((s) => s['.name'] === 'pinned_bak');
+  const web = off['ddns']?.find((s) => s['.name'] === 'web_follow');
+  assert.equal(str(pinned, 'enabled'), '0');
+  assert.equal(str(pinned, 'interface'), 'wan');
+  assert.equal(str(pinned, 'ip_network'), 'wan');
+  assert.equal(str(web, 'enabled'), '1');
+  assert.equal(str(web, 'interface'), 'wan');
 });

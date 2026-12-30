@@ -1,0 +1,16 @@
+{
+  "tagline": "Llyfn dan bwysau.",
+  "title": "Mewngofnodi",
+  "expired": "Daeth eich sesiwn i ben. Mewngofnodwch eto i barhau.",
+  "loggedOut": "Rydych wedi allgofnodi.",
+  "password": "Cyfrinair gweinyddu",
+  "passwordHint": "Cyfrinair root y llwybrydd, yr un cyfrinair â’r un ar gyfer LuCI.",
+  "error.service": "Dyw gwasanaeth mewngofnodi’r llwybrydd ddim yn ateb. Ailgychwynnwch y llwybrydd, yna rhowch gynnig arall arni.",
+  "error.wrongPassword": "Cyfrinair anghywir.",
+  "error.unreachable": "Dyw’r llwybrydd ddim yn ymateb. Gwiriwch y cysylltiad.",
+  "submit": "Mewngofnodi",
+  "new.title": "Newydd, neu newydd ei ailosod?",
+  "new.body": "Does gan y llwybrydd ddim cyfrinair eto. Gadewch y blwch yn wag a mewngofnodwch. Gall unrhyw un sydd wedi cysylltu â’r llwybrydd drwy gebl wneud yr un peth nes i chi osod cyfrinair. Felly, ar ôl mewngofnodi, gosodwch gyfrinair ar unwaith o dan ‘Diogelwch’ ar y dudalen ‘Mynediad i’r llwybrydd’.",
+  "joinBench": "Ymuno â mainc brofi",
+  "luci": "Uwch (LuCI)"
+}

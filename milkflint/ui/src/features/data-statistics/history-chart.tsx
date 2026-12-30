@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The chart of the last 24 hours, every device's together or one's: on Data
 // usage, and in a device's panel.
 import type { ReactElement } from 'react';
@@ -19,33 +20,33 @@ export function HistoryChart({ h, now, className = 'h-36' }: { h: History; now: 
       <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground">
         <span className="flex items-center gap-1.5">
           <span className="h-0.5 w-4 rounded-full" style={{ background: DOWN }} aria-hidden="true" />
-          Download
+          {tx('data-statistics', 'list.column.download')}
         </span>
         <span className="flex items-center gap-1.5">
           <span className="h-0.5 w-4 rounded-full" style={{ background: UP }} aria-hidden="true" />
-          Upload
+          {tx('data-statistics', 'list.column.upload')}
         </span>
-        <span>Average speed in each 5 minutes</span>
+        <span>{tx('data-statistics', 'historyChart.averageSpeedInEach5Minutes')}</span>
       </div>
       <TimeChart
         lines={[
-          { label: 'Download', color: DOWN, points: s.down },
-          { label: 'Upload', color: UP, points: s.up },
+          { label: tx('data-statistics', 'list.column.download'), color: DOWN, points: s.down },
+          { label: tx('data-statistics', 'list.column.upload'), color: UP, points: s.up },
         ]}
         from={s.from}
         to={s.to}
         max={niceCeil(Math.max(peak * 1.1, 1000))}
         step={STEP}
         format={formatBitrate}
-        label="Download and upload over the last 24 hours, as the average speed in each 5 minutes"
+        label={tx('data-statistics', 'historyChart.downloadAndUploadOverTheLast24')}
         xLabels={[
-          { t: s.from, label: '24 h ago' },
-          { t: s.from + 28_800, label: '16 h ago' },
-          { t: s.from + 57_600, label: '8 h ago' },
-          { t: s.to, label: 'Now' },
+          { t: s.from, label: tx('data-statistics', 'historyChart.24HAgo') },
+          { t: s.from + 28_800, label: tx('data-statistics', 'historyChart.16HAgo') },
+          { t: s.from + 57_600, label: tx('data-statistics', 'historyChart.8HAgo') },
+          { t: s.to, label: tx('data-statistics', 'historyChart.now') },
         ]}
         className={className}
-        empty={quiet ? 'Nothing has moved yet' : undefined}
+        empty={quiet ? tx('data-statistics', 'historyChart.nothingHasMovedYet') : undefined}
       />
     </div>
   );

@@ -1,0 +1,17 @@
+{
+  "tagline": "Auch unter Last flüssig.",
+  "title": "Anmelden",
+  "expired": "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um weiterzumachen.",
+  "loggedOut": "Sie haben sich abgemeldet.",
+  "password": "Admin-Passwort",
+  "passwordHint": "Das root-Passwort des Routers, wie bei der Anmeldung in LuCI.",
+  "error.service": "Der Anmeldedienst des Routers antwortet nicht. Starten Sie den Router neu und versuchen Sie es dann erneut.",
+  "error.wrongPassword": "Falsches Passwort.",
+  "error.unreachable": "Der Router antwortet nicht. Prüfen Sie die Verbindung.",
+  "submit": "Anmelden",
+  "new.title": "Neu oder gerade zurückgesetzt?",
+  "new.body": "Der Router hat noch kein Passwort: Lassen Sie das Feld leer und melden Sie sich an. Bis Sie eines festlegen, kann das jeder, der per Kabel mit dem Router verbunden ist. Legen Sie es deshalb als Erstes fest, unter „Sicherheit“ → „Routerzugang“.",
+  "joinBench": "Einem Teststand beitreten",
+  "luci": "Erweitert (LuCI)",
+  "login.thisIsTheDemoAnyPasswordWorks": "Dies ist die Demo: Jedes Passwort funktioniert."
+}

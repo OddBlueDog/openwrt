@@ -2,17 +2,20 @@
 import { getInterfaces, type NetworkInterface } from '@/lib/api/network';
 import { getStats, type Stats } from '@/lib/api/stats';
 import { type Board, getBoard, getInfo, type SystemInfo } from '@/lib/api/system';
+import { loadUplinks, type ResolvedUplinks } from '@/lib/api/uplinks';
 import { type LiveQuery, liveQuery, type RouterQuery, staticQuery } from '@/lib/query/options';
 
 export interface Overview {
   info: SystemInfo;
   stats: Stats;
   interfaces: NetworkInterface[];
+  uplinks: ResolvedUplinks;
 }
 
 async function getOverview(): Promise<Overview> {
   const [info, stats, interfaces] = await Promise.all([getInfo(), getStats(), getInterfaces()]);
-  return { info, stats, interfaces };
+  const uplinks = await loadUplinks(interfaces);
+  return { info, stats, interfaces, uplinks };
 }
 
 export const systemQueries = {

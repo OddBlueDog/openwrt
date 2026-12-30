@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // How crowded each channel of a band is: one bar per 20 MHz channel, as tall
 // as the networks sharing it (loud ones count most). On 2.4 GHz a network
 // spreads over the channel numbers either side of its own, as it does in
@@ -72,12 +73,22 @@ export function ChannelCrowding({
       max={100}
       baseline
       labels={labels}
-      label={`${bandLabel(band)} channels by how crowded they are`}
+      label={tx('wifi-scan', 'crowding.channelsByHowCrowdedTheyAre', { value: bandLabel(band) })}
       card={(at) => {
         const l = places[at];
         if (l === null || l === undefined) return { rows: [] };
-        const others = l.networks === 0 ? 'no other networks' : `${String(l.networks)} network${l.networks === 1 ? '' : 's'}`;
-        return { title: `Channel ${String(l.channel)}: ${others}${own.has(l.channel) ? ' (yours)' : ''}`, rows: [] };
+        const others =
+          l.networks === 0
+            ? tx('wifi-scan', 'crowding.noOtherNetworks')
+            : tx('wifi-scan', 'crowding.networks', { count: l.networks });
+        return {
+          title: tx('wifi-scan', 'crowding.channel2', {
+            channel: String(l.channel),
+            others,
+            value: own.has(l.channel) ? tx('wifi-scan', 'crowding.yoursNote') : '',
+          }),
+          rows: [],
+        };
       }}
       className="h-34"
     />

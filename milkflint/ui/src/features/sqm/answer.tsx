@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The Smart Queue page's opening answer: whether the line is shaped, at
 // what speeds, and whether CAKE keeps the queues short (its own figures
 // for each direction, every 2 s). While it's off: what it does, and how to
@@ -18,6 +20,8 @@ import { delayMs } from './cake';
 import type { LiveDirection, SqmLive } from './live';
 import type { QueueRead } from './priority-readings';
 import { utilisation } from './priority-figures';
+import type { VaryingReading } from './use-varying';
+import { VaryingNow } from './varying-live';
 
 /** A link to another page inside a sentence. */
 function PageLink({ to, children }: { to: Route; children: ReactNode }): ReactElement {
@@ -28,9 +32,9 @@ function PageLink({ to, children }: { to: Route; children: ReactNode }): ReactEl
   );
 }
 
-function DirectionCell({ d }: { d: LiveDirection }): ReactElement {
+function DirectionCell({ d, varying }: { d: LiveDirection; varying: readonly VaryingReading[] }): ReactElement {
   const s = d.summary;
-  const name = d.download ? 'Download' : 'Upload';
+  const name = d.download ? tx('sqm', 'direction.download') : tx('sqm', 'direction.upload');
   const Icon = d.download ? ArrowDownIcon : ArrowUpIcon;
   const share = d.history.latest?.share;
   // tc lists the Voice tin last in Diffserv4. The busiest class can look
@@ -43,38 +47,47 @@ function DirectionCell({ d }: { d: LiveDirection }): ReactElement {
           <Icon className={d.download ? 'size-4 text-chart-2' : 'size-4 text-chart-1'} aria-hidden />
           {name}
         </h3>
-        {share !== undefined && <span className="text-xs text-muted-foreground tabular">{utilisation(share)} in use</span>}
+        {share !== undefined && (
+          <span className="text-xs text-muted-foreground tabular">
+            <T ns="sqm" k="answer.inUse" values={{ value: utilisation(share) }} />
+          </span>
+        )}
       </div>
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-baseline gap-x-2 text-sm tabular">
           <span className="text-2xl font-semibold tracking-tight">{d.rate === undefined ? '—' : formatBitrate(d.rate)}</span>
           <span className="text-muted-foreground">
             {d.history.limit !== undefined
-              ? 'of ' + formatBitrate(d.history.limit)
+              ? tx('sqm', 'answer.of') + formatBitrate(d.history.limit)
               : d.root.options?.bandwidth === 'unlimited' || s.bandwidth === 0
-                ? 'No limit'
-                : 'Limit unknown'}
+                ? tx('sqm', 'answer.noLimit')
+                : tx('sqm', 'answer.limitUnknown')}
           </span>
         </div>
         {share !== undefined && (
           <Progress
             value={Math.min(share, 1) * 100}
-            aria-label={`${name}, share of its shaped speed in use`}
+            aria-label={tx('sqm', 'answer.shareOfItsShapedSpeedInUse', { name })}
             indicatorClassName={share >= SHAPING_BUSY ? 'bg-warning' : d.download ? 'bg-chart-2' : 'bg-chart-1'}
           />
         )}
       </div>
+      <VaryingNow dev={d.dev} download={d.download} readings={varying} />
       {d.history.mode === 'diffserv4' ? (
         <div className="flex flex-wrap justify-between gap-1 text-xs text-muted-foreground tabular">
-          <span>Voice &amp; games · average wait</span>
+          <span>{tx('sqm', 'answer.voiceGamesAverageWait')}</span>
           <strong className="font-medium text-foreground">
-            {voice?.waiting === true ? 'Traffic waiting, delay may be old' : delayMs(voice?.avg)}
+            {voice?.waiting === true ? tx('sqm', 'answer.trafficWaitingDelayMayBeOld') : delayMs(voice?.avg)}
           </strong>
         </div>
       ) : (
         <div className="flex flex-wrap justify-between gap-1 text-xs text-muted-foreground tabular">
-          <span>Last average delay {delayMs(s.avgDelayUs)}</span>
-          <span>Peak estimate {delayMs(s.peakDelayUs)}</span>
+          <span>
+            <T ns="sqm" k="answer.lastAverageDelay" values={{ value: delayMs(s.avgDelayUs) }} />
+          </span>
+          <span>
+            <T ns="sqm" k="answer.peakEstimate" values={{ value: delayMs(s.peakDelayUs) }} />
+          </span>
         </div>
       )}
     </div>
@@ -88,23 +101,26 @@ function SetUp(): ReactElement {
       <ol className="grid gap-4 md:grid-cols-3 md:gap-6">
         {[
           [
-            'Measure your speed',
+            tx('sqm', 'answer.measureYourSpeed'),
             <>
-              With Smart Queue off, run a wired speed test or use the <PageLink to="test-bench">Test Bench</PageLink>. Note both
-              speeds.
+              {tx('sqm', 'answer.withSmartQueueOffRunAWired')}{' '}
+              <PageLink to="test-bench">{tx('sqm', 'answer.testBench')}</PageLink>
+              {tx('sqm', 'answer.noteBothSpeeds')}
             </>,
           ],
           [
-            'Set your limits',
+            tx('sqm', 'answer.setYourLimits'),
             <>
-              Use <strong className="font-medium">Calculate limits</strong> below, then choose your connection type.
+              {tx('sqm', 'answer.use')} <strong className="font-medium">{tx('sqm', 'answer.calculateLimits')}</strong>{' '}
+              {tx('sqm', 'answer.belowThenChooseYourConnectionType')}
             </>,
           ],
           [
-            'Turn on and save',
+            tx('sqm', 'answer.turnOnAndSave'),
             <>
-              Turn on Smart Queue above and save. Check <PageLink to="network-quality">Network quality</PageLink> while the line
-              is busy.
+              {tx('sqm', 'answer.turnOnSmartQueueAboveAndSave')}{' '}
+              <PageLink to="network-quality">{tx('sqm', 'answer.networkQuality')}</PageLink>{' '}
+              {tx('sqm', 'answer.whileTheLineIsBusy')}
             </>,
           ],
         ].map(([title, hint], i) => (
@@ -132,7 +148,10 @@ export function ShapingNow({
   advanced,
   savedOn,
   enabled,
+  varying = [],
 }: {
+  /** what milkflint-autorate says of the lines whose speed varies */
+  varying?: readonly VaryingReading[];
   live: { data: SqmLive | undefined; error: unknown; queues: QueueRead };
   /** what's not running as saved, once it has lasted past a restart */
   problems: readonly string[];
@@ -148,51 +167,56 @@ export function ShapingNow({
   const unavailable = !stale && (state === 'Unavailable' || state === 'Updates paused');
   const badge =
     problems.length > 0 ? (
-      <Badge variant="destructive">Not as saved</Badge>
+      <Badge variant="destructive">{tx('sqm', 'now.badge.notAsSaved')}</Badge>
     ) : directions.length > 0 ? (
-      <Badge variant="success">Shaping</Badge>
+      <Badge variant="success">{tx('sqm', 'now.badge.shaping')}</Badge>
     ) : live.data === undefined || unavailable ? (
-      <Badge variant="secondary">{unavailable ? 'Unknown' : 'Reading…'}</Badge>
+      <Badge variant="secondary">{unavailable ? tx('sqm', 'now.badge.unknown') : tx('sqm', 'now.badge.reading')}</Badge>
     ) : savedOn ? (
-      <Badge variant="info">Starting</Badge>
+      <Badge variant="info">{tx('sqm', 'now.badge.starting')}</Badge>
     ) : (
-      <Badge variant="outline">Off</Badge>
+      <Badge variant="outline">{tx('sqm', 'page.multiQueue.off')}</Badge>
     );
   const setup = !savedOn && directions.length === 0 && problems.length === 0;
   const description = unavailable
-    ? 'Unable to confirm queue state. Waiting for a fresh reading.'
+    ? tx('sqm', 'answer.unableToConfirmQueueStateWaitingFor')
     : stale || live.error !== undefined
-      ? 'Updates paused. Showing the last readings.'
+      ? tx('sqm', 'answer.updatesPausedShowingTheLastReadings')
       : savedOn !== enabled
         ? enabled
-          ? 'Shaping will start when you save.'
-          : 'Shaping will stop when you save.'
+          ? tx('sqm', 'answer.shapingWillStartWhenYouSave')
+          : tx('sqm', 'answer.shapingWillStopWhenYouSave')
         : directions.length > 0
-          ? 'Voice and games share a class in Diffserv4. Wait is the highest active queue average. Other modes show retained estimates.'
+          ? tx('sqm', 'answer.voiceAndGamesShareAClassIn')
           : savedOn
-            ? 'Waiting for the router to start shaping.'
+            ? tx('sqm', 'answer.waitingForTheRouterToStartShaping')
             : undefined;
   return (
     <Card className={directions.length > 0 ? 'pb-0' : undefined}>
-      <CardHeading title={setup ? 'Set up Smart Queue' : 'Shaping now'} status={description} action={badge} />
+      <CardHeading
+        title={setup ? tx('sqm', 'answer.setUpSmartQueue') : tx('sqm', 'now.title')}
+        status={description}
+        action={badge}
+      />
       {problems.length > 0 && (
         <CardContent>
-          <Note tone="destructive" icon={<TriangleAlertIcon />} title="Smart Queue isn’t running as saved">
+          <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('sqm', 'now.problems.title')}>
             <div className="flex flex-col gap-1">
               {problems.map((p) => (
                 <span key={p}>{p}</span>
               ))}
               <span>
-                Check the saved limits and queue mode{' '}
+                {tx('sqm', 'answer.checkTheSavedLimitsAndQueueMode')}{' '}
                 {advanced && (
                   <>
-                    in{' '}
+                    {tx('sqm', 'answer.in')}{' '}
                     <Button type="button" variant="link" onClick={advanced}>
-                      Advanced
+                      {tx('sqm', 'page.advanced')}
                     </Button>
                   </>
                 )}
-                . See <PageLink to="logs">Logs</PageLink> for startup errors.
+                {tx('sqm', 'answer.see')} <PageLink to="logs">{tx('sqm', 'answer.logs')}</PageLink>{' '}
+                {tx('sqm', 'answer.forStartupErrors')}
               </span>
             </div>
           </Note>
@@ -201,7 +225,7 @@ export function ShapingNow({
       {directions.length > 0 ? (
         <div className="grid divide-y border-t md:grid-cols-[repeat(auto-fit,minmax(18rem,1fr))] md:divide-x md:divide-y-0">
           {directions.map((d) => (
-            <DirectionCell key={d.dev} d={d} />
+            <DirectionCell key={d.dev} d={d} varying={varying} />
           ))}
         </div>
       ) : (

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { ArrowRightIcon, LoaderCircleIcon, LogOutIcon, SmartphoneIcon } from 'lucide-react';
 import { Link } from '@tanstack/react-router';
 import { type ReactElement, type SyntheticEvent, useEffect, useRef, useState } from 'react';
@@ -52,20 +54,19 @@ function JoinForm({
           <Logo className="size-9" />
           <Wordmark className="text-lg" />
         </span>
-        <h1 className="text-xl font-semibold tracking-tight">Join a test bench</h1>
-        <p className="text-sm text-muted-foreground">
-          Someone on this network is testing it from several devices at once. Type the code their bench shows, or scan its QR code
-          with this device&apos;s camera.
-        </p>
+        <h1 className="text-xl font-semibold tracking-tight">{tx('test-bench', 'join.title')}</h1>
+        <p className="text-sm text-muted-foreground">{tx('test-bench', 'join.intro')}</p>
       </div>
       <form onSubmit={(e) => void submit(e)} className="flex flex-col gap-4 rounded-xl border bg-card p-6 shadow-xs">
         {state.status === 'closed' && state.error !== undefined && (
           <Alert variant="info">
-            <AlertDescription>This device is no longer on the bench ({state.error}). Join again with the code.</AlertDescription>
+            <AlertDescription>
+              <T ns="test-bench" k="join.closed" values={{ error: state.error }} />
+            </AlertDescription>
           </Alert>
         )}
         <div className="flex flex-col gap-2">
-          <Label htmlFor="bench-code">Code</Label>
+          <Label htmlFor="bench-code">{tx('test-bench', 'invite.code')}</Label>
           <Input
             id="bench-code"
             value={code}
@@ -73,7 +74,7 @@ function JoinForm({
             autoCapitalize="characters"
             autoComplete="off"
             spellCheck={false}
-            placeholder="XXXX-XXXX"
+            placeholder={'XXXX-XXXX'}
             className="h-12 text-center font-mono text-xl tracking-[0.2em]"
             onChange={(e) => {
               setCode(formatCode(e.target.value));
@@ -82,12 +83,12 @@ function JoinForm({
           />
         </div>
         <div className="flex flex-col gap-2">
-          <Label htmlFor="bench-device-name">This device&apos;s name</Label>
+          <Label htmlFor="bench-device-name">{tx('test-bench', 'join.name.label')}</Label>
           <Input
             id="bench-device-name"
             value={name}
             maxLength={32}
-            placeholder="Optional: the router names it otherwise"
+            placeholder={tx('test-bench', 'join.name.placeholder')}
             onChange={(e) => {
               setName(e.target.value);
             }}
@@ -95,20 +96,21 @@ function JoinForm({
         </div>
         {shown !== undefined && state.status !== 'closed' && <p className="text-sm text-destructive">{shown}</p>}
         <Button type="submit" disabled={busy || code.replace('-', '').length !== 8}>
-          {busy ? <LoaderCircleIcon className="animate-spin" /> : <ArrowRightIcon />} Join
+          <T
+            ns="test-bench"
+            k="joinPage.join"
+            values={{ value: busy ? <LoaderCircleIcon className="animate-spin" /> : <ArrowRightIcon /> }}
+          />
         </Button>
       </form>
       <ul className="mt-6 flex list-disc flex-col gap-1.5 pl-5 text-sm text-muted-foreground">
-        <li>Joining needs no admin password, and lets this device do nothing on the router but take part.</li>
-        <li>
-          In a run it measures latency and, as the plan says, downloads and uploads test data (up to a limit) or loads a few
-          sites&apos; icons.
-        </li>
-        <li>Nothing runs until the person coordinating presses Start, and every run stops by itself.</li>
+        <li>{tx('test-bench', 'join.about.password')}</li>
+        <li>{tx('test-bench', 'join.about.run')}</li>
+        <li>{tx('test-bench', 'join.about.start')}</li>
       </ul>
       <div className="mt-6 flex items-center justify-between gap-4 text-xs text-muted-foreground">
         <Link {...pageLink('dashboard')} className="inline-block py-1 hover:text-foreground">
-          Sign in as admin
+          {tx('test-bench', 'join.signIn')}
         </Link>
         <ThemeToggle className="w-28" />
       </div>
@@ -165,21 +167,20 @@ export function JoinPage(): ReactElement {
             <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3">
               <Logo className="size-8 shrink-0" />
               <div className="flex min-w-0 flex-1 flex-col">
-                <h1 className="truncate text-sm font-semibold">{state.poll?.bench.name ?? 'Test bench'}</h1>
-                <span className="truncate text-xs text-muted-foreground">MilkFlint test bench</span>
+                <h1 className="truncate text-sm font-semibold">
+                  {state.poll?.bench.name ?? tx('test-bench', 'join.bench.unnamed')}
+                </h1>
+                <span className="truncate text-xs text-muted-foreground">{tx('test-bench', 'join.bench.subtitle')}</span>
               </div>
               <Button type="button" size="sm" variant="ghost" onClick={() => void member.leave()}>
-                <LogOutIcon /> Leave
+                <LogOutIcon /> {tx('test-bench', 'join.leave')}
               </Button>
             </div>
           </header>
           <main className="mx-auto flex max-w-6xl flex-col gap-4 px-4 py-6">
             <Alert variant="info">
               <SmartphoneIcon />
-              <AlertDescription>
-                Keep this page open and in front while a run is on. A phone that locks or switches to another app stops its part
-                of the run.
-              </AlertDescription>
+              <AlertDescription>{tx('test-bench', 'join.keepOpen')}</AlertDescription>
             </Alert>
             <BenchView member={member} state={state} />
             {member.session !== undefined && state.me !== undefined && (
@@ -195,9 +196,9 @@ export function JoinPage(): ReactElement {
                 <Logo className="size-9" />
                 <Wordmark className="text-lg" />
               </span>
-              <h1 className="text-xl font-semibold tracking-tight">Joining the bench</h1>
+              <h1 className="text-xl font-semibold tracking-tight">{tx('test-bench', 'join.joining')}</h1>
               <p className="flex items-center gap-2 text-sm text-muted-foreground">
-                <LoaderCircleIcon className="size-4 animate-spin" aria-hidden="true" /> A moment…
+                <LoaderCircleIcon className="size-4 animate-spin" aria-hidden="true" /> {tx('test-bench', 'join.moment')}
               </p>
             </div>
           ) : (

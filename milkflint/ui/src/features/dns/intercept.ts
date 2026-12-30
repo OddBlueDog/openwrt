@@ -7,7 +7,8 @@
 // Remote access pages make one for a zone they set up, and their Remove
 // takes it out with the rest of the zone. Those zones' own rules already let
 // DNS through to the router.
-import { bool, type Change, type Section } from '@/lib/api/uci';
+import type { Change, Section } from '@/lib/api/uci';
+import { fw4Enabled } from '@/lib/api/zones';
 import { OVPN, SERVER } from '../remote-access/sections';
 import { EXTRA_IDS, type ExtraId } from '../networks';
 
@@ -27,7 +28,7 @@ export const INTERCEPT_SECTIONS: readonly string[] = (['lan', ...EXTRA_IDS, SERV
 /** The switch: the home network's redirect is there and on. */
 export function interceptOn(firewall: readonly Section[]): boolean {
   const s = firewall.find((x) => x['.name'] === INTERCEPT);
-  return s !== undefined && bool(s, 'enabled', true);
+  return s !== undefined && fw4Enabled(s);
 }
 
 export function addIntercept(zone: InterceptZone): Change {
@@ -66,6 +67,11 @@ export function addIntercept(zone: InterceptZone): Change {
  * dropped, so a device that can fall back does so at once.
  */
 export const BLOCK_DOT = 'milkflint_dns_block_dot';
+
+/** Outside encrypted DNS is refused: the rule for it is there and on. */
+export function dotBlocked(firewall: readonly Section[]): boolean {
+  return firewall.some((s) => s['.name'] === BLOCK_DOT && fw4Enabled(s));
+}
 
 /** `wan`, the internet zone's name ('wan' on OpenWrt, unless renamed). */
 export function addBlockDot(wan: string): Change {

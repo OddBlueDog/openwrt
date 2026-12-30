@@ -1,9 +1,11 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Smart Queue's advanced settings, in a sheet from the page's header: what
 // sqm-scripts and CAKE take for the internet port's queue, as LuCI has
 // them, by direction, with what CAKE will get and the file as it will be.
 // The expert choices the page used to show (multi-queue, the upload's ACK
-// filter and memory limit) are here too, and the download's experimental
-// sch_cake and ifb settings (./cake-extras.ts), with what they have now. It
+// filter and memory limit) are here too, and settings of sch_cake's and ifb's
+// own (./cake-extras.ts), with what they have now. It
 // saves on its own, and only what changed (./advanced.ts).
 import { Link } from '@tanstack/react-router';
 import { pageLink } from '@/lib/router';
@@ -42,18 +44,16 @@ import {
   advancedFormSchema,
 } from './advanced';
 import {
+  CAKE_EXTRA_MAX,
   type CakeExtrasLive,
   cakeParamMissing,
-  dropOneSegmentIdle,
-  dropOneSegmentNow,
-  fraglistNow,
   ifbDirectNow,
-  ifbParamMissing,
-  oneSegmentDropsNow,
-  SPARSE_AHEAD_MAX,
   sparseAheadChoices,
   sparseAheadLabel,
   sparseAheadNow,
+  wakeSlackChoices,
+  wakeSlackLabel,
+  wakeSlackNow,
 } from './cake-extras';
 import { cakeTargetMs, NO_SPLIT_GSO_KBIT, takesWhole } from './gso';
 import { linkPresets, lowMemlimit } from './model';
@@ -61,45 +61,121 @@ import { multiQueueThresholdKbit, usesMultiQueue } from './multi-queue';
 
 export type TabId = Direction | 'line' | 'queue';
 const tabs: { id: TabId; label: string; icon: LucideIcon }[] = [
-  { id: 'down', label: 'Download', icon: ArrowDownIcon },
-  { id: 'up', label: 'Upload', icon: ArrowUpIcon },
-  { id: 'line', label: 'Line', icon: CableIcon },
-  { id: 'queue', label: 'Queue', icon: ListIcon },
+  {
+    id: 'down',
+    get label(): string {
+      return tx('sqm', 'direction.download');
+    },
+    icon: ArrowDownIcon,
+  },
+  {
+    id: 'up',
+    get label(): string {
+      return tx('sqm', 'direction.upload');
+    },
+    icon: ArrowUpIcon,
+  },
+  {
+    id: 'line',
+    get label(): string {
+      return tx('sqm', 'sheet.tab.line');
+    },
+    icon: CableIcon,
+  },
+  {
+    id: 'queue',
+    get label(): string {
+      return tx('sqm', 'sheet.tab.queue');
+    },
+    icon: ListIcon,
+  },
 ];
 
 const tins: Record<string, string> = {
-  besteffort: 'One tin',
-  diffserv3: '3 tins: bulk, best effort, voice',
-  diffserv4: '4 tins: bulk, best effort, video, voice',
-  diffserv8: '8 tins by DSCP',
-  precedence: '8 tins by IP precedence',
+  get besteffort(): string {
+    return tx('sqm', 'sheet.tins.besteffort');
+  },
+  get diffserv3(): string {
+    return tx('sqm', 'sheet.tins.diffserv3');
+  },
+  get diffserv4(): string {
+    return tx('sqm', 'sheet.tins.diffserv4');
+  },
+  get diffserv8(): string {
+    return tx('sqm', 'sheet.tins.diffserv8');
+  },
+  get precedence(): string {
+    return tx('sqm', 'sheet.tins.precedence');
+  },
 };
 const tinsShort: Record<string, string> = {
-  besteffort: 'One tin',
-  diffserv3: '3 tins',
-  diffserv4: '4 tins',
-  diffserv8: '8 tins',
-  precedence: '8 tins (precedence)',
+  get besteffort(): string {
+    return tx('sqm', 'sheet.tins.besteffort');
+  },
+  get diffserv3(): string {
+    return tx('sqm', 'sheet.tinsShort.diffserv3');
+  },
+  get diffserv4(): string {
+    return tx('sqm', 'sheet.tinsShort.diffserv4');
+  },
+  get diffserv8(): string {
+    return tx('sqm', 'sheet.tinsShort.diffserv8');
+  },
+  get precedence(): string {
+    return tx('sqm', 'sheet.tinsShort.precedence');
+  },
 };
 const isolation: Record<string, string> = {
-  'triple-isolate': 'Fair by host both ways, then by flow',
-  'dual-dsthost': 'Fair per device receiving, then by flow',
-  'dual-srchost': 'Fair per device sending, then by flow',
-  hosts: 'Fair per pair of hosts',
-  srchost: 'Fair per sending host only',
-  dsthost: 'Fair per receiving host only',
-  flows: 'Fair per flow only',
-  flowblind: 'No flow isolation',
+  get 'triple-isolate'(): string {
+    return tx('sqm', 'sheet.isolation.tripleIsolate');
+  },
+  get 'dual-dsthost'(): string {
+    return tx('sqm', 'sheet.isolation.dualDsthost');
+  },
+  get 'dual-srchost'(): string {
+    return tx('sqm', 'sheet.isolation.dualSrchost');
+  },
+  get hosts(): string {
+    return tx('sqm', 'sheet.isolation.hosts');
+  },
+  get srchost(): string {
+    return tx('sqm', 'sheet.isolation.srchost');
+  },
+  get dsthost(): string {
+    return tx('sqm', 'sheet.isolation.dsthost');
+  },
+  get flows(): string {
+    return tx('sqm', 'sheet.isolation.flows');
+  },
+  get flowblind(): string {
+    return tx('sqm', 'sheet.isolation.flowblind');
+  },
 };
 const isolationShort: Record<string, string> = {
-  'triple-isolate': 'Fair by host and flow',
-  'dual-dsthost': 'Fair per device',
-  'dual-srchost': 'Fair per device',
-  hosts: 'Fair per host pair',
-  srchost: 'Fair per sender',
-  dsthost: 'Fair per receiver',
-  flows: 'Fair per flow',
-  flowblind: 'No flow isolation',
+  get 'triple-isolate'(): string {
+    return tx('sqm', 'sheet.isolationShort.tripleIsolate');
+  },
+  get 'dual-dsthost'(): string {
+    return tx('sqm', 'sheet.isolationShort.dualDsthost');
+  },
+  get 'dual-srchost'(): string {
+    return tx('sqm', 'sheet.isolationShort.dualDsthost');
+  },
+  get hosts(): string {
+    return tx('sqm', 'sheet.isolationShort.hosts');
+  },
+  get srchost(): string {
+    return tx('sqm', 'sheet.isolationShort.srchost');
+  },
+  get dsthost(): string {
+    return tx('sqm', 'sheet.isolationShort.dsthost');
+  },
+  get flows(): string {
+    return tx('sqm', 'sheet.isolationShort.flows');
+  },
+  get flowblind(): string {
+    return tx('sqm', 'sheet.isolation.flowblind');
+  },
 };
 const rttLabels: Record<string, string> = {
   datacentre: '100 µs',
@@ -109,15 +185,47 @@ const rttLabels: Record<string, string> = {
   internet: '100 ms',
   oceanic: '300 ms',
   satellite: '1 s',
-  interplanetary: '1 hour',
+  get interplanetary(): string {
+    return tx('sqm', 'sheet.rtt.interplanetary');
+  },
 };
 const verbosities = [
-  { value: '0', label: 'Silent (0)' },
-  { value: '1', label: 'Errors (1)' },
-  { value: '2', label: 'Warnings (2)' },
-  { value: '5', label: 'Information (5)' },
-  { value: '8', label: 'Debug (8)' },
-  { value: '10', label: 'Trace (10)' },
+  {
+    value: '0',
+    get label(): string {
+      return tx('sqm', 'sheet.verbosity.silent');
+    },
+  },
+  {
+    value: '1',
+    get label(): string {
+      return tx('sqm', 'sheet.verbosity.errors');
+    },
+  },
+  {
+    value: '2',
+    get label(): string {
+      return tx('sqm', 'sheet.verbosity.warnings');
+    },
+  },
+  {
+    value: '5',
+    get label(): string {
+      return tx('sqm', 'sheet.verbosity.info');
+    },
+  },
+  {
+    value: '8',
+    get label(): string {
+      return tx('sqm', 'sheet.verbosity.debug');
+    },
+  },
+  {
+    value: '10',
+    get label(): string {
+      return tx('sqm', 'sheet.verbosity.trace');
+    },
+  },
 ];
 
 // Radix's Select can't hold '' as a value
@@ -172,7 +280,7 @@ function Changed({ on }: { on: boolean }): ReactElement | null {
   return (
     <span className="ml-auto flex items-center gap-1 text-xs font-medium text-primary">
       <span className="size-1.5 rounded-full bg-primary" />
-      changed
+      {tx('sqm', 'sheet.changed')}
     </span>
   );
 }
@@ -263,21 +371,42 @@ function CakePreview({ f, data, dir }: { f: AdvancedForm; data: AdvancedData; di
   const chips = [
     tinsShort[e.diffserv] ?? e.diffserv,
     isolationShort[e.isolation] ?? e.isolation,
-    e.nat === 'nat' ? 'NAT-aware' : 'No NAT lookup',
-    e.wash === 'wash' ? (dir === 'down' && data.dscpRestore ? 'Devices’ own DSCP' : 'Clears DSCP') : 'Keeps DSCP',
-    ...(dir === 'down' ? [e.ingress === 'ingress' ? 'Counts dropped packets' : 'Dropped packets not counted'] : []),
-    ...(e.ackFilter === 'no-ack-filter' ? [] : [e.ackFilter === 'ack-filter' ? 'ACK filter' : 'Aggressive ACK filter']),
-    e.gso === 'no-split-gso' ? 'Grouped packets kept whole' : 'Grouped packets split up',
-    `Target ${target === null ? '?' : target < 1 ? `${String(Math.round(target * 1000))} µs` : `${String(Math.round(target * 10) / 10)} ms`}`,
+    e.nat === 'nat' ? tx('sqm', 'sheet.chip.nat') : tx('sqm', 'sheet.chip.noNat'),
+    e.wash === 'wash'
+      ? dir === 'down' && data.dscpRestore
+        ? tx('sqm', 'advancedSheet.devicesOwnDSCP')
+        : tx('sqm', 'sheet.chip.wash')
+      : tx('sqm', 'sheet.chip.noWash'),
+    ...(dir === 'down'
+      ? [
+          e.ingress === 'ingress'
+            ? tx('sqm', 'advancedSheet.countsDroppedPackets')
+            : tx('sqm', 'advancedSheet.droppedPacketsNotCounted'),
+        ]
+      : []),
+    ...(e.ackFilter === 'no-ack-filter'
+      ? []
+      : [e.ackFilter === 'ack-filter' ? tx('sqm', 'sheet.chip.ackFilter') : tx('sqm', 'sheet.chip.ackAggressive')]),
+    e.gso === 'no-split-gso'
+      ? tx('sqm', 'advancedSheet.groupedPacketsKeptWhole')
+      : tx('sqm', 'advancedSheet.groupedPacketsSplitUp'),
+    tx('sqm', 'advancedSheet.target', {
+      value:
+        target === null
+          ? '?'
+          : target < 1
+            ? `${String(Math.round(target * 1000))} µs`
+            : `${String(Math.round(target * 10) / 10)} ms`,
+    }),
   ];
   return (
     <div className="overflow-hidden rounded-lg border bg-card">
       <div className="flex items-center justify-between gap-2 border-b px-3 py-1.5 text-xs text-muted-foreground">
-        <span>What CAKE gets</span>
+        <span>{tx('sqm', 'sheet.preview.title')}</span>
         <span className="font-mono">{dev}</span>
       </div>
       <p className="px-3 py-2 font-mono text-xs leading-5 break-words">
-        <span className="text-muted-foreground">tc qdisc add dev {dev} root </span>
+        <span className="text-muted-foreground">{`tc qdisc add dev ${dev} root `}</span>
         <span className="text-muted-foreground">{sqm.join(' ')}</span>
         {opts.length > 0 && <span className="text-primary"> {opts.join(' ')}</span>}
       </p>
@@ -289,8 +418,11 @@ function CakePreview({ f, data, dir }: { f: AdvancedForm; data: AdvancedData; di
         ))}
       </div>
       <p className="border-t px-3 py-1.5 text-xs text-muted-foreground">
-        Grey: from sqm-scripts and the other tabs. <span className="text-primary">Highlighted</span>: this direction’s options (
-        {dir === 'down' ? 'iqdisc_opts' : 'eqdisc_opts'}). CAKE takes the last of each kind.
+        {tx('sqm', 'advancedSheet.greyFromSqmScriptsAndTheOther')}{' '}
+        <span className="text-primary">{tx('sqm', 'advancedSheet.highlighted')}</span>
+        {tx('sqm', 'advancedSheet.thisDirectionsOptions')}
+        {dir === 'down' ? 'iqdisc_opts' : 'eqdisc_opts'}
+        {tx('sqm', 'advancedSheet.cAKETakesTheLastOfEachKind')}
       </p>
     </div>
   );
@@ -304,7 +436,6 @@ function DirectionTab({
   errors,
   rssNote,
   cakeLive,
-  fraglist,
   setDir,
   set,
 }: {
@@ -315,10 +446,8 @@ function DirectionTab({
   errors: AdvancedErrors;
   /** why the download's queues don't spread over the CPUs now, when they don't */
   rssNote: string | undefined;
-  /** what sch_cake and ifb have now, for the experimental settings; undefined until the router said */
+  /** what sch_cake has now, for the experimental setting; undefined until the router said */
   cakeLive: CakeExtrasLive | undefined;
-  /** whether the internet port groups with fraglist GRO now; undefined while it isn't known */
-  fraglist: boolean | undefined;
   setDir: <K extends keyof DirectionForm>(dir: Direction, key: K, value: DirectionForm[K]) => void;
   set: <K extends keyof AdvancedForm>(key: K, value: AdvancedForm[K]) => void;
 }): ReactElement {
@@ -334,25 +463,20 @@ function DirectionTab({
     <>
       <CakePreview f={f} data={data} dir={dir} />
       {down && (
-        <Group title="Queues">
+        <Group title={tx('sqm', 'sheet.group.queues')}>
           <Row
             id={fid('mq')}
-            label="Multi-queue"
+            label={tx('sqm', 'sheet.mq.label')}
             opt="use_mq"
             changed={f.multiQueue !== data.form.multiQueue}
             hint={
               <>
-                One CAKE per network-card queue, sharing the speed by what each needs, so more than one CPU can shape at once
-                (cake_mq). With RSS (Performance Tuning), each receive ring feeds its own queue on its own CPU; with packet
-                steering instead (a PPPoE line, or RSS off), each CPU it hands connections to has its own queue. Each queue holds
-                its packets to its share of the speed, so a packet can wait a little longer than in one CAKE, and fairness between
-                devices is shared out between the queues rather than exact.{' '}
+                {tx('sqm', 'advancedSheet.oneCAKEPerNetworkCardQueueSharing')}{' '}
                 {data.pppoe
-                  ? 'Your line is PPPoE: RSS can’t spread it, so every download reaches CPU 0 before packet steering hands it on to CPUs 1–3. Automatic uses multi-queue from '
-                  : 'On an Ethernet line, GRO hands CAKE large packets and one CAKE keeps up with about 1 Gbit/s: Automatic uses multi-queue from '}
-                {multiQueueThresholdKbit(data.pppoe) / 1000} Mbit/s. In MilkFlint’s steering layouts downloads use three of the
-                four queues, on CPUs 1–3: queue 1 stays for CPU 0, which sends, and carries little. Saved as
-                milkflint.cake.multi_queue too.
+                  ? tx('sqm', 'advancedSheet.yourLineIsPPPoERSSCantSpread')
+                  : tx('sqm', 'advancedSheet.multiQueueEthernetWhy')}
+                {multiQueueThresholdKbit(data.pppoe, data.priority) / 1000}{' '}
+                {tx('sqm', 'advancedSheet.mbitSInMilkFlintsSteeringLayoutsDownloads')}
                 {rssNote !== undefined && mq && <span className="mt-1 block text-warning">{rssNote}</span>}
               </>
             }
@@ -363,10 +487,15 @@ function DirectionTab({
               options={[
                 {
                   value: 'auto',
-                  label: `Automatic: ${usesMultiQueue(data.downloadKbit, 'auto', data.pppoe) ? 'on' : 'off'} at ${formatBitrate(data.downloadKbit * 1000)}`,
+                  label: tx('sqm', 'advancedSheet.automaticAt', {
+                    value: usesMultiQueue(data.downloadKbit, 'auto', data.pppoe, data.priority)
+                      ? tx('common', 'on')
+                      : tx('common', 'off'),
+                    value2: formatBitrate(data.downloadKbit * 1000),
+                  }),
                 },
-                { value: 'on', label: 'On (cake_mq)' },
-                { value: 'off', label: 'Off: one CAKE' },
+                { value: 'on', label: tx('sqm', 'sheet.mq.on') },
+                { value: 'off', label: tx('sqm', 'sheet.mq.off') },
               ]}
               onChange={(v) => {
                 set('multiQueue', v);
@@ -375,19 +504,19 @@ function DirectionTab({
           </Row>
         </Group>
       )}
-      <Group title="Tins and fairness">
+      <Group title={tx('sqm', 'sheet.group.tins')}>
         <Row
           id={fid('diffserv')}
-          label="Priority tins"
+          label={tx('sqm', 'sheet.diffserv.label')}
           opt="diffserv"
           changed={ch('diffserv')}
-          hint="Tins sort traffic by its DSCP marks: calls and games ahead, backups behind. Each tin gets a share of the speed when it’s busy."
+          hint={tx('sqm', 'sheet.diffserv.hint')}
         >
           <Pick
             id={fid('diffserv')}
             value={d.diffserv}
             options={[
-              { value: '', label: `From the mode: ${tins[scriptTin] ?? scriptTin}` },
+              { value: '', label: tx('sqm', 'advancedSheet.fromTheMode', { value: tins[scriptTin] ?? scriptTin }) },
               ...Object.entries(tins).map(([value, label]) => ({ value, label: `${label} (${value})` })),
             ]}
             onChange={(v) => {
@@ -397,16 +526,19 @@ function DirectionTab({
         </Row>
         <Row
           id={fid('isolation')}
-          label="Flow isolation"
+          label={tx('sqm', 'sheet.isolation.label')}
           opt="flowmode"
           changed={ch('isolation')}
-          hint={`How CAKE shares the speed out. ${down ? 'dual-dsthost' : 'dual-srchost'} gives each device a fair share ${down ? 'of the download' : 'of the upload'}, as Fair share per device does.`}
+          hint={tx('sqm', 'advancedSheet.howCAKESharesTheSpeedOutGives', {
+            value: down ? 'dual-dsthost' : 'dual-srchost',
+            value2: down ? tx('sqm', 'advancedSheet.ofTheDownload') : tx('sqm', 'advancedSheet.ofTheUpload'),
+          })}
         >
           <Pick
             id={fid('isolation')}
             value={d.isolation}
             options={[
-              { value: '', label: 'CAKE’s default (triple-isolate)' },
+              { value: '', label: tx('sqm', 'sheet.isolation.default') },
               ...Object.entries(isolation).map(([value, label]) => ({ value, label: `${label} (${value})` })),
             ]}
             onChange={(v) => {
@@ -416,18 +548,18 @@ function DirectionTab({
         </Row>
         <Row
           id={fid('nat')}
-          label="NAT lookup"
+          label={tx('sqm', 'sheet.nat.label')}
           opt="nat"
           changed={ch('nat')}
-          hint="Looks each connection up in the router’s NAT table, so fairness sees the devices behind it rather than the router’s own address."
+          hint={tx('sqm', 'sheet.nat.hint')}
         >
           <Pick
             id={fid('nat')}
             value={d.nat}
             options={[
-              { value: '', label: 'On (sqm-scripts’ default)' },
-              { value: 'nat', label: 'On (nat)' },
-              { value: 'nonat', label: 'Off (nonat)' },
+              { value: '', label: tx('sqm', 'sheet.nat.default') },
+              { value: 'nat', label: tx('sqm', 'sheet.nat.on') },
+              { value: 'nonat', label: tx('sqm', 'sheet.nat.off') },
             ]}
             onChange={(v) => {
               setDir(dir, 'nat', v);
@@ -435,20 +567,20 @@ function DirectionTab({
           />
         </Row>
       </Group>
-      <Group title="DSCP marks">
+      <Group title={tx('sqm', 'sheet.group.dscp')}>
         {down && (
           <>
             <SwitchField
               id={fid('squash_dscp')}
-              label="Clear DSCP marks"
+              label={tx('sqm', 'sheet.squashDscp.label')}
               opt="squash_dscp"
               checked={f.squashDscp}
               changed={f.squashDscp !== data.form.squashDscp}
               disabled={data.dscpRestore}
               hint={
                 data.dscpRestore
-                  ? 'Kept on for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off under More settings to change this.'
-                  : 'After sorting downloads into tins, CAKE clears the marks they came with: your provider’s mean nothing on your network.'
+                  ? tx('sqm', 'advancedSheet.keptOnForKeepDevicesPrioritiesOn')
+                  : tx('sqm', 'sheet.squashDscp.hint')
               }
               onChange={(v) => {
                 set('squashDscp', v);
@@ -456,15 +588,15 @@ function DirectionTab({
             />
             <SwitchField
               id={fid('squash_ingress')}
-              label="Sort downloads by DSCP"
+              label={tx('sqm', 'sheet.squashIngress.label')}
               opt="squash_ingress"
               checked={!f.squashIngress}
               changed={f.squashIngress !== data.form.squashIngress}
               disabled={data.dscpRestore}
               hint={
                 data.dscpRestore
-                  ? 'Follows Prioritise by traffic type while Keep devices’ priorities on downloads is on: on, downloads go into tins by their connection’s own mark. Change either under More settings.'
-                  : 'With layer_cake, downloads get tins by the marks they arrive with; off, they share one tin (sqm-scripts’ default).'
+                  ? tx('sqm', 'advancedSheet.followsPrioritiseByTrafficTypeWhileKeep')
+                  : tx('sqm', 'sheet.squashIngress.hint')
               }
               onChange={(v) => {
                 set('squashIngress', !v);
@@ -474,17 +606,17 @@ function DirectionTab({
         )}
         <Row
           id={fid('wash')}
-          label={down ? 'Clear marks, by keyword' : 'Clear DSCP marks'}
+          label={down ? tx('sqm', 'sheet.wash.labelDown') : tx('sqm', 'sheet.squashDscp.label')}
           opt="wash · nowash"
           changed={ch('wash')}
           hint={
             !down
-              ? 'Clears the marks of what goes out to your provider, after CAKE has sorted it into tins.'
+              ? tx('sqm', 'sheet.wash.hintUp')
               : !data.dscpRestore
-                ? 'Overrides Clear DSCP marks above; usually left as it is.'
+                ? tx('sqm', 'sheet.wash.hintDown')
                 : d.wash === 'nowash'
-                  ? 'Keep devices’ priorities on downloads can’t work with this: it puts each connection’s own mark back where CAKE clears the provider’s. Choose Same as Clear DSCP marks.'
-                  : 'Kept as Clear DSCP marks for Keep devices’ priorities on downloads, which puts each connection’s own mark back where CAKE clears your provider’s. Turn that off under More settings to change this.'
+                  ? tx('sqm', 'advancedSheet.keepDevicesPrioritiesOnDownloadsCantWork')
+                  : tx('sqm', 'advancedSheet.keptAsClearDSCPMarksForKeep')
           }
         >
           <Pick
@@ -495,10 +627,14 @@ function DirectionTab({
             options={[
               {
                 value: '',
-                label: down ? `Same as Clear DSCP marks (${f.squashDscp ? 'on' : 'off'})` : 'Keep them (CAKE’s default)',
+                label: down
+                  ? tx('sqm', 'advancedSheet.sameAsClearDSCPMarks', {
+                      value: f.squashDscp ? tx('common', 'on') : tx('common', 'off'),
+                    })
+                  : tx('sqm', 'sheet.wash.defaultUp'),
               },
-              { value: 'wash', label: 'Clear them (wash)' },
-              { value: 'nowash', label: 'Keep them (nowash)' },
+              { value: 'wash', label: tx('sqm', 'sheet.wash.wash') },
+              { value: 'nowash', label: tx('sqm', 'sheet.wash.nowash') },
             ]}
             onChange={(v) => {
               setDir(dir, 'wash', v);
@@ -506,27 +642,29 @@ function DirectionTab({
           />
         </Row>
       </Group>
-      <Group title="Packets">
+      <Group title={tx('sqm', 'sheet.group.packets')}>
         <Row
           id={fid('ack')}
-          label="ACK filter"
+          label={tx('sqm', 'sheet.chip.ackFilter')}
           opt="ack-filter"
           changed={ch('ackFilter')}
           hint={
             down
-              ? 'You probably don’t want this on here: look on the Upload tab for it, where downloads send their acknowledgements.'
-              : 'Downloads send small acknowledgements (ACKs) back up the line. When they queue behind a busy upload, this drops the ones a newer ACK has replaced, leaving more of the upload for everything else. Aggressive drops more and can confuse some connections.'
+              ? tx('sqm', 'advancedSheet.youProbablyDontWantThisOnHere')
+              : tx('sqm', 'advancedSheet.downloadsSendSmallAcknowledgementsACKsBackUp')
           }
         >
           <Pick
             id={fid('ack')}
             value={d.ackFilter}
             options={[
-              { value: '', label: 'Off (CAKE’s default)' },
-              { value: 'ack-filter', label: 'On (ack-filter)' },
-              { value: 'ack-filter-aggressive', label: 'Aggressive (ack-filter-aggressive)' },
+              { value: '', label: tx('sqm', 'sheet.ack.default') },
+              { value: 'ack-filter', label: tx('sqm', 'sheet.ack.on') },
+              { value: 'ack-filter-aggressive', label: tx('sqm', 'sheet.ack.aggressive') },
               // the same as the default: offered only when it's what's set
-              ...(d.ackFilter === 'no-ack-filter' ? [{ value: 'no-ack-filter' as const, label: 'Off (no-ack-filter)' }] : []),
+              ...(d.ackFilter === 'no-ack-filter'
+                ? [{ value: 'no-ack-filter' as const, label: tx('sqm', 'sheet.ack.off') }]
+                : []),
             ]}
             onChange={(v) => {
               setDir(dir, 'ackFilter', v);
@@ -536,10 +674,10 @@ function DirectionTab({
         {down ? (
           <Row
             id={fid('whole')}
-            label="Grouped packets"
+            label={tx('sqm', 'advancedSheet.groupedPackets')}
             opt="split-gso · no-split-gso"
             changed={f.whole !== data.form.whole}
-            hint={`Before Smart Queue, the router merges a download’s packets into bigger ones (GRO) to save work. Kept whole, they cost far less CPU at high speeds, which keeps delays down too; split up, each packet is scheduled on its own. Automatic keeps them whole from ${String(NO_SPLIT_GSO_KBIT / 1000)} Mbit/s. Also on Performance Tuning.`}
+            hint={tx('sqm', 'advancedSheet.groupedPacketsWhy', { value: String(NO_SPLIT_GSO_KBIT[data.priority] / 1000) })}
           >
             <Pick
               id={fid('whole')}
@@ -547,10 +685,15 @@ function DirectionTab({
               options={[
                 {
                   value: 'auto',
-                  label: `Automatic: ${takesWhole(data.downloadKbit, 'auto') ? 'kept whole' : 'split up'} at ${formatBitrate(data.downloadKbit * 1000)}`,
+                  label: tx('sqm', 'advancedSheet.automaticAt', {
+                    value: takesWhole(data.downloadKbit, 'auto', data.priority)
+                      ? tx('sqm', 'advancedSheet.keptWhole')
+                      : tx('sqm', 'advancedSheet.splitUp'),
+                    value2: formatBitrate(data.downloadKbit * 1000),
+                  }),
                 },
-                { value: 'on', label: 'Always keep whole (no-split-gso)' },
-                { value: 'off', label: 'Always split up (split-gso)' },
+                { value: 'on', label: tx('sqm', 'advancedSheet.alwaysKeepWholeNoSplitGso') },
+                { value: 'off', label: tx('sqm', 'advancedSheet.alwaysSplitUpSplitGso') },
               ]}
               onChange={(v) => {
                 set('whole', v);
@@ -560,19 +703,21 @@ function DirectionTab({
         ) : (
           <Row
             id={fid('gso')}
-            label="Grouped packets"
+            label={tx('sqm', 'advancedSheet.groupedPackets')}
             opt="split-gso · no-split-gso"
             changed={ch('gso')}
-            hint="Big packets the router sends, or forwards as they arrived. Split up, a ping or a call’s packet can slip in between them; kept whole, they take less CPU."
+            hint={tx('sqm', 'advancedSheet.bigPacketsTheRouterSendsOrForwards')}
           >
             <Pick
               id={fid('gso')}
               value={d.gso}
               options={[
-                { value: '', label: 'Split up (CAKE’s default)' },
-                { value: 'no-split-gso', label: 'Keep whole (no-split-gso)' },
+                { value: '', label: tx('sqm', 'advancedSheet.splitUpCAKEsDefault') },
+                { value: 'no-split-gso', label: tx('sqm', 'advancedSheet.keepWholeNoSplitGso') },
                 // the same as the default: offered only when it's what's set
-                ...(d.gso === 'split-gso' ? [{ value: 'split-gso' as const, label: 'Split up (split-gso)' }] : []),
+                ...(d.gso === 'split-gso'
+                  ? [{ value: 'split-gso' as const, label: tx('sqm', 'advancedSheet.splitUpSplitGso') }]
+                  : []),
               ]}
               onChange={(v) => {
                 setDir(dir, 'gso', v);
@@ -584,25 +729,27 @@ function DirectionTab({
           <>
             <SwitchField
               id={fid('ingress')}
-              label="Count dropped packets (ingress mode)"
+              label={tx('sqm', 'advancedSheet.countDroppedPacketsIngressMode')}
               opt="ingress"
               checked={d.ingress === 'ingress'}
               changed={ch('ingress')}
-              hint="Packets CAKE drops here have already used your line, so this counts them toward the speed as well, keeping downloads under it when CAKE drops a lot. Fair share per device turns it on."
+              hint={tx('sqm', 'advancedSheet.ingressModeWhy')}
               onChange={(v) => {
                 setDir(dir, 'ingress', v ? 'ingress' : '');
               }}
             />
             <SwitchField
               id={fid('autorate')}
-              label="Adapt to the line’s speed"
+              label={tx('sqm', 'advancedSheet.adaptToTheLinesSpeed')}
               opt="autorate-ingress"
               checked={d.autorate}
               changed={ch('autorate')}
               error={errors['down.autorate']}
               // multi-queue CAKE can't: one set in LuCI can still be turned off
               disabled={mq && !d.autorate}
-              hint={`CAKE measures how fast downloads arrive and shapes to that instead of the speed you set. For lines whose speed changes, such as 4G or 5G; leave it off on a fixed line.${mq ? ' Not with multi-queue CAKE, which the download uses (Multi-queue, above).' : ''}`}
+              hint={tx('sqm', 'advancedSheet.cAKEMeasuresHowFastDownloadsArriveAnd', {
+                value: mq ? tx('sqm', 'advancedSheet.notWithMultiQueueCAKEWhichThe') : '',
+              })}
               onChange={(v) => {
                 setDir(dir, 'autorate', v);
               }}
@@ -610,23 +757,23 @@ function DirectionTab({
           </>
         )}
       </Group>
-      <Group title="Timing and memory">
+      <Group title={tx('sqm', 'sheet.group.timing')}>
         <Row
           id={fid('rtt')}
-          label="Round trip (rtt)"
+          label={tx('sqm', 'sheet.rtt.label')}
           opt="rtt"
           changed={ch('rtt')}
           error={errors[`${dir}.rtt`]}
-          hint="The round trip CAKE tunes for: each queue aims for a twentieth of it. Shorter keeps queues shorter, for a little speed."
+          hint={tx('sqm', 'sheet.rtt.hint')}
         >
           <div className="flex gap-2">
             <Pick
               id={fid('rtt')}
               value={rttChoice}
               options={[
-                { value: '', label: '100 ms (CAKE’s default)' },
+                { value: '', label: tx('sqm', 'sheet.rtt.default') },
                 ...RTT_PRESETS.map((p) => ({ value: p, label: `${rttLabels[p] ?? p} (${p})` })),
-                { value: 'custom', label: 'Custom' },
+                { value: 'custom', label: tx('sqm', 'sheet.rtt.custom') },
               ]}
               onChange={(v) => {
                 setDir(dir, 'rtt', v === 'custom' ? (rttChoice === 'custom' ? d.rtt : '50ms') : v);
@@ -634,7 +781,7 @@ function DirectionTab({
             />
             {rttChoice === 'custom' && (
               <Input
-                aria-label="Round trip"
+                aria-label={tx('sqm', 'sheet.rtt.input')}
                 className="w-28 shrink-0 tabular"
                 value={d.rtt}
                 aria-invalid={errors[`${dir}.rtt`] !== undefined}
@@ -647,21 +794,17 @@ function DirectionTab({
         </Row>
         <Row
           id={fid('memlimit')}
-          label="Memory limit"
+          label={tx('sqm', 'sheet.memlimit.label')}
           opt="memlimit"
           changed={ch('memlimit')}
           error={errors[`${dir}.memlimit`]}
-          hint={
-            down
-              ? 'How much the queue may hold before CAKE drops from its biggest flow. Empty: CAKE’s own, four round trips at the speed and at least 4 MiB.'
-              : 'How much the queue may hold before CAKE drops from its biggest flow. Empty: CAKE’s own, four round trips at the speed and at least 4 MiB. While an OpenVPN tunnel is on, Send through a VPN gives it more where that’s less than OpenVPN’s bursts need (1.6 s at the speed, at most 32 MiB). Low allows one 100 ms round trip (at least 1 MiB), so a device starting a fast upload fills less of it. The page keeps either in step with the upload speed.'
-          }
+          hint={down ? tx('sqm', 'sheet.memlimit.hintDown') : tx('sqm', 'advancedSheet.howMuchTheQueueMayHoldBefore')}
         >
           <div className="flex gap-2">
             <Input
               id={fid('memlimit')}
               className="tabular"
-              placeholder="Automatic"
+              placeholder={tx('sqm', 'sheet.memlimit.placeholder')}
               value={d.memlimit}
               aria-invalid={errors[`${dir}.memlimit`] !== undefined}
               onChange={(e) => {
@@ -678,25 +821,25 @@ function DirectionTab({
                   setDir(dir, 'memlimit', String(lowMemlimit(data.uploadKbit)));
                 }}
               >
-                Low
+                {tx('sqm', 'sheet.memlimit.low')}
               </Button>
             )}
           </div>
         </Row>
       </Group>
-      <Group title="More">
+      <Group title={tx('sqm', 'sheet.group.more')}>
         <Row
           id={fid('fwmark')}
-          label="Tin from firewall mark"
+          label={tx('sqm', 'sheet.fwmark.label')}
           opt="fwmark"
           changed={ch('fwmark')}
           error={errors[`${dir}.fwmark`]}
-          hint="A mask: the part of a packet’s firewall mark it covers picks the tin (1 is the first), ahead of DSCP. Empty: off."
+          hint={tx('sqm', 'sheet.fwmark.hint')}
         >
           <Input
             id={fid('fwmark')}
             className="font-mono"
-            placeholder="Off"
+            placeholder={tx('sqm', 'page.multiQueue.off')}
             value={d.fwmark}
             aria-invalid={errors[`${dir}.fwmark`] !== undefined}
             onChange={(e) => {
@@ -706,16 +849,16 @@ function DirectionTab({
         </Row>
         <Row
           id={fid('extra')}
-          label="Other options"
+          label={tx('sqm', 'sheet.extra.label')}
           opt={down ? 'iqdisc_opts' : 'eqdisc_opts'}
           changed={ch('extra')}
           error={errors[`${dir}.extra`]}
-          hint="Any other CAKE keywords, as tc takes them: conservative, raw, mpu 64, overhead 18 …"
+          hint={tx('sqm', 'sheet.extra.hint')}
         >
           <Input
             id={fid('extra')}
             className="font-mono"
-            placeholder="None"
+            placeholder={tx('sqm', 'sheet.extra.placeholder')}
             value={d.extra}
             aria-invalid={errors[`${dir}.extra`] !== undefined}
             onChange={(e) => {
@@ -724,25 +867,110 @@ function DirectionTab({
           />
         </Row>
       </Group>
-      {down && <ExperimentalGroup id={id} f={f} data={data} live={cakeLive} fraglist={fraglist} errors={errors} set={set} />}
+      {down && <ExperimentalGroup id={id} f={f} data={data} live={cakeLive} errors={errors} set={set} />}
     </>
   );
 }
 
-const NOT_YET = 'This image doesn’t have it yet.';
+const notYetText = (): string => tx('sqm', 'advancedSheet.thisImageDoesntHaveItYet');
 
-/** A line under an experimental setting: why it can't be switched, or what sch_cake (or ifb) has now when that isn't what's saved. */
+/** A line under an experimental setting: why it can't be switched, or what sch_cake has now when that isn't what's saved. */
 function Note({ children }: { children: ReactNode }): ReactElement {
   return <span className="mt-1 block font-medium text-foreground">{children}</span>;
 }
 
-/** The download's experimental settings, sch_cake's and ifb's, which take effect at once, without a restart. */
+/** One of sch_cake's own settings, in µs: the choices, or Custom with a figure to type. It takes effect at once. */
+function MicrosecondsRow({
+  id,
+  label,
+  opt,
+  hint,
+  value,
+  was,
+  choices,
+  choiceLabel,
+  inputLabel,
+  missing,
+  now,
+  error,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  opt: string;
+  hint: string;
+  value: string;
+  was: string;
+  choices: readonly string[];
+  choiceLabel: (value: string) => string;
+  inputLabel: string;
+  /** sch_cake is loaded, and doesn't have it */
+  missing: boolean;
+  /** what sch_cake has, when that isn't what's saved */
+  now: string | undefined;
+  error: string | undefined;
+  onChange: (value: string) => void;
+}): ReactElement {
+  // Custom stays picked while its figure is typed, through ones the list has (100 on the way to 1000)
+  const [custom, setCustom] = useState(() => !choices.includes(value));
+  const choice = custom || !choices.includes(value) ? 'custom' : value;
+  return (
+    <Row
+      id={id}
+      label={label}
+      opt={opt}
+      changed={value !== was}
+      error={error}
+      hint={
+        <>
+          {hint}
+          {missing && <Note>{notYetText()}</Note>}
+          {now !== undefined && <Note>{now}</Note>}
+        </>
+      }
+    >
+      <div className="flex gap-2">
+        <Pick
+          id={id}
+          value={choice}
+          disabled={missing && value === ''}
+          options={[
+            ...choices.map((v) => ({ value: v, label: choiceLabel(v) })),
+            { value: 'custom', label: tx('sqm', 'advancedSheet.custom') },
+          ]}
+          onChange={(v) => {
+            setCustom(v === 'custom');
+            // Custom starts from the figure picked before it, to change
+            if (v !== 'custom') onChange(v);
+          }}
+        />
+        {choice === 'custom' && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Input
+              aria-label={inputLabel}
+              inputMode="numeric"
+              className="w-24 tabular"
+              placeholder={`1–${String(CAKE_EXTRA_MAX)}`}
+              value={value}
+              aria-invalid={error !== undefined}
+              onChange={(e) => {
+                onChange(e.target.value.trim());
+              }}
+            />
+            <span className="text-sm text-muted-foreground">{tx('sqm', 'advancedSheet.s2')}</span>
+          </div>
+        )}
+      </div>
+    </Row>
+  );
+}
+
+/** The download's experimental setting. */
 function ExperimentalGroup({
   id,
   f,
   data,
   live,
-  fraglist,
   errors,
   set,
 }: {
@@ -750,126 +978,30 @@ function ExperimentalGroup({
   f: AdvancedForm;
   data: AdvancedData;
   live: CakeExtrasLive | undefined;
-  fraglist: boolean | undefined;
   errors: AdvancedErrors;
   set: <K extends keyof AdvancedForm>(key: K, value: AdvancedForm[K]) => void;
 }): ReactElement {
-  const was = data.form;
-  // Custom stays picked while its figure is typed, through ones the list has (100 on the way to 1000)
-  const [aheadCustom, setAheadCustom] = useState(() => !sparseAheadChoices.includes(f.sparseAhead));
-  const aheadChoice = aheadCustom || !sparseAheadChoices.includes(f.sparseAhead) ? 'custom' : f.sparseAhead;
-  const dropMissing = cakeParamMissing(live?.dropOneSegment, live);
-  const aheadMissing = cakeParamMissing(live?.sparseAhead, live);
-  const whole = takesWhole(data.downloadKbit, f.whole);
-  const dropNow = dropOneSegmentNow(was.dropOneSegment, live);
-  const dropIdle = dropOneSegmentIdle(whole, fraglist);
-  const dropped = oneSegmentDropsNow(live?.dropOneSegment === true || was.dropOneSegment, live);
-  const aheadNow = sparseAheadNow(was.sparseAhead, live);
-  const ifbMissing = ifbParamMissing(live);
-  const ifbNow = ifbDirectNow(was.ifbDirect, live);
   return (
-    <Group title="Experimental">
+    <Group title={tx('sqm', 'advancedSheet.experimental')}>
       <p className="-mt-2 text-xs text-muted-foreground">
-        Off by default, for trying out. Each takes effect at once, without a restart.
-        {live !== undefined && !live.loaded && ' Smart Queue hasn’t run since the router started: they take effect when it does.'}
+        {tx('sqm', 'advancedSheet.offByDefaultForTryingOut')}
+        {live !== undefined && !live.loaded && tx('sqm', 'advancedSheet.smartQueueHasntRunSinceTheRouter')}
       </p>
-      <SwitchField
-        id={`${id}-down-dropOne`}
-        label="Drop one packet of a group, not the whole group"
-        opt="drop_one_segment"
-        checked={f.dropOneSegment}
-        changed={f.dropOneSegment !== was.dropOneSegment}
-        // one already on can still be turned off
-        disabled={dropMissing && !f.dropOneSegment}
-        hint={
-          <>
-            When CAKE drops from a download whose grouped packets it keeps whole, it drops one packet of the group rather than the
-            whole group, so the download loses less at once. It needs both: CAKE keeping grouped packets whole (Grouped packets,
-            above), and the internet port grouping with fraglist (Receive grouping on Performance Tuning, the default), as a plain
-            GRO packet has no separate packets to drop one of. sch_cake’s drop_one_segment.
-            {dropMissing && <Note>{NOT_YET}</Note>}
-            {dropIdle.map((line) => (
-              <Note key={line}>{line}</Note>
-            ))}
-            {dropNow !== undefined && <Note>{dropNow}</Note>}
-            {dropped !== undefined && <Note>{dropped}</Note>}
-          </>
-        }
-        onChange={(v) => {
-          set('dropOneSegment', v);
-        }}
-      />
-      <Row
+      <MicrosecondsRow
         id={`${id}-down-sparseAhead`}
-        label="Let a new flow’s first packets go ahead of the shaper"
+        label={tx('sqm', 'advancedSheet.letANewFlowsFirstPacketsGo')}
         opt="sparse_ahead"
-        changed={f.sparseAhead !== was.sparseAhead}
+        hint={`${tx('sqm', 'advancedSheet.aDownloadsPacketsHaveAlreadyCrossedYour')} ${String(CAKE_EXTRA_MAX)} ${tx('sqm', 'advancedSheet.s')}`}
+        value={f.sparseAhead}
+        was={data.form.sparseAhead}
+        choices={sparseAheadChoices}
+        choiceLabel={sparseAheadLabel}
+        inputLabel={tx('sqm', 'advancedSheet.microsecondsAhead')}
+        missing={cakeParamMissing(live?.sparseAhead, live)}
+        now={sparseAheadNow(data.form.sparseAhead, live)}
         error={errors['sparseAhead']}
-        hint={
-          <>
-            A download’s packets have already crossed your line, so holding them back for the shaper delays only them. With this,
-            while the shaper holds packets back, a packet of a connection CAKE counts as new or light (a ping, a DNS answer, a
-            game’s update) goes at once if the shaper would let the next one go within this long. It’s charged to the shaper, so
-            the speed holds and the others wait that much longer; busy downloads and uploads wait as before. sch_cake’s
-            sparse_ahead_us. Custom takes 1 to {SPARSE_AHEAD_MAX} µs.
-            {aheadMissing && <Note>{NOT_YET}</Note>}
-            {aheadNow !== undefined && <Note>{aheadNow}</Note>}
-          </>
-        }
-      >
-        <div className="flex gap-2">
-          <Pick
-            id={`${id}-down-sparseAhead`}
-            value={aheadChoice}
-            disabled={aheadMissing && f.sparseAhead === ''}
-            options={[
-              ...sparseAheadChoices.map((v) => ({ value: v, label: sparseAheadLabel(v) })),
-              { value: 'custom', label: 'Custom…' },
-            ]}
-            onChange={(v) => {
-              setAheadCustom(v === 'custom');
-              // Custom starts from the figure picked before it, to change
-              if (v !== 'custom') set('sparseAhead', v);
-            }}
-          />
-          {aheadChoice === 'custom' && (
-            <div className="flex shrink-0 items-center gap-1.5">
-              <Input
-                aria-label="Microseconds ahead"
-                inputMode="numeric"
-                className="w-24 tabular"
-                placeholder={`1–${String(SPARSE_AHEAD_MAX)}`}
-                value={f.sparseAhead}
-                aria-invalid={errors['sparseAhead'] !== undefined}
-                onChange={(e) => {
-                  set('sparseAhead', e.target.value.trim());
-                }}
-              />
-              <span className="text-sm text-muted-foreground">µs</span>
-            </div>
-          )}
-        </div>
-      </Row>
-      <SwitchField
-        id={`${id}-down-ifbDirect`}
-        label="Hand what CAKE lets through straight back to the router"
-        opt="ifb_direct"
-        checked={f.ifbDirect}
-        changed={f.ifbDirect !== was.ifbDirect}
-        // one already on can still be turned off
-        disabled={ifbMissing && !f.ifbDirect}
-        hint={
-          <>
-            Smart Queue shapes downloads on a device of its own (an ifb), which hands each packet CAKE lets through back to the
-            router a step later, from a tasklet: one more softirq round for each batch. With this, the ifb hands it on straight
-            from CAKE’s dequeue whenever nothing is queued ahead of it; only under CAKE, not other qdiscs. It should save a little
-            CPU on a shaped download, and perhaps a hair of delay; not yet measured on the router. ifb’s direct_xmit.
-            {ifbMissing && <Note>{NOT_YET}</Note>}
-            {ifbNow !== undefined && <Note>{ifbNow}</Note>}
-          </>
-        }
         onChange={(v) => {
-          set('ifbDirect', v);
+          set('sparseAhead', v);
         }}
       />
     </Group>
@@ -896,7 +1028,7 @@ function LineTab({
   const stab = f.llam === 'tc_stab';
   return (
     <>
-      <Group title="Fill in for">
+      <Group title={tx('sqm', 'sheet.group.fillIn')}>
         <div className="flex flex-wrap gap-1.5">
           {Object.values(linkPresets).map((p) => (
             <button
@@ -911,20 +1043,22 @@ function LineTab({
             </button>
           ))}
         </div>
-        <p className="text-xs text-muted-foreground">
-          How much each packet grows on your line, so CAKE shapes what it really carries. These fill in the fields below; nothing
-          is saved until you save.
-        </p>
+        <p className="text-xs text-muted-foreground">{tx('sqm', 'sheet.fillIn.hint')}</p>
       </Group>
-      <Group title="Link layer">
-        <Row id={`${id}-linklayer`} label="Link layer" opt="linklayer" changed={f.linklayer !== was.linklayer}>
+      <Group title={tx('sqm', 'sheet.group.linkLayer')}>
+        <Row
+          id={`${id}-linklayer`}
+          label={tx('sqm', 'sheet.group.linkLayer')}
+          opt="linklayer"
+          changed={f.linklayer !== was.linklayer}
+        >
           <Pick
             id={`${id}-linklayer`}
             value={f.linklayer}
             options={[
-              { value: 'none', label: 'None: no compensation' },
-              { value: 'ethernet', label: 'Ethernet, fibre, cable, VDSL2' },
-              { value: 'atm', label: 'ATM (ADSL): 53-byte cells' },
+              { value: 'none', label: tx('sqm', 'sheet.linklayer.none') },
+              { value: 'ethernet', label: tx('sqm', 'sheet.linklayer.ethernet') },
+              { value: 'atm', label: tx('sqm', 'sheet.linklayer.atm') },
             ]}
             onChange={(v) => {
               set('linklayer', v);
@@ -934,11 +1068,11 @@ function LineTab({
         <div className="grid gap-4 sm:grid-cols-2">
           <Row
             id={`${id}-overhead`}
-            label="Overhead"
+            label={tx('sqm', 'sheet.overhead.label')}
             opt="overhead"
             changed={f.overhead !== was.overhead}
             error={errors['overhead']}
-            hint="Bytes each packet gains on the line."
+            hint={tx('sqm', 'sheet.overhead.hint')}
           >
             <Input
               id={`${id}-overhead`}
@@ -953,11 +1087,11 @@ function LineTab({
           </Row>
           <Row
             id={`${id}-mpu`}
-            label="Smallest packet"
+            label={tx('sqm', 'sheet.mpu.label')}
             opt="tcMPU"
             changed={f.mpu !== was.mpu}
             error={errors['mpu']}
-            hint="Bytes the line sends at least, however small the packet."
+            hint={tx('sqm', 'sheet.mpu.hint')}
           >
             <Input
               id={`${id}-mpu`}
@@ -974,32 +1108,32 @@ function LineTab({
         </div>
         <SwitchField
           id={`${id}-ptm`}
-          label="PTM encoding"
+          label={tx('sqm', 'sheet.ptm.label')}
           opt="ptm"
           checked={ptm}
           changed={f.down.ptm !== was.down.ptm || f.up.ptm !== was.up.ptm}
-          hint="VDSL2’s 64/65 encoding, which costs about 1.5% of the line: in both directions’ options."
+          hint={tx('sqm', 'sheet.ptm.hint')}
           onChange={(v) => {
             setF((x) => ({ ...x, down: { ...x.down, ptm: v }, up: { ...x.up, ptm: v } }));
           }}
         />
       </Group>
-      <Group title="How it’s applied">
+      <Group title={tx('sqm', 'sheet.group.applied')}>
         <Row
           id={`${id}-llam`}
-          label="Adaptation"
+          label={tx('sqm', 'sheet.llam.label')}
           opt="linklayer_adaptation_mechanism"
           changed={f.llam !== was.llam}
-          hint="CAKE’s own compensation is exact per packet; tc’s size table is for other queues and rounds to its cells."
+          hint={tx('sqm', 'sheet.llam.hint')}
         >
           <Pick
             id={`${id}-llam`}
             value={f.llam}
             options={[
-              { value: '', label: 'CAKE’s own (default)' },
-              { value: 'default', label: 'CAKE’s own (default)' },
-              { value: 'cake', label: 'CAKE’s own (cake)' },
-              { value: 'tc_stab', label: 'tc’s size table (tc_stab)' },
+              { value: '', label: tx('sqm', 'sheet.llam.default') },
+              { value: 'default', label: tx('sqm', 'sheet.llam.default') },
+              { value: 'cake', label: tx('sqm', 'sheet.llam.cake') },
+              { value: 'tc_stab', label: tx('sqm', 'sheet.llam.stab') },
             ].filter((o) => o.value !== 'default' || f.llam === 'default')}
             onChange={(v) => {
               set('llam', v);
@@ -1008,7 +1142,13 @@ function LineTab({
         </Row>
         {stab && (
           <div className="grid gap-4 sm:grid-cols-2">
-            <Row id={`${id}-mtu`} label="Largest packet" opt="tcMTU" changed={f.mtu !== was.mtu} error={errors['mtu']}>
+            <Row
+              id={`${id}-mtu`}
+              label={tx('sqm', 'sheet.mtu.label')}
+              opt="tcMTU"
+              changed={f.mtu !== was.mtu}
+              error={errors['mtu']}
+            >
               <Input
                 id={`${id}-mtu`}
                 inputMode="numeric"
@@ -1021,7 +1161,13 @@ function LineTab({
                 }}
               />
             </Row>
-            <Row id={`${id}-tsize`} label="Table size" opt="tcTSIZE" changed={f.tsize !== was.tsize} error={errors['tsize']}>
+            <Row
+              id={`${id}-tsize`}
+              label={tx('sqm', 'sheet.tsize.label')}
+              opt="tcTSIZE"
+              changed={f.tsize !== was.tsize}
+              error={errors['tsize']}
+            >
               <Input
                 id={`${id}-tsize`}
                 inputMode="numeric"
@@ -1045,30 +1191,35 @@ function QueueTab({
   id,
   f,
   data,
+  live,
+  errors,
   set,
 }: {
   id: string;
   f: AdvancedForm;
   data: AdvancedData;
+  live: CakeExtrasLive | undefined;
+  errors: AdvancedErrors;
   set: <K extends keyof AdvancedForm>(key: K, value: AdvancedForm[K]) => void;
 }): ReactElement {
   const was = data.form;
+  const ifbNow = ifbDirectNow(was.ifbDirect, live);
   return (
     <>
-      <Group title="sqm-scripts">
+      <Group title={tx('sqm', 'advancedSheet.sqmScripts')}>
         <Row
           id={`${id}-script`}
-          label="Script"
+          label={tx('sqm', 'sheet.script.label')}
           opt="script"
           changed={f.script !== was.script}
-          hint="Both run CAKE. layer_cake gives the upload three tins by DSCP; the download too with Sort downloads by DSCP."
+          hint={tx('sqm', 'sheet.script.hint')}
         >
           <Pick
             id={`${id}-script`}
             value={f.script}
             options={[
-              { value: 'piece_of_cake.qos', label: 'One fair queue (piece_of_cake.qos)' },
-              { value: 'layer_cake.qos', label: 'Prioritise by traffic type (layer_cake.qos)' },
+              { value: 'piece_of_cake.qos', label: tx('sqm', 'sheet.script.piece') },
+              { value: 'layer_cake.qos', label: tx('sqm', 'sheet.script.layer') },
             ]}
             onChange={(v) => {
               set('script', v);
@@ -1077,18 +1228,23 @@ function QueueTab({
         </Row>
         <Row
           id={`${id}-mq`}
-          label="Upload multi-queue"
+          label={tx('sqm', 'sheet.mqEgress.label')}
           opt="use_mq_egress"
           changed={f.mqEgress !== was.mqEgress}
-          hint="The Flint 2’s Ethernet sends everything on one queue, so multi-queue CAKE on the upload only adds idle queues. Downloads: Multi-queue on the Download tab."
+          hint={tx('sqm', 'sheet.mqEgress.hint')}
         >
           <Pick
             id={`${id}-mq`}
             value={f.mqEgress}
             options={[
-              { value: '', label: `Like downloads: ${downloadMq(f, data) ? 'on' : 'off'} (use_mq)` },
-              { value: '1', label: 'On' },
-              { value: '0', label: 'Off' },
+              {
+                value: '',
+                label: tx('sqm', 'advancedSheet.likeDownloadsUseMq', {
+                  value: downloadMq(f, data) ? tx('common', 'on') : tx('common', 'off'),
+                }),
+              },
+              { value: '1', label: tx('sqm', 'page.multiQueue.on') },
+              { value: '0', label: tx('sqm', 'page.multiQueue.off') },
             ]}
             onChange={(v) => {
               set('mqEgress', v);
@@ -1096,45 +1252,88 @@ function QueueTab({
           />
         </Row>
       </Group>
-      <Group title="Logging">
+      <Group title={tx('sqm', 'advancedSheet.cake')}>
+        <MicrosecondsRow
+          id={`${id}-wakeSlack`}
+          label={tx('sqm', 'cakeExtras.wakeSlack.label')}
+          opt="wake_slack"
+          hint={tx('sqm', 'cakeExtras.wakeSlack.hint', { max: String(CAKE_EXTRA_MAX) })}
+          value={f.wakeSlack}
+          was={was.wakeSlack}
+          choices={wakeSlackChoices}
+          choiceLabel={wakeSlackLabel}
+          inputLabel={tx('sqm', 'cakeExtras.wakeSlack.input')}
+          missing={cakeParamMissing(live?.wakeSlack, live)}
+          now={wakeSlackNow(was.wakeSlack, live)}
+          error={errors['wakeSlack']}
+          onChange={(v) => {
+            set('wakeSlack', v);
+          }}
+        />
+        <SwitchField
+          id={`${id}-ifbDirect`}
+          label={tx('sqm', 'cakeExtras.ifbDirect.label')}
+          opt="ifb_direct"
+          checked={f.ifbDirect}
+          changed={f.ifbDirect !== was.ifbDirect}
+          hint={
+            <>
+              {tx('sqm', 'cakeExtras.ifbDirect.hint')}
+              {ifbNow !== undefined && <Note>{ifbNow}</Note>}
+            </>
+          }
+          onChange={(v) => {
+            set('ifbDirect', v);
+          }}
+        />
+      </Group>
+      <Group title={tx('sqm', 'sheet.group.logging')}>
         <SwitchField
           id={`${id}-debug`}
-          label="Debug log"
+          label={tx('sqm', 'sheet.debug.label')}
           opt="debug_logging"
           checked={f.debug}
           changed={f.debug !== was.debug}
-          hint="sqm-scripts writes every command it runs to /var/run/sqm/, for troubleshooting."
+          hint={tx('sqm', 'sheet.debug.hint')}
           onChange={(v) => {
             set('debug', v);
           }}
         />
-        <Row id={`${id}-verbosity`} label="Log detail" opt="verbosity" changed={f.verbosity !== was.verbosity}>
+        <Row
+          id={`${id}-verbosity`}
+          label={tx('sqm', 'sheet.verbosity.label')}
+          opt="verbosity"
+          changed={f.verbosity !== was.verbosity}
+        >
           <Pick
             id={`${id}-verbosity`}
             value={f.verbosity}
-            options={[{ value: '', label: 'Information (sqm-scripts’ default)' }, ...verbosities]}
+            options={[{ value: '', label: tx('sqm', 'sheet.verbosity.default') }, ...verbosities]}
             onChange={(v) => {
               set('verbosity', v);
             }}
           />
         </Row>
       </Group>
-      <Group title="Elsewhere">
+      <Group title={tx('sqm', 'sheet.group.elsewhere')}>
         <p className="text-sm text-muted-foreground">
-          CAKE’s ECN fallback and L4S marking are kernel settings, on{' '}
+          {tx('sqm', 'advancedSheet.cAKEsECNFallbackAndL4SMarkingAre')}{' '}
           <Link {...pageLink('tuning')} className="font-medium text-foreground underline underline-offset-2">
-            Performance Tuning
+            {tx('sqm', 'advancedSheet.performanceTuning')}
           </Link>
-          . The limits, targets and ECN options LuCI shows are for fq_codel’s scripts, not CAKE.
+          {tx('sqm', 'advancedSheet.theLimitsTargetsAndECNOptionsLuCI')}
         </p>
       </Group>
     </>
   );
 }
 
-// sparseAhead is the Download tab's (its Experimental group), though the form keeps it at the top
-const tabOf = (key: string): TabId =>
-  key.startsWith('down.') || key === 'sparseAhead' ? 'down' : key.startsWith('up.') ? 'up' : 'line';
+// the form keeps sparseAhead and wakeSlack at the top; the Download tab has the one, the Queue tab the other
+const tabOf = (key: string): TabId => {
+  if (key.startsWith('down.') || key === 'sparseAhead') return 'down';
+  if (key.startsWith('up.')) return 'up';
+  return key === 'wakeSlack' ? 'queue' : 'line';
+};
 
 export function AdvancedSheet({
   data,
@@ -1153,21 +1352,18 @@ export function AdvancedSheet({
   onSubmit: (changes: Change[]) => Promise<string | undefined>;
 }): ReactElement {
   const id = useId();
-  // what sch_cake and ifb have now, for the experimental settings: read only while the sheet is open
+  // what sch_cake has now, for its own settings: read only while the sheet is open
   const status = useLive(tuningQueries.status());
   const knobs = status.data?.knobs;
   const cakeLive: CakeExtrasLive | undefined =
     knobs === undefined
       ? undefined
       : {
-          dropOneSegment: knobs.cake_drop_one_segment,
           sparseAhead: knobs.cake_sparse_ahead,
-          oneSegmentDrops: knobs.cake_one_segment_drops,
-          loaded: knobs.cake_loaded,
+          wakeSlack: knobs.cake_wake_slack,
           ifbDirect: knobs.ifb_direct,
-          ifbLoaded: knobs.ifb_loaded,
+          loaded: knobs.cake_loaded,
         };
-  const fraglist = fraglistNow(status.data?.gro);
   const schema = useMemo(() => advancedFormSchema(data), [data]);
   const [failed, setFailed] = useState<string>();
   const settings = useSettingsForm({
@@ -1206,13 +1402,13 @@ export function AdvancedSheet({
   const invalid = Object.keys(errors).length > 0;
   // what a save writes in /etc/config/milkflint, which the preview (sqm's queue) doesn't show
   const milkflint = [
-    ...(f.whole === data.form.whole ? [] : ['milkflint.gro.whole (the GRO choice, shared with Performance Tuning)']),
-    ...(f.multiQueue === data.form.multiQueue ? [] : ['milkflint.cake.multi_queue (Multi-queue)']),
-    ...(f.dropOneSegment === data.form.dropOneSegment ? [] : ['milkflint.cake.drop_one_segment']),
+    ...(f.whole === data.form.whole ? [] : [tx('sqm', 'sheet.milkflint.whole')]),
+    ...(f.multiQueue === data.form.multiQueue ? [] : [tx('sqm', 'sheet.milkflint.multiQueue')]),
     ...(f.sparseAhead === data.form.sparseAhead ? [] : ['milkflint.cake.sparse_ahead']),
+    ...(f.wakeSlack === data.form.wakeSlack ? [] : ['milkflint.cake.wake_slack']),
     ...(f.ifbDirect === data.form.ifbDirect ? [] : ['milkflint.cake.ifb_direct']),
   ];
-  // only sqm's own options restart Smart Queue; the experimental settings go to sch_cake and ifb as they are
+  // only sqm's own options restart Smart Queue; sch_cake's and ifb's own settings go to them as they run
   const restarts = changes.some((c) => c.config === 'sqm');
   const prefix = `${id}-sqm`;
 
@@ -1225,13 +1421,13 @@ export function AdvancedSheet({
     >
       <SheetContent aria-describedby={`${id}-desc`} className="sm:max-w-2xl">
         <div className="px-6 pt-4">
-          <SheetTitle className="pr-8">Advanced Smart Queue settings</SheetTitle>
+          <SheetTitle className="pr-8">{tx('sqm', 'sheet.title')}</SheetTitle>
           <SheetDescription id={`${id}-desc`} className="mt-0.5">
-            Everything sqm-scripts and CAKE take for {data.device}, as in LuCI. Only what you change is saved.
+            <T ns="sqm" k="sheet.description" values={{ device: data.device }} />
           </SheetDescription>
         </div>
         <Tabs
-          label="Settings"
+          label={tx('sqm', 'sheet.tabs')}
           prefix={prefix}
           className="mt-3 px-6"
           value={tab}
@@ -1243,7 +1439,7 @@ export function AdvancedSheet({
                 <t.icon className="size-3.5" aria-hidden />
                 {t.label}
                 {wrong.has(t.id) && (
-                  <span className="size-1.5 rounded-full bg-destructive" role="img" aria-label="has a problem" />
+                  <span className="size-1.5 rounded-full bg-destructive" role="img" aria-label={tx('sqm', 'sheet.tabProblem')} />
                 )}
               </span>
             ),
@@ -1260,7 +1456,6 @@ export function AdvancedSheet({
                 errors={errors}
                 rssNote={rssNote}
                 cakeLive={cakeLive}
-                fraglist={fraglist}
                 setDir={setDir}
                 set={set}
               />
@@ -1270,13 +1465,14 @@ export function AdvancedSheet({
             <LineTab id={id} f={f} data={data} errors={errors} set={set} setF={setF} />
           </TabPanel>
           <TabPanel prefix={prefix} id="queue" value={tab} className="flex flex-col gap-5 px-6 py-5">
-            <QueueTab id={id} f={f} data={data} set={set} />
+            <QueueTab id={id} f={f} data={data} live={cakeLive} errors={errors} set={set} />
           </TabPanel>
           <div className="flex flex-col gap-2 border-t px-6 py-5">
             <UciPreview config="sqm" type="queue" original={data.queue} changes={changes} />
             {milkflint.length > 0 && (
               <p className="text-xs text-muted-foreground">
-                And in <span className="font-mono">/etc/config/milkflint</span>: {milkflint.join('; ')}.
+                {tx('sqm', 'advancedSheet.andIn')} <span className="font-mono">{'/etc/config/milkflint'}</span>:{' '}
+                {milkflint.join('; ')}.
               </p>
             )}
           </div>
@@ -1285,17 +1481,20 @@ export function AdvancedSheet({
           {failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
           <p className="text-xs text-muted-foreground" hidden={failed !== undefined}>
             {invalid
-              ? 'Fix what’s marked to save.'
+              ? tx('sqm', 'sheet.footer.invalid')
               : options === 0
-                ? 'No changes yet.'
-                : `${String(options)} option${options === 1 ? '' : 's'} to change.${restarts ? ' Smart Queue restarts for a moment.' : ''}`}
+                ? tx('sqm', 'sheet.footer.none')
+                : tx('sqm', 'advancedSheet.optionToChange', {
+                    count: options,
+                    restart: restarts ? tx('sqm', 'advancedSheet.smartQueueRestartsForAMoment') : '',
+                  })}
           </p>
           <div className="ml-auto flex gap-2">
             <Button variant="ghost" onClick={onClose}>
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
             <Button disabled={invalid || submitting || changes.length === 0} onClick={settings.save}>
-              Save &amp; apply
+              {tx('common', 'saveApply')}
             </Button>
           </div>
         </div>

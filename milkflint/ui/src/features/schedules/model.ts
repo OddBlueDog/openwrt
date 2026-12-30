@@ -1,10 +1,12 @@
+import { z } from 'zod';
 // Scheduled tasks as the Scheduled tasks page and Home's widget show them:
 // the jobs in root's crontab (cron.ts), each with what it does in words
 // (restart the router, Wi-Fi off or on, banIP's update, or a command of your
 // own) and when; the edits the Tasks view makes, each to its own line of the
 // file, leaving every other line as it was; and the next one to run. Plain
 // data, so the tests check it.
-import { z } from 'zod';
+import { tx } from '@/i18n/core';
+import { dateTimeFormat } from '@/i18n/intl';
 import {
   clock,
   crontabText,
@@ -23,13 +25,39 @@ import {
 
 export { DAYS as days, describeDays };
 
-/** What the Tasks view adds and edits, and the line each is in the crontab. */
+/**
+ * What the Tasks view adds and edits, and the line each is in the crontab.
+ * Its label is read when it's shown (a getter: never spread one).
+ */
 export const actions = {
-  reboot: { label: 'Restart the router', done: 'restarts the router', command: '/sbin/reboot' },
-  wifi_off: { label: 'Turn Wi-Fi off', done: 'turns Wi-Fi off', command: '/sbin/wifi down' },
-  wifi_on: { label: 'Turn Wi-Fi on', done: 'turns Wi-Fi on', command: '/sbin/wifi up' },
+  reboot: {
+    get label() {
+      return tx('schedules', 'action.reboot');
+    },
+    command: '/sbin/reboot',
+  },
+  wifi_off: {
+    get label() {
+      return tx('schedules', 'action.wifiOff');
+    },
+    command: '/sbin/wifi down',
+  },
+  wifi_on: {
+    get label() {
+      return tx('schedules', 'action.wifiOn');
+    },
+    command: '/sbin/wifi up',
+  },
 } as const;
 export type Action = keyof typeof actions;
+
+/** "Restarts the router at 04:00 every day": each kind's sentence, with when it runs. */
+const sentences = {
+  reboot: 'sentence.reboot',
+  wifi_off: 'sentence.wifiOff',
+  wifi_on: 'sentence.wifiOn',
+  banip: 'sentence.banip',
+} as const satisfies Record<Exclude<Kind, 'command'>, string>;
 
 /** banIP's list update: the banIP page sets its times, and keeps it in the crontab. */
 export const BANIP_COMMAND = '/usr/libexec/milkflint/banip-action';
@@ -74,7 +102,7 @@ export function tasksFrom(text: string): Task[] {
 /** What it does: "Restart the router", "Update banIP’s lists", else its command. */
 export function label(t: Task): string {
   if (isAction(t.kind)) return actions[t.kind].label;
-  return t.kind === 'banip' ? 'Update banIP’s lists' : t.job.command;
+  return t.kind === 'banip' ? tx('schedules', 'action.banip') : t.job.command;
 }
 
 /** When it runs, in words: "at 04:00 every day". */
@@ -84,9 +112,9 @@ export function whenOf(t: Task): string {
 
 /** "Restarts the router at 04:00 every day"; "Runs /root/backup.sh every 6 hours at :00" */
 export function sentence(t: Task): string {
-  const what = isAction(t.kind) ? actions[t.kind].done : t.kind === 'banip' ? 'updates banIP’s lists' : `runs ${t.job.command}`;
-  const s = `${what} ${whenOf(t)}`;
-  return s.charAt(0).toUpperCase() + s.slice(1);
+  const when = whenOf(t);
+  if (t.kind === 'command') return tx('schedules', 'sentence.command', { command: t.job.command, when });
+  return tx('schedules', sentences[t.kind], { when });
 }
 
 // ---- The Tasks view's edits: each rewrites its own line, the rest stay as they were ----
@@ -187,18 +215,13 @@ export function nextRun(tasks: readonly Task[], localtime: number): NextRun | un
 export function whenText(r: NextRun): string {
   const d = new Date(r.at * 1000);
   const time = clock(d.getUTCHours(), d.getUTCMinutes());
-  const name = DAYS.find((x) => x.n === r.day)?.name ?? '';
-  const on =
-    r.inDays === 0
-      ? 'today'
-      : r.inDays === 1
-        ? 'tomorrow'
-        : r.inDays < 7
-          ? `on ${name}`
-          : r.inDays === 7
-            ? `next ${name}`
-            : `on ${d.toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'long' })}`;
-  return `${on} at ${time}`;
+  const day = DAYS.find((x) => x.n === r.day)?.name ?? '';
+  if (r.inDays === 0) return tx('schedules', 'next.today', { time });
+  if (r.inDays === 1) return tx('schedules', 'next.tomorrow', { time });
+  if (r.inDays < 7) return tx('schedules', 'next.onDay', { day, time });
+  if (r.inDays === 7) return tx('schedules', 'next.nextDay', { day, time });
+  const date = dateTimeFormat({ timeZone: 'UTC', day: 'numeric', month: 'long' }).format(d);
+  return tx('schedules', 'next.onDate', { date, time });
 }
 
 // The page's form: the crontab's text, as the Tasks and Crontab views edit

@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { midSentence } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 // The radar: this router in the middle, the networks it heard around it.
 // The rim is a dial of channels, each band a sector of its own, so networks
 // on the same channel line up and the ones on this router's channels fall in
@@ -198,7 +201,7 @@ export function Radar({
         viewBox={`${String(-VIEW)} ${String(-VIEW)} ${String(2 * VIEW)} ${String(2 * VIEW)}`}
         className="absolute inset-0 size-full overflow-visible select-none"
         role="group"
-        aria-label={`Radar of ${String(blips.length)} nearby networks: the closer to the middle, the stronger the signal here`}
+        aria-label={tx('wifi-scan', 'radar.radarOfNearbyNetworksTheCloserTo', { length: String(blips.length) })}
         onPointerLeave={() => {
           onFocus(undefined);
         }}
@@ -292,7 +295,7 @@ export function Radar({
             const isFocused = p.network.bssid === focused;
             const dim = focused !== undefined && !isFocused;
             const hidden = p.network.ssid === null;
-            const name = p.network.ssid ?? 'Hidden network';
+            const name = p.network.ssid ?? tx('wifi-scan', 'detail.hidden');
             return (
               <g
                 key={p.network.bssid}
@@ -303,7 +306,12 @@ export function Radar({
                 )}
                 role="button"
                 tabIndex={0}
-                aria-label={`${name}, channel ${String(p.network.channel)}, covers ${coverLabel(p.network)}, ${p.network.signal === null ? 'signal unknown' : `${String(p.network.signal)} dBm`}`}
+                aria-label={tx('wifi-scan', 'radar.channelCovers', {
+                  name,
+                  channel: String(p.network.channel),
+                  value: coverLabel(p.network),
+                  value2: p.network.signal === null ? tx('wifi-scan', 'radar.signalUnknown') : `${String(p.network.signal)} dBm`,
+                })}
                 aria-pressed={isFocused}
                 onPointerEnter={() => {
                   onFocus(p.network.bssid);
@@ -400,20 +408,27 @@ export function Radar({
           className="pointer-events-none absolute z-10 w-max max-w-60 -translate-x-1/2 -translate-y-[calc(100%+12px)] rounded-md bg-foreground px-2.5 py-1.5 text-xs text-background shadow-md"
           style={{ left: `${f(((tipAt.x + VIEW) / (2 * VIEW)) * 100)}%`, top: `${f(((tipAt.y + VIEW) / (2 * VIEW)) * 100)}%` }}
         >
-          <div className="truncate font-medium">{tip.network.ssid ?? 'Hidden network'}</div>
+          <div className="truncate font-medium">{tip.network.ssid ?? tx('wifi-scan', 'detail.hidden')}</div>
           <div className="tabular opacity-80">
-            Channel {tip.network.channel} · {tip.network.width} MHz · covers {coverLabel(tip.network)}
+            <T
+              ns="wifi-scan"
+              k="radar.channelMHzCovers"
+              values={{ channel: tip.network.channel, width: tip.network.width, value: coverLabel(tip.network) }}
+            />
           </div>
           <div className="tabular opacity-80">
             {tip.network.signal === null
-              ? 'Signal unknown'
-              : `${String(tip.network.signal)} dBm, ${signalWord(tip.network.signal).toLowerCase()}`}{' '}
+              ? tx('wifi-scan', 'radar.tip.unknown')
+              : tx('wifi-scan', 'radar.dBm', {
+                  signal: String(tip.network.signal),
+                  value: midSentence(signalWord(tip.network.signal)),
+                })}{' '}
             · {securityOf(tip.network).label}
           </div>
           {tip.shares && (
             <div className="mt-0.5 flex items-center gap-1.5">
               <span className="size-1.5 rounded-full bg-primary" />
-              Overlaps your channels
+              {tx('wifi-scan', 'detail.overlap.title')}
             </div>
           )}
         </div>

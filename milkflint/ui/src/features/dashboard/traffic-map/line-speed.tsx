@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The line's speed, typed on the traffic map: what "full" is measured
 // against. Each way on its own, in Mbit/s; one left empty follows Smart
 // Queue's limit, so with Smart Queue on there's nothing to type. Kept on the
@@ -13,12 +14,22 @@ import { useSheetForm } from '@/lib/form/use-sheet-form';
 import { formatBitrate } from '@/lib/format';
 import { errorMessage } from '@/lib/utils';
 import { useSaveLineSpeed } from '../queries';
-import { lineForm, lineFormSchema, lineSpeedFrom } from './line-form';
+import { lineForm, lineFormSchema, lineSpeedFrom, mbit } from './line-form';
 import type { LineSpeed } from './model';
 
 const WAYS = [
-  { name: 'down', label: 'Download (Mbit/s)' },
-  { name: 'up', label: 'Upload (Mbit/s)' },
+  {
+    name: 'down',
+    get label(): string {
+      return tx('dashboard', 'lineSpeed.downloadMbitS');
+    },
+  },
+  {
+    name: 'up',
+    get label(): string {
+      return tx('dashboard', 'lineSpeed.uploadMbitS');
+    },
+  },
 ] as const;
 
 export function LineSpeedSheet({
@@ -56,17 +67,17 @@ export function LineSpeedSheet({
   const errors = formErrors(lineFormSchema, f);
   return (
     <EditorSheet
-      title="Line speed"
-      description="How much your internet connection can carry. The milk in the traffic map rises as it fills."
+      title={tx('dashboard', 'lineSpeed.lineSpeed')}
+      description={tx('dashboard', 'lineSpeed.howMuchYourInternetConnectionCanCarry')}
       onClose={onClose}
       status={failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button disabled={Object.keys(errors).length > 0 || !settings.dirty || submitting} onClick={settings.save}>
-            Save
+            {tx('common', 'save')}
           </Button>
         </>
       }
@@ -92,11 +103,11 @@ export function LineSpeedSheet({
                   trim
                   inputMode="decimal"
                   className="tabular"
-                  placeholder={limit === undefined ? undefined : String(Math.round(limit / 1e4) / 100)}
+                  placeholder={limit === undefined ? undefined : mbit(limit / 1000)}
                   hint={
                     limit === undefined
-                      ? 'What your provider sells you, or what a speed test shows. Empty: not measured.'
-                      : `Empty: Smart Queue’s limit, ${formatBitrate(limit)}.`
+                      ? tx('dashboard', 'lineSpeed.whatYourProviderSellsYouOrWhat')
+                      : tx('dashboard', 'lineSpeed.emptySmartQueuesLimit', { value: formatBitrate(limit) })
                   }
                 />
               )}
@@ -106,7 +117,7 @@ export function LineSpeedSheet({
         {/* Enter saves from either box */}
         <button type="submit" hidden aria-hidden="true" tabIndex={-1} />
         <Note tone="info" icon={<InfoIcon />}>
-          Only the traffic map uses this. It doesn’t limit anything.
+          {tx('dashboard', 'lineSpeed.onlyTheTrafficMapUsesThisIt')}
         </Note>
       </form>
     </EditorSheet>

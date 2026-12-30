@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What AdGuard Home is seeing, on its page while it's on: lookups and blocks
 // over its window, the names asked for and blocked most, and the devices
 // asking most, as its own dashboard shows them. Read once a minute while the
@@ -23,9 +24,13 @@ export function InsightsCard(): ReactElement {
   return (
     <Card>
       <CardHeading
-        title={span === undefined ? 'What it’s seeing' : `What it’s seeing, last ${span}`}
-        description="From AdGuard Home’s own counts, read only while this page is open. Its query log and full lists are in its web interface."
-        status={ready ? <Freshness at={at} next={next} /> : 'Refreshes every minute'}
+        title={
+          span === undefined
+            ? tx('adguardhome', 'insights.title.plain')
+            : tx('adguardhome', 'insights.whatItsSeeingLast', { span })
+        }
+        description={tx('adguardhome', 'insights.description')}
+        status={ready ? <Freshness at={at} next={next} /> : tx('adguardhome', 'insights.status.idle')}
       />
       <CardContent className="flex flex-col gap-6">
         <InsightsBody insights={insights} />
@@ -45,15 +50,10 @@ export function InsightsBody({ insights, widget = false }: { insights: Insights;
   if (data === undefined)
     return (
       <p className="text-sm text-muted-foreground">
-        {error === undefined ? 'Reading its figures…' : 'The router couldn’t read its figures. It tries again in a minute.'}
+        {error === undefined ? tx('adguardhome', 'insights.reading') : tx('adguardhome', 'insights.failed')}
       </p>
     );
-  if (!ready)
-    return (
-      <p className="text-sm text-muted-foreground">
-        It isn’t giving its figures yet: it may still be starting. It tries again in a minute.
-      </p>
-    );
+  if (!ready) return <p className="text-sm text-muted-foreground">{tx('adguardhome', 'insights.itIsntGivingItsFiguresYetIt')}</p>;
   const lists = { widget };
   return (
     <>
@@ -61,28 +61,26 @@ export function InsightsBody({ insights, widget = false }: { insights: Insights;
       <RankedLists widget={widget}>
         <Ranked
           {...lists}
-          title="Asked for most"
+          title={tx('adguardhome', 'insights.asked.title')}
           rows={data.top_queried ?? []}
           color="bg-chart-1"
-          empty="Nothing asked for yet."
+          empty={tx('adguardhome', 'insights.empty')}
         />
         <Ranked
           {...lists}
-          title="Blocked most"
+          title={tx('adguardhome', 'insights.blocked.title')}
           rows={data.top_blocked ?? []}
           color="bg-chart-2"
           empty={
-            (data.total ?? 0) > 0
-              ? 'Nothing blocked yet. Its blocklists are chosen in its web interface.'
-              : 'Nothing blocked yet.'
+            (data.total ?? 0) > 0 ? tx('adguardhome', 'insights.blocked.emptyLists') : tx('adguardhome', 'insights.blocked.empty')
           }
         />
         <Ranked
           {...lists}
-          title="Devices asking most"
+          title={tx('adguardhome', 'insights.devices.title')}
           rows={data.top_clients ?? []}
           color="bg-chart-1"
-          empty="No devices counted yet."
+          empty={tx('adguardhome', 'insights.empty.NoDevicesCountedYet')}
           nameOf={(address) => names.get(address.toLowerCase())}
         />
       </RankedLists>
@@ -118,10 +116,10 @@ function Lookups({
       from={from}
       to={at}
       step={slotSeconds(data.unit)}
-      label={`Lookups and blocked lookups per ${data.unit === 'days' ? 'day' : 'hour'} over the last ${span}`}
+      label={tx('adguardhome', 'insights.chart.label', { unit: data.unit ?? 'hours', n: queries.length })}
       xLabels={agoLabels(from, at, span)}
       className={chart}
-      empty={total === 0 ? 'No lookups counted yet' : undefined}
+      empty={total === 0 ? tx('adguardhome', 'insights.chart.empty') : undefined}
     />
   );
 }

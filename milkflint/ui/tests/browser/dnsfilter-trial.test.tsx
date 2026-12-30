@@ -28,7 +28,7 @@ const catalog: Catalog = { lists: [], own: [] };
 
 function Sheet(): ReactElement {
   const { form } = useSettingsForm({ schema: formSchema(catalog), saved: toForm([], catalog), onSave: () => undefined });
-  return <Lists form={form} catalog={catalog} status={undefined} />;
+  return <Lists form={form} catalog={catalog} status={undefined} theirs={new Map()} />;
 }
 
 async function tried(trial: Api.Trial) {

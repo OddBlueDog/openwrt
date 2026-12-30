@@ -1,0 +1,20 @@
+{
+  "save": "Kaydet",
+  "cancel": "İptal",
+  "close": "Kapat",
+  "discard": "Vazgeç",
+  "reload": "Yeniden yükle",
+  "tryAgain": "Tekrar dene",
+  "saveApply": "Kaydet ve uygula",
+  "unsaved.region": "Kaydedilmemiş değişiklikler",
+  "unsaved.invalid": "Kaydetmek için işaretli alanları düzeltin.",
+  "unsaved.applying": "Değişiklikleriniz uygulanıyor…",
+  "unsaved.pending": "Kaydedilmemiş değişiklikleriniz var.",
+  "saveArea.warningTitle": "Kaydetmek cihazların bağlantısını keser",
+  "error.pageCrashed": "Bu sayfa gösterilemedi",
+  "error.loadSettings": "Ayarlar yüklenemedi",
+  "error.unreachable": "Yönlendirici yanıt vermiyor.",
+  "error.sessionExpired": "Oturumunuz sona erdi. Devam etmek için yeniden giriş yapın.",
+  "routerOnly.title": "Erişim noktası modunda kullanılamaz",
+  "routerOnly.body": "Bu işlevi artık ana yönlendiriciniz yönetiyor. Değişiklikleri onun ayarlar sayfasında yapın. Bu işlevi yeniden MilkFlint’in yönetmesi için <link>Çalışma modu</link> sayfasında yönlendirici moduna dönün."
+}

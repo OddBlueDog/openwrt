@@ -1,6 +1,7 @@
 // What kind of device and browser a member is, from its user agent string:
 // enough for a card ("Safari on iPhone") and a first name ("iPhone"), not a
 // fingerprint.
+import { tx } from '@/i18n';
 
 export type DeviceKind = 'phone' | 'tablet' | 'computer';
 
@@ -45,7 +46,7 @@ export function parseAgent(ua: string | null | undefined, touch = false): Agent 
   }
   let os: string | undefined;
   let device: DeviceKind = 'computer';
-  let label = 'Computer';
+  let label = tx('test-bench', 'agent.computer');
   if (/\biPhone\b/.test(s)) {
     os = 'iOS';
     device = 'phone';
@@ -57,19 +58,19 @@ export function parseAgent(ua: string | null | undefined, touch = false): Agent 
   } else if (/\bAndroid\b/.test(s)) {
     os = 'Android';
     device = /\bMobile\b/.test(s) ? 'phone' : 'tablet';
-    label = device === 'phone' ? 'Android phone' : 'Android tablet';
+    label = device === 'phone' ? tx('test-bench', 'agent.androidPhone') : tx('test-bench', 'agent.androidTablet');
   } else if (/\bMacintosh\b/.test(s)) {
     os = 'macOS';
     label = 'Mac';
   } else if (/\bWindows\b/.test(s)) {
     os = 'Windows';
-    label = 'Windows PC';
+    label = tx('test-bench', 'agent.windowsPc');
   } else if (/\bCrOS\b/.test(s)) {
     os = 'ChromeOS';
     label = 'Chromebook';
   } else if (/\bLinux\b/.test(s)) {
     os = 'Linux';
-    label = 'Linux PC';
+    label = tx('test-bench', 'agent.linuxPc');
   }
   return { browser, version, os, device, label };
 }
@@ -77,6 +78,6 @@ export function parseAgent(ua: string | null | undefined, touch = false): Agent 
 /** "Safari 26 on macOS", or what's known of it. */
 export function agentText(a: Agent): string {
   const b = a.browser === undefined ? undefined : a.version === undefined ? a.browser : `${a.browser} ${a.version}`;
-  if (b !== undefined && a.os !== undefined) return `${b} on ${a.os}`;
-  return b ?? a.os ?? 'Unknown browser';
+  if (b !== undefined && a.os !== undefined) return tx('test-bench', 'agent.browserOn', { browser: b, os: a.os });
+  return b ?? a.os ?? tx('test-bench', 'agent.unknown');
 }

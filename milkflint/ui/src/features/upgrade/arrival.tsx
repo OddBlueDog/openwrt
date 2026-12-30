@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Getting an image here: chosen or dropped, sent up, downloaded by the
 // router, looked at.
 import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react';
@@ -19,7 +20,7 @@ const MAX_IMAGE_BYTES = 128 * 1024 * 1024;
 const refusal = (error: Error): Words =>
   error instanceof RefusedError
     ? problemText(error.code)
-    : { title: 'The file didn’t get to the router', text: errorMessage(error) };
+    : { title: tx('upgrade', 'arrival.theFileDidntGetToTheRouter'), text: errorMessage(error) };
 
 export function useImageArrival(status: Status | undefined): {
   screen: Screen | undefined;
@@ -49,10 +50,13 @@ export function useImageArrival(status: Status | undefined): {
   );
   const take = useCallback(
     (file: File) => {
+      // The input and the drop handler share a destination. A second event
+      // can arrive before the next render disables them.
+      if (upload.current !== null) return;
       if (file.size > MAX_IMAGE_BYTES) {
         setRefused({
-          title: 'That isn’t a firmware image',
-          text: `${file.name} is ${formatBytes(file.size)}, too big to be one.`,
+          title: tx('upgrade', 'arrival.thatIsntAFirmwareImage'),
+          text: tx('upgrade', 'arrival.isTooBigToBeOne', { name: file.name, value: formatBytes(file.size) }),
         });
         return;
       }
@@ -76,6 +80,7 @@ export function useImageArrival(status: Status | undefined): {
             if (!abort.signal.aborted) setRefused(refusal(error));
           },
           onSettled: () => {
+            upload.current = null;
             setSending(undefined);
           },
         },
@@ -87,17 +92,17 @@ export function useImageArrival(status: Status | undefined): {
 
   const stopButton = (onStop: () => void, busy = false): ReactElement => (
     <Button variant="outline" disabled={busy} onClick={onStop}>
-      Stop
+      {tx('upgrade', 'arrival.stop')}
     </Button>
   );
   const screen = ((): Screen | undefined => {
     if (sending !== undefined) {
       return {
         at: 0,
-        title: 'Sending the file to the router',
+        title: tx('upgrade', 'arrival.sendingTheFileToTheRouter'),
         body: <Uploading name={sending.name} progress={sending.progress} />,
         foot: (
-          <StepFoot careful safety="Keep this page open until the file has arrived. Nothing is installed yet.">
+          <StepFoot careful safety={tx('upgrade', 'arrival.safety')}>
             {stopButton(sending.stop)}
           </StepFoot>
         ),
@@ -107,20 +112,18 @@ export function useImageArrival(status: Status | undefined): {
       case 'empty':
         return {
           at: 0,
-          title: 'Choose the firmware',
+          title: tx('upgrade', 'arrival.chooseTheFirmware'),
           body: <Choose dragging={dragging} busy={busy} problem={status.problem} refused={refused} look={look} onFile={take} />,
-          foot: (
-            <StepFoot safety="Choosing changes nothing: the router checks the file first, and you confirm before it’s installed." />
-          ),
+          foot: <StepFoot safety={tx('upgrade', 'arrival.safety.ChoosingChangesNothingTheRouter')} />,
         };
       case 'fetching':
         return {
           at: 0,
-          title: 'Downloading the release',
-          about: 'Straight to the router, from GitHub. Its signature and SHA-256 are checked.',
+          title: tx('upgrade', 'arrival.downloadingTheRelease'),
+          about: tx('upgrade', 'arrival.straightToTheRouterFromGitHubIts'),
           body: <FetchingRelease transfer={status.transfer} />,
           foot: (
-            <StepFoot safety="The router carries on if you leave this page. Nothing is installed yet.">
+            <StepFoot safety={tx('upgrade', 'image-steps.safety')}>
               {stopButton(() => {
                 cancel.mutate();
               }, cancel.isPending)}
@@ -130,11 +133,11 @@ export function useImageArrival(status: Status | undefined): {
       case 'checking':
         return {
           at: 0,
-          title: 'Checking the image',
-          about: 'The router opens it to read, without installing anything.',
+          title: tx('upgrade', 'checkingLabel'),
+          about: tx('upgrade', 'arrival.theRouterOpensItToReadWithout'),
           body: <Checking looked={status.image !== null} />,
           foot: (
-            <StepFoot safety="Usually a few seconds. You can leave this page. Stopping takes the image off the router again.">
+            <StepFoot safety={tx('upgrade', 'arrival.safety.UsuallyAFewSecondsYou')}>
               {stopButton(() => {
                 cancel.mutate();
               }, cancel.isPending)}
@@ -150,12 +153,17 @@ export function useImageArrival(status: Status | undefined): {
     }
   })();
   const coming = ((): Coming | undefined => {
-    if (sending !== undefined) return { how: 'On its way', what: sending.name };
+    if (sending !== undefined) return { how: tx('upgrade', 'arrival.onItsWay'), what: sending.name };
     if (stage === 'fetching') {
       const version = status?.transfer?.version;
-      return { how: 'On its way', what: version === null || version === undefined ? 'From GitHub.' : `MilkFlint ${version}` };
+      return {
+        how: tx('upgrade', 'arrival.onItsWay'),
+        what: version === null || version === undefined ? tx('upgrade', 'arrival.fromGitHub') : `MilkFlint ${version}`,
+      };
     }
-    return stage === 'checking' ? { how: 'Being checked', what: 'The router is looking into it.' } : undefined;
+    return stage === 'checking'
+      ? { how: tx('upgrade', 'arrival.beingChecked'), what: tx('upgrade', 'arrival.theRouterIsLookingIntoIt') }
+      : undefined;
   })();
   return { screen, image: sending === undefined ? status?.image : undefined, coming };
 }

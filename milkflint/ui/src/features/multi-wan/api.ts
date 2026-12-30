@@ -1,7 +1,8 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import { getBuiltinPorts } from '@/lib/api/network';
-import { getConfig, applyWithRollback, confirm, rollback, stage, firewallError, revertAll } from '@/lib/api/uci';
-import { call, UbusError, UbusStatus } from '@/lib/ubus';
+import { getConfig, applyVerified, whenReachable, firewallError, missingConfig, emptyIfMissing } from '@/lib/api/uci';
+import { call, type CallOptions, getSessionId, requireSession } from '@/lib/ubus';
 import { getServices } from '../startup/api';
 import { changes, targets, type Plan, type Config } from './model';
 
@@ -17,21 +18,35 @@ const tracking = z.object({
 });
 const distribution = z.record(z.string(), z.array(z.object({ interface: z.string(), percent: z.number() })));
 export type Health = z.infer<typeof tracking>;
-export async function readHealth(): Promise<{
+
+/** Lightweight per-interface mwan3 health (used by the uplink resolver and pages). */
+export async function readInterfaceHealth(options: CallOptions = {}): Promise<Record<string, Health>> {
+  const res = await call(
+    'mwan3',
+    'status',
+    { section: 'interfaces' },
+    z.object({ interfaces: z.record(z.string(), tracking) }),
+    options,
+  );
+  return res.interfaces;
+}
+
+export async function readHealth(options: CallOptions = {}): Promise<{
   interfaces: Record<string, Health>;
   installed: Record<string, number>;
   policies: Record<'ipv4' | 'ipv6', z.infer<typeof distribution>>;
 }> {
-  const [links, policies] = await Promise.all([
-    call('mwan3', 'status', { section: 'interfaces' }, z.object({ interfaces: z.record(z.string(), tracking) })),
+  const [interfaces, policies] = await Promise.all([
+    readInterfaceHealth(options),
     call(
       'mwan3',
       'status',
       { section: 'policies' },
       z.object({ installed: z.record(z.string(), z.number()), policies: z.object({ ipv4: distribution, ipv6: distribution }) }),
+      options,
     ),
   ]);
-  return { ...links, ...policies };
+  return { interfaces, ...policies };
 }
 // A disconnected modem has a paused tracker. An absent tracker or a
 // missing firewall hook can still echo all targets from UCI.
@@ -49,48 +64,43 @@ export function activated(plan: Plan, health: Pick<Awaited<ReturnType<typeof rea
 }
 
 export async function loadConfig(): Promise<Config | null> {
-  const mwan3 = await getConfig('mwan3').catch((e: unknown) => {
-    if (e instanceof UbusError && e.code === UbusStatus.notFound) return null;
-    throw e;
-  });
-  if (mwan3 === null || mwan3.length === 0) return null;
-  const [network, firewall, ports] = await Promise.all([
+  const mwan3 = await getConfig('mwan3').catch(missingConfig);
+  if (mwan3 === undefined || mwan3.length === 0) return null;
+  const [network, firewall, ports, ddns] = await Promise.all([
     getConfig('network'),
     getConfig('firewall'),
     getBuiltinPorts().catch(() => []),
+    // Removing a modem port also updates the services pinned to it.
+    getConfig('ddns').catch(emptyIfMissing),
   ]);
-  return { mwan3, network, firewall, ports };
+  return { mwan3, network, firewall, ports, ddns };
 }
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-export async function applyPlan(plan: Plan, before: Config): Promise<void> {
+export async function applyPlan(plan: Plan, before: Config, session = getSessionId()): Promise<void> {
+  requireSession(session);
   const current = await loadConfig();
   if (!current || JSON.stringify(current) !== JSON.stringify(before))
-    throw new Error('Network settings changed. Reload this page before saving.');
+    throw new Error(tx('multi-wan', 'api.networkSettingsChangedReloadThisPageBefore'));
   const ops = changes(plan, current);
   if (ops.length === 0) return;
-  const configs = [...new Set(ops.map((c) => c.config))];
-  let armed = false;
-  try {
-    await stage(ops);
-    armed = await applyWithRollback(60);
-    if (!armed) return;
-    // Give netifd time to move the port before confirming reachability.
-    if (configs.includes('firewall')) {
-      const fault = await firewallError();
-      if (fault !== undefined) throw new Error(fault);
-    }
-    for (let i = 0; i < 12; i++) {
-      await wait(i === 0 ? 4500 : 1000);
-      const svc = (await getServices()).find((s) => s.name === 'mwan3');
-      if (svc?.enabled !== plan.enabled || (svc.running === true) !== plan.enabled) continue;
-      if (plan.enabled && !activated(plan, await readHealth())) continue;
-      await confirm();
-      return;
-    }
-    throw new Error('Multi-WAN did not reach the requested state. Check Startup and the system log.');
-  } catch (e) {
-    if (armed) await rollback().catch(() => undefined);
-    await revertAll(configs).catch(() => undefined);
-    throw e;
-  }
+  await applyVerified(
+    ops,
+    async (until) => {
+      if (ops.some((c) => c.config === 'firewall')) {
+        const fault = await firewallError(until);
+        if (fault !== undefined) throw new Error(fault);
+      }
+      // Give netifd time to move the port before confirming reachability.
+      for (let i = 0; i < 12; i++) {
+        await wait(i === 0 ? 4500 : 1000);
+        requireSession(session);
+        const svc = (await whenReachable(getServices, until)).find((s) => s.name === 'mwan3');
+        if (svc?.enabled !== plan.enabled || (svc.running === true) !== plan.enabled) continue;
+        if (plan.enabled && !activated(plan, await whenReachable(readHealth, until))) continue;
+        return;
+      }
+      throw new Error(tx('multi-wan', 'api.multiWANDidNotReachTheRequested'));
+    },
+    session,
+  );
 }

@@ -24,7 +24,10 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
     call: (_object: string, method: string) =>
       Promise.resolve(
         method === 'getHostHints'
-          ? { '02:00:00:00:00:50': { name: 'Gaming-PC.lan', ipaddrs: ['192.168.1.50'] } }
+          ? {
+              '02:00:00:00:00:50': { name: 'Gaming-PC.lan', ipaddrs: ['192.168.1.50'] },
+              'b8:27:eb:00:00:51': { name: 'Living-room.lan', ipaddrs: ['192.168.1.51'] },
+            }
           : method === 'get'
             ? { values: {} }
             : method === 'neighbors'
@@ -373,7 +376,11 @@ for (const width of [375, 1280]) {
     await click('Application presets');
     await page.getByLabelText('Search presets').fill('league of legends');
     await click('Apply');
-    await page.getByLabelText('Search known devices').fill('gaming');
+    const search = page.getByLabelText('Search known devices');
+    await search.fill('raspberry pi');
+    await expect.element(page.getByText(/b8:27:eb:00:00:51.*Raspberry Pi Foundation/)).toBeVisible();
+    await expect.element(page.getByRole('checkbox', { name: /Gaming-PC/ })).not.toBeInTheDocument();
+    await search.fill('gaming');
     await page.getByRole('checkbox', { name: /Gaming-PC/ }).click();
     await page.getByRole('button', { name: /Remove Gaming-PC/ }).click();
     await page.getByRole('checkbox', { name: /Gaming-PC/ }).click();

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Keep the same order and guidance on each band and in the guest and subnet editors.
 import { EyeIcon, EyeOffIcon, LockKeyholeOpenIcon, RefreshCwIcon, TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
@@ -17,7 +19,8 @@ interface PasswordProps {
   generate: (() => string) | undefined;
 }
 
-function PasswordInput({ id, value, invalid, onChange, generate }: PasswordProps): ReactElement {
+/** A password with show and, where one can be made up, Generate. */
+export function PasswordInput({ id, value, invalid, onChange, generate }: PasswordProps): ReactElement {
   const [show, setShow] = useState(false);
   return (
     <div className="flex gap-2">
@@ -40,7 +43,7 @@ function PasswordInput({ id, value, invalid, onChange, generate }: PasswordProps
             setShow((v) => !v);
           }}
           className="absolute inset-y-0 right-0 flex w-10 cursor-pointer items-center justify-center rounded-r-lg text-muted-foreground hover:text-foreground"
-          aria-label={show ? 'Hide password' : 'Show password'}
+          aria-label={show ? tx('wifi', 'password.hide') : tx('wifi', 'password.show')}
           aria-pressed={show}
         >
           {show ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
@@ -51,8 +54,8 @@ function PasswordInput({ id, value, invalid, onChange, generate }: PasswordProps
           type="button"
           variant="outline"
           size="icon"
-          aria-label="Make up a new password"
-          title="Make up a new password"
+          aria-label={tx('wifi', 'securityFields.makeUpANewPassword')}
+          title={tx('wifi', 'securityFields.makeUpANewPassword')}
           onClick={() => {
             onChange(generate());
             setShow(true);
@@ -70,6 +73,7 @@ export function SecurityFields({
   aps,
   network,
   error,
+  securityError,
   onSecurity,
   onPassword,
   generate,
@@ -78,6 +82,8 @@ export function SecurityFields({
   aps: readonly string[];
   network: { encryption: string; cipher: string; key: string };
   error: string | undefined;
+  /** why the security chosen can't be saved */
+  securityError?: string | undefined;
   onSecurity: (value: string) => void;
   onPassword: (value: string) => void;
   generate?: () => string;
@@ -91,11 +97,16 @@ export function SecurityFields({
   const options = (option: string): string[] => aps.map((a) => 'wireless.' + a + '.' + option);
   const securityHint =
     security === undefined
-      ? 'Set outside this page.'
-      : security.hint + ' OpenWrt calls this ' + security.label + ' (' + security.value + ').';
+      ? tx('wifi', 'setOutside')
+      : security.hint + tx('wifi', 'securityFields.openWrtCallsThis') + security.label + ' (' + security.value + ').';
   return (
     <>
-      <Field id={securityId} label="Security" {...(open ? {} : explain(securityHint, options('encryption')))}>
+      <Field
+        id={securityId}
+        label={tx('wifi', 'security.label')}
+        error={securityError}
+        {...(open ? {} : explain(securityHint, options('encryption')))}
+      >
         <Select value={encryption} onValueChange={onSecurity}>
           <SelectTrigger
             id={securityId}
@@ -112,8 +123,7 @@ export function SecurityFields({
             ))}
             {security === undefined && (
               <SelectItem value={encryption}>
-                {encryption}
-                {cipher === '' ? '' : '+' + cipher} (set elsewhere)
+                <T ns="wifi" k="securityFields.setElsewhere" values={{ encryption, value: cipher === '' ? '' : '+' + cipher }} />
               </SelectItem>
             )}
           </SelectContent>
@@ -126,18 +136,17 @@ export function SecurityFields({
           >
             <TriangleAlertIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
             <p>
-              <strong className="font-semibold">Anyone nearby can join.</strong> Choose WPA2/WPA3 or WPA3, then set a password.
+              <strong className="font-semibold">{tx('wifi', 'securityFields.anyoneNearbyCanJoin')}</strong>{' '}
+              {tx('wifi', 'securityFields.chooseWPA2WPA3OrWPA3ThenSet')}
             </p>
           </div>
         )}
       </Field>
       <Field
         id={passwordId}
-        label="Password"
+        label={tx('wifi', 'key.label')}
         error={open ? undefined : error}
-        {...(open
-          ? {}
-          : explain('8 to 63 characters. Devices already joined need the new password to reconnect.', options('key')))}
+        {...(open ? {} : explain(tx('wifi', 'securityFields.8To63CharactersDevicesAlreadyJoined'), options('key')))}
       >
         {open ? (
           <div className="relative">
@@ -151,7 +160,7 @@ export function SecurityFields({
               disabled
               autoComplete="off"
               value=""
-              placeholder="No password on open Wi-Fi"
+              placeholder={tx('wifi', 'securityFields.noPasswordOnOpenWiFi')}
               className="pl-9 text-xs"
               aria-describedby={warningId}
             />

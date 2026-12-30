@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The router's SSH servers: /etc/config/dropbear's instances, with the
 // settings LuCI's SSH Access page has, Dropbear's defaults where an option
 // is unset. A save writes only the options that changed, so an option set
@@ -115,10 +116,10 @@ export function serverChanges(sections: readonly Section[], draft: readonly SshS
  */
 export function portError(server: SshServer, all: readonly SshServer[], taken: readonly number[]): string | undefined {
   const n = Number(server.port);
-  if (!/^\d+$/.test(server.port) || n < 1 || n > 65535) return 'A port is a number from 1 to 65535.';
+  if (!/^\d+$/.test(server.port) || n < 1 || n > 65535) return tx('admin-password', 'model.aPortIsANumberFrom1');
   if (server.enabled && all.some((o) => o !== server && o.enabled && o.port === server.port))
-    return 'This port is taken by another SSH server here.';
-  if (server.enabled && taken.includes(n)) return 'Something else on the router already uses this port.';
+    return tx('admin-password', 'model.thisPortIsTakenByAnotherSSH');
+  if (server.enabled && taken.includes(n)) return tx('admin-password', 'model.somethingElseOnTheRouterAlreadyUses');
   return undefined;
 }
 
@@ -130,7 +131,7 @@ export function canSignInWithPassword(servers: readonly SshServer[]): boolean {
 /** Saving this would leave SSH on with no way to sign in: no password logins, no key. */
 export function lockoutError(servers: readonly SshServer[], keys: number): string | undefined {
   if (keys > 0 || !servers.some((s) => s.enabled) || canSignInWithPassword(servers)) return undefined;
-  return 'Add an SSH key first. Test that it works on this router before turning off password logins.';
+  return tx('admin-password', 'model.addAnSSHKeyFirstTestThat');
 }
 
 /**

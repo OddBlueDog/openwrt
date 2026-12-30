@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The HTTPS page's settings, as uhttpd keeps them (/etc/config/uhttpd,
 // section main): listen_https, the addresses it serves HTTPS on (OpenWrt's
 // default: port 443 on every address), and redirect_https, which sends HTTP
@@ -63,7 +64,11 @@ export function portOf(listen: string): number | undefined {
 export function pageUrl(protocol: 'http' | 'https', host: string, listen: readonly string[]): string {
   const port = listen.map(portOf).find((p) => p !== undefined);
   const standard = protocol === 'https' ? 443 : 80;
-  return `${protocol}://${host}${port === undefined || port === standard ? '' : `:${String(port)}`}/milkflint/#/https`;
+  return tx('https', 'model.milkflintHttps', {
+    protocol,
+    host,
+    value: port === undefined || port === standard ? '' : `:${String(port)}`,
+  });
 }
 
 /**

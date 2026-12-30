@@ -1,3 +1,4 @@
+import { tx } from '@/i18n';
 // What the router's CPUs are doing for the network, live: the Ethernet's
 // receive rings and RSS table, its send side, the Wi-Fi driver, RPS and
 // Smart Queue's queues, and which CPU each one runs on. Shared by the
@@ -30,6 +31,8 @@ export interface RingNow {
   irqRate: number | undefined;
   /** its NAPI thread's CPU use, in CPUs */
   load: number | undefined;
+  /** no thread: its interrupt's CPU does the work, in softirq */
+  softirq: boolean;
   /** its share of the RSS table: the flows it gets */
   share: number;
 }
@@ -67,7 +70,9 @@ export interface NetworkLive {
   /** undefined: this router (or image) has no RSS */
   rss: { table: number[]; hash: string | undefined; spreading: boolean } | undefined;
   rings: RingNow[];
-  send: { cpu: number | undefined; irqRate: number | undefined; load: number | undefined } | undefined;
+  send: { cpu: number | undefined; irqRate: number | undefined; load: number | undefined; softirq: boolean } | undefined;
+  /** the Ethernet has no thread: the CPU that takes an interrupt handles its packets too, in softirq */
+  ethSoftirq: boolean;
   wifi: {
     irqs: { name: string; cpu: number | undefined; irqRate: number | undefined }[];
     /** the driver's threads: where they may run, and their CPU use in all */
@@ -85,7 +90,7 @@ export interface NetworkLive {
   rates: Map<string, number | undefined>;
 }
 
-interface Sample {
+export interface Sample {
   at: number;
   pipeline: Pipeline;
   bytes: Map<string, number>;
@@ -99,31 +104,32 @@ const single = (cpus: readonly number[]): number | undefined => (cpus.length ===
 // send-done ring (unused on the MT7986) and the send-done ring both bands
 // use. Other chips have other rings: their threads keep their names.
 const MT7986_RINGS = [
-  '2.4 GHz receive',
-  'firmware messages',
-  'firmware messages (WA)',
-  '5 GHz receive',
-  'idle ring',
-  'send-done, both bands',
-];
+  'thread.wifi.receive24',
+  'thread.wifi.firmware',
+  'thread.wifi.firmwareWa',
+  'thread.wifi.receive5',
+  'thread.wifi.idle',
+  'thread.wifi.sendDone',
+] as const;
 
 /** Words for each network thread, by its kernel name. */
 function threadRoles(p: Pipeline): Map<string, string> {
   const roles = new Map<string, string>();
-  for (const r of p.rings) if (r.thread !== null) roles.set(r.thread.name, `Ethernet ring ${String(r.ring)}`);
-  if (p.tx.thread !== null) roles.set(p.tx.thread.name, 'Ethernet send-done');
-  for (const t of p.eth_threads) roles.set(t.name, 'Ethernet');
+  for (const r of p.rings) if (r.thread !== null) roles.set(r.thread.name, tx('api', 'thread.ethRing', { ring: String(r.ring) }));
+  if (p.tx.thread !== null) roles.set(p.tx.thread.name, tx('api', 'thread.ethSendDone'));
+  for (const t of p.eth_threads) roles.set(t.name, tx('api', 'thread.eth'));
   const napi = new Map<string, { id: number; name: string }[]>();
   for (const t of p.wifi.threads) {
     const m = /^(napi\/phy\d+)-(\d+)$/.exec(t.name);
     if (m?.[1] !== undefined && m[2] !== undefined)
       napi.set(m[1], [...(napi.get(m[1]) ?? []), { id: Number(m[2]), name: t.name }]);
-    else if (t.name.startsWith('mt76-tx')) roles.set(t.name, 'Wi-Fi transmit');
+    else if (t.name.startsWith('mt76-tx')) roles.set(t.name, tx('api', 'thread.wifi.transmit'));
   }
   for (const list of napi.values()) {
     const sorted = list.sort((a, b) => a.id - b.id);
     sorted.forEach((t, i) => {
-      roles.set(t.name, `Wi-Fi ${sorted.length === MT7986_RINGS.length ? (MT7986_RINGS[i] ?? 'ring') : 'receive ring'}`);
+      const key = sorted.length === MT7986_RINGS.length ? (MT7986_RINGS[i] ?? 'thread.wifi.ring') : 'thread.wifi.receive';
+      roles.set(t.name, tx('api', key));
     });
   }
   return roles;
@@ -138,7 +144,8 @@ function busiest(q: CakeQdisc): CakeTin | undefined {
   );
 }
 
-function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): NetworkLive {
+/** What two samples of the router's counters, and CAKE's queues, say it's doing now */
+export function networkLiveOf(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): NetworkLive {
   const seconds = before === undefined ? 0 : (now.at - before.at) / 1000;
   const rate = (a: number | undefined, b: number | undefined): number | undefined =>
     a === undefined || b === undefined || seconds <= 0 ? undefined : Math.max(0, a - b) / seconds;
@@ -166,6 +173,12 @@ function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): 
   // RSS is at work when the table sends flows anywhere but ring 0, where
   // everything lands without it
   const spreading = table.some((x, ring) => ring > 0 && x > 0);
+  // no thread for any of the Ethernet's work, on a router whose counters came through
+  const ethSoftirq =
+    p.eth_threads.length === 0 &&
+    p.tx.thread === null &&
+    p.rings.every((r) => r.thread === null) &&
+    (p.tx.irq !== null || p.rings.some((r) => r.irq !== null));
   const rings = p.rings.map((r): RingNow => {
     const was = old?.rings.find((x) => x.ring === r.ring);
     return {
@@ -173,6 +186,7 @@ function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): 
       cpu: single(r.thread?.cpus ?? []) ?? single(r.irq?.cpus ?? []),
       irqRate: rate(r.irq?.count, was?.irq?.count),
       load: threadLoad(r.thread, was?.thread),
+      softirq: ethSoftirq,
       share: entries > 0 ? (table[r.ring] ?? 0) / entries : r.ring === 0 ? 1 : 0,
     };
   });
@@ -225,6 +239,9 @@ function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): 
   const rss = p.rss === null ? undefined : { table, hash: p.rss.hash ?? undefined, spreading };
   const ringCpu = (txq: number): number | undefined =>
     rss?.spreading === true ? rings.find((r) => r.ring === txq)?.cpu : undefined;
+  // with every flow on one ring, that ring's CPU has the whole download, its one CAKE too
+  const fed = rss?.spreading === true ? rings.filter((r) => r.share > 0) : [];
+  const onlyRingCpu = fed.length === 1 ? fed[0]?.cpu : undefined;
   const xps = new Map(p.xps.map((d) => [d.dev, d.queues]));
   const queues: QueueNow[] = [];
   // the internet's queues: Guest Wi-Fi's speed limit is a CAKE too, and so is each device's
@@ -258,7 +275,7 @@ function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): 
         bits: ((r) => (r === undefined ? undefined : r * 8))(rate(now.bytes.get(key), before?.bytes.get(key))),
         avgDelayUs: busiest(root)?.avg_delay_us,
         flows: (root.tins ?? []).reduce((n, t) => n + (t.sparse_flows ?? 0) + (t.bulk_flows ?? 0), 0),
-        cpu: undefined,
+        cpu: download ? onlyRingCpu : undefined,
       });
     }
   }
@@ -274,7 +291,9 @@ function compute(now: Sample, before: Sample | undefined, qdiscs: CakeQdisc[]): 
             cpu: single(p.tx.thread?.cpus ?? []) ?? single(p.tx.irq?.cpus ?? []),
             irqRate: rate(p.tx.irq?.count, old?.tx.irq?.count),
             load: threadLoad(p.tx.thread, old?.tx.thread),
+            softirq: ethSoftirq,
           },
+    ethSoftirq,
     wifi: {
       irqs: p.wifi.irqs.map((i) => ({
         name: i.name,
@@ -333,7 +352,7 @@ export function useNetworkLive(
     setPair({
       at: data.at,
       sample,
-      live: { ...compute(sample, pair.sample, data.qdiscs), at: data.at, queuesOk: data.queuesOk },
+      live: { ...networkLiveOf(sample, pair.sample, data.qdiscs), at: data.at, queuesOk: data.queuesOk },
     });
   }
   return { data: pair.live, error };

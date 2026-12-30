@@ -6,6 +6,7 @@ import { QueryProvider } from './lib/query/provider';
 import { onSignedOut } from './lib/session';
 import { checkForUpdate, refreshEntryPage } from './lib/update';
 import { createAppRouter } from './router';
+import { I18nRoot, startLanguage } from './i18n';
 import 'virtual:milkflint-themes.css';
 import './styles.css';
 
@@ -43,10 +44,15 @@ if (import.meta.env.PROD && import.meta.env.MODE !== 'demo') {
 const root = document.getElementById('root');
 if (root === null) throw new Error('missing #root');
 
+// the language's texts first, so the first paint is in it
+await startLanguage();
+
 createRoot(root).render(
   <StrictMode>
     <QueryProvider client={queryClient}>
-      <RouterProvider router={router} />
+      <I18nRoot>
+        <RouterProvider router={router} />
+      </I18nRoot>
       {QueryDevtools !== null && RouterDevtools !== null && (
         <Suspense fallback={null}>
           <QueryDevtools buttonPosition="bottom-left" />

@@ -1,3 +1,4 @@
+import { tx, useT } from '@/i18n';
 // The Device control page: when devices may use the internet, a group of
 // them (one person's, the games consoles) or a single device. It opens on the
 // answer (what's off now and until when, what changes next, what's online),
@@ -19,11 +20,15 @@ import { Card } from '@/components/ui/card';
 import { type ApplyState, useApply } from '@/hooks/use-apply';
 import { useLive } from '@/lib/query/use-live';
 import type { Change } from '@/lib/api/uci';
-import { formatBytes } from '@/lib/format';
+import { formatBytes, listText } from '@/lib/format';
 import { pageLink, useSubPath } from '@/lib/router';
 import { errorMessage } from '@/lib/utils';
+import { choiceOf, filteringWords, filterOn } from '../dnsfilter/choice';
+import { useFiltering } from '../dnsfilter/queries';
+import { UnappliedNote } from '../dnsfilter/unapplied-note';
+import { networkName } from '../dnsfilter/who';
 import { ConfirmDialog } from '../firewall/parts';
-import { clockOf, type DcData, type DcDevice, type DcStatus, overridesOf } from './api';
+import { adguardOf, clockOf, type DcData, type DcDevice, type DcStatus, giveExtra, overridesOf, pause, resume } from './api';
 import {
   atText,
   type Clock,
@@ -39,9 +44,13 @@ import {
   stateText,
 } from './model';
 import { type Choices, PersonCard } from './person-card';
-import { deviceControlQueries, useGiveExtra, usePause, useResume } from './queries';
+import { deviceControlQueries, useDeviceAction } from './queries';
 import { PersonSheet, type SheetData } from './person-sheet';
+import { type AppChoices, LimitsPart } from './limits-part';
 import { blockedByOlder, type Entry, entries, entryState, weekSpans } from './view';
+
+/** Which card has its choices open, and which of them. */
+type Open = { key: string; which: Choices | AppChoices } | undefined;
 
 type Sheet = { entry: Entry | undefined; kind: 'person' | 'device'; devices?: string[] } | undefined;
 
@@ -71,15 +80,15 @@ function plainName(n: string | undefined): string {
 
 /** Clock trouble, in words: not set from the internet, not set yet, or far from this device's clock. */
 function clockTrouble(s: DcStatus, fetched: number): string | undefined {
-  if (!s.clock.ntp) return 'The router doesn’t set its clock from the internet, so these times follow whatever its clock says.';
-  if (s.clock.synced === false) return 'The router hasn’t set its clock from the internet yet, so these times may be off.';
+  if (!s.clock.ntp) return tx('device-control', 'clock.noNtp');
+  if (s.clock.synced === false) return tx('device-control', 'clock.notSynced');
   const drift = Math.abs(s.now - fetched / 1000);
-  if (drift > 300)
-    return `The router’s clock is ${String(Math.round(drift / 60))} minutes away from this device’s, so these times may be off.`;
+  if (drift > 300) return tx('device-control', 'clock.drift', { n: Math.round(drift / 60) });
   return undefined;
 }
 
 export function DeviceControlPage(): ReactElement {
+  const t = useT('device-control');
   const sub = useSubPath();
   const { data, error, refetch } = useQuery(deviceControlQueries.settings());
   const status = useLive(deviceControlQueries.status());
@@ -91,14 +100,12 @@ export function DeviceControlPage(): ReactElement {
   const refreshStatus = status.refresh;
   // a save refreshes every read itself (useApply)
   const { state: saveState, apply } = useApply();
-  const pauseNow = usePause();
-  const extraNow = useGiveExtra();
-  const resumeNow = useResume();
+  const action = useDeviceAction();
   const [actState, setActState] = useState<ApplyState>({ phase: 'idle' });
   const [lastShown, setLastShown] = useState<'save' | 'act'>('save');
   const [sheet, setSheet] = useState<Sheet>();
   const [deleting, setDeleting] = useState<Entry>();
-  const [open, setOpen] = useState<{ key: string; which: Choices }>();
+  const [open, setOpen] = useState<Open>();
   const [busy, setBusy] = useState(false);
   const clock = useClock(status.data, fetched);
 
@@ -131,7 +138,7 @@ export function DeviceControlPage(): ReactElement {
     setLastShown('act');
     setActState({ phase: 'applying' });
     try {
-      await run();
+      await action.mutateAsync(run);
       setActState({ phase: 'done', nothingChanged: false, note: what });
       setOpen(undefined);
     } catch (err) {
@@ -167,18 +174,16 @@ export function DeviceControlPage(): ReactElement {
     people: d.people,
     devices: d.devices.map((x) => ({ ...x, seen: s?.seen[x.mac] })),
     guestZones: d.guestZones,
-    adguard: s?.adguard.state === 'active' ? 'on' : s?.adguard.installed === true ? 'off' : 'none',
+    adguard: adguardOf(s),
     intercept: d.intercept,
+    blockDot: d.blockDot,
   });
 
   const shownState = lastShown === 'save' ? saveState : actState;
 
   return (
     <>
-      <PageHeader
-        title="Device control"
-        description="When your devices may use the internet, one at a time or in groups: bedtimes, school hours, and a pause when it’s time for dinner."
-      />
+      <PageHeader title={t('header.title')} description={t('header.description')} />
       <div className="flex flex-col gap-4">
         <ApplyStatus state={shownState} />
         {error !== null && data === undefined ? (
@@ -192,6 +197,9 @@ export function DeviceControlPage(): ReactElement {
           <FormSkeleton />
         ) : (
           <Body
+            onRun={(done, run) => {
+              void act(done, run);
+            }}
             data={data}
             list={list}
             rules={rules}
@@ -219,7 +227,7 @@ export function DeviceControlPage(): ReactElement {
                 devices: [...e.person.devices, mac],
                 windows: own?.windows ?? [],
                 always: own?.always === true,
-                safeSearch: e.person.safeSearch,
+                ...choiceOf(e.person),
                 guest: e.person.guest,
               };
               void save(
@@ -235,20 +243,22 @@ export function DeviceControlPage(): ReactElement {
               if (clock === undefined) return;
               const until = pauseUntil(choice, e.own?.windows ?? [], clock);
               void act(
-                until === null ? `${e.title} is paused until you resume.` : `${e.title} is paused until ${atText(until, clock)}.`,
-                () => pauseNow.mutateAsync({ macs: e.macs, until }),
+                until === null
+                  ? tx('device-control', 'page.isPausedUntilYouResume', { title: e.title })
+                  : tx('device-control', 'page.isPausedUntil', { title: e.title, value: atText(until, clock) }),
+                () => pause(e.macs, until),
               );
             }}
             onExtra={(e, choice, mac) => {
               if (clock === undefined) return;
               const until = extraUntil(choice, mac, rules, clock);
               if (until === undefined) return;
-              void act(`${e.title} has extra time until ${atText(until, clock)}.`, () =>
-                extraNow.mutateAsync({ macs: e.macs, until }),
+              void act(tx('device-control', 'page.hasExtraTimeUntil', { title: e.title, value: atText(until, clock) }), () =>
+                giveExtra(e.macs, until),
               );
             }}
             onResume={(e) => {
-              void act(`The times for ${e.title} apply again.`, () => resumeNow.mutateAsync(e.macs));
+              void act(tx('device-control', 'page.theTimesForApplyAgain', { title: e.title }), () => resume(e.macs));
             }}
           />
         )}
@@ -277,8 +287,8 @@ export function DeviceControlPage(): ReactElement {
       )}
       {data !== undefined && deleting?.person !== undefined && (
         <ConfirmDialog
-          title={`Delete ${deleting.title}?`}
-          action="Delete"
+          title={t('delete.title', { name: deleting.title })}
+          action={t('delete.action')}
           onClose={() => {
             setDeleting(undefined);
           }}
@@ -295,13 +305,10 @@ export function DeviceControlPage(): ReactElement {
               }),
             );
             // a pause or extra time of theirs ends with them
-            if (p.devices.some((m) => overrides.paused.has(m) || overrides.extra.has(m))) resumeNow.mutate(p.devices);
+            if (p.devices.some((m) => overrides.paused.has(m) || overrides.extra.has(m))) action.mutate(() => resume(p.devices));
           }}
         >
-          <span>
-            Their times go, from the Firewall page too, and their devices can use the internet. Their devices stay on your
-            network.
-          </span>
+          <span>{t('delete.body')}</span>
         </ConfirmDialog>
       )}
     </>
@@ -309,6 +316,7 @@ export function DeviceControlPage(): ReactElement {
 }
 
 function Body({
+  onRun,
   data,
   list,
   rules,
@@ -329,6 +337,7 @@ function Body({
   onExtra,
   onResume,
 }: {
+  onRun: (done: string, run: () => Promise<void>) => void;
   data: DcData;
   list: Entry[];
   rules: ReturnType<typeof deviceRules>;
@@ -341,8 +350,8 @@ function Body({
   deviceMap: ReadonlyMap<string, DcDevice>;
   me: string | undefined;
   busy: boolean;
-  open: { key: string; which: Choices } | undefined;
-  setOpen: (o: { key: string; which: Choices } | undefined) => void;
+  open: Open;
+  setOpen: (o: Open) => void;
   onAdd: (kind: 'person' | 'device', devices?: string[]) => void;
   onEdit: (e: Entry) => void;
   onAddDevice: (e: Entry, mac: string) => void;
@@ -350,7 +359,12 @@ function Body({
   onExtra: (e: Entry, c: ExtraChoice, mac: string) => void;
   onResume: (e: Entry) => void;
 }): ReactElement {
-  const states = clock === undefined ? [] : list.map((e) => ({ e, st: entryState(e, rules, overrides, clock) }));
+  const t = useT('device-control');
+  // as saved, until its status says whether it runs
+  const filtered = filterOn(data.milkflint);
+  const filtering = useFiltering() ?? filtered;
+  const states =
+    clock === undefined ? [] : list.map((e) => ({ e, st: entryState(e, rules, overrides, clock, status?.limits[e.key]) }));
   const off = states.filter((x) => x.st.blocked || x.st.partly);
   const [first] = off;
   const trouble = status === undefined ? undefined : clockTrouble(status, fetched);
@@ -385,6 +399,9 @@ function Body({
   const peopleDevices = new Set(list.flatMap((e) => e.macs));
   const onlineTheirs = data.devices.filter((d) => d.online && peopleDevices.has(d.mac)).length;
   const usedToday = list.reduce((a, e) => a + (usageOf(e) ?? 0), 0);
+  const today = status?.today ?? undefined;
+  const since =
+    today !== undefined && clock !== undefined && today.since > today.midnight + 60 ? atText(today.since, clock) : undefined;
 
   if (list.length === 0) {
     return (
@@ -394,12 +411,8 @@ function Body({
           <span aria-hidden="true" className="grid size-12 place-items-center rounded-full bg-muted text-muted-foreground">
             <MonitorSmartphoneIcon className="size-6" />
           </span>
-          <h2 className="text-lg font-semibold">Choose when devices can use the internet</h2>
-          <p className="max-w-prose text-sm text-muted-foreground">
-            Put devices in a group (Sam’s iPad, phone and Switch, or the games consoles) so one set of times covers them all, or
-            give a single device times of its own: a bedtime, school hours, or off until you say. You can pause them, or give
-            extra time, from here or from Home.
-          </p>
+          <h2 className="text-lg font-semibold">{t('empty.title')}</h2>
+          <p className="max-w-prose text-sm text-muted-foreground">{t('empty.body')}</p>
           <div className="mt-1 flex flex-wrap gap-2">
             <Button
               size="lg"
@@ -408,7 +421,7 @@ function Body({
                 onAdd('person');
               }}
             >
-              <PlusIcon /> Add a group of devices
+              <PlusIcon /> {t('add.group')}
             </Button>
             <Button
               size="lg"
@@ -418,7 +431,7 @@ function Body({
                 onAdd('device');
               }}
             >
-              <PlusIcon /> Add a single device
+              <PlusIcon /> {t('add.device')}
             </Button>
           </div>
         </Card>
@@ -429,70 +442,69 @@ function Body({
 
   return (
     <>
-      <Answer columns={3} label="Device control now">
+      <Answer columns={3} label={t('answer.label')}>
         <AnswerCell
-          title="Right now"
+          title={t('answer.now.title')}
           value={
             <Figure className="whitespace-normal">
               {clock === undefined
-                ? 'Checking…'
+                ? t('answer.now.checking')
                 : first === undefined
-                  ? 'Every device can use the internet'
-                  : `${first.e.title}: ${lowerFirst(stateText(first.st.state, clock))}`}
+                  ? t('answer.now.allOn')
+                  : t('answer.now.entry', { name: first.e.title, state: stateText(first.st.state, clock, 'mid') })}
             </Figure>
           }
         >
           {clock !== undefined && off.length > 1
             ? off
                 .slice(1)
-                .map((x) => `${x.e.title}: ${lowerFirst(stateText(x.st.state, clock))}`)
+                .map((x) => t('answer.now.entry', { name: x.e.title, state: stateText(x.st.state, clock, 'mid') }))
                 .join(' · ')
             : first === undefined
-              ? 'Nothing is paused or in its time off.'
-              : 'The rest can use the internet.'}
+              ? t('answer.now.nothing')
+              : t('answer.now.rest')}
         </AnswerCell>
         <AnswerCell
-          title="Next"
-          value={<Figure>{clock === undefined || nextAt === undefined ? 'Nothing due' : atText(nextAt, clock)}</Figure>}
+          title={t('answer.next.title')}
+          value={<Figure>{clock === undefined || nextAt === undefined ? t('answer.next.none') : atText(nextAt, clock)}</Figure>}
         >
           {next === undefined
-            ? 'No times in the coming week.'
+            ? t('answer.next.noTimes')
             : next.st.blocked
-              ? `${next.e.title} can use the internet again.`
-              : `Internet goes off for ${next.e.title}.`}
+              ? t('answer.next.on', { name: next.e.title })
+              : t('answer.next.off', { name: next.e.title })}
         </AnswerCell>
-        <AnswerCell title="Online now" value={<Figure>{`${String(onlineTheirs)} of ${String(peopleDevices.size)}`}</Figure>}>
-          Of the devices set up here ({String(online)} on the network in all)
-          {status?.today !== null && status?.today !== undefined && usedToday > 0 && `; ${formatBytes(usedToday)} used today`}
-          {status?.today !== null &&
-          status?.today !== undefined &&
-          clock !== undefined &&
-          status.today.since > status.today.midnight + 60
-            ? ` since ${atText(status.today.since, clock)}`
-            : ''}
-          .
+        <AnswerCell
+          title={t('answer.online.title')}
+          value={<Figure>{t('answer.online.value', { n: onlineTheirs, total: peopleDevices.size })}</Figure>}
+        >
+          {t('answer.online.text', {
+            online,
+            used: today !== undefined && usedToday > 0 ? 'yes' : 'no',
+            bytes: formatBytes(usedToday),
+            since: since === undefined ? 'no' : 'yes',
+            at: since ?? '',
+          })}
         </AnswerCell>
       </Answer>
 
       {trouble !== undefined && <ClockAlert text={trouble} />}
+      <UnappliedNote
+        name={(id) => list.find((e) => e.key === id)?.title ?? networkName(id.replace(/^net_/, ''), data.milkflint)}
+      />
       {status !== undefined && !status.ready && !settling && (
         <Alert variant="warning">
           <ClockAlertIcon />
-          <AlertTitle>Pause and extra time aren’t ready</AlertTitle>
-          <AlertDescription>
-            The firewall hasn’t loaded Device control’s sets. Save a group or a device once, or restart the firewall.
-          </AlertDescription>
+          <AlertTitle>{t('notReady.title')}</AlertTitle>
+          <AlertDescription>{t('notReady.body')}</AlertDescription>
         </Alert>
       )}
       {strays.map(({ d, owner }) => (
         <Alert key={d.mac} variant="info">
           <InfoIcon />
-          <AlertTitle>{d.name ?? d.mac} joined Guest Wi-Fi with a new address</AlertTitle>
+          <AlertTitle>{t('stray.title', { name: d.name ?? d.mac })}</AlertTitle>
           <AlertDescription>
-            <span>
-              It has the same name as a device in {owner.title}, so it may be the same one with a new private address, and the
-              times for {owner.title} don’t cover it yet.
-            </span>
+            <span>{t('stray.body', { owner: owner.title })}</span>
             <Button
               variant="outline"
               size="sm"
@@ -502,7 +514,7 @@ function Body({
                 onAddDevice(owner, d.mac);
               }}
             >
-              Add to {owner.title}
+              {t('stray.add', { owner: owner.title })}
             </Button>
           </AlertDescription>
         </Alert>
@@ -513,7 +525,9 @@ function Body({
           states.map(({ e, st }) => {
             const mac = st.mac ?? e.macs[0] ?? '';
             const older = blockedByOlder(mac, rules, overrides, clock);
-            const safe = e.person?.safeSearch === true ? safeText(status) : undefined;
+            const safe = e.person?.safeSearch === true ? safeText(status, filtered, filtering) : undefined;
+            const opened = open?.key === e.key ? open.which : undefined;
+            const words = e.person === undefined ? [] : filteringWords(e.person);
             return (
               <div key={e.key} id={`dc-${e.key}`} className="min-w-0 scroll-mt-20">
                 <PersonCard
@@ -526,6 +540,9 @@ function Body({
                   usage={usageOf(e)}
                   me={me}
                   safeSearch={safe}
+                  filtering={
+                    words.length === 0 ? undefined : filtering ? listText(words) : tx('device-control', 'safe.filteringWaits')
+                  }
                   extraOk={
                     e.person === undefined || older
                       ? 'old'
@@ -535,7 +552,7 @@ function Body({
                   }
                   morning={atText(morningAfter(e.own?.windows ?? [], clock), clock)}
                   busy={busy}
-                  open={open?.key === e.key ? open.which : undefined}
+                  open={opened === 'pause' || opened === 'extra' ? opened : undefined}
                   onOpen={(which) => {
                     setOpen(which === undefined ? undefined : { key: e.key, which });
                   }}
@@ -551,7 +568,24 @@ function Body({
                   onResume={() => {
                     onResume(e);
                   }}
-                />
+                >
+                  {e.person !== undefined && status !== undefined && (
+                    <LimitsPart
+                      target={e.person.id}
+                      name={e.title}
+                      status={status}
+                      windows={e.own?.windows ?? []}
+                      clock={clock}
+                      filtering={filtering}
+                      busy={busy}
+                      open={opened === 'block' || opened === 'allow' ? opened : undefined}
+                      onOpen={(which) => {
+                        setOpen(which === undefined ? undefined : { key: e.key, which });
+                      }}
+                      onRun={onRun}
+                    />
+                  )}
+                </PersonCard>
               </div>
             );
           })}
@@ -565,7 +599,7 @@ function Body({
             onAdd('person');
           }}
         >
-          <PlusIcon /> Add a group of devices
+          <PlusIcon /> {t('add.group')}
         </Button>
         <Button
           size="lg"
@@ -575,7 +609,7 @@ function Body({
             onAdd('device');
           }}
         >
-          <PlusIcon /> Add a single device
+          <PlusIcon /> {t('add.device')}
         </Button>
       </div>
       <OutOfScope />
@@ -583,32 +617,28 @@ function Body({
   );
 }
 
-const lowerFirst = (s: string): string => s.charAt(0).toLowerCase() + s.slice(1);
-
-function safeText(s: DcStatus | undefined): { on: boolean; text: string } {
-  if (s?.adguard.state === 'active') return { on: true, text: 'SafeSearch on' };
-  if (s?.adguard.enabled === true) return { on: false, text: 'SafeSearch waits for AdGuard Home to answer' };
-  return { on: false, text: 'SafeSearch needs AdGuard Home' };
+function safeText(s: DcStatus | undefined, filtered: boolean, filtering: boolean): { on: boolean; text: string } {
+  if (filtering || s?.adguard.state === 'active') return { on: true, text: tx('device-control', 'safe.on') };
+  if (s?.adguard.enabled === true) return { on: false, text: tx('device-control', 'safe.waiting') };
+  if (filtered) return { on: false, text: tx('device-control', 'safe.waitingForMilk') };
+  return { on: false, text: tx('device-control', 'safe.needsAdguard') };
 }
 
 function ClockAlert({ text }: { text: string }): ReactElement {
+  const t = useT('device-control');
   return (
     <Alert variant="warning">
       <ClockAlertIcon />
-      <AlertTitle>Check the router’s clock</AlertTitle>
+      <AlertTitle>{t('clock.title')}</AlertTitle>
       <AlertDescription>
         <span>{text}</span>
-        <GoLink to={pageLink('time')}>Time</GoLink>
+        <GoLink to={pageLink('time')}>{tx('device-control', 'clock.link')}</GoLink>
       </AlertDescription>
     </Alert>
   );
 }
 
 function OutOfScope(): ReactElement {
-  return (
-    <p className="max-w-prose text-xs text-muted-foreground">
-      Device control works on this router’s networks only: it can’t reach mobile data, and it has no daily screen-time limits or
-      limits for single apps. Devices stay on your network while their internet is off.
-    </p>
-  );
+  const t = useT('device-control');
+  return <p className="max-w-prose text-xs text-muted-foreground">{t('outOfScope')}</p>;
 }

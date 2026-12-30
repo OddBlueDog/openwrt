@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Hardware offloading with Wireless Ethernet Dispatch (WED): milkflint.wifi.wed
 // "1" on, unset off (the router side is /usr/libexec/milkflint/wed, which
 // holds the same rule whatever else changes the settings).
@@ -200,8 +201,8 @@ export function wedOffChanges(
 export function speedsText(download: number, upload: number): string {
   const mbit = (kbit: number): string => String(Math.round(kbit / 100) / 10);
   if (download > 0 && upload > 0) return `${mbit(download)} / ${mbit(upload)} Mbit/s`;
-  if (download > 0) return `${mbit(download)} Mbit/s down`;
-  if (upload > 0) return `${mbit(upload)} Mbit/s up`;
+  if (download > 0) return tx('tuning', 'wed.mbitSDown', { value: mbit(download) });
+  if (upload > 0) return tx('tuning', 'wed.mbitSUp', { value: mbit(upload) });
   return '';
 }
 
@@ -222,8 +223,8 @@ export function wedNeedsRestart(on: boolean, status: WedStatus | undefined): boo
 /** In a few words, what's in effect now. */
 export function wedNow(on: boolean, status: WedStatus | undefined): string {
   if (status === undefined) return '…';
-  if (status.loaded === null) return 'No Wi-Fi driver that has it';
-  if (wedNeedsRestart(on, status)) return on ? 'Not yet: once the router restarts' : 'Still on until the router restarts';
-  if (!on) return 'Off';
-  return status.active ? 'On' : 'On in the driver, but no radio took it: see the kernel log';
+  if (status.loaded === null) return tx('tuning', 'wed.now.noDriver');
+  if (wedNeedsRestart(on, status)) return on ? tx('tuning', 'wed.now.notYet') : tx('tuning', 'wed.now.stillOn');
+  if (!on) return tx('tuning', 'now.offload.off');
+  return status.active ? tx('common', 'enabled') : tx('tuning', 'wed.now.noRadio');
 }

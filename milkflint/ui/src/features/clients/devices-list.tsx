@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The devices as a table on a wide screen and a card each on a phone, with
 // the same facts and the same action: a click on a row (or its edit button)
 // opens the device's side sheet; on a phone, its edit button. A reserved
@@ -17,10 +19,10 @@ import { RowButton } from '../firewall/table-parts';
 import { DeviceAddresses } from './addresses';
 import type { Device } from './api';
 import { type DeviceLimit, limitText } from './limits';
-import { connectionText, deviceLabel, type HiddenMatch, linkRate, SHARED_PORT } from './model';
+import { connectionText, deviceLabel, type HiddenMatch, linkRate, sharedPortText } from './model';
 
 function KindIcon({ d }: { d: Device }): ReactElement {
-  const Icon = d.wifi !== undefined ? WifiIcon : d.online ? CableIcon : MonitorSmartphoneIcon;
+  const Icon = d.wifi !== undefined ? WifiIcon : d.online && d.unknown !== true ? CableIcon : MonitorSmartphoneIcon;
   return <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />;
 }
 
@@ -35,20 +37,22 @@ function Name({ d, limit, off }: { d: Device; limit: DeviceLimit | undefined; of
         <Badge
           variant="secondary"
           className="h-5 gap-1 px-2 font-normal"
-          title={`${d.fixed.length === 1 ? 'Fixed address' : 'Fixed addresses'}: ${d.fixed.join(', ')}`}
+          title={`${d.fixed.length === 1 ? tx('clients', 'addresses.fixedAddress') : tx('clients', 'devicesList.fixedAddresses')}: ${d.fixed.join(', ')}`}
         >
-          <PinIcon /> Reserved
+          <PinIcon /> {tx('clients', 'row.reserved')}
         </Badge>
       )}
       {limit !== undefined && (
         <Badge
           variant={off ? 'outline' : 'secondary'}
           className={cn('h-5 gap-1 px-2 font-normal tabular', off && 'text-muted-foreground')}
-          title={off ? 'Speed limit, off while hardware offloading (WED) is on' : 'Speed limit'}
+          title={
+            off ? tx('clients', 'devicesList.speedLimitOffWhileHardwareOffloadingWED') : tx('clients', 'devicesList.speedLimit')
+          }
         >
-          <GaugeIcon /> <span className="sr-only">Speed limit</span>
+          <GaugeIcon /> <span className="sr-only">{tx('clients', 'devicesList.speedLimit')}</span>
           {limitText(limit)}
-          {off && ' · off (WED)'}
+          {off && tx('clients', 'devicesList.offWED')}
         </Badge>
       )}
     </span>
@@ -75,9 +79,9 @@ function LinkSpeed({ d, none }: { d: Device; none?: string }): ReactElement {
     <>
       {rate === undefined ? none : formatBitrate(rate)}
       {d.wired?.shared === true && (
-        <span className="text-xs text-muted-foreground" title={SHARED_PORT}>
+        <span className="text-xs text-muted-foreground" title={sharedPortText()}>
           {' '}
-          shared port
+          {tx('clients', 'devicesList.sharedPort')}
         </span>
       )}
     </>
@@ -85,7 +89,7 @@ function LinkSpeed({ d, none }: { d: Device; none?: string }): ReactElement {
 }
 
 function Address({ d, found }: { d: Device; found: HiddenMatch | undefined }): ReactElement {
-  return <DeviceAddresses name={d.name} ip={d.ip} mac={d.mac} noIp="no address" found={found} />;
+  return <DeviceAddresses name={d.name} ip={d.ip} mac={d.mac} noIp={tx('clients', 'row.noAddress')} found={found} />;
 }
 
 /** The columns, with the edit button's action; a missing figure (a wired device's signal) sorts last. */
@@ -97,7 +101,7 @@ function deviceColumns(
 ): Column<Device>[] {
   return [
     {
-      label: 'Device',
+      label: tx('clients', 'table.device'),
       cell: (d) => (
         <span className="flex min-w-0 items-center gap-3">
           <KindIcon d={d} />
@@ -108,13 +112,17 @@ function deviceColumns(
         </span>
       ),
       sort: (d) => d.name,
-      sortLabel: 'By name',
+      sortLabel: tx('clients', 'devicesList.byName'),
       className: 'w-2/5 max-w-0',
     },
     // offline ones last either way
-    { label: 'Connection', cell: (d) => <Connection d={d} />, sort: (d) => (d.online ? connectionText(d) : undefined) },
     {
-      label: 'Signal',
+      label: tx('clients', 'table.connection'),
+      cell: (d) => <Connection d={d} />,
+      sort: (d) => (d.online ? connectionText(d) : undefined),
+    },
+    {
+      label: tx('clients', 'table.signal'),
       cell: (d) =>
         d.wifi === undefined ? (
           <span className="text-muted-foreground">—</span>
@@ -123,25 +131,25 @@ function deviceColumns(
         ),
       sort: (d) => d.wifi?.signal,
       sortDescFirst: true,
-      sortLabel: 'Strongest signal first',
+      sortLabel: tx('clients', 'devicesList.strongestSignalFirst'),
     },
     {
-      label: 'Link speed',
+      label: tx('clients', 'table.linkSpeed'),
       cell: (d) => <LinkSpeed d={d} none="—" />,
       sort: linkRate,
       sortDescFirst: true,
-      sortLabel: 'Fastest link first',
+      sortLabel: tx('clients', 'devicesList.fastestLinkFirst'),
       className: 'text-right whitespace-nowrap tabular',
     },
     {
-      label: 'Connected',
+      label: tx('clients', 'table.connected'),
       cell: (d) => (d.wifi?.connected === undefined ? '—' : formatDuration(d.wifi.connected)),
       sort: (d) => d.wifi?.connected,
       sortDescFirst: true,
-      sortLabel: 'Longest connected first',
+      sortLabel: tx('clients', 'devicesList.longestConnectedFirst'),
       className: 'text-right whitespace-nowrap text-muted-foreground tabular',
     },
-    { label: 'Edit', hidden: true, cell: edit, className: 'w-14 py-1.5 pr-4 pl-2 text-right' },
+    { label: tx('clients', 'table.edit'), hidden: true, cell: edit, className: 'w-14 py-1.5 pr-4 pl-2 text-right' },
   ];
 }
 
@@ -168,7 +176,7 @@ export function DevicesList({
   const edit = useCallback(
     (d: Device): ReactElement => (
       <RowButton
-        label={`Edit ${d.name ?? d.mac}`}
+        label={tx('clients', 'devicesList.edit', { value: d.name ?? d.mac })}
         icon={SquarePenIcon}
         disabled={busy}
         onClick={() => {
@@ -181,13 +189,13 @@ export function DevicesList({
   const columns = useMemo(() => deviceColumns(edit, found, limits, limitsOff), [edit, found, limits, limitsOff]);
   return (
     <DataTable
-      label="Devices"
+      label={tx('clients', 'list.title')}
       columns={columns}
       rows={devices}
       rowKey={(d) => d.mac}
       // the page says why there are none
       empty={null}
-      defaultOrder="Online first"
+      defaultOrder={tx('clients', 'defaultOrder.OnlineFirst')}
       wide="md"
       rowProps={(d) => ({
         onClick: rowClick(() => {
@@ -215,10 +223,14 @@ export function DevicesList({
             <span className="flex flex-wrap gap-x-4 pl-6.5 text-xs text-muted-foreground tabular">
               {linkRate(d) !== undefined && (
                 <span>
-                  Link <LinkSpeed d={d} />
+                  {tx('clients', 'devicesList.link')} <LinkSpeed d={d} />
                 </span>
               )}
-              {d.wifi?.connected !== undefined && <span>Connected {formatDuration(d.wifi.connected)}</span>}
+              {d.wifi?.connected !== undefined && (
+                <span>
+                  <T ns="clients" k="devicesList.connected" values={{ value: formatDuration(d.wifi.connected) }} />
+                </span>
+              )}
             </span>
           )}
         </div>

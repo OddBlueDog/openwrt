@@ -1,9 +1,11 @@
+import { tx } from '@/i18n/core';
 // The router's DHCP leases as rows: one model and one set of columns for the
 // LAN & DHCP page's Addresses tab and the Home widgets that show the same.
 // IPv6 rows also carry the addresses devices picked themselves (SLAAC): the
 // router keeps no record of those, so they are the ones its neighbour table
 // has seen (LuCI's host hints) that no lease holds.
 import { createElement, type ReactNode } from 'react';
+import { MacAddress } from '@/components/mac-address';
 import type { Column } from '@/components/data-table';
 import type { TabItem } from '@/components/ui/tabs';
 import { namesFromRouter } from '@/lib/api/names';
@@ -11,7 +13,7 @@ import { getDhcpLeases, getHostHints, type HostHints, hintName, type Lease, type
 import { getConfig, str } from '@/lib/api/uci';
 import { dhcpv6Mode, type Dhcpv6Mode } from '@/lib/dhcpv6';
 import { formatDuration } from '@/lib/format';
-import { UNNAMED_DEVICE } from '../clients/model';
+import { unnamedDeviceText } from '../clients/model';
 
 export interface LeaseRow {
   key: string;
@@ -81,23 +83,23 @@ export function leaseRows6(v6: Lease6[], names: Map<string, string>, hints: Host
 
 /** The Lease left cell: a SLAAC-only device has no lease. */
 export function leaseLeftText(r: LeaseRow): string {
-  return r.addrs.length === 0 && r.slaac !== undefined ? 'No lease (SLAAC)' : leftText(r.expires);
+  return r.addrs.length === 0 && r.slaac !== undefined ? tx('lan', 'leases.noLeaseSLAAC') : leftText(r.expires);
 }
 
-export const RELAY_LINE = 'DHCPv6 is relayed to your main router, which keeps these leases.';
+export const relayLine = (): string => tx('lan', 'leases.dHCPv6IsRelayedToYourMainRouter');
 
 /** How long a lease has left, in words; empty when the router didn't say. */
 export function leftText(expires: number | false | undefined): string {
   if (expires === undefined) return '';
-  if (expires === false) return 'Never ends';
-  return expires <= 0 ? 'Expired' : formatDuration(expires);
+  if (expires === false) return tx('lan', 'leases.neverEnds');
+  return expires <= 0 ? tx('lan', 'leases.expired') : formatDuration(expires);
 }
 
 const mono = (text: string | undefined) =>
   text === undefined || text === '' ? '' : createElement('span', { className: 'font-mono text-xs' }, text);
 
 const nameCell = (r: LeaseRow): ReactNode =>
-  r.name ?? createElement('span', { className: 'text-muted-foreground' }, UNNAMED_DEVICE);
+  r.name ?? createElement('span', { className: 'text-muted-foreground' }, unnamedDeviceText());
 const slaacTag = createElement('span', { className: 'ml-1.5 font-sans text-muted-foreground' }, 'SLAAC');
 const addrCell = (r: LeaseRow): ReactNode =>
   createElement(
@@ -108,24 +110,65 @@ const addrCell = (r: LeaseRow): ReactNode =>
   );
 
 const byLeft = (r: LeaseRow): number | undefined => (r.expires === false ? Number.MAX_SAFE_INTEGER : r.expires);
-const nameColumn: Column<LeaseRow> = { label: 'Name', cell: nameCell, sort: (r) => r.name, compact: true };
+const nameColumn: Column<LeaseRow> = {
+  get label(): string {
+    return tx('lan', 'addressesTab.name');
+  },
+  cell: nameCell,
+  sort: (r) => r.name,
+  compact: true,
+};
 
 // every column shows in Home's widgets too (compact): the MAC and DUID are what tell two devices apart
-const macColumn: Column<LeaseRow> = { label: 'MAC', cell: (r) => mono(r.mac), sort: (r) => r.mac?.toLowerCase(), compact: true };
+const macColumn: Column<LeaseRow> = {
+  label: 'MAC',
+  cell: (r) => (r.mac !== undefined ? createElement(MacAddress, { mac: r.mac }) : ''),
+  sort: (r) => r.mac?.toLowerCase(),
+  compact: true,
+};
 
 export const columns4: readonly Column<LeaseRow>[] = [
   nameColumn,
-  { label: 'IPv4 address', cell: addrCell, sort: (r) => r.addrs[0], compact: true },
+  {
+    get label(): string {
+      return tx('lan', 'addressesTab.iPv4Address');
+    },
+    cell: addrCell,
+    sort: (r) => r.addrs[0],
+    compact: true,
+  },
   macColumn,
-  { label: 'Lease left', cell: (r) => leftText(r.expires), sort: byLeft, sortDescFirst: true, compact: true },
+  {
+    get label(): string {
+      return tx('lan', 'leases.leaseLeft');
+    },
+    cell: (r) => leftText(r.expires),
+    sort: byLeft,
+    sortDescFirst: true,
+    compact: true,
+  },
 ];
 
 export const columns6: readonly Column<LeaseRow>[] = [
   nameColumn,
-  { label: 'IPv6 addresses', cell: addrCell, compact: true },
+  {
+    get label(): string {
+      return tx('lan', 'addressesTab.iPv6Addresses');
+    },
+    cell: addrCell,
+    compact: true,
+  },
   macColumn,
   { label: 'DUID', cell: (r) => mono(r.duid), className: 'break-all', compact: true },
-  { label: 'Lease left', cell: leaseLeftText, sort: byLeft, sortDescFirst: true, compact: true },
+  {
+    get label(): string {
+      return tx('lan', 'leases.leaseLeft');
+    },
+    cell: leaseLeftText,
+    sort: byLeft,
+    sortDescFirst: true,
+    compact: true,
+  },
 ];
 
 /** Both lease lists with names (IPv6 with the SLAAC addresses seen), and how DHCPv6 is set (server, relay or off). */
@@ -147,7 +190,22 @@ export async function loadLeases(): Promise<{ v4: LeaseRow[]; v6: LeaseRow[]; dh
 export type LanTab = 'settings' | 'addresses' | 'connections';
 
 export const lanTabs: readonly TabItem<LanTab>[] = [
-  { id: 'settings', label: 'Settings' },
-  { id: 'addresses', label: 'Addresses' },
-  { id: 'connections', label: 'Connections' },
+  {
+    id: 'settings',
+    get label(): string {
+      return tx('lan', 'leases.settings');
+    },
+  },
+  {
+    id: 'addresses',
+    get label(): string {
+      return tx('lan', 'leases.addresses');
+    },
+  },
+  {
+    id: 'connections',
+    get label(): string {
+      return tx('lan', 'connectionsTab.connections');
+    },
+  },
 ];

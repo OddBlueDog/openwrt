@@ -17,6 +17,7 @@ import {
   getWirelessStatus,
 } from '@/lib/api/wireless';
 import { isExtraIface } from '../networks';
+import { passwordsOf } from '../ppsk/model';
 import { airtimeBandsOf, airtimeOf, airtimeOption } from './airtime';
 import { HOLD_BACK_OPTIONS, holdBackOf } from './hold-back';
 import { inBand, type RadioForm, type RadioOptions, radiosCountry, type WifiData } from './model';
@@ -83,6 +84,7 @@ export async function loadWifi(part: WifiPart): Promise<WifiData> {
       encryption: security,
       cipher: cipher.join('+'),
       key: str(iface, 'key') ?? '',
+      extraKeys: iface === undefined ? [] : passwordsOf(sections, { ifaces: [iface['.name']] }).map((p) => p.key),
       hidden: bool(iface, 'hidden'),
       randomBssid: str(iface, 'macaddr') === 'random',
       beamforming: str(r, 'su_beamformer') !== '0' && str(r, 'he_su_beamformer') !== '0',

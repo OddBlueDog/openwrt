@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LocalizedError, msg } from '@/i18n';
 import { getConfig } from '@/lib/api/uci';
 import { call, UnreachableError } from '@/lib/ubus';
 import { configOf, type HttpsConfig } from './model';
@@ -46,7 +47,7 @@ export async function renewCertificate(): Promise<void> {
     {},
     z.object({ renewing: z.boolean().optional(), error: z.string().optional() }),
   );
-  if (r.error !== undefined) throw new Error(`The router couldn’t: ${r.error}.`);
+  if (r.error !== undefined) throw new LocalizedError(msg('https', 'error.renew', { error: r.error }));
 }
 
 export interface Loaded {

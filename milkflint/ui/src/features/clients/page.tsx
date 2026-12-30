@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { macVendor, useMacVendors } from '@/lib/mac-vendor';
+import { T } from '@/i18n/react';
 // All devices: every device the router knows of, opening on how many are
 // online and how (Wi-Fi by band, or wired), then the list. A row opens the
 // device's side sheet: rename it, fix its address on each network, limit its speed, and
@@ -17,12 +20,12 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
+import { clientMac } from '@/lib/api/network';
 import { useLive } from '@/lib/query/use-live';
 import { pageLink, useSubPath } from '@/lib/router';
 import { useRouterMode } from '@/lib/router-mode';
 import { Answer, AnswerCell, Figure, GoLink } from '@/components/page-kit';
 import { ConfirmDialog } from '../firewall/parts';
-import { plural } from '../firewall/summary';
 import { useWed } from '../tuning/use-wed';
 import { ReservationActions } from './reservation-actions';
 import type { Device } from './api';
@@ -35,6 +38,7 @@ import {
   deviceLabel,
   type HiddenMatch,
   leftDevices,
+  removable,
   ofKind,
   searchMatch,
 } from './model';
@@ -42,16 +46,32 @@ import { clientsQueries } from './queries';
 import { useDeviceEdits } from './use-device-edits';
 
 const KINDS: readonly { value: DeviceKind; label: string }[] = [
-  { value: 'all', label: 'All' },
+  {
+    value: 'all',
+    get label(): string {
+      return tx('clients', 'page.all');
+    },
+  },
   { value: 'wifi', label: 'Wi-Fi' },
-  { value: 'wired', label: 'Wired' },
+  {
+    value: 'wired',
+    get label(): string {
+      return tx('clients', 'connection.wired');
+    },
+  },
 ];
 
 /** Why a filtered list is empty, with no search typed. */
 const NONE_OF_KIND: Readonly<Record<DeviceKind, string>> = {
-  all: 'No devices yet. They show up here when they join the Wi-Fi or plug into a LAN port.',
-  wifi: 'No device is on the Wi-Fi right now.',
-  wired: 'No device is online on Ethernet right now.',
+  get all(): string {
+    return tx('clients', 'empty.none');
+  },
+  get wifi(): string {
+    return tx('clients', 'page.noDeviceIsOnTheWiFi');
+  },
+  get wired(): string {
+    return tx('clients', 'page.noDeviceIsOnlineOnEthernetRight');
+  },
 };
 
 /** How many of those being removed the confirm names; the rest are counted. */
@@ -73,34 +93,40 @@ function DevicesAnswer({
   return (
     <Answer columns={3}>
       <AnswerCell
-        title="Online now"
+        title={tx('clients', 'answer.online.title')}
         value={
           <>
             <Figure>{counts.online}</Figure>
-            <span className="text-sm text-muted-foreground tabular">of {counts.known} known</span>
+            <span className="text-sm text-muted-foreground tabular">
+              <T ns="clients" k="page.ofKnown" values={{ known: counts.known }} />
+            </span>
           </>
         }
         action={
           left > 0 && (
             <Button variant="outline" size="sm" disabled={busy} onClick={onRemoveLeft}>
-              Remove offline devices
+              {tx('clients', 'page.removeOfflineDevices')}
             </Button>
           )
         }
       >
-        {offline === 0
-          ? 'Every device the router knows of.'
-          : `${plural(offline, 'other is', 'others are')} offline: seen earlier, or named here.`}
+        {counts.unknown === true
+          ? tx('clients', 'connection.partial')
+          : offline === 0
+            ? tx('clients', 'answer.online.all')
+            : tx('clients', 'answer.online.offline', { n: offline })}
       </AnswerCell>
       <AnswerCell
-        title="On Wi-Fi"
+        title={tx('clients', 'answer.wifi.title')}
         value={<Figure>{counts.wifi}</Figure>}
-        action={<GoLink to={pageLink('wifi')}>Wi-Fi networks</GoLink>}
+        action={<GoLink to={pageLink('wifi')}>{tx('clients', 'link.wifi')}</GoLink>}
       >
-        {counts.bands.length === 0 ? 'None right now.' : counts.bands.map((b) => `${String(b.count)} on ${b.band}`).join(' · ')}
+        {counts.bands.length === 0
+          ? tx('clients', 'answer.wifi.none')
+          : counts.bands.map((b) => tx('clients', 'answer.wifi.band', { count: b.count, band: b.band })).join(' · ')}
       </AnswerCell>
-      <AnswerCell title="Wired" value={<Figure>{counts.wired}</Figure>}>
-        Through a LAN port, or a switch or access point behind one.
+      <AnswerCell title={tx('clients', 'connection.wired')} value={<Figure>{counts.wired}</Figure>}>
+        {tx('clients', 'answer.wired.text')}
       </AnswerCell>
     </Answer>
   );
@@ -108,6 +134,7 @@ function DevicesAnswer({
 
 export function ClientsPage(): ReactElement {
   const { data, error, loading, refresh } = useLive(clientsQueries.devices());
+  const vendors = useMacVendors();
   const edits = useDeviceEdits();
   const { busy } = edits;
   // the offline ones being removed, waiting on the confirm
@@ -118,7 +145,7 @@ export function ClientsPage(): ReactElement {
   const limits = limitsQuery.data ?? (limitsQuery.isError ? null : undefined);
   const wed = useWed();
   // the device whose sheet is open; #/clients/<MAC> opens on one (Home's traffic map links to them)
-  const asked = useSubPath().toLowerCase();
+  const asked = clientMac(useSubPath());
   const navigate = useNavigate();
   const [clicked, setEditing] = useState<string>();
   const editing = clicked ?? (asked === '' ? undefined : asked);
@@ -131,13 +158,13 @@ export function ClientsPage(): ReactElement {
     const by = new Map<string, HiddenMatch>();
     for (const d of data?.devices ?? []) {
       if (!ofKind(d, kind)) continue;
-      const m = searchMatch(d, query);
+      const m = searchMatch(d, query, macVendor(d.mac, vendors));
       if (m === undefined) continue;
       list.push(d);
       if (m !== 'shown') by.set(d.mac, m);
     }
     return { shown: list, found: by };
-  }, [data, query, kind]);
+  }, [data, query, kind, vendors]);
   const filtered = query.trim() !== '' || kind !== 'all';
   const counts = useMemo(() => (data === undefined ? undefined : deviceCounts(data.devices)), [data]);
   const editingDevice = data?.devices.find((d) => d.mac === editing);
@@ -151,14 +178,18 @@ export function ClientsPage(): ReactElement {
     const macs = new Set(data === undefined ? [] : leftDevices(data.devices, limited));
     return (data?.devices ?? []).filter((d) => macs.has(d.mac));
   }, [data, limited]);
-  const offline = counts === undefined ? 0 : counts.known - counts.online;
+  const offline = data?.devices.filter(removable).length ?? 0;
+  // A device can reconnect, acquire a reservation or become unobservable
+  // while the confirmation is open. Never add a newly offline device to it.
+  if (removing !== undefined) {
+    const eligible = new Set(left.map((d) => d.mac));
+    const devices = removing.devices.filter((d) => eligible.has(d.mac));
+    if (devices.length !== removing.devices.length) setRemoving(devices.length === 0 ? undefined : { ...removing, devices });
+  }
 
   return (
     <>
-      <PageHeader
-        title="All devices"
-        description="Every device on your network: rename one, give it a fixed address, limit its speed, or block it."
-      />
+      <PageHeader title={tx('clients', 'header.title')} description={tx('clients', 'page.everyDeviceOnYourNetworkRenameOne')} />
       <div className="flex flex-col gap-4">
         <ApplyStatus state={edits.status} />
         {error !== undefined && data === undefined ? (
@@ -179,16 +210,16 @@ export function ClientsPage(): ReactElement {
               />
               <div className="mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
                 <h2 className="text-base font-semibold">
-                  Devices{' '}
+                  {tx('clients', 'list.title')}{' '}
                   <span className="text-sm font-normal text-muted-foreground tabular">
                     {filtered
-                      ? `· ${String(shown.length)} of ${String(data.devices.length)}`
+                      ? tx('clients', 'page.of', { length: String(shown.length), length2: String(data.devices.length) })
                       : `· ${String(data.devices.length)}`}
                   </span>
                 </h2>
                 <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
                   {data.lanDhcp !== false && <ReservationActions data={data} disabled={busy} />}
-                  <Segmented label="Which devices" value={kind} options={KINDS} onChange={setKind} />
+                  <Segmented label={tx('clients', 'page.whichDevices')} value={kind} options={KINDS} onChange={setKind} />
                   <div className="relative w-full sm:w-72">
                     <SearchIcon
                       className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
@@ -196,8 +227,8 @@ export function ClientsPage(): ReactElement {
                     />
                     <Input
                       type="search"
-                      aria-label="Search devices"
-                      placeholder="Search name, IP, MAC or DUID"
+                      aria-label={tx('clients', 'search.label')}
+                      placeholder={tx('clients', 'page.searchNameIPMACOrDUID')}
                       value={query}
                       className="pl-9"
                       onChange={(e) => {
@@ -222,7 +253,7 @@ export function ClientsPage(): ReactElement {
                     <>
                       <p className="text-muted-foreground">{NONE_OF_KIND[kind]}</p>
                       {kind === 'all' ? (
-                        <GoLink to={pageLink('wifi')}>Wi-Fi networks</GoLink>
+                        <GoLink to={pageLink('wifi')}>{tx('clients', 'link.wifi')}</GoLink>
                       ) : (
                         <Button
                           variant="outline"
@@ -231,14 +262,21 @@ export function ClientsPage(): ReactElement {
                             setKind('all');
                           }}
                         >
-                          Show all devices
+                          {tx('clients', 'page.showAllDevices')}
                         </Button>
                       )}
                     </>
                   ) : (
                     <>
                       <p className="text-muted-foreground">
-                        No {kind === 'wifi' ? 'Wi-Fi ' : kind === 'wired' ? 'wired ' : ''}device matches “{query.trim()}”.
+                        <T
+                          ns="clients"
+                          k="page.noDeviceMatches"
+                          values={{
+                            value: kind === 'wifi' ? 'Wi-Fi ' : kind === 'wired' ? tx('clients', 'page.wired') : '',
+                            value2: query.trim(),
+                          }}
+                        />
                       </p>
                       <Button
                         variant="outline"
@@ -247,7 +285,7 @@ export function ClientsPage(): ReactElement {
                           setQuery('');
                         }}
                       >
-                        <XIcon /> Clear the search
+                        <XIcon /> {tx('clients', 'empty.clear')}
                       </Button>
                     </>
                   )}
@@ -303,32 +341,26 @@ function RemoveLeftDialog({
   const named = devices.slice(0, NAMED_IN_CONFIRM);
   return (
     <ConfirmDialog
-      title={`Remove ${plural(n, 'offline device', 'offline devices')}?`}
-      action="Remove"
+      title={tx('clients', 'page.removeCountPluralOneOther', { count: n })}
+      action={tx('clients', 'deviceSheet.remove')}
       onClose={onClose}
       onConfirm={onConfirm}
     >
-      <ul aria-label="Devices to remove" className="grid gap-1">
+      <ul aria-label={tx('clients', 'page.devicesToRemove')} className="grid gap-1">
         {named.map((d) => (
           <li key={d.mac} className="flex flex-wrap gap-x-2">
             <span className="font-medium text-foreground">{deviceLabel(d.name)}</span>
             <span className="font-mono text-xs leading-5">{d.ip ?? d.mac}</span>
           </li>
         ))}
-        {n > named.length && <li>and {plural(n - named.length, 'other', 'others')}</li>}
+        {n > named.length && (
+          <li>
+            <T ns="clients" k="page.andCountPluralOneOther" values={{ count: n - named.length }} />
+          </li>
+        )}
       </ul>
-      <p>
-        The router forgets {n === 1 ? 'its address lease' : 'their address leases'}.{' '}
-        {n === 1 ? 'If it’s only asleep or quiet, it shows' : 'Any that are only asleep or quiet show'} up again when{' '}
-        {n === 1 ? 'it next talks' : 'they next talk'} to the router.
-      </p>
-      {staying > 0 && (
-        <p>
-          {plural(staying, 'other stays', 'others stay')}: you gave {staying === 1 ? 'it' : 'them'} a name, a fixed address or a
-          speed limit. Remove {staying === 1 ? 'it' : 'those'} from {staying === 1 ? 'its' : 'their'} own{' '}
-          {staying === 1 ? 'sheet' : 'sheets'}.
-        </p>
-      )}
+      <p>{tx('clients', 'remove.leases', { count: n })}</p>
+      {staying > 0 && <p>{tx('clients', 'remove.staying', { count: staying })}</p>}
     </ConfirmDialog>
   );
 }

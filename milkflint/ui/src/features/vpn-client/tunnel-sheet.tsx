@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { formatLocale } from '@/i18n/intl';
 // A tunnel's sheet: adding one (WireGuard or OpenVPN, from the provider's
 // file), or one of the list's, with how it's doing, who uses it, its
 // protection, the provider's server and (WireGuard) its saved profiles.
@@ -16,6 +18,7 @@ import type { Change } from '@/lib/api/uci';
 import { formErrors } from '@/lib/form/errors';
 import { useSheetForm } from '@/lib/form/use-sheet-form';
 import { CheckItem, Traffic } from '../remote-access/parts';
+import { AwgParameters } from '../awg-parameters';
 import { OtherVpnsNote } from '../other-vpns-note';
 import type { RunningVpn } from '../vpn-running';
 import { ChoiceCards } from '@/components/page-kit';
@@ -68,16 +71,18 @@ import { LiveBadge } from './tunnels-table';
 /** What the page does with a sheet's save: apply, and say how it went (a failure's message keeps the sheet open). */
 export type Submit = (changes: Change[], note: string) => Promise<string | undefined>;
 
-const KINDS: { value: TunnelKind; label: string; hint: string }[] = [
+const kindCards = (amneziawg: boolean): { value: TunnelKind; label: string; hint: string }[] => [
   {
     value: 'wireguard',
     label: 'WireGuard',
-    hint: 'Faster and lighter on the router. Most VPN providers offer it: look for a WireGuard file for a router or Linux.',
+    hint: amneziawg
+      ? tx('vpn-client', 'tunnelSheet.fasterAndLighterOnTheRouterMostAwg')
+      : tx('vpn-client', 'tunnelSheet.fasterAndLighterOnTheRouterMost'),
   },
   {
     value: 'openvpn',
     label: 'OpenVPN',
-    hint: 'For providers and work networks that only offer OpenVPN: their .ovpn file. It takes more of the router’s processor.',
+    hint: tx('vpn-client', 'tunnelSheet.forProvidersAndWorkNetworksThatOnly'),
   },
 ];
 
@@ -110,7 +115,7 @@ export function TunnelSheet({
   onClose: () => void;
 }): ReactElement {
   const adding = tunnel === undefined;
-  const kinds = KINDS.filter((k) => (k.value === 'openvpn' ? data.openvpn : data.installed));
+  const kinds = kindCards(data.amneziawg === true).filter((k) => (k.value === 'openvpn' ? data.openvpn : data.installed));
   const [start] = useState(() => tunnel ?? freshTunnel(kinds[0]?.value ?? 'wireguard', data));
   const others = useMemo(() => data.tunnels.filter((o) => o.name !== start.name), [data, start.name]);
   const schema = useMemo(() => tunnelFormSchema(data, others), [data, others]);
@@ -133,7 +138,10 @@ export function TunnelSheet({
     const said = [...tunnelSummary(tunnel, values, data), ...(memory === undefined ? [] : [memory])];
     const changes = [...saveWithProfile(values, data, using), ...extra];
     const kept = tunnel !== undefined && using !== undefined && updateChanges(using, formOf(values)).length > 0;
-    return onSubmit(changes, [...said, ...(kept ? [`${using.name} is updated too.`] : []), ...note].join(' '));
+    return onSubmit(
+      changes,
+      [...said, ...(kept ? [tx('vpn-client', 'tunnelSheet.isUpdatedToo', { name: using.name })] : []), ...note].join(' '),
+    );
   };
   const {
     settings,
@@ -160,6 +168,7 @@ export function TunnelSheet({
   const readConfig = (text: string): string | undefined => {
     const read = readConf(t, text);
     if ('error' in read) return read.error;
+    if (read.form.awg !== undefined && data.amneziawg !== true) return tx('vpn', 'awg.missing');
     setNotes({ notes: read.notes, warn: [] });
     // a new config is a new server: the profile it ran isn't what runs any more
     if (!adding) setProfile(undefined);
@@ -182,7 +191,7 @@ export function TunnelSheet({
     void submitWith(
       t,
       saveAsChanges(name, t, { ...data, tunnels: withTunnel(data.tunnels, t) }),
-      [`Saved its settings as ${name}.`],
+      [tx('vpn-client', 'tunnelSheet.savedItsSettingsAs', { name })],
       undefined,
     ).then((err) => {
       if (err === undefined) setNaming(false);
@@ -192,9 +201,9 @@ export function TunnelSheet({
   const othersOn = running.filter((r) => r.id !== t.name);
   const turningOn = t.enabled && tunnel?.enabled !== true;
   const lost = lostText(withTunnel(data.tunnels, t), t, data);
-  const missing = [blank ? `the provider’s ${t.kind === 'openvpn' ? '.ovpn file' : 'config'}` : undefined].filter(
-    (x) => x !== undefined,
-  );
+  const missing = [
+    blank ? tx('vpn-client', t.kind === 'openvpn' ? 'tunnelSheet.fileMissing' : 'tunnelSheet.configMissing') : undefined,
+  ].filter((x) => x !== undefined);
   const changed = tunnel === undefined || !evaluate(t, tunnel) || profile !== data.actives[t.name];
   const freeProfiles = data.profiles.filter((p) => {
     const inUse = runsIn(p, data);
@@ -202,7 +211,12 @@ export function TunnelSheet({
   });
 
   const nameField = (
-    <Field id="vpn-t-label" label="Name" hint="What this page and Home call it, like “Sweden” or “Work”." error={errors['label']}>
+    <Field
+      id="vpn-t-label"
+      label={tx('vpn-client', 'tunnelSheet.name')}
+      hint={tx('vpn-client', 'tunnelSheet.whatThisPageAndHomeCallIt')}
+      error={errors['label']}
+    >
       <Input
         id="vpn-t-label"
         value={t.label}
@@ -219,11 +233,11 @@ export function TunnelSheet({
 
   return (
     <EditorSheet
-      title={adding ? 'Add a tunnel' : labelOf(t)}
+      title={adding ? tx('vpn-client', 'page.addATunnel') : labelOf(t)}
       description={
         adding
-          ? 'Send chosen devices through a VPN provider’s server. Everything here can be checked before it’s saved.'
-          : `${kindName(t.kind)} · ${t.enabled ? (live?.word ?? 'On') : 'Off'}`
+          ? tx('vpn-client', 'tunnelSheet.sendChosenDevicesThroughAVPNProviders')
+          : `${kindName(t)} · ${t.enabled ? (live?.word ?? tx('vpn-client', 'conn.on.badge')) : tx('vpn-client', 'conn.off.badge')}`
       }
       focusSheet={!adding}
       onClose={onClose}
@@ -231,15 +245,15 @@ export function TunnelSheet({
         <>
           {!adding && (
             <Button variant="ghost" className="-ml-2 text-destructive hover:text-destructive" onClick={onRemove}>
-              <Trash2Icon /> Remove
+              <Trash2Icon /> {tx('vpn-client', 'remove.confirm')}
             </Button>
           )}
           {failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
           {failed === undefined && !valid && (
             <p className="text-xs text-muted-foreground">
               {missing.length > 0
-                ? `Still needed: ${new Intl.ListFormat('en-GB').format(missing)}.`
-                : 'Fix what’s marked to save.'}
+                ? tx('vpn-client', 'tunnelSheet.stillNeeded', { value: new Intl.ListFormat(formatLocale()).format(missing) })
+                : tx('vpn-client', 'tunnelSheet.fixWhatsMarkedToSave')}
             </p>
           )}
         </>
@@ -247,10 +261,10 @@ export function TunnelSheet({
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('vpn-client', 'import.cancel')}
           </Button>
           <Button disabled={!valid || submitting || !changed} onClick={settings.save}>
-            {adding ? 'Add tunnel' : 'Save'}
+            {adding ? tx('vpn-client', 'tunnelSheet.addTunnel') : tx('common', 'save')}
           </Button>
         </>
       }
@@ -262,14 +276,14 @@ export function TunnelSheet({
       )}
 
       {adding ? (
-        <SheetSection title="The provider’s file">
+        <SheetSection title={tx('vpn-client', 'tunnelSheet.theProvidersFile')}>
           <div className="flex flex-col gap-4 pt-2">
             {kinds.length > 1 && (
               <ChoiceCards
-                label="Kind of VPN"
+                label={tx('vpn-client', 'tunnelSheet.kindOfVPN')}
                 value={t.kind}
                 columns={2}
-                options={KINDS}
+                options={kinds}
                 onChange={(k) => {
                   setNotes({ notes: [], warn: [] });
                   setProfile(undefined);
@@ -286,9 +300,15 @@ export function TunnelSheet({
             ) : blank ? (
               <>
                 <WireGuardImport first onUse={readConfig} />
+                {/* the card above says so when there's a choice */}
+                {data.amneziawg === true && kinds.length === 1 && (
+                  <p className="text-xs text-muted-foreground">{tx('vpn', 'awg.import')}</p>
+                )}
                 {freeProfiles.length > 0 && (
                   <div className="flex flex-col gap-2">
-                    <span className="text-xs text-muted-foreground">Or start from a saved profile:</span>
+                    <span className="text-xs text-muted-foreground">
+                      {tx('vpn-client', 'tunnelSheet.orStartFromASavedProfile')}
+                    </span>
                     <div className="flex flex-wrap gap-1.5">
                       {freeProfiles.map((p) => (
                         <Button
@@ -312,7 +332,7 @@ export function TunnelSheet({
                 <span className="flex min-w-0 items-center gap-2">
                   <CheckIcon className="size-4 shrink-0 text-success" aria-hidden />
                   <span className="truncate">
-                    {chosen === undefined ? 'Read in: ' : `${chosen.name}: `}
+                    {chosen === undefined ? tx('vpn-client', 'tunnelSheet.readIn') : `${chosen.name}: `}
                     <span className="font-mono">{labelOf({ ...t, label: '' })}</span>
                   </span>
                 </span>
@@ -327,7 +347,7 @@ export function TunnelSheet({
                     update({ ...fresh, label: t.label, who: t.who, macs: t.macs, guests: t.guests });
                   }}
                 >
-                  Use another
+                  {tx('vpn-client', 'tunnelSheet.useAnother')}
                 </Button>
               </div>
             )}
@@ -336,7 +356,7 @@ export function TunnelSheet({
           </div>
         </SheetSection>
       ) : (
-        <SheetSection title="Connection">
+        <SheetSection title={tx('vpn-client', 'tunnelSheet.connection')}>
           {live !== undefined && (
             <div className="flex flex-col gap-1.5 pt-2">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -353,7 +373,11 @@ export function TunnelSheet({
           )}
           <div className="divide-y">
             {nameField}
-            <Field id="vpn-t-on" label="On" hint="Off keeps its settings: its devices go out directly meanwhile.">
+            <Field
+              id="vpn-t-on"
+              label={tx('vpn-client', 'answer.kill.on')}
+              hint={tx('vpn-client', 'tunnelSheet.offKeepsItsSettingsItsDevicesGo')}
+            >
               <Switch
                 id="vpn-t-on"
                 checked={t.enabled}
@@ -371,11 +395,11 @@ export function TunnelSheet({
           <WhoSection t={t} set={set} errors={errors} data={data} lost={lost} />
           <ProtectionSection t={t} set={set} errors={errors} data={data} />
           <SheetSection
-            title="The provider’s server"
+            title={tx('vpn-client', 'server.title')}
             description={
               t.kind === 'openvpn'
-                ? 'As its file gave it, kept on this router.'
-                : 'As its config gave it: change it here only if the provider says so.'
+                ? tx('vpn-client', 'tunnelSheet.asItsFileGaveItKeptOn')
+                : tx('vpn-client', 'tunnelSheet.asItsConfigGaveItChangeIt')
             }
           >
             {t.kind === 'openvpn' ? (
@@ -387,8 +411,8 @@ export function TunnelSheet({
           </SheetSection>
           {t.kind === 'wireguard' && (
             <SheetSection
-              title="Profiles"
-              description="Saved servers and settings, like “USA” and “France”: switch between them here."
+              title={tx('vpn-client', 'tunnelSheet.profiles')}
+              description={tx('vpn-client', 'tunnelSheet.savedServersAndSettingsLikeUSAAnd')}
               action={
                 naming ? undefined : (
                   <Button
@@ -400,7 +424,7 @@ export function TunnelSheet({
                     }}
                   >
                     <BookmarkPlusIcon />
-                    Save as a profile
+                    {tx('vpn-client', 'tunnelSheet.saveAsAProfile')}
                   </Button>
                 )
               }
@@ -418,7 +442,7 @@ export function TunnelSheet({
                 />
               )}
               {data.profiles.length === 0 ? (
-                !naming && <p className="pt-2 text-sm text-muted-foreground">None yet.</p>
+                !naming && <p className="pt-2 text-sm text-muted-foreground">{tx('vpn-client', 'tunnelSheet.noneYet')}</p>
               ) : (
                 <ul className="mt-2 flex flex-col divide-y border-y">
                   {data.profiles.map((p) => (
@@ -439,11 +463,11 @@ export function TunnelSheet({
                 </ul>
               )}
               {profile !== undefined && profile !== data.actives[t.name] && (
-                <p className="pt-2 text-xs text-muted-foreground">Save to switch the tunnel to it.</p>
+                <p className="pt-2 text-xs text-muted-foreground">{tx('vpn-client', 'tunnelSheet.saveToSwitchTheTunnelToIt')}</p>
               )}
             </SheetSection>
           )}
-          <SheetSection title={adding ? 'What this sets up' : 'What it sets up'}>
+          <SheetSection title={adding ? tx('vpn-client', 'setsUp.title') : tx('vpn-client', 'tunnelSheet.whatItSetsUp')}>
             <ul className="flex flex-col gap-2 pt-2">
               {describeTunnel(t, withTunnel(data.tunnels, t), data.direct, data).map((l) => (
                 <CheckItem key={l.text} yes={l.ok}>
@@ -452,10 +476,10 @@ export function TunnelSheet({
               ))}
             </ul>
             <p className="mt-3 border-t pt-3 text-xs text-muted-foreground">
-              It’s OpenWrt’s own setup, so LuCI shows each part under the name <span className="font-mono">{t.name}</span>:
-              Network → Interfaces, Network → Routing, Network → Firewall
-              {t.kind === 'openvpn' ? ', VPN → OpenVPN' : ''}
-              {data.sqm && t.shaper ? ' and Network → SQM QoS' : ''}.
+              {tx('vpn-client', 'tunnelSheet.itsOpenWrtsOwnSetupSoLuCIShows')} <span className="font-mono">{t.name}</span>
+              {tx('vpn-client', 'tunnelSheet.networkInterfacesNetworkRoutingNetworkFirewall')}
+              {t.kind === 'openvpn' ? tx('vpn-client', 'tunnelSheet.vPNOpenVPN') : ''}
+              {data.sqm && t.shaper ? tx('vpn-client', 'tunnelSheet.andNetworkSQMQoS') : ''}.
             </p>
           </SheetSection>
         </>
@@ -491,7 +515,7 @@ function WireGuardServer({
               setReplacing((r) => !r);
             }}
           >
-            {replacing ? 'Keep this config' : 'Use a new config'}
+            {replacing ? tx('vpn-client', 'tunnelSheet.keepThisConfig') : tx('vpn-client', 'tunnelSheet.useANewConfig')}
           </Button>
           {replacing && (
             <WireGuardImport
@@ -505,6 +529,12 @@ function WireGuardServer({
           )}
         </div>
       )}
+      {errors['awg'] !== undefined && (
+        <p role="alert" className="text-sm text-destructive">
+          {errors['awg']}
+        </p>
+      )}
+      {t.awg && <AwgParameters value={t.awg} />}
       <WireGuardFields t={t} set={set} errors={errors} />
     </div>
   );
@@ -535,8 +565,8 @@ function ProfileNamer({
     >
       <Field
         id="vpn-t-profile-name"
-        label="Profile name"
-        hint="Saves the tunnel as it is here, under a name: it’s then the profile the tunnel runs."
+        label={tx('vpn-client', 'tunnelSheet.profileName')}
+        hint={tx('vpn-client', 'tunnelSheet.savesTheTunnelAsItIsHere')}
         // a name not typed yet isn't an error, only not done
         error={name.trim() === '' ? undefined : error}
       >
@@ -554,10 +584,10 @@ function ProfileNamer({
       </Field>
       <div className="flex justify-end gap-2">
         <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
-          Cancel
+          {tx('vpn-client', 'import.cancel')}
         </Button>
         <Button type="submit" size="sm" disabled={error !== undefined || busy}>
-          Save the tunnel and the profile
+          {tx('vpn-client', 'tunnelSheet.saveTheTunnelAndTheProfile')}
         </Button>
       </div>
     </form>
@@ -587,23 +617,25 @@ function ProfileRow({
       <div className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-center gap-2 text-sm font-medium">
           <span className="truncate">{p.name}</span>
-          {current && <Badge variant="secondary">This tunnel’s</Badge>}
+          {current && <Badge variant="secondary">{tx('vpn-client', 'tunnelSheet.thisTunnels')}</Badge>}
         </span>
         <span className="truncate text-xs text-muted-foreground">
-          {elsewhere && where !== undefined ? `Runs in ${labelOf(where)}` : profileSummary(p, data)}
+          {elsewhere && where !== undefined
+            ? tx('vpn-client', 'tunnelSheet.runsIn', { value: labelOf(where) })
+            : profileSummary(p, data)}
         </span>
       </div>
       {!current && (
         <Button variant="outline" size="sm" disabled={elsewhere} onClick={onUse}>
-          Use
+          {tx('vpn-client', 'tunnelSheet.use')}
         </Button>
       )}
       <Button
         variant="ghost"
         size="icon"
         className="size-8 text-muted-foreground hover:text-destructive"
-        aria-label={`Delete the profile ${p.name}`}
-        title={`Delete ${p.name}`}
+        aria-label={tx('vpn-client', 'tunnelSheet.deleteTheProfile', { name: p.name })}
+        title={tx('vpn-client', 'tunnelSheet.delete', { name: p.name })}
         onClick={onDelete}
       >
         <Trash2Icon />

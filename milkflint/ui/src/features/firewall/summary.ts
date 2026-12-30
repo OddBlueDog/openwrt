@@ -1,9 +1,11 @@
+import { tx } from '@/i18n/core';
+import { formatLocale } from '@/i18n/intl';
 // The Firewall page's answer, worked out from the config: what the internet
 // can start connections to (the router itself, your devices), and whose
 // rules there are (yours, MilkFlint's other pages', OpenWrt's own). Also how
 // the rules table folds OpenWrt's standard rules away for a newcomer and
 // where a rule moves to when they're folded.
-import { type FirewallConfig, isBuiltIn, isDmz, isInternetForward, isInternetZone, managerOf, type Rule } from './model';
+import { type FirewallConfig, activeInternetForward, builtInRule, isDmz, isInternetZone, managerOf, type Rule } from './model';
 import { deviceRules } from '../device-control/model';
 
 /** Who made a rule: you, another MilkFlint page, or OpenWrt (its standard rules). */
@@ -11,7 +13,7 @@ export type Origin = 'own' | 'page' | 'openwrt';
 
 export function ruleOrigin(r: Rule): Origin {
   if (managerOf(r.section) !== undefined) return 'page';
-  return isBuiltIn(r) ? 'openwrt' : 'own';
+  return builtInRule(r) === undefined ? 'own' : 'openwrt';
 }
 
 /** A row of a chain in the rules table: a rule, or a run of OpenWrt's rules folded into one. */
@@ -86,19 +88,31 @@ export interface FirewallSummary {
   };
 }
 
+export type Inbound = 'router' | 'devices';
+
+/** Same path for the overview and its Review rules links. The list also
+ * shows disabled rules and denials so their order can be inspected. */
+export function inboundPath(r: Rule, wan: ReadonlySet<string>): Inbound | undefined {
+  if (r.src === undefined || (r.src !== '*' && !wan.has(r.src))) return undefined;
+  if (r.dest === undefined) return 'router';
+  return wan.has(r.dest) ? undefined : 'devices';
+}
+
 /** `upnp`: how many ports devices have opened, while UPnP is on. */
 export function firewallSummary(cfg: FirewallConfig, upnp = 0): FirewallSummary {
-  const wan = cfg.zones.filter(isInternetZone);
+  const active = cfg.zones.filter((z) => z.enabled);
+  const names = new Set(active.map((z) => z.name));
+  const wan = active.filter(isInternetZone);
   const wanNames = new Set(wan.map((z) => z.name));
-  const fromInternet = (r: Rule): boolean =>
-    r.enabled && r.target === 'ACCEPT' && r.src !== undefined && (r.src === '*' || wanNames.has(r.src));
-
-  const toRouter = cfg.rules.filter((r) => fromInternet(r) && r.dest === undefined);
-  const through = cfg.rules.filter((r) => fromInternet(r) && r.dest !== undefined && !wanNames.has(r.dest));
+  const accepted = cfg.rules.filter(
+    (r) => r.enabled && r.target === 'ACCEPT' && (r.dest === undefined || r.dest === '*' || names.has(r.dest)),
+  );
+  const toRouter = accepted.filter((r) => inboundPath(r, wanNames) === 'router');
+  const through = accepted.filter((r) => inboundPath(r, wanNames) === 'devices');
   const mine = (r: Rule): boolean => ruleOrigin(r) !== 'openwrt';
 
   const routerOpened = toRouter.filter(mine);
-  const allForwards = cfg.redirects.filter((r) => r.enabled && isInternetForward(r, cfg));
+  const allForwards = cfg.redirects.filter((r) => activeInternetForward(r, cfg));
   const forwards = allForwards.filter((r) => r.destIp !== undefined);
   const routerForwards = allForwards.length - forwards.length;
   const routerReach: Reach = wan.some((z) => z.input === 'ACCEPT')
@@ -109,9 +123,11 @@ export function firewallSummary(cfg: FirewallConfig, upnp = 0): FirewallSummary 
 
   const zones = [
     ...new Set([
-      ...cfg.forwardings.filter((f) => f.enabled && wanNames.has(f.src) && !wanNames.has(f.dest)).map((f) => f.dest),
+      ...cfg.forwardings
+        .filter((f) => f.enabled && wanNames.has(f.src) && !wanNames.has(f.dest) && (f.dest === '*' || names.has(f.dest)))
+        .map((f) => f.dest),
       ...(wan.length > 0 && cfg.defaults.forward === 'ACCEPT'
-        ? cfg.zones.filter((z) => !wanNames.has(z.name)).map((z) => z.name)
+        ? active.filter((z) => !wanNames.has(z.name)).map((z) => z.name)
         : []),
     ]),
   ];
@@ -148,8 +164,8 @@ export function firewallSummary(cfg: FirewallConfig, upnp = 0): FirewallSummary 
 /** "Allow-SSH", "Allow-SSH and Plex", "Allow-SSH, Plex and 2 more". */
 export function namesText(rules: readonly Rule[], max = 2): string {
   const names = rules.map((r) => r.name ?? r.label);
-  if (names.length <= max) return new Intl.ListFormat('en-GB').format(names);
-  return `${names.slice(0, max).join(', ')} and ${String(names.length - max)} more`;
+  if (names.length <= max) return new Intl.ListFormat(formatLocale()).format(names);
+  return tx('firewall', 'summary.andMore', { value: names.slice(0, max).join(', '), value2: String(names.length - max) });
 }
 
 export const plural = (n: number, one: string, many = `${one}s`): string => `${String(n)} ${n === 1 ? one : many}`;

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n';
 // Guest Wi-Fi's opening answer: each guest network, on or off (a switch that
 // applies at once), the name it broadcasts on which bands, the devices on it
 // now, its speed limit and the QR code to join, with Edit for every setting
@@ -18,9 +19,11 @@ import type { Radio } from './model';
 import { limitSummary, wifiSummary } from './summary';
 
 function devicesText(guests: readonly Guest[] | undefined, on: boolean): string {
-  if (!on) return 'Off the air';
+  if (!on) return tx('wifi-guest', 'overview.offAir');
   if (guests === undefined) return '…';
-  return guests.length === 0 ? 'No devices now' : `${String(guests.length)} device${guests.length === 1 ? '' : 's'} now`;
+  return guests.length === 0
+    ? tx('wifi-guest', 'overview.noDevices')
+    : tx('wifi-guest', 'overview.devices', { n: guests.length });
 }
 
 export function GuestList({
@@ -62,8 +65,14 @@ export function GuestList({
                 <span className="flex min-w-0 flex-col gap-1">
                   <span className="flex flex-wrap items-center gap-2">
                     <span className="font-medium">{label}</span>
-                    {f.wifi.enabled ? <Badge variant="success">On</Badge> : <Badge variant="outline">Off</Badge>}
-                    {f.wifi.enabled && f.wifi.hidden && <Badge variant="outline">Name hidden</Badge>}
+                    {f.wifi.enabled ? (
+                      <Badge variant="success">{tx('wifi-guest', 'overview.on')}</Badge>
+                    ) : (
+                      <Badge variant="outline">{tx('wifi-guest', 'summary.off')}</Badge>
+                    )}
+                    {f.wifi.enabled && f.wifi.hidden && (
+                      <Badge variant="outline">{tx('wifi-guest', 'overview.nameHidden')}</Badge>
+                    )}
                   </span>
                   <span className="text-sm break-words text-muted-foreground sm:truncate">
                     {wifiSummary(f, radios)}
@@ -77,7 +86,7 @@ export function GuestList({
                 <Switch
                   checked={f.wifi.enabled}
                   disabled={busy}
-                  aria-label={`${label} on`}
+                  aria-label={tx('wifi-guest', 'settings.switch', { label })}
                   onCheckedChange={(on) => {
                     onToggle(f.id, on);
                   }}
@@ -85,12 +94,12 @@ export function GuestList({
                 <Button
                   variant="outline"
                   size="sm"
-                  aria-label={`Edit ${label}`}
+                  aria-label={tx('wifi-guest', 'overview.edit', { label })}
                   onClick={() => {
                     onEdit(f.id);
                   }}
                 >
-                  <PencilIcon /> Edit
+                  <PencilIcon /> {tx('wifi-guest', 'overview.edit2')}
                 </Button>
               </div>
             </li>

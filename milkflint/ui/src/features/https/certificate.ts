@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the HTTPS page shows of the router's certificate, read from its DER
 // bytes (X.509, RFC 5280): who it names, the names it's for and how long it
 // is valid. Only the fields shown; anything that isn't a certificate of the
@@ -30,7 +31,7 @@ function tlv(b: Uint8Array, at: number, limit: number): Tlv {
   let p = at + 2;
   if ((len & 0x80) !== 0) {
     const n = len & 0x7f;
-    if (n === 0 || n > 3 || p + n > limit) throw new DerError('bad length');
+    if (n === 0 || n > 3 || p + n > limit) throw new DerError(tx('https', 'certificate.badLength'));
     len = 0;
     for (let i = 0; i < n; i++) len = len * 256 + (b[p++] ?? 0);
   }
@@ -50,7 +51,7 @@ function children(b: Uint8Array, parent: Tlv): Tlv[] {
 }
 
 function expect(t: Tlv | undefined, tag: number): Tlv {
-  if (t?.tag !== tag) throw new DerError(`expected tag ${tag.toString(16)}`);
+  if (t?.tag !== tag) throw new DerError(tx('https', 'certificate.expectedTag', { value: tag.toString(16) }));
   return t;
 }
 
@@ -87,10 +88,14 @@ function time(b: Uint8Array, t: Tlv): Date {
       : t.tag === GENERALIZED_TIME
         ? /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/.exec(s)
         : null;
-  if (m === null) throw new DerError(`bad time ${s}`);
+  if (m === null) throw new DerError(tx('https', 'certificate.badTime', { s }));
   const [, y = '', mo = '', d = '', h = '', mi = '', sec = ''] = m;
-  const year = t.tag === UTC_TIME ? (Number(y) >= 50 ? 1900 : 2000) + Number(y) : Number(y);
-  return new Date(Date.UTC(year, Number(mo) - 1, Number(d), Number(h), Number(mi), Number(sec)));
+  const year = t.tag === UTC_TIME ? (Number(y) >= 50 ? '19' : '20') + y : y;
+  const iso = `${year}-${mo}-${d}T${h}:${mi}:${sec}.000Z`;
+  const date = new Date(iso);
+  // Date rolls an impossible day or 24:00 into the following day.
+  if (date.toJSON() !== iso) throw new DerError(tx('https', 'certificate.badTime', { s }));
+  return date;
 }
 
 function commonName(b: Uint8Array, name: Tlv): string | undefined {
@@ -106,6 +111,7 @@ function commonName(b: Uint8Array, name: Tlv): string | undefined {
 
 function ipAddress(bytes: Uint8Array): string {
   if (bytes.length === 4) return Array.from(bytes).join('.');
+  if (bytes.length !== 16) throw new DerError('invalid IP address length');
   const groups: number[] = [];
   for (let i = 0; i + 1 < bytes.length; i += 2) groups.push(((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0));
   // the longest run of two or more zero groups becomes "::" (RFC 5952)
@@ -167,8 +173,14 @@ export function parseCertificate(der: Uint8Array): Certificate | undefined {
 
 /** Base64 (as the router sends the certificate) to bytes. */
 export function fromBase64(b64: string): Uint8Array {
-  const raw = atob(b64);
-  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+  try {
+    const raw = atob(b64);
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+  } catch (error) {
+    // An unreadable certificate must not hide the rest of Router access.
+    if (error instanceof DOMException && error.name === 'InvalidCharacterError') return new Uint8Array();
+    throw error;
+  }
 }
 
 /** A SHA-256 fingerprint as browsers show it: upper-case byte pairs with colons. */

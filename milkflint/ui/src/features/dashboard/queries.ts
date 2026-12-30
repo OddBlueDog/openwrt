@@ -10,7 +10,8 @@ import type { AdGuardStatus } from '../adguardhome/api';
 import { adguardQueries } from '../adguardhome/queries';
 import type { BanipStatus } from '../banip/api';
 import { banipQueries } from '../banip/queries';
-import { type DcStatus, getStatus as getDeviceControlStatus, pause, resume } from '../device-control/api';
+import type { DcStatus } from '../device-control/api';
+import { deviceControlQueries } from '../device-control/queries';
 import { ovpnStatusQuery, wgStatusQuery } from '../remote-access/queries';
 import type { Task } from '../schedules/model';
 import { loadVlans } from '../vlans/api';
@@ -18,7 +19,7 @@ import type { VlanData } from '../vlans/model';
 import { loadAllGuests } from '../wifi-guest/api';
 import { getHomeHistory, getLineSpeed, getSensorHistory, type HomeHistory, type SensorHistory, setLineSpeed } from './api';
 import { type ConnectionsSummary, readConnections } from './connections-summary';
-import { getReadings, NEIGHBORS_MS, type Neighbors, POLL_MS, type Readings } from './readings';
+import { getReadings, NEIGHBORS_MS, type Neighbors, POLL_MS, type Readings, READINGS_KEY } from './readings';
 import {
   loadPeople,
   loadTasks,
@@ -37,7 +38,7 @@ type Guests = Awaited<ReturnType<typeof loadAllGuests>>;
 
 export const dashboardQueries = {
   /** the router's readings, every 2 s */
-  readings: (): LiveQuery<Readings> => liveQuery(['dashboard', 'readings'], getReadings, POLL_MS),
+  readings: (): LiveQuery<Readings> => liveQuery(READINGS_KEY, getReadings, POLL_MS),
   /** two minutes of 2-second metrics recorded in RAM on the router (seeds Home and Wi-Fi charts on load and focus) */
   history: (): LiveQuery<HomeHistory | null> =>
     liveQuery(['dashboard', 'history'], () => getHomeHistory().catch(() => null), 60_000),
@@ -53,8 +54,8 @@ export const dashboardQueries = {
   connections: (every: Every<ConnectionsSummary>): LiveQuery<ConnectionsSummary> =>
     liveQuery(['dashboard', 'connections'], readConnections, every),
   deviceControl: (): RouterQuery<People> => settingsQuery(['dashboard', 'device-control'], loadPeople),
-  deviceControlStatus: (): LiveQuery<DcStatus> =>
-    liveQuery(['dashboard', 'device-control-status'], getDeviceControlStatus, 15_000),
+  /** shared with Device control's page, read every 15 s */
+  deviceControlStatus: (): LiveQuery<DcStatus> => deviceControlQueries.status(),
   tasks: (): RouterQuery<Task[]> => settingsQuery(['dashboard', 'tasks'], loadTasks),
   usage: (): LiveQuery<Usage | 'off' | 'missing'> => liveQuery(['dashboard', 'usage'], loadUsage, 60_000),
   /** the guest networks, as Subnets & VLANs and Guest Wi-Fi read them */
@@ -84,14 +85,5 @@ export function useSaveLineSpeed(): UseMutationResult<void, Error, LineSpeed> {
   return useMutation({
     mutationFn: setLineSpeed,
     onSuccess: () => client.invalidateQueries({ queryKey: dashboardQueries.lineSpeed().queryKey }),
-  });
-}
-
-/** Pause a device or group (Device control), or resume it; the widget's state reads again after. */
-export function usePauseDevice(): UseMutationResult<void, Error, { macs: readonly string[]; until: number | null | 'resume' }> {
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: ({ macs, until }) => (until === 'resume' ? resume(macs) : pause(macs, until)),
-    onSettled: () => client.invalidateQueries({ queryKey: dashboardQueries.deviceControlStatus().queryKey }),
   });
 }

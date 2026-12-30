@@ -1,6 +1,7 @@
 // Turning probe samples into a summary and a 0-100 score. Pure functions, so
 // the scoring is easy to check and tune. Rounds with an impossible time
 // (plausible.ts) are left out of every figure.
+import { tx } from '@/i18n/core';
 import type { Sample } from './api';
 import { possibleSamples } from './plausible';
 
@@ -128,9 +129,10 @@ export function summarize(all: readonly Sample[], gatewayAnswers?: boolean | nul
   return { probes, jitter, score, gatewaySilent, dnsLeftOut };
 }
 
+/** The score's word, read when called (while drawing). */
 export function rating(score: number): { label: string; tone: 'success' | 'warning' | 'destructive' } {
-  if (score >= 85) return { label: 'Excellent', tone: 'success' };
-  if (score >= 70) return { label: 'Good', tone: 'success' };
-  if (score >= 50) return { label: 'Fair', tone: 'warning' };
-  return { label: 'Poor', tone: 'destructive' };
+  if (score >= 85) return { label: tx('network-quality', 'rating.excellent'), tone: 'success' };
+  if (score >= 70) return { label: tx('network-quality', 'rating.good'), tone: 'success' };
+  if (score >= 50) return { label: tx('network-quality', 'rating.fair'), tone: 'warning' };
+  return { label: tx('network-quality', 'rating.poor'), tone: 'destructive' };
 }

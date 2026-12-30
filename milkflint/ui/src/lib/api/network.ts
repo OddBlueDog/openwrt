@@ -1,5 +1,6 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
-import { isIpv4 } from '@/lib/schemas';
+import { isIpv4, isMac } from '@/lib/schemas';
 import { call } from '@/lib/ubus';
 
 const address = z.object({ address: z.string(), mask: z.number() });
@@ -25,19 +26,53 @@ export type NetworkInterface = z.output<typeof interfaceSchema>;
 
 /** Why a PPPoE connection is down, from the code OpenWrt's ppp script reports. */
 export const PPP_ERRORS: Readonly<Record<string, string>> = {
-  AUTH_TOPEER_FAILED: 'Your provider refused the username or password.',
-  CONNECT_FAILED: 'No PPPoE server answered. Check the WAN cable, and whether your provider needs a VLAN ID.',
-  PEER_AUTH_FAILED: 'Your provider’s server didn’t prove who it is.',
-  NEGOTIATION_FAILED: 'Your provider answered, but the connection settings couldn’t be agreed.',
-  PEER_DEAD: 'Your provider stopped answering.',
-  HANGUP: 'Your provider ended the connection.',
+  get AUTH_TOPEER_FAILED(): string {
+    return tx('api', 'network.yourProviderRefusedTheUsernameOrPassword');
+  },
+  get CONNECT_FAILED(): string {
+    return tx('api', 'network.noPPPoEServerAnsweredCheckTheWAN');
+  },
+  get PEER_AUTH_FAILED(): string {
+    return tx('api', 'network.yourProvidersServerDidntProveWhoIt');
+  },
+  get NEGOTIATION_FAILED(): string {
+    return tx('api', 'network.yourProviderAnsweredButTheConnectionSettings');
+  },
+  get PEER_DEAD(): string {
+    return tx('api', 'network.yourProviderStoppedAnswering');
+  },
+  get HANGUP(): string {
+    return tx('api', 'network.yourProviderEndedTheConnection');
+  },
 };
 
 /** The code a stop leaves on an interface (pppd's): not something gone wrong. */
 export const USER_REQUEST = 'USER_REQUEST';
 
-export function getInterfaces(): Promise<NetworkInterface[]> {
-  return call('network.interface', 'dump', {}, z.object({ interface: z.array(interfaceSchema) })).then((r) => r.interface);
+/**
+ * A modem may have its own static addresses and dynamic _4 or _6 children.
+ * Keep both families visible under the modem's name, including their routes.
+ */
+export function withModemAddresses(interfaces: NetworkInterface[]): NetworkInterface[] {
+  return interfaces.map((i) => {
+    if (i.proto !== 'qmi' && i.proto !== 'mbim') return i;
+    const children = interfaces.filter((x) => x.up && (x.interface === `${i.interface}_4` || x.interface === `${i.interface}_6`));
+    if (children.length === 0) return i;
+    const all = [i, ...children];
+    return {
+      ...i,
+      'ipv4-address': all.flatMap((x) => x['ipv4-address'] ?? []),
+      'ipv6-address': all.flatMap((x) => x['ipv6-address'] ?? []),
+      'ipv6-prefix': all.flatMap((x) => x['ipv6-prefix'] ?? []),
+      route: all.flatMap((x) => x.route ?? []),
+      'dns-server': [...new Set(all.flatMap((x) => x['dns-server'] ?? []))],
+    };
+  });
+}
+
+export async function getInterfaces(): Promise<NetworkInterface[]> {
+  const r = await call('network.interface', 'dump', {}, z.object({ interface: z.array(interfaceSchema) }));
+  return withModemAddresses(r.interface);
 }
 
 const deviceSchema = z.object({
@@ -164,7 +199,16 @@ export function ipv4(iface: NetworkInterface | undefined): string | undefined {
   return a === undefined ? undefined : `${a.address}/${String(a.mask)}`;
 }
 
-const neighborSchema = z.object({ ip: z.string(), mac: z.string(), dev: z.string(), state: z.number() });
+const neighborSchema = z.object({
+  ip: z.string(),
+  mac: z.string(),
+  dev: z.string(),
+  state: z.number(),
+  // Newer routers also check the age of the confirmation and bridge traffic.
+  active: z.boolean().optional(),
+  // A radio may have learned this MAC before the station lists catch up.
+  via_wifi: z.boolean().optional(),
+});
 export type Neighbor = z.output<typeof neighborSchema>;
 
 /** IPv4 neighbours from the kernel, with their reachability state. */
@@ -178,7 +222,7 @@ const NUD_DELAY = 0x08;
 const NUD_PROBE = 0x10;
 
 export function isReachable(n: Neighbor): boolean {
-  return (n.state & (NUD_REACHABLE | NUD_DELAY | NUD_PROBE)) !== 0;
+  return n.active ?? (n.state & (NUD_REACHABLE | NUD_DELAY | NUD_PROBE)) !== 0;
 }
 
 const hintSchema = z.object({
@@ -198,6 +242,14 @@ export function getHostHints(): Promise<HostHints> {
 export function hintName(h: HostHint | undefined): string | undefined {
   const name = h?.name?.split('.')[0];
   return name === '' ? undefined : name;
+}
+
+/** One key for the kernel, Wi-Fi stations and imported DHCP records. */
+export const clientMac = (mac: string): string => mac.trim().toLowerCase().replaceAll('-', ':');
+
+/** A single device, including locally administered addresses, never a group. */
+export function validClientMac(mac: string): boolean {
+  return isMac(mac) && mac !== '00:00:00:00:00:00' && parseInt(mac.slice(0, 2), 16) % 2 === 0;
 }
 
 /**
@@ -234,9 +286,29 @@ export function wanIpv6(interfaces: readonly (NetworkInterface | undefined)[]): 
   };
 }
 
-/** The interfaces wanIpv6 reads, out of netifd's list. */
-export function wanInterfaces(interfaces: readonly NetworkInterface[]): NetworkInterface[] {
-  return ['wan6', 'wan_6', 'wan'].flatMap((name) => interfaces.filter((i) => i.interface === name));
+/**
+ * The interfaces wanIpv6 reads, out of netifd's list.
+ * When `preferred` is given (e.g. from `resolveUplinks`), those names come first
+ * together with their IPv6 siblings (`<name>6` / `<name>_6`), followed by the
+ * standard WAN interfaces and any Multi-WAN uplinks (`mfwan_lan*`, `wan_usb*`).
+ */
+export function wanInterfaces(interfaces: readonly NetworkInterface[], preferred?: readonly string[]): NetworkInterface[] {
+  const order: string[] = [];
+  const add = (name: string): void => {
+    if (!order.includes(name)) order.push(name);
+  };
+  for (const name of preferred ?? []) {
+    add(name);
+    if (!name.endsWith('6')) {
+      add(`${name}6`);
+      add(`${name}_6`);
+    }
+  }
+  for (const name of ['wan6', 'wan_6', 'wan']) add(name);
+  for (const i of interfaces) {
+    if (/^mfwan_lan\d+(?:6|_6)?$/.test(i.interface) || /^wan_usb(?:_6|_4)?$/.test(i.interface)) add(i.interface);
+  }
+  return order.flatMap((name) => interfaces.filter((i) => i.interface === name));
 }
 
 /** 24 -> "255.255.255.0". */

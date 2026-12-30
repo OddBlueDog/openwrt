@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A band's hold-back period (Wi-Fi 6): after the router has scheduled a
 // device's turn to send, the device may not try to send on its own again for
 // this long. It is the MU EDCA timer the access point announces, one per kind
@@ -43,9 +44,15 @@ export function holdBackValues(choice: HoldBack): Record<string, string | undefi
 }
 
 export const HOLD_BACK_LABELS: Record<HoldBack, string> = {
-  short: 'Shortest (8 ms)',
-  openwrt: 'OpenWrt’s default (2 seconds)',
-  custom: 'Custom (set elsewhere)',
+  get short(): string {
+    return tx('wifi', 'holdBack.short');
+  },
+  get openwrt(): string {
+    return tx('wifi', 'holdBack.openwrt');
+  },
+  get custom(): string {
+    return tx('wifi', 'holdBack.custom');
+  },
 };
 
 /** The choices offered: the two, and what's set now if it is neither */
@@ -54,21 +61,23 @@ export function holdBackChoices(now: HoldBack): HoldBack[] {
 }
 
 /** What the period is, for the setting's "Why?" */
-export const HOLD_BACK_WHAT =
-  'After the router has scheduled a Wi-Fi 6 device’s turn to send, the device may not try to send on its own again for this long.';
+export const holdBackWhatText = (): string => tx('wifi', 'holdBack.what');
 
 /** What a choice does, in a sentence */
 export function holdBackChoiceHint(choice: HoldBack): string {
   switch (choice) {
     case 'short':
-      return 'The shortest keeps a device’s sending from getting stuck while the router is busy.';
+      return tx('wifi', 'holdBack.short.hint');
     case 'openwrt':
-      return 'With this long a period, a busy router can leave a device’s sending stuck for a moment at a time.';
+      return tx('wifi', 'holdBack.openwrt.hint');
     case 'custom':
-      return 'The periods set on this radio aren’t one of the two choices; they are kept until you pick one.';
+      return tx('wifi', 'holdBack.custom.hint');
   }
 }
 
 export function holdBackHint(choice: HoldBack): string {
-  return `${HOLD_BACK_WHAT} ${holdBackChoiceHint(choice)} Changing it restarts this band’s network.`;
+  return tx('wifi', 'holdBack.changingItRestartsThisBandsNetwork', {
+    HOLD_BACK_WHAT: holdBackWhatText(),
+    value: holdBackChoiceHint(choice),
+  });
 }

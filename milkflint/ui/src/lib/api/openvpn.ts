@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // OpenVPN for the VPN pages: OpenWrt's own OpenVPN (/etc/config/openvpn and
 // its init, which runs one instance per enabled section), with what OpenWrt
 // has nowhere for from the router (milkflint.openvpn, the feature in
@@ -6,7 +7,7 @@
 // stored for a client tunnel. Also the .ovpn a device imports to connect home.
 import { z } from 'zod';
 import { call, UbusError, UbusStatus } from '@/lib/ubus';
-import { getConfig, type Section } from './uci';
+import { getConfig, missingConfig, type Section } from './uci';
 
 // ---- live state ----
 
@@ -87,32 +88,27 @@ export async function getOvpnStatus(): Promise<OvpnStatus> {
  * everywhere): a page that took it for "no OpenVPN" would delete OpenVPN's
  * other parts on its next save.
  */
-export async function getOpenvpnConfig(): Promise<Section[] | undefined> {
-  try {
-    return await getConfig('openvpn');
-  } catch (err) {
-    if (err instanceof UbusError && err.code === UbusStatus.notFound) return undefined;
-    throw err;
-  }
+export function getOpenvpnConfig(): Promise<Section[] | undefined> {
+  return getConfig('openvpn').catch(missingConfig);
 }
 
 /** What went wrong, in words, for a tunnel's or the server's line. */
 export function problemText(code: OvpnProblem): string {
   switch (code) {
     case 'auth':
-      return 'The server turned down the username or password.';
+      return tx('api', 'openvpn.theServerTurnedDownTheUsernameOr');
     case 'tls':
-      return 'The secure connection to the server didn’t complete.';
+      return tx('api', 'openvpn.theSecureConnectionToTheServerDidnt');
     case 'resolve':
-      return 'The server’s name couldn’t be looked up.';
+      return tx('api', 'openvpn.theServersNameCouldntBeLookedUp');
     case 'cert':
-      return 'The server’s certificate didn’t match the one in the config.';
+      return tx('api', 'openvpn.theServersCertificateDidntMatchTheOne');
     case 'cipher':
-      return 'The router and the server have no encryption in common.';
+      return tx('api', 'openvpn.theRouterAndTheServerHaveNo');
     case 'connect':
-      return 'The server didn’t answer.';
+      return tx('api', 'openvpn.theServerDidntAnswer');
     case 'other':
-      return 'OpenVPN stopped with an error.';
+      return tx('api', 'openvpn.openVPNStoppedWithAnError');
   }
 }
 
@@ -121,20 +117,21 @@ export function problemText(code: OvpnProblem): string {
 const failed = z.object({ error: z.string().optional() });
 
 function need<T>(v: T | undefined, what: string, error: string | undefined): T {
-  if (v === undefined) throw new Error(`The router couldn’t ${what} (${error ?? 'no answer'}).`);
+  if (v === undefined)
+    throw new Error(tx('api', 'openvpn.theRouterCouldnt', { what, value: error ?? tx('api', 'openvpn.noAnswer') }));
   return v;
 }
 
 /** The remote access server's certificates, made once; the name its certificate carries. */
 export async function serverSetup(server: string): Promise<string> {
   const res = await call('milkflint.openvpn', 'server_setup', { server }, failed.extend({ server_cn: z.string().optional() }));
-  return need(res.server_cn, 'set up the OpenVPN server’s certificates', res.error);
+  return need(res.server_cn, tx('api', 'openvpn.setUpTheOpenVPNServersCertificates'), res.error);
 }
 
 /** A device's certificate, key and tls-crypt-v2 key, signed by the server's own authority. */
 export async function deviceNew(server: string, device: string): Promise<void> {
   const res = await call('milkflint.openvpn', 'device_new', { server, device }, failed.extend({ ok: z.boolean().optional() }));
-  need(res.ok, 'make the device’s certificate', res.error);
+  need(res.ok, tx('api', 'openvpn.makeTheDevicesCertificate'), res.error);
 }
 
 export interface DeviceFiles {
@@ -167,7 +164,9 @@ export async function deviceFiles(server: string, device: string): Promise<Devic
     res.server_cn === undefined
   ) {
     if (res.error === 'missing') return undefined;
-    throw new Error(`The router couldn’t read the device’s certificate (${res.error ?? 'no answer'}).`);
+    throw new Error(
+      tx('api', 'openvpn.theRouterCouldntReadTheDevicesCertificate', { value: res.error ?? tx('api', 'openvpn.noAnswer') }),
+    );
   }
   return { ca: res.ca, cert: res.cert, key: res.key, tlsCryptV2: res.tls_crypt_v2, serverCn: res.server_cn };
 }
@@ -207,49 +206,49 @@ export interface Imported {
 
 /** Why the router refused a provider's file, in words: what to do about it, and where. */
 export function importErrorText(code: string, line?: number, file?: string): string {
-  const at = line === undefined ? '' : ` (line ${String(line)})`;
+  const at = line === undefined ? '' : tx('api', 'openvpn.line', { line: String(line) });
   switch (code) {
     case 'too-big':
-      return 'That file is too big for an OpenVPN config.';
+      return tx('api', 'openvpn.thatFileIsTooBigForAn');
     case 'not-text':
-      return 'That isn’t a text file: choose the provider’s .ovpn or .conf.';
+      return tx('api', 'openvpn.thatIsntATextFileChooseThe');
     case 'no-remote':
-      return 'It names no server to connect to (no “remote” line).';
+      return tx('api', 'openvpn.itNamesNoServerToConnectTo');
     case 'bad-remote':
-      return `One of its servers isn’t a hostname or address with a port${at}.`;
+      return tx('api', 'openvpn.oneOfItsServersIsntAHostname', { at });
     case 'too-many-remotes':
-      return 'It lists more servers than OpenVPN takes (64). Use one of the provider’s smaller files.';
+      return tx('api', 'openvpn.itListsMoreServersThanOpenVPNTakes');
     case 'connection':
-      return `Each <connection> block needs exactly one server${at}.`;
+      return tx('api', 'openvpn.connection', { block: '<connection>', at });
     case 'proto':
-      return `It asks for a protocol a client can’t use${at}: OpenVPN clients take udp or tcp-client.`;
+      return tx('api', 'openvpn.itAsksForAProtocolAClient', { at });
     case 'port':
-      return `Its port isn’t a number from 1 to 65535${at}.`;
+      return tx('api', 'openvpn.itsPortIsntANumberFrom1', { at });
     case 'static-key':
-      return 'It uses a static key (“secret”), which OpenVPN no longer supports. Ask your provider for a current config.';
+      return tx('api', 'openvpn.itUsesAStaticKeySecretWhich');
     case 'tap':
-      return 'It’s for a “tap” (bridged) VPN; the router sends devices through “tun” tunnels only.';
+      return tx('api', 'openvpn.itsForATapBridgedVPNThe');
     case 'missing-file':
       return file === undefined
-        ? 'It refers to a file that wasn’t chosen with it (a certificate or key). Choose the .ovpn and its files together.'
-        : `It needs ${file}, which wasn’t chosen with it. Choose the .ovpn and its files together.`;
+        ? tx('api', 'openvpn.itRefersToAFileThatWasnt')
+        : tx('api', 'openvpn.itNeedsWhichWasntChosenWithIt', { file });
     case 'too-many-files':
-      return 'That’s more files than one config uses (16 at most).';
+      return tx('api', 'openvpn.thatsMoreFilesThanOneConfigUses');
     case 'bad-file':
       return file === undefined
-        ? `Part of it isn’t a certificate or key the router can keep${at}.`
-        : `${file} isn’t a certificate or key the router can keep.`;
+        ? tx('api', 'openvpn.partOfItIsntACertificateOr', { at })
+        : tx('api', 'openvpn.isntACertificateOrKeyTheRouter', { file });
     case 'bad-block':
-      return `One of its inline blocks (<ca>, <cert>…) isn’t closed${at}.`;
+      return tx('api', 'openvpn.badBlock', { ca: '<ca>', cert: '<cert>', at });
     case 'proxy-auth':
-      return `It reads proxy credentials from a file${at}: put them inline in <http-proxy-user-pass> instead.`;
+      return tx('api', 'openvpn.proxyAuth', { block: '<http-proxy-user-pass>', at });
     case 'quote':
     case 'backslash':
     case 'too-many-args':
     case 'long-line':
-      return `OpenVPN couldn’t read one of its lines${at}: a quote isn’t closed, or the line is too long.`;
+      return tx('api', 'openvpn.openVPNCouldntReadOneOfItsLines', { at });
     default:
-      return `The router couldn’t read it (${code}).`;
+      return tx('api', 'openvpn.theRouterCouldntReadIt', { code });
   }
 }
 
@@ -260,7 +259,7 @@ export function importErrorText(code: string, line?: number, file?: string): str
  */
 export async function clientImport(tunnel: string, config: string, files: Record<string, string> = {}): Promise<Imported> {
   const res = await call('milkflint.openvpn', 'client_import', { tunnel, config, files }, importSchema);
-  if (res.path === undefined) throw new Error(importErrorText(res.error ?? 'no answer', res.line, res.file));
+  if (res.path === undefined) throw new Error(importErrorText(res.error ?? tx('api', 'openvpn.noAnswer'), res.line, res.file));
   return {
     path: res.path,
     remotes: res.remotes,

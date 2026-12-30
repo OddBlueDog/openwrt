@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The DNS page's settings and the UCI changes that make them: what dnsmasq
 // and dnsproxy forward to, the devices' DNS server, the redirects that
 // catch devices with their own DNS, and the rule that blocks their own DNS
@@ -41,6 +42,9 @@ const CACHE_BYTES = '4194304';
 
 /** How many answers dnsmasq keeps unless told otherwise on this page. */
 export const DEFAULT_CACHE_SIZE = '1000';
+
+/** UCI identifiers shared by the record editor and its help text. */
+export const localNameSection = { config: 'dhcp', type: 'domain' } as const;
 const MAX_CACHE_SIZE = 100_000;
 
 /** The record types in dnsmasq's cache_rr list, whose entries may be comma lists. */
@@ -186,9 +190,9 @@ export function serverZerosError(mode: Mode, v: string): string | undefined {
 
 /** A custom server's problem as typed: plain, a list of addresses; encrypted, one address. */
 function customError(mode: 'static' | 'encrypted', v: string): string | undefined {
-  if (mode === 'encrypted') return isEncryptedUrl(v) ? undefined : (serverZerosError(mode, v) ?? ENCRYPTED_URL);
+  if (mode === 'encrypted') return isEncryptedUrl(v) ? undefined : (serverZerosError(mode, v) ?? encryptedUrlText());
   const ips = splitList(v);
-  return ips.length === 0 ? ADDRESS_LIST : addressListError(ips, isAddress, ADDRESS_LIST);
+  return ips.length === 0 ? addressListText() : addressListError(ips, isAddress, addressListText());
 }
 
 /** A private address: on your own network (RFC 1918, link-local, unique-local IPv6). */
@@ -239,8 +243,8 @@ const NAME = /^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Z
 
 type FormErrors = Partial<Record<'custom' | 'others' | 'domain' | 'cacheSize' | 'ownIpv4' | 'ownIpv6', string>>;
 
-const ADDRESS_LIST = 'One or more IP addresses, separated by commas.';
-const ENCRYPTED_URL = 'An address starting https://, h3://, tls://, quic:// or sdns://.';
+const addressListText = (): string => tx('dns', 'validate.addressList');
+const encryptedUrlText = (): string => tx('dns', 'model.anAddressStartingHttpsH3TlsQuic');
 
 /** The form's checks against the settings as loaded (the router's address and network, for your own DNS server). */
 export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
@@ -256,7 +260,8 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
       const custom = f.provider === 'custom' ? customError(mode, f.custom) : undefined;
       if (custom !== undefined) issue(['custom'], custom);
       if (f.pair !== 'one') {
-        if (f.others.length + 1 > MAX_SERVERS) issue(['others'], `Up to ${String(MAX_SERVERS)} servers.`);
+        if (f.others.length + 1 > MAX_SERVERS)
+          issue(['others'], tx('dns', 'model.upToServers', { MAX_SERVERS: String(MAX_SERVERS) }));
         // each provider once, each custom address once
         const providersSeen: string[] = f.provider === 'custom' ? [] : [f.provider];
         const customsSeen = f.provider === 'custom' ? [splitList(f.custom).join(',')] : [];
@@ -265,28 +270,30 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
             const same = splitList(o.custom).join(',');
             const bad = customError(mode, o.custom);
             if (bad !== undefined) issue(['others', i], bad);
-            else if (customsSeen.includes(same)) issue(['others', i], 'This server is in the list already.');
+            else if (customsSeen.includes(same)) issue(['others', i], tx('dns', 'model.thisServerIsInTheListAlready'));
             customsSeen.push(same);
           } else {
-            if (providersSeen.includes(o.provider))
-              issue(['others', i], 'Pick another provider: an outage usually takes all of one provider’s servers down together.');
+            if (providersSeen.includes(o.provider)) issue(['others', i], tx('dns', 'validate.sameProvider'));
             providersSeen.push(o.provider);
           }
         });
       }
     }
-    if (!NAME.test(f.domain)) issue(['domain'], 'Enter a local domain, e.g. lan or home.arpa.');
+    if (!NAME.test(f.domain)) issue(['domain'], tx('dns', 'model.enterALocalDomainEGLan'));
     if (
       f.cacheOn &&
       f.cacheSize !== '' &&
       (!/^\d+$/.test(f.cacheSize) || Number(f.cacheSize) < 1 || Number(f.cacheSize) > MAX_CACHE_SIZE)
     ) {
-      issue(['cacheSize'], `A whole number from 1 to ${String(MAX_CACHE_SIZE)}, or empty for ${DEFAULT_CACHE_SIZE}.`);
+      issue(
+        ['cacheSize'],
+        tx('dns', 'model.aWholeNumberFrom1ToOr', { MAX_CACHE_SIZE: String(MAX_CACHE_SIZE), DEFAULT_CACHE_SIZE }),
+      );
     }
     f.records.forEach((r, i) => {
-      if (!NAME.test(r.name)) issue(['records', i], 'Enter a host name, e.g. nas or printer.home.');
+      if (!NAME.test(r.name)) issue(['records', i], tx('dns', 'validate.recordName'));
       else {
-        const bad = ipv4Error(r.ip, 'Enter an IPv4 address.');
+        const bad = ipv4Error(r.ip, tx('dns', 'validate.recordIp'));
         if (bad !== undefined) issue(['records', i], bad);
       }
     });
@@ -462,7 +469,7 @@ export function toChanges(f: DnsForm, data: DnsData): Change[] {
   for (const r of f.records) {
     changes.push(
       r.section === undefined
-        ? { op: 'add', config: 'dhcp', type: 'domain', values: { name: r.name, ip: r.ip } }
+        ? { op: 'add', ...localNameSection, values: { name: r.name, ip: r.ip } }
         : { op: 'set', config: 'dhcp', section: r.section, values: { name: r.name, ip: r.ip } },
     );
   }

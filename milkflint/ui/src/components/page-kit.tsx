@@ -80,7 +80,7 @@ export function GoLink({ to, children, className }: { to: PageLink; children: Re
 
 export interface ChoiceOption<T extends string> {
   value: T;
-  label: string;
+  label: ReactNode;
   /** a line on what it means */
   hint?: ReactNode;
   icon?: LucideIcon;

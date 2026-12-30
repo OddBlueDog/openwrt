@@ -4,6 +4,8 @@
 // is a job that's switched off: LuCI's Scheduled Tasks and the Scheduled
 // tasks page both show it so. Then each job's times: when it next runs, and
 // in words. Plain data, so the tests check it.
+import { tx } from '@/i18n/core';
+import { dateTimeFormat, listFormat } from '@/i18n/intl';
 
 export type Fields = readonly [string, string, string, string, string];
 
@@ -39,7 +41,7 @@ const MONTH: FieldSpec = {
 // 7 is Sunday too
 const DOW: FieldSpec = { min: 0, max: 7, names: ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] };
 const SPECS = [MINUTE, HOUR, DOM, MONTH, DOW] as const;
-const FIELD_NAMES = ['minute', 'hour', 'day of the month', 'month', 'day of the week'] as const;
+const FIELD_ERRORS = ['cron.error.minute', 'cron.error.hour', 'cron.error.dom', 'cron.error.month', 'cron.error.dow'] as const;
 
 function value(s: string, spec: FieldSpec): number | undefined {
   if (/^\d+$/.test(s)) {
@@ -79,13 +81,14 @@ const JOB = /^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S.*)$/;
 
 /** A job's text: its fields and command, or why cron won't read it. */
 function parseJob(text: string): { job: Omit<Job, 'enabled'> } | { error: string } {
-  if (text.startsWith('@')) return { error: 'this router’s cron doesn’t take @ words (like @daily): write the five times' };
+  if (text.startsWith('@')) return { error: tx('schedules', 'cron.error.atWords') };
   const m = JOB.exec(text);
-  if (m === null) return { error: 'a job is five times (minute, hour, day, month, weekday) then the command' };
+  if (m === null) return { error: tx('schedules', 'cron.error.format') };
   const fields = [m[1], m[2], m[3], m[4], m[5]].map((f) => f ?? '') as unknown as Fields;
   for (const [i, f] of fields.entries()) {
     const spec = SPECS[i];
-    if (spec === undefined || parseField(f, spec) === undefined) return { error: `“${f}” isn’t a ${FIELD_NAMES[i] ?? 'time'}` };
+    if (spec === undefined || parseField(f, spec) === undefined)
+      return { error: tx('schedules', FIELD_ERRORS[i] ?? 'cron.error.time', { value: f }) };
   }
   return { job: { fields, command: (m[6] ?? '').trim() } };
 }
@@ -179,15 +182,26 @@ export function nextTime(t: Times, localtime: number): number | undefined {
 
 // ---- In words ----
 
-export const DAYS = [
-  { n: 1, label: 'Mon', name: 'Monday' },
-  { n: 2, label: 'Tue', name: 'Tuesday' },
-  { n: 3, label: 'Wed', name: 'Wednesday' },
-  { n: 4, label: 'Thu', name: 'Thursday' },
-  { n: 5, label: 'Fri', name: 'Friday' },
-  { n: 6, label: 'Sat', name: 'Saturday' },
-  { n: 0, label: 'Sun', name: 'Sunday' },
-] as const;
+/** A day of the week by cron's number (0 Sunday), as the language shown writes it: "Mon", "Monday". */
+function weekday(n: number, style: 'short' | 'long'): string {
+  // 1 January 2023 was a Sunday
+  return dateTimeFormat({ weekday: style, timeZone: 'UTC' }).format(new Date(Date.UTC(2023, 0, 1 + n)));
+}
+
+/** A day with its names read when they're shown (getters: never spread one). */
+function day(n: number): { readonly n: number; readonly label: string; readonly name: string } {
+  return {
+    n,
+    get label() {
+      return weekday(n, 'short');
+    },
+    get name() {
+      return weekday(n, 'long');
+    },
+  };
+}
+
+export const DAYS = [day(1), day(2), day(3), day(4), day(5), day(6), day(0)] as const;
 
 const pad = (n: number): string => String(n).padStart(2, '0');
 
@@ -198,20 +212,17 @@ export function clock(h: number, m: number): string {
 
 /** "every day", "on weekdays", "at weekends", "on Mon, Wed" (cron's numbering, 0 Sunday) */
 export function describeDays(d: readonly number[]): string {
-  if (d.length === 0 || d.length === 7) return 'every day';
+  if (d.length === 0 || d.length === 7) return tx('schedules', 'days.everyDay');
   const set = new Set(d);
-  if (set.size === 5 && [1, 2, 3, 4, 5].every((n) => set.has(n))) return 'on weekdays';
-  if (set.size === 2 && set.has(0) && set.has(6)) return 'at weekends';
-  return `on ${DAYS.filter((x) => set.has(x.n))
-    .map((x) => x.label)
-    .join(', ')}`;
+  if (set.size === 5 && [1, 2, 3, 4, 5].every((n) => set.has(n))) return tx('schedules', 'days.weekdays');
+  if (set.size === 2 && set.has(0) && set.has(6)) return tx('schedules', 'days.weekends');
+  const names = DAYS.filter((x) => set.has(x.n)).map((x) => x.label);
+  return tx('schedules', 'days.some', { days: listFormat({ type: 'unit', style: 'short' }).format(names) });
 }
 
-/** "1st", "2nd", "11th", "23rd" */
+/** "1st", "2nd", "11th", "23rd" (in the language shown) */
 export function ordinal(n: number): string {
-  const teen = n % 100 >= 11 && n % 100 <= 13;
-  const suffix = teen ? 'th' : n % 10 === 1 ? 'st' : n % 10 === 2 ? 'nd' : n % 10 === 3 ? 'rd' : 'th';
-  return `${String(n)}${suffix}`;
+  return tx('schedules', 'cron.ordinal', { n });
 }
 
 /** Evenly spaced from the field's start: "*\/15" and "0,15,30,45" are every 15. */
@@ -231,30 +242,38 @@ function every(values: readonly number[], size: number): number | undefined {
 export function describeTimes(fields: Fields): string {
   const t = timesOf(fields);
   if (t === undefined) return fields.join(' ');
-  const raw = `at the times “${fields.join(' ')}”`;
+  const raw = tx('schedules', 'times.raw', { fields: fields.join(' ') });
   if (t.months.length !== 12) return raw;
-  const days =
-    t.domAll && t.dowAll
-      ? 'every day'
-      : t.domAll
-        ? describeDays(t.dows)
-        : t.dowAll && t.doms.length === 1
-          ? `on the ${ordinal(t.doms[0] ?? 1)} of the month`
-          : undefined;
+  const everyDay = t.domAll && t.dowAll;
+  const days = everyDay
+    ? tx('schedules', 'days.everyDay')
+    : t.domAll
+      ? describeDays(t.dows)
+      : t.dowAll && t.doms.length === 1
+        ? tx('schedules', 'days.monthly', { day: t.doms[0] ?? 1 })
+        : undefined;
   if (days === undefined) return raw;
-  const daily = days === 'every day' ? '' : ` ${days}`;
   const minuteStep = every(t.minutes, 60);
-  if (t.hours.length === 24 && t.minutes.length === 60) return `every minute${daily}`;
-  if (t.hours.length === 24 && minuteStep !== undefined) return `every ${String(minuteStep)} minutes${daily}`;
+  if (t.hours.length === 24 && t.minutes.length === 60)
+    return everyDay ? tx('schedules', 'times.everyMinute') : tx('schedules', 'times.everyMinute.days', { days });
+  if (t.hours.length === 24 && minuteStep !== undefined) {
+    return everyDay
+      ? tx('schedules', 'times.everyMinutes', { n: minuteStep })
+      : tx('schedules', 'times.everyMinutes.days', { n: minuteStep, days });
+  }
   if (t.minutes.length !== 1) return raw;
-  const m = t.minutes[0] ?? 0;
+  const minute = pad(t.minutes[0] ?? 0);
   const hourStep = every(t.hours, 24);
-  if (t.hours.length === 24) return `every hour at :${pad(m)}${daily}`;
-  if (hourStep !== undefined) return `every ${String(hourStep)} hours at :${pad(m)}${daily}`;
+  if (t.hours.length === 24)
+    return everyDay ? tx('schedules', 'times.everyHour', { minute }) : tx('schedules', 'times.everyHour.days', { minute, days });
+  if (hourStep !== undefined) {
+    return everyDay
+      ? tx('schedules', 'times.everyHours', { n: hourStep, minute })
+      : tx('schedules', 'times.everyHours.days', { n: hourStep, minute, days });
+  }
   if (t.hours.length <= 4) {
-    const times = t.hours.map((h) => clock(h, m));
-    const list = times.length === 1 ? times[0] : `${times.slice(0, -1).join(', ')} and ${times.at(-1) ?? ''}`;
-    return `at ${list ?? ''} ${days}`;
+    const times = listFormat({ type: 'conjunction' }).format(t.hours.map((h) => clock(h, t.minutes[0] ?? 0)));
+    return tx('schedules', 'times.at', { times, days });
   }
   return raw;
 }

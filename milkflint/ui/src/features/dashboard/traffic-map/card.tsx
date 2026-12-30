@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The traffic map: what's flowing now between the internet, the router and
 // each device, both ways. The ball is the internet, the two tubes are the
 // line, as full as it is, and the stone in the middle is the router: Smart
@@ -130,9 +132,9 @@ const PILL =
 
 /** Down and up now, both whenever anything's moving, or that nothing is; `pair` says their unit once, where there's little room. */
 function Rates({ down, up, pair = false }: { down: number | undefined; up: number | undefined; pair?: boolean }): ReactElement {
-  if (down === undefined && up === undefined) return <>Measuring…</>;
+  if (down === undefined && up === undefined) return <>{tx('dashboard', 'resp.measuring')}</>;
   const [d, u] = [down ?? 0, up ?? 0];
-  if (d < IDLE_BPS && u < IDLE_BPS) return <>Idle</>;
+  if (d < IDLE_BPS && u < IDLE_BPS) return <>{tx('dashboard', 'card.idle')}</>;
   const p = pair ? formatBitratePair(d, u) : { down: formatBitrate(d), up: formatBitrate(u) };
   return (
     <>
@@ -189,17 +191,33 @@ type Over = { kind: 'device' | 'branch'; key: string } | { kind: 'more' } | unde
 
 /** What's known of the devices on a cable while none of them has a row. */
 type Cable = 'idle' | 'waiting' | 'unknown';
-const CABLE_SAYS: Readonly<Record<Cable, string>> = { idle: 'Idle', waiting: 'Measuring…', unknown: 'Traffic not measured' };
+const CABLE_SAYS: Readonly<Record<Cable, string>> = {
+  get idle(): string {
+    return tx('dashboard', 'card.idle');
+  },
+  get waiting(): string {
+    return tx('dashboard', 'resp.measuring');
+  },
+  get unknown(): string {
+    return tx('dashboard', 'card.trafficNotMeasured');
+  },
+};
 const CABLE_LIST: Readonly<Record<Cable, string>> = {
-  idle: 'No device on Ethernet is using the router right now.',
-  waiting: 'Measuring the devices on Ethernet…',
-  unknown: 'Traffic from devices on Ethernet isn’t measured.',
+  get idle(): string {
+    return tx('dashboard', 'card.noDeviceOnEthernetIsUsingThe');
+  },
+  get waiting(): string {
+    return tx('dashboard', 'card.measuringTheDevicesOnEthernet');
+  },
+  get unknown(): string {
+    return tx('dashboard', 'card.trafficFromDevicesOnEthernetIsntMeasured');
+  },
 };
 
 /** What the empty list says, never at odds with the boxes beside it. */
 function nobody(only: Branch | undefined, branches: readonly Branch[], cable: Cable): string {
-  if (only?.wifi === true) return `No devices on ${only.label} right now.`;
-  return branches.some((b) => b.key === CABLE) ? CABLE_LIST[cable] : 'No devices are online right now.';
+  if (only?.wifi === true) return tx('dashboard', 'card.noDevicesOnRightNow', { label: only.label });
+  return branches.some((b) => b.key === CABLE) ? CABLE_LIST[cable] : tx('dashboard', 'clientsCard.noDevicesAreOnlineRightNow');
 }
 
 /** What Smart Queue has turned back lately, reading by reading. */
@@ -266,7 +284,7 @@ function litBy(over: Over, devices: readonly MapDevice[], hidden: ReadonlySet<st
 
 export function TrafficMapCard({ d, live, ap }: { d: Dashboard; live: Polled<Live>; ap: boolean }): ReactElement {
   const { ref, room } = useRoom();
-  const wired = useWiredRates(!ap);
+  const wired = useWiredRates(!ap && d.wifiIncomplete !== true);
   const typed = useQuery(dashboardQueries.lineSpeed()).data;
   const [over, setOver] = useState<Over>();
   const [all, setAll] = useState(false);
@@ -301,25 +319,25 @@ export function TrafficMapCard({ d, live, ap }: { d: Dashboard; live: Polled<Liv
     <Widget
       // the switch's height, there or not: the map would move as it comes and goes with the number of devices
       className="**:data-[slot=widget-aside]:min-h-6.5"
-      description="Live, to and from each device."
+      description={tx('dashboard', 'card.liveToAndFromEachDevice')}
       aside={
         <>
           <Legend queue={queueNow(d, ap).on} />
           {room !== undefined && (devices.length > slots || all) && (
             <Segmented
               size="xs"
-              label="Which devices"
+              label={tx('dashboard', 'clientsCard.whichDevices')}
               value={all ? 'all' : 'busiest'}
               options={[
-                { value: 'busiest', label: 'Busiest' },
-                { value: 'all', label: `All ${formatNumber(devices.length)}` },
+                { value: 'busiest', label: tx('dashboard', 'card.busiest') },
+                { value: 'all', label: tx('dashboard', 'card.all', { value: formatNumber(devices.length) }) },
               ]}
               onChange={(v) => {
                 setAll(v === 'all');
               }}
             />
           )}
-          <WidgetLink to={pageLink('clients')}>All devices</WidgetLink>
+          <WidgetLink to={pageLink('clients')}>{tx('dashboard', 'clients.allDevices')}</WidgetLink>
         </>
       }
     >
@@ -647,7 +665,11 @@ function TrafficMap({
             {pool === 0 ? (
               <p className="absolute inset-0 flex items-center text-sm text-muted-foreground">{nobody(only, branches, cable)}</p>
             ) : null}
-            <ul aria-label="Devices" className="relative" style={{ width: layout.list.w, height: layout.list.content }}>
+            <ul
+              aria-label={tx('dashboard', 'glance.devices')}
+              className="relative"
+              style={{ width: layout.list.w, height: layout.list.content }}
+            >
               {[...rows, ...hidden].map((x) => (
                 <DeviceRow
                   key={x.key}
@@ -687,7 +709,9 @@ function TrafficMap({
                     <ChevronDownIcon aria-hidden="true" className="size-4 text-muted-foreground" />
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-sm font-medium">{formatNumber(more.count)} more</span>
+                    <span className="truncate text-sm font-medium">
+                      <T ns="dashboard" k="card.more" values={{ value: formatNumber(more.count) }} />
+                    </span>
                     <span className="flex gap-x-2 truncate text-xs text-muted-foreground tabular">
                       <Rates down={more.down} up={more.up} pair={layout.kind === 'narrow' || layout.list.w < PAIR_W} />
                     </span>
@@ -756,16 +780,14 @@ function BranchPlace({
           {b.label}
         </span>
         {b.count > 0 && (
-          <span className="text-xs/4 text-muted-foreground tabular">
-            {formatNumber(b.count)} {b.count === 1 ? 'device' : 'devices'}
-          </span>
+          <span className="text-xs/4 text-muted-foreground tabular">{tx('dashboard', 'guest.devices', { count: b.count })}</span>
         )}
         {b.broken ? (
           <span className="flex items-center gap-1.5 text-xs/4 text-muted-foreground">
-            <Dot tone="destructive" /> Down
+            <Dot tone="destructive" /> {tx('dashboard', 'state.down')}
           </span>
         ) : b.count === 0 ? (
-          <span className="text-xs/4 text-muted-foreground">No devices</span>
+          <span className="text-xs/4 text-muted-foreground">{tx('dashboard', 'vpnState.noDevices')}</span>
         ) : state !== undefined ? (
           <span className="text-xs/4 whitespace-nowrap text-muted-foreground">{state}</span>
         ) : (
@@ -773,10 +795,14 @@ function BranchPlace({
         )}
       </TooltipTrigger>
       <TooltipContent side="top" className="text-pretty">
-        <p className="flex gap-x-3 font-medium tabular">{state ?? (b.count === 0 ? `No devices on ${b.label}` : rates)}</p>
+        <p className="flex gap-x-3 font-medium tabular">
+          {state ?? (b.count === 0 ? tx('dashboard', 'card.noDevicesOn', { label: b.label }) : rates)}
+        </p>
         <p className="mt-0.5 opacity-80">
-          {on ? 'Press to show every device.' : `Press to show only the devices on ${b.label}.`}
-          {b.wifi ? '' : ' They update every 10 seconds or so.'}
+          {on
+            ? tx('dashboard', 'card.pressToShowEveryDevice')
+            : tx('dashboard', 'card.pressToShowOnlyTheDevicesOn', { label: b.label })}
+          {b.wifi ? '' : tx('dashboard', 'card.theyUpdateEvery10SecondsOrSo')}
         </p>
       </TooltipContent>
     </Tooltip>

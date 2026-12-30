@@ -11,8 +11,9 @@
 // changes besides: hardware offloading forwards past every queue, so a
 // limit turns it off, WED as for a subnet's limit and the firewall's
 // hardware flow offloading as Smart Queue does.
-import { inSubnet, prefixLength } from '@/lib/api/network';
+import { clientMac, inSubnet, prefixLength } from '@/lib/api/network';
 import { bool, type Change, type Section, str } from '@/lib/api/uci';
+import { isMac } from '@/lib/schemas';
 import { EXTRA_IDS, type ExtraId, extraBridge, extraLabels } from '../networks';
 
 export const LIMIT_TYPE = 'speed_limit';
@@ -42,8 +43,8 @@ export function readLimits(milkflint: readonly Section[]): Map<string, DeviceLim
   const out = new Map<string, DeviceLimit>();
   for (const s of milkflint) {
     if (s['.type'] !== LIMIT_TYPE) continue;
-    const mac = str(s, 'mac')?.trim().toLowerCase().replace(/-/g, ':');
-    if (mac === undefined || !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac) || out.has(mac)) continue;
+    const mac = clientMac(str(s, 'mac') ?? '');
+    if (!isMac(mac) || out.has(mac)) continue;
     const limit = { section: s['.name'], down: kbitOption(s, 'download'), up: kbitOption(s, 'upload') };
     if (limit.down > 0 || limit.up > 0) out.set(mac, limit);
   }

@@ -164,6 +164,21 @@ test('settings that can’t work say so, on the setting', () => {
 
 test('what’s off isn’t checked', () => {
   assert.deepEqual(errors({ share: false, shareNets: [], reach: false, reachNets: [], useExit: false, exitNode: '' }), {});
+  // disabling Tailscale itself is never blocked by stale sub-block selections or a taken port
+  assert.deepEqual(
+    errors({
+      enabled: false,
+      port: '51820',
+      share: true,
+      shareNets: [],
+      reach: true,
+      reachNets: [],
+      useExit: true,
+      exitNode: '',
+      exitNets: [],
+    }),
+    {},
+  );
 });
 
 // ---- blocks ----
@@ -218,10 +233,21 @@ test('DNS for the tailnet opens the port and has dnsmasq answer it, and puts bot
   assert.equal(off.present.dhcp[0]?.['localservice'], '1');
 });
 
-test('dnsmasq set to answer anyone by hand is left that way', () => {
-  const d = router({});
-  const byHand = { ...d, present: { ...d.present, dhcp: [section('dnsmasq', 'cfg01', { localservice: '0' })] } };
-  assert.deepEqual(drift(byHand), []);
+test('tailnet DNS restores the original dnsmasq setting after edits, including an absent option', () => {
+  for (const options of [{ localservice: '0' }, { localservice: '1' }, { localservice: 'yes' }, {}]) {
+    const d = router({});
+    const byHand = { ...d, present: { ...d.present, dhcp: [section('dnsmasq', 'cfg01', { domain: 'lan', ...options })] } };
+    assert.deepEqual(drift(byHand), []);
+    const on = save({ ...d.form, serveDns: true }, byHand);
+    assert.equal(on.present.dhcp[0]?.['localservice'], '0');
+    const edit = save({ ...on.form, hostname: 'kitchen' }, on);
+    assert.deepEqual(drift(edit), []);
+    for (const off of [{ serveDns: false }, { enabled: false }]) {
+      const after = save({ ...edit.form, ...off }, edit);
+      assert.deepEqual(after.present.dhcp, byHand.present.dhcp);
+      assert.deepEqual(drift(after), []);
+    }
+  }
 });
 
 test('other sites see the router’s address, or the devices’ own', () => {
@@ -642,4 +668,26 @@ test('other sites need home to be let into the tailnet: turning that on does bot
   assert.equal(state(alone, status(), d)?.tone, 'problem');
   assert.match(brick.adds(alone, d), /from this router only/);
   assert.notEqual(state(f, status(), d)?.tone, 'problem');
+});
+
+test('disabling tailnet DNS preserves an intervening edit and restores older installations', () => {
+  const on = router({ serveDns: true });
+  for (const settings of [{ localservice: '0' }, { localservice: 'yes', mf_ts_localservice: '0' }]) {
+    const data = { ...on, present: { ...on.present, dhcp: [section('dnsmasq', 'cfg01', settings)] } };
+    const off = save({ ...data.form, serveDns: false }, data);
+    assert.equal(off.present.dhcp[0]?.['localservice'], settings.localservice === '0' ? '1' : 'yes');
+    assert.equal(off.present.dhcp[0]['mf_ts_localservice'], undefined);
+  }
+});
+
+test('DNS follows its own dnsmasq instance across a reorder and remembers a manual change through the next save', () => {
+  const on = router({ serveDns: true });
+  const other = section('dnsmasq', 'guest', { domain: 'guest', localservice: '1' });
+  const home = section('dnsmasq', 'cfg01', { domain: 'lan', localservice: 'yes', mf_ts_localservice: '0' });
+  const reordered = { ...on, present: { ...on.present, dhcp: [other, home] } };
+  const edited = save({ ...on.form, hostname: 'kitchen' }, reordered);
+  assert.deepEqual(edited.present.dhcp[0], other);
+  assert.equal(edited.present.dhcp[1]?.['localservice'], '0');
+  const off = save({ ...edited.form, serveDns: false }, edited);
+  assert.deepEqual(off.present.dhcp, [other, section('dnsmasq', 'cfg01', { domain: 'lan', localservice: 'yes' })]);
 });

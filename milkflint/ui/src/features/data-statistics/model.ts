@@ -2,6 +2,7 @@
 // (the router's own traffic isn't a device's), one device's when a link
 // asked for it, and their totals.
 import { z } from 'zod';
+import { isMac } from '@/lib/schemas';
 import type { Change } from '@/lib/api/uci';
 import type { DataUsageSettings, UsageRow } from './api';
 
@@ -9,8 +10,12 @@ export type View = 'devices' | 'apps';
 
 /** A MAC address from the page's path (#/data-statistics/<mac>), lower case; anything else: none. */
 export function macFromPath(sub: string): string | undefined {
-  const mac = decodeURIComponent(sub).trim().toLowerCase();
-  return /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/.test(mac) ? mac : undefined;
+  try {
+    const mac = decodeURIComponent(sub).trim().toLowerCase();
+    return isMac(mac) ? mac : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -38,6 +43,9 @@ export function routerMacs(rows: readonly UsageRow[], routerIps: ReadonlySet<str
   return new Set(rows.filter((r) => r.ip !== undefined && routerIps?.has(r.ip) === true).map((r) => r.key.toLowerCase()));
 }
 
+/** Only these reset days exist in every month. Other schedules belong to LuCI. */
+export const resetDays = Array.from({ length: 28 }, (_, i) => String(i + 1));
+
 /** Counting's form: on or off, the 24-hour history, and the day the count starts again. */
 export const dataUsageFormSchema = z.object({
   enabled: z.boolean(),
@@ -60,7 +68,7 @@ export function toChanges(f: DataUsageForm, data: DataUsageSettings): Change[] {
   if (f.history !== data.history) {
     changes.push({ op: 'set', config: 'milkflint', section: 'datastats', values: { history: f.history ? '1' : '0' } });
   }
-  if (f.day !== data.day && data.section !== undefined) {
+  if (f.day !== data.day && data.section !== undefined && resetDays.includes(f.day)) {
     changes.push({ op: 'set', config: 'nlbwmon', section: data.section, values: { database_interval: f.day } });
   }
   return changes;

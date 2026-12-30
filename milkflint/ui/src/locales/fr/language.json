@@ -1,0 +1,18 @@
+{
+  "choose.title": "Langue de ce routeur",
+  "choose.description": "Tous les appareils qui ouvrent ces pages affichent la langue choisie ici. En automatique, chaque appareil voit la langue de son navigateur, si elle fait partie de celles-ci.",
+  "choose.label": "Langue",
+  "auto.label": "Automatique",
+  "auto.hint": "La langue du navigateur de chaque appareil. Sur cet appareil : {name}.",
+  "partial": "{share, number, percent} traduit. Le reste s’affiche en anglais.",
+  "luci.title": "LuCI",
+  "luci.description": "Les paramètres avancés de LuCI suivent cette langue quand LuCI la propose. Les langues de LuCI sont des paquets, qui s’ajoutent avec le gestionnaire de paquets.",
+  "luci.following": "LuCI est en {name}.",
+  "luci.auto": "LuCI affiche la langue de chaque navigateur, parmi ses paquets de langue : {list}.",
+  "luci.autoNone": "LuCI n’a aucun paquet de langue, il s’affiche donc en anglais.",
+  "luci.missing": "LuCI n’a pas de paquet pour la langue {name}, il s’affiche donc en anglais. Pour en ajouter un, lancez <code>apk update && apk add luci-i18n-base-{pack}</code> sur le routeur, puis choisissez à nouveau {name} ici.",
+  "luci.none": "LuCI n’a pas de traduction pour la langue {name}, il s’affiche donc en anglais.",
+  "about.title": "À propos des traductions",
+  "about.body": "L’interface a été rédigée en anglais. Les traductions ont été réalisées avec l’aide de l’IA et de la traduction automatique. Vos corrections sont les bienvenues. Les textes qui restent à traduire s’affichent en anglais.",
+  "error.notSaved": "Le routeur n’a pas enregistré la langue ({error})."
+}

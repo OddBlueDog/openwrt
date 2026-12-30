@@ -2,7 +2,8 @@
 // session's own change set, then applied together: unchecked, or with
 // rollback armed (the router undoes them unless the browser confirms).
 import { z } from 'zod';
-import { call, exec, UbusError, UbusStatus } from '@/lib/ubus';
+import { tx } from '@/i18n/core';
+import { call, type CallOptions, exec, getSessionId, requireSession, UbusError, UbusStatus, UnreachableError } from '@/lib/ubus';
 
 const optionValue = z.union([z.string(), z.array(z.string())]);
 const sectionSchema = z
@@ -19,6 +20,19 @@ export type Section = z.output<typeof sectionSchema>;
 export async function getConfig(config: string): Promise<Section[]> {
   const res = await call('uci', 'get', { config }, z.object({ values: z.record(z.string(), sectionSchema) }));
   return Object.values(res.values).sort((a, b) => (a['.index'] ?? 0) - (b['.index'] ?? 0));
+}
+
+/** An optional config can be absent. Other failures leave its contents unknown. */
+export function missingConfig(err: unknown): undefined {
+  if (err instanceof UbusError && err.code === UbusStatus.notFound) return undefined;
+  throw err;
+}
+
+/** Settings for an optional package. A failed read mustn't be mistaken
+ * for a fresh installation when computing the changes a page will save. */
+export function emptyIfMissing(err: unknown): Section[] {
+  missingConfig(err);
+  return [];
 }
 
 export function str(s: Section | undefined, option: string): string | undefined {
@@ -89,13 +103,25 @@ export function sectionChanges(
  * again what it undid, so a save after one (the firewall's check failing)
  * would apply the undone change too, without that page's checks.
  */
-export async function stage(changes: readonly Change[]): Promise<void> {
-  const staged = await call('uci', 'changes', {}, z.object({ changes: z.record(z.string(), z.unknown()) }))
-    .then((r) => Object.keys(r.changes))
-    .catch((): string[] => []);
-  const configs = [...new Set([...staged, ...changes.map((c) => c.config)])];
-  await Promise.all(configs.map((config) => exec('uci', 'revert', { config }).catch(() => undefined)));
+export async function stage(changes: readonly Change[], session = getSessionId()): Promise<void> {
+  requireSession(session);
+  const staged = await call('uci', 'changes', {}, z.object({ changes: z.record(z.string(), z.unknown()) }));
+  const configs = [...new Set([...Object.keys(staged.changes), ...changes.map((c) => c.config)])];
+  requireSession(session);
+  await revertAll(configs);
+  try {
+    await writeChanges(changes, session);
+  } catch (err) {
+    // Reads in this session include the part that was staged before the
+    // error. Drop it so reopening the page shows the saved settings.
+    await discardEdits(configs, session);
+    throw err;
+  }
+}
+
+async function writeChanges(changes: readonly Change[], session: string): Promise<void> {
   for (const c of changes) {
+    requireSession(session);
     switch (c.op) {
       case 'set':
         await exec('uci', 'set', { config: c.config, section: c.section, values: c.values });
@@ -127,9 +153,11 @@ export async function stage(changes: readonly Change[]): Promise<void> {
 }
 
 /** Apply staged changes with rollback armed. False when nothing was staged. */
-export async function applyWithRollback(timeoutSeconds: number): Promise<boolean> {
+export async function applyWithRollback(timeoutSeconds: number, options: CallOptions = {}): Promise<boolean> {
   try {
-    await exec('uci', 'apply', { rollback: true, timeout: timeoutSeconds });
+    // With no pending-changes editor, reads must see the restored values
+    // even if the browser is gone when the timer fires.
+    await exec('uci', 'apply', { rollback: true, timeout: timeoutSeconds, discard: true }, options);
     return true;
   } catch (err) {
     if (err instanceof UbusError && err.code === UbusStatus.noData) return false;
@@ -148,15 +176,29 @@ export async function applyUnchecked(): Promise<boolean> {
   }
 }
 
+function affected(changes: readonly Change[]): string[] {
+  return [...new Set(changes.map((c) => c.config))];
+}
+
+async function saveUnchecked(changes: readonly Change[], session: string): Promise<boolean> {
+  await stage(changes, session);
+  try {
+    requireSession(session);
+    return await applyUnchecked();
+  } catch (err) {
+    await discardEdits(affected(changes), session);
+    throw err;
+  }
+}
+
 /**
  * A save that moves the router (a new LAN address): staged and applied with
  * no rollback, since nothing at the old address could confirm it. The
  * router then reconnects the main network's devices so they get an address
  * in the new range (features/lan's hotplug).
  */
-export async function applyMove(changes: readonly Change[]): Promise<void> {
-  await stage(changes);
-  await applyUnchecked();
+export async function applyMove(changes: readonly Change[], session = getSessionId()): Promise<void> {
+  await saveUnchecked(changes, session);
 }
 
 /** Keep the applied changes (cancel the pending rollback). */
@@ -171,40 +213,127 @@ export function rollback(): Promise<void> {
 
 const execResult = z.object({ code: z.number(), stdout: z.string().optional(), stderr: z.string().optional() }).loose();
 
-/**
- * Whether the firewall config as saved loads: `fw4 check` renders it and has
- * nft test it, changing nothing. nft's error when it doesn't ("log prefix is
- * too long"), undefined when it does.
- */
-export async function firewallError(): Promise<string | undefined> {
-  const res = await call('file', 'exec', { command: '/sbin/fw4', params: ['check'] }, execResult);
+async function checkRuleset(options: CallOptions): Promise<{ message: string; retry: boolean } | undefined> {
+  const res = await call('file', 'exec', { command: '/sbin/fw4', params: ['check'] }, execResult, options);
   if (res.code === 0) return undefined;
   const lines = `${res.stderr ?? ''}\n${res.stdout ?? ''}`.split('\n').map((l) => l.trim());
-  const error = lines.find((l) => l.includes('Error:'))?.replace(/^.*?Error:\s*/, '');
-  return error ?? lines.filter((l) => l !== '').at(-1) ?? 'no details';
+  const at = lines.findIndex((l) => l.includes('Error:'));
+  const error = lines[at]?.replace(/^.*?Error:\s*/, '');
+  const message = error ?? lines.filter((l) => l !== '').at(-1) ?? tx('api', 'firewall.noDetails');
+  // A reload can also remove the old table after fw4 decided to
+  // delete it. The generic error by itself could be any missing rule.
+  const retry =
+    error?.startsWith("No such file or directory; did you mean flowtable 'ft' in table inet 'fw4'") === true ||
+    (error === 'Could not process rule: No such file or directory' && lines[at + 1] === 'delete flowtable inet fw4 ft');
+  return { message, retry };
+}
+
+/** Render and check the saved config without applying it. An interface or
+ * the old flowtable can disappear between rendering and checking during
+ * a VLAN change. Render once more for those specific errors.
+ * If the second check can't run, keep the first error for rollback. */
+export async function firewallError(until?: number): Promise<string | undefined> {
+  const check = () =>
+    until === undefined ? checkRuleset({ signal: AbortSignal.timeout(10_000) }) : whenReachable(checkRuleset, until);
+  const fault = await check();
+  if (fault?.retry !== true) return fault?.message;
+  return (await check().catch(() => fault))?.message;
 }
 
 /** How long rpcd keeps a firewall change's rollback armed while nft checks it. */
-const FIREWALL_ROLLBACK_SECONDS = 60;
+const ROLLBACK_SECONDS = 60;
+/** How much of that a save waits for a router it can't reach. */
+const REACH_AGAIN_MS = 45_000;
+
+/** `ask`, again every second until `until` while the router can't be reached. */
+export async function whenReachable<T>(ask: (options: CallOptions) => Promise<T>, until: number): Promise<T> {
+  for (;;) {
+    // A fetch through an interface that's just moved can hang longer than
+    // rpcd's rollback timer. Leave time for a new connection and a reply.
+    const left = Math.ceil(until - performance.now());
+    if (left <= 0) throw new UnreachableError(new Error('Rollback deadline'));
+    try {
+      return await ask({ signal: AbortSignal.timeout(Math.min(10_000, left)) });
+    } catch (err) {
+      if (!(err instanceof UnreachableError) || performance.now() + 1000 >= until) throw err;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+}
+
+/** Finish the pending change, though the first tries may not get through. */
+async function finishBy(method: 'confirm' | 'rollback', until: number, session: string): Promise<void> {
+  let lost = false;
+  await whenReachable(async (options) => {
+    try {
+      if (method === 'confirm') requireSession(session);
+      await exec('uci', method, {}, { ...options, session });
+    } catch (err) {
+      // nothing left to do: a try whose answer was lost did it
+      if (lost && performance.now() < until && err instanceof UbusError && err.code === UbusStatus.noData) return;
+      lost ||= err instanceof UnreachableError;
+      throw err;
+    }
+  }, until);
+}
 
 /** A firewall change nft wouldn't load: it was rolled back. */
 export class FirewallRejectedError extends Error {
   readonly fault: string;
 
   constructor(fault: string) {
-    super(`The firewall couldn’t load this (${fault}), so it was undone.`);
+    super(tx('api', 'apply.firewallUndone', { fault }));
     this.name = 'FirewallRejectedError';
     this.fault = fault;
   }
 }
 
-/** What nft finds wrong with the firewall config; undefined when it loads, or when the check can't run. */
-async function firewallFault(): Promise<string | undefined> {
+/** A failed save must leave the original error visible, even if the
+ * connection is down. stage() checks for any edits still left next time. */
+async function discardEdits(configs: readonly string[], session: string): Promise<void> {
+  const signal = AbortSignal.timeout(5000);
+  await Promise.allSettled(configs.map((config) => exec('uci', 'revert', { config }, { signal, session })));
+}
+
+/** Stage, send the apply once, then verify and confirm within one deadline.
+ * Waiting for the apply reply uses up part of rpcd's timer. */
+export async function applyVerified(
+  changes: readonly Change[],
+  verify: (until: number) => Promise<void>,
+  session = getSessionId(),
+): Promise<boolean> {
+  await stage(changes, session);
+  const until = performance.now() + REACH_AGAIN_MS;
+  let armed = false;
   try {
-    return await firewallError();
-  } catch {
-    return undefined;
+    requireSession(session);
+    armed = await applyWithRollback(ROLLBACK_SECONDS, { signal: AbortSignal.timeout(REACH_AGAIN_MS) });
+    if (!armed) return false;
+    requireSession(session);
+    await verify(until);
+    await finishBy('confirm', until, session);
+    return true;
+  } catch (err) {
+    let failure = err;
+    if (armed) {
+      // If contact was lost, rpcd still has its timer. Only say "undone"
+      // when the rollback was acknowledged.
+      try {
+        await finishBy('rollback', until, session);
+      } catch (undo) {
+        if (err instanceof FirewallRejectedError) failure = undo;
+      }
+    }
+    // Older rpcd versions ignore discard and stage the rejected edits
+    // again. Also clean up an apply that failed before it took effect.
+    await discardEdits(affected(changes), session);
+    throw failure;
   }
+}
+
+/** Older images can lack the check altogether. A lost reply isn't a successful check. */
+function missingCheck(err: unknown): boolean {
+  return err instanceof UbusError && err.code === UbusStatus.methodNotFound;
 }
 
 /**
@@ -216,21 +345,36 @@ async function firewallFault(): Promise<string | undefined> {
  * won't load it, rather than kept for the next reload or boot to fail on;
  * otherwise it's kept straight away.
  */
-export async function applyChanges(changes: readonly Change[]): Promise<{ nothingChanged: boolean }> {
-  // a firewall that already fails its check isn't this change's doing: then it's applied like the rest
-  const checkFirewall = changes.some((c) => c.config === 'firewall') && (await firewallFault()) === undefined;
-  await stage(changes);
-  const applied = checkFirewall ? await applyWithRollback(FIREWALL_ROLLBACK_SECONDS) : await applyUnchecked();
-  if (!applied) return { nothingChanged: true };
-  if (checkFirewall) {
-    const fault = await firewallFault();
-    if (fault !== undefined) {
-      await rollback();
-      throw new FirewallRejectedError(fault);
+export async function applyChanges(changes: readonly Change[], session = getSessionId()): Promise<{ nothingChanged: boolean }> {
+  requireSession(session);
+  // A firewall already failing its check isn't this change's doing.
+  let check = changes.some((c) => c.config === 'firewall');
+  let legacy = false;
+  if (check) {
+    try {
+      check = (await firewallError()) === undefined;
+    } catch (err) {
+      if (!missingCheck(err)) throw err;
+      legacy = true;
     }
-    await confirm();
   }
-  return { nothingChanged: false };
+  if (!check) {
+    return { nothingChanged: !(await saveUnchecked(changes, session)) };
+  }
+  const applied = await applyVerified(
+    changes,
+    async (until) => {
+      // Adding the first subnet moves the main network onto a VLAN: the
+      // browser on it can lose the router for some seconds.
+      const fault = await firewallError(until).catch((err: unknown) => {
+        if (legacy && missingCheck(err)) return undefined;
+        throw err;
+      });
+      if (fault !== undefined) throw new FirewallRejectedError(fault);
+    },
+    session,
+  );
+  return { nothingChanged: !applied };
 }
 
 /** Drop everything this session has staged. */

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import {
   CheckIcon,
   CrownIcon,
@@ -27,7 +29,7 @@ import { agentText, parseAgent } from './ua';
 function wifiText(l: Link): string {
   const parts = [
     l.band === undefined || l.band === null ? undefined : `${l.band} GHz`,
-    l.channel === undefined || l.channel === null ? undefined : `ch ${String(l.channel)}`,
+    l.channel === undefined || l.channel === null ? undefined : tx('test-bench', 'member.channel', { channel: l.channel }),
     l.width === undefined || l.width === null ? undefined : `${String(l.width)} MHz`,
   ];
   const text = parts.filter((p) => p !== undefined).join(' · ');
@@ -38,7 +40,7 @@ const mbit = (v: number | null | undefined): string => (v === undefined || v ===
 
 export function LinkLine({ link }: { link: Link | null | undefined }): ReactElement {
   if (link === undefined || link === null) {
-    return <span className="text-muted-foreground">Link not known</span>;
+    return <span className="text-muted-foreground">{tx('test-bench', 'member.link.unknown')}</span>;
   }
   if (link.kind === 'wired') {
     const speed =
@@ -51,7 +53,7 @@ export function LinkLine({ link }: { link: Link | null | undefined }): ReactElem
       <span className="inline-flex min-w-0 items-center gap-1.5">
         <EthernetPortIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="truncate">
-          Wired · {link.port ?? link.dev ?? 'port not known'}
+          {tx('test-bench', 'memberCard.wired')} {link.port ?? link.dev ?? tx('test-bench', 'member.portUnknown')}
           {speed !== undefined && ` · ${speed}`}
         </span>
       </span>
@@ -63,7 +65,9 @@ export function LinkLine({ link }: { link: Link | null | undefined }): ReactElem
         <WifiIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="truncate">{wifiText(link)}</span>
         {link.generation !== undefined && link.generation !== null && (
-          <span className="shrink-0 text-muted-foreground">· Wi-Fi {link.generation}</span>
+          <span className="shrink-0 text-muted-foreground">
+            <T ns="test-bench" k="memberCard.wiFi" values={{ generation: link.generation }} />
+          </span>
         )}
       </span>
       {link.signal !== undefined && link.signal !== null && (
@@ -71,7 +75,8 @@ export function LinkLine({ link }: { link: Link | null | undefined }): ReactElem
           <SignalBars dbm={link.signal} className="ml-0.5" />
           {/* the router's send rate is the device's download */}
           <span className="inline-flex items-center gap-1 tabular">
-            {link.signal} dBm · <Dir d="down" /> {mbit(link.tx_mbit)} <Dir d="up" /> {mbit(link.rx_mbit)} Mbit/s
+            {link.signal} {tx('test-bench', 'memberCard.dBm')} <Dir d="down" /> {mbit(link.tx_mbit)} <Dir d="up" />{' '}
+            {mbit(link.rx_mbit)} Mbit/s
           </span>
         </span>
       )}
@@ -88,9 +93,14 @@ function DeviceIcon({ ua }: { ua: string | null | undefined }): ReactElement {
 /** Whether the device is there and its page in front, in a word. */
 function Presence({ m }: { m: Member }): ReactElement {
   const p = presence(m);
-  if (p === 'away') return <Badge variant="warning">Away · {formatNumber(m.seen_ms / 1000)} s</Badge>;
-  if (p === 'hidden') return <Badge variant="warning">Page hidden</Badge>;
-  return <Badge variant="success">Ready</Badge>;
+  if (p === 'away')
+    return (
+      <Badge variant="warning">
+        <T ns="test-bench" k="memberCard.awayS" values={{ value: formatNumber(m.seen_ms / 1000) }} />
+      </Badge>
+    );
+  if (p === 'hidden') return <Badge variant="warning">{tx('test-bench', 'member.hidden')}</Badge>;
+  return <Badge variant="success">{tx('test-bench', 'member.ready')}</Badge>;
 }
 
 function NameEditor({
@@ -119,7 +129,7 @@ function NameEditor({
     <form onSubmit={(e) => void submit(e)} className="flex min-w-0 flex-1 flex-col gap-1">
       <div className="flex items-center gap-1">
         <Input
-          aria-label="Name"
+          aria-label={tx('test-bench', 'member.name.label')}
           value={value}
           maxLength={32}
           className="h-8 min-w-0"
@@ -133,11 +143,18 @@ function NameEditor({
           variant="ghost"
           className="size-8"
           disabled={busy || value.trim() === ''}
-          aria-label="Save the name"
+          aria-label={tx('test-bench', 'member.name.save')}
         >
           <CheckIcon />
         </Button>
-        <Button type="button" size="icon" variant="ghost" className="size-8" onClick={onCancel} aria-label="Keep the name">
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className="size-8"
+          onClick={onCancel}
+          aria-label={tx('test-bench', 'member.name.keep')}
+        >
           <XIcon />
         </Button>
       </div>
@@ -209,10 +226,10 @@ function Marks({ e }: { e: MemberEntry }): ReactElement | null {
   if (!e.me && !e.coordinator) return null;
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
-      {e.me && <Badge variant="secondary">You</Badge>}
+      {e.me && <Badge variant="secondary">{tx('test-bench', 'member.you')}</Badge>}
       {e.coordinator && (
         <Badge variant="outline">
-          <CrownIcon /> Coordinator
+          <CrownIcon /> {tx('test-bench', 'bench.coordinator.title')}
         </Badge>
       )}
     </span>
@@ -259,7 +276,7 @@ function NameBlock({
                 size="icon"
                 variant="ghost"
                 className="size-6 text-muted-foreground"
-                aria-label={`Rename ${m.name}`}
+                aria-label={tx('test-bench', 'member.rename', { name: m.name })}
                 onClick={() => {
                   setEditing(true);
                 }}
@@ -281,15 +298,17 @@ function NameBlock({
 
 const clockText = (m: Member): string =>
   m.clock_us === undefined || m.clock_us === null
-    ? 'not synced yet'
-    : `±${formatNumber(m.clock_us / 1000, m.clock_us < 10_000 ? 1 : 0)} ms`;
+    ? tx('test-bench', 'member.clock.notSynced')
+    : tx('test-bench', 'member.clock.uncertainty', { value: formatNumber(m.clock_us / 1000, m.clock_us < 10_000 ? 1 : 0) });
 
 const iconButton = 'size-8 text-muted-foreground hover:text-foreground';
 
 /** The bench's devices in the order they joined: name, browser, how it's connected, its clock and state. */
 const memberColumns: readonly Column<MemberRow>[] = [
   {
-    label: 'Device',
+    get label(): string {
+      return tx('test-bench', 'member.column.device');
+    },
     cell: (r) => (
       <>
         <NameBlock e={r.e} editing={r.editing} setEditing={r.setEditing} marks ip />
@@ -298,10 +317,24 @@ const memberColumns: readonly Column<MemberRow>[] = [
     ),
     className: 'min-w-48',
   },
-  { label: 'Connected', cell: (r) => <LinkLine link={r.e.m.link} />, className: 'max-w-72 text-xs' },
-  { label: 'Clock', cell: (r) => clockText(r.e.m), className: 'text-xs whitespace-nowrap text-muted-foreground tabular' },
   {
-    label: 'State',
+    get label(): string {
+      return tx('test-bench', 'member.column.connected');
+    },
+    cell: (r) => <LinkLine link={r.e.m.link} />,
+    className: 'max-w-72 text-xs',
+  },
+  {
+    get label(): string {
+      return tx('test-bench', 'member.column.clock');
+    },
+    cell: (r) => clockText(r.e.m),
+    className: 'text-xs whitespace-nowrap text-muted-foreground tabular',
+  },
+  {
+    get label(): string {
+      return tx('test-bench', 'member.column.state');
+    },
     cell: (r) => (
       <div className="flex flex-col items-start gap-1">
         <Presence m={r.e.m} />
@@ -314,7 +347,9 @@ const memberColumns: readonly Column<MemberRow>[] = [
     ),
   },
   {
-    label: 'Actions',
+    get label(): string {
+      return tx('test-bench', 'member.column.actions');
+    },
     hidden: true,
     cell: ({ e: { m, actions }, busy, act }) => (
       <div className="flex justify-end gap-1">
@@ -324,8 +359,8 @@ const memberColumns: readonly Column<MemberRow>[] = [
             size="icon"
             variant="ghost"
             className={iconButton}
-            aria-label={`Make ${m.name} the coordinator`}
-            title={`Make ${m.name} the coordinator`}
+            aria-label={tx('test-bench', 'member.makeCoordinator.label', { name: m.name })}
+            title={tx('test-bench', 'member.makeCoordinator.label', { name: m.name })}
             disabled={busy}
             onClick={() => void act(actions.makeCoordinator)}
           >
@@ -338,8 +373,8 @@ const memberColumns: readonly Column<MemberRow>[] = [
             size="icon"
             variant="ghost"
             className={iconButton}
-            aria-label={`Remove ${m.name} from the bench`}
-            title={`Remove ${m.name} from the bench`}
+            aria-label={tx('test-bench', 'member.remove.label', { name: m.name })}
+            title={tx('test-bench', 'member.remove.label', { name: m.name })}
             disabled={busy}
             onClick={() => void act(actions.remove)}
           >
@@ -370,7 +405,9 @@ function memberCard({ e, editing, setEditing, busy, error, act }: MemberRow): Re
         <LinkLine link={m.link} />
         <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-muted-foreground">
           <span className="font-mono">{m.ip}</span>
-          <span className="tabular">Clock {clockText(m)}</span>
+          <span className="tabular">
+            <T ns="test-bench" k="memberCard.clock" values={{ value: clockText(m) }} />
+          </span>
         </span>
         {e.phaseLabel !== undefined && (
           <span className="font-medium">
@@ -382,12 +419,12 @@ function memberCard({ e, editing, setEditing, busy, error, act }: MemberRow): Re
         <div className="flex flex-wrap gap-2 pl-6.5">
           {actions.makeCoordinator !== undefined && (
             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void act(actions.makeCoordinator)}>
-              <CrownIcon /> Make coordinator
+              <CrownIcon /> {tx('test-bench', 'member.makeCoordinator.button')}
             </Button>
           )}
           {actions.remove !== undefined && (
             <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void act(actions.remove)}>
-              <UserMinusIcon /> Remove
+              <UserMinusIcon /> {tx('test-bench', 'member.remove.button')}
             </Button>
           )}
         </div>
@@ -402,11 +439,11 @@ export function MemberList({ entries }: { entries: readonly MemberEntry[] }): Re
   const rows = useRows(entries);
   return (
     <DataTable
-      label="Devices"
+      label={tx('test-bench', 'bench.devices.title')}
       columns={memberColumns}
       rows={rows}
       rowKey={(r) => r.e.m.id}
-      empty="No devices yet."
+      empty={tx('test-bench', 'bench.devices.none')}
       framed={false}
       rowProps={meRow}
       card={memberCard}

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A select with a search box, for long lists (countries, time zones): type to filter by
 // label, value or keywords; arrow keys, Enter and Escape as in a combobox. Opening it
 // keeps the choice in the box, selected, so typing replaces it and the whole list shows
@@ -100,7 +101,7 @@ export function SearchSelect({
         autoComplete="off"
         spellCheck={false}
         className="pr-9"
-        placeholder={open ? 'Type to search' : placeholder}
+        placeholder={open ? tx('components', 'searchSelect.typeToSearch') : placeholder}
         value={query ?? selected?.label ?? ''}
         onMouseDown={(e) => {
           focusedByClick.current = document.activeElement !== e.currentTarget;
@@ -137,7 +138,7 @@ export function SearchSelect({
           className="absolute z-50 mt-1 max-h-64 w-full overflow-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
         >
           {shown.length === 0 ? (
-            <div className="px-2 py-1.5 text-sm text-muted-foreground">No match</div>
+            <div className="px-2 py-1.5 text-sm text-muted-foreground">{tx('components', 'searchSelect.noMatch')}</div>
           ) : (
             shown.map((o, i) => (
               <div

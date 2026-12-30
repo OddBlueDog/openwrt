@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The router's CPU per core over a run, for its timelines, on TanStack
 // Charts: a row per core, a cell a second whose colour deepens with the
 // core's busy share. Its plot starts where the report's charts' do, and it
@@ -116,7 +117,7 @@ export function CoresChart({
                 value:
                   v === null || v === undefined
                     ? '—'
-                    : `${formatPercent(v)}${si === null || si === undefined ? '' : ` · softirq ${formatPercent(si)}`}`,
+                    : `${formatPercent(v)}${si === null || si === undefined ? '' : tx('test-bench', 'coresChart.softirq', { value: formatPercent(si) })}`,
                 color: COLOR,
               };
             }),

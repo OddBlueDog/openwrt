@@ -27,7 +27,7 @@ import {
   ofKind,
   removable,
   searchMatch,
-  UNNAMED_DEVICE,
+  unnamedDeviceText,
 } from '../src/features/clients/model.ts';
 import { section } from './uci-fixture.ts';
 
@@ -92,6 +92,10 @@ test('how a device is connected, in words', () => {
   assert.equal(connectionText(device({ online: true, wifi: wifi(undefined, '') })), 'Wi-Fi');
   assert.equal(connectionText(device({ online: true })), 'Wired');
   assert.equal(connectionText(device({ online: true, wired: lan2 })), 'Wired · LAN 2');
+  // on an extra password: the subnet it's on
+  const on = wifi('5 GHz', 'home');
+  assert.ok(on);
+  assert.equal(connectionText(device({ online: true, wifi: { ...on, subnet: 'Cameras' } })), '5 GHz · home · Cameras');
   // as an access point
   assert.equal(connectionText(device({ online: true, wired: { ...lan2, port: 'eth1' } })), 'Wired · WAN');
   assert.equal(connectionText(device({})), 'Offline');
@@ -339,7 +343,7 @@ test('a device has one name on every page: yours, else the one it sent, else the
   assert.equal(deviceName(undefined, '', ''), undefined, 'an empty name is none');
   assert.equal(deviceName(undefined, undefined, undefined), undefined);
   // without a name it's called the same everywhere, never by its bare address
-  assert.equal(UNNAMED_DEVICE, 'Unnamed device');
+  assert.equal(unnamedDeviceText(), 'Unnamed device');
   assert.equal(deviceLabel(undefined), 'Unnamed device');
   assert.equal(deviceLabel('nas'), 'nas');
 });

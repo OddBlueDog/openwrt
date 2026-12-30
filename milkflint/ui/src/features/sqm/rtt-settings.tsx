@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Smart Queue's round-trip settings, at the foot of More settings: the
 // measurement's switch, and indented under it the setting that uses it,
 // which can't be changed until it's on (./rtt.ts). Beside each, while it's
@@ -11,15 +12,22 @@ import type { SettingsFormApi } from '@/lib/form/use-settings-form';
 import { useLive } from '@/lib/query/use-live';
 import { downloadTargetMs, type SqmData, type SqmForm } from './model';
 import { sqmQueries } from './queries';
-import { type RttChoice, rttSwitched, rttTrackNow, rwndLeftOut, rwndNow, rwndOptions, rwndTooHigh } from './rtt';
+import {
+  rttTrackLabelText,
+  rwndLabelText,
+  type RttChoice,
+  rttSwitched,
+  rttTrackNow,
+  rwndLeftOut,
+  rwndNow,
+  rwndOptions,
+  rwndTooHigh,
+} from './rtt';
 import { rttIdle } from './surface';
 
 type Form = SettingsFormApi<SqmForm>;
 
-export const RTT_TRACK_LABEL = 'Measure each connection’s round trip';
-export const RWND_LABEL = 'Hold downloads to their share';
-
-const NEEDS_TRACK = `Needs ${RTT_TRACK_LABEL} on.`;
+const needsTrackText = (): string => tx('sqm', 'rttSettings.needsOn', { RTT_TRACK_LABEL: rttTrackLabelText() });
 
 // Radix's Select can't hold '' as a value
 const OFF = 'off';
@@ -82,14 +90,14 @@ export function RttSettings({ form, values, data }: { form: Form; values: SqmFor
   const idle = rttIdle(values, data);
   const target = downloadTargetMs(values.latency, data.iqdiscOpts);
   const savedTarget = downloadTargetMs(saved.latency, data.iqdiscOpts);
-  const needs = values.rttTrack ? undefined : NEEDS_TRACK;
+  const needs = values.rttTrack ? undefined : needsTrackText();
   return (
     <section aria-labelledby={`${id}-title`}>
       <div className="flex flex-col gap-1 pt-3.5">
         <h3 id={`${id}-title`} className="text-sm font-semibold">
-          Round trips
+          {tx('sqm', 'rttSettings.roundTrips')}
         </h3>
-        <p className="text-xs text-muted-foreground">Each takes effect at once, without restarting Smart Queue.</p>
+        <p className="text-xs text-muted-foreground">{tx('sqm', 'rttSettings.eachTakesEffectAtOnceWithoutRestarting')}</p>
       </div>
       <div className="divide-y">
         <form.Field name="rttTrack">
@@ -97,17 +105,9 @@ export function RttSettings({ form, values, data }: { form: Form; values: SqmFor
             <FormField
               field={field}
               id="rttTrack"
-              label={RTT_TRACK_LABEL}
-              hint="Times each TCP connection’s trip to its server and back, which the setting below needs. About 800 KB of memory, and a little CPU while connections run."
-              why={
-                <>
-                  On its own it changes nothing. CAKE reads the time stamps TCP connections already carry as their packets pass,
-                  both ways, so nothing extra is sent. Only connections through Smart Queue’s download and upload on your internet
-                  connection are measured: not QUIC or other traffic that isn’t TCP, nor connections inside a VPN tunnel. Turning
-                  it off turns the one below off as well. Sets milkflint.cake.rtt_track: sch_cake’s rtt_track, at the devices the
-                  router names in its rtt_wan as Smart Queue starts.
-                </>
-              }
+              label={rttTrackLabelText()}
+              hint={tx('sqm', 'rttSettings.timesEachTCPConnectionsTripToIts')}
+              why={<>{tx('sqm', 'rttSettings.onItsOwnItChangesNothingCAKE')}</>}
               status={<Lines lines={[idle, rttTrackNow(saved.rttTrack, live)]} />}
             >
               {(control) => (
@@ -131,7 +131,7 @@ export function RttSettings({ form, values, data }: { form: Form; values: SqmFor
         </form.Field>
         <div
           role="group"
-          aria-label={`The setting that uses ${RTT_TRACK_LABEL}`}
+          aria-label={tx('sqm', 'rttSettings.theSettingThatUses', { RTT_TRACK_LABEL: rttTrackLabelText() })}
           className="flex flex-col border-l-2 border-border/60 pl-3"
         >
           <div className="divide-y">
@@ -140,20 +140,9 @@ export function RttSettings({ form, values, data }: { form: Form; values: SqmFor
                 <FormField
                   field={field}
                   id="rwndClamp"
-                  label={RWND_LABEL}
-                  hint="Asks each download’s server to send no more at once than its share of your line needs, so a new download doesn’t flood the line. TCP downloads only, not QUIC; a little more CPU while they run."
-                  why={
-                    <>
-                      A server sends as much as your device’s acknowledgements say it may (the receive window). The router lowers
-                      that, in the acknowledgements leaving the house, to what the download’s share of your line needs over its
-                      round trip plus the queue time chosen here, so each download keeps about that much waiting in Smart Queue
-                      and none at your provider. Less keeps queues shorter; more is gentler on fast downloads. It never raises a
-                      window, and leaves alone a connection it can’t read safely. Automatic follows the latency target, two fifths
-                      of it in whole milliseconds: 2 ms with Standard (5 ms), 1 ms with Low (2.5 ms). A time you set works only
-                      below the latency target, and 4 ms is the most CAKE takes. Sets milkflint.cake.rwnd_clamp (auto, or the
-                      milliseconds): sch_cake’s rwnd_clamp.
-                    </>
-                  }
+                  label={rwndLabelText()}
+                  hint={tx('sqm', 'rttSettings.asksEachDownloadsServerToSendNo')}
+                  why={<>{tx('sqm', 'rttSettings.aServerSendsAsMuchAsYour')}</>}
                   status={
                     <Lines
                       lines={[

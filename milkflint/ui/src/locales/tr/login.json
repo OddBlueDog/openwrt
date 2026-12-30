@@ -1,0 +1,16 @@
+{
+  "tagline": "Yük altında bile akıcı.",
+  "title": "Giriş yap",
+  "expired": "Oturumunuz sona erdi. Devam etmek için yeniden giriş yapın.",
+  "loggedOut": "Çıkış yaptınız.",
+  "password": "Yönetici şifresi",
+  "passwordHint": "Yönlendiricinin root şifresi; LuCI’nin sorduğu şifrenin aynısı.",
+  "error.service": "Yönlendiricinin giriş hizmeti yanıt vermiyor. Yönlendiriciyi yeniden başlatıp tekrar deneyin.",
+  "error.wrongPassword": "Şifre yanlış.",
+  "error.unreachable": "Yönlendirici yanıt vermiyor. Bağlantıyı kontrol edin.",
+  "submit": "Giriş yap",
+  "new.title": "Yeni mi, yoksa az önce mi sıfırlandı?",
+  "new.body": "Henüz şifresi yok: kutuyu boş bırakıp giriş yapın. Siz bir şifre belirleyene kadar yönlendiriciye kabloyla bağlanan herkes aynısını yapabilir; bu yüzden önce Güvenlik altındaki Yönlendirici erişimi sayfasında bir şifre belirleyin.",
+  "joinBench": "Bir test düzeneğine katıl",
+  "luci": "Gelişmiş (LuCI)"
+}

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { FileUpIcon, LoaderCircleIcon, Trash2Icon, XIcon } from 'lucide-react';
 import { type ChangeEvent, type ReactElement, useRef, useState } from 'react';
 import { CardHeading } from '@/components/card-heading';
@@ -31,7 +33,7 @@ function DeleteButton({ run, onDeleted }: { run: RunSummary; onDeleted: () => vo
         size="icon"
         variant="ghost"
         className="size-8 text-muted-foreground"
-        aria-label="Delete the run"
+        aria-label={tx('test-bench', 'history.delete.label')}
         onClick={() => {
           setOpen(true);
         }}
@@ -41,10 +43,10 @@ function DeleteButton({ run, onDeleted }: { run: RunSummary; onDeleted: () => vo
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Delete this run?</DialogTitle>
+            <DialogTitle>{tx('test-bench', 'history.delete.title')}</DialogTitle>
             <DialogDescription>
-              {run.plan ?? 'The run'} of {when(run.created_wall)} goes from the router, for every device. A file you downloaded of
-              it stays as it is.
+              {run.plan ?? tx('test-bench', 'bench.run.theRun')} {tx('test-bench', 'historyCard.of')} {when(run.created_wall)}{' '}
+              {tx('test-bench', 'historyCard.goesFromTheRouterForEveryDevice')}
             </DialogDescription>
           </DialogHeader>
           {error !== undefined && <p className="text-sm text-destructive">{error}</p>}
@@ -56,7 +58,7 @@ function DeleteButton({ run, onDeleted }: { run: RunSummary; onDeleted: () => vo
                 setOpen(false);
               }}
             >
-              Cancel
+              {tx('test-bench', 'history.delete.cancel')}
             </Button>
             <Button
               type="button"
@@ -79,7 +81,7 @@ function DeleteButton({ run, onDeleted }: { run: RunSummary; onDeleted: () => vo
                   );
               }}
             >
-              Delete
+              {tx('test-bench', 'history.delete.confirm')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -122,29 +124,35 @@ export function HistoryCard({ reader }: { reader: RunReader }): ReactElement {
   return (
     <Card>
       <CardHeading
-        title="Past runs"
-        description="The router keeps the last few until it restarts: download a run’s report to keep it"
+        title={tx('test-bench', 'history.title')}
+        description={tx('test-bench', 'history.description')}
         action={
           <>
             <input ref={input} type="file" accept="application/json,.json" className="hidden" onChange={onFile} />
             <Button type="button" size="sm" variant="outline" onClick={() => input.current?.click()}>
-              <FileUpIcon /> Open a file
+              <FileUpIcon /> {tx('test-bench', 'history.openFile')}
             </Button>
           </>
         }
       />
       <CardContent className="flex flex-col gap-4">
-        {fileError !== undefined && <p className="text-sm text-destructive">Couldn’t open the file: {fileError}</p>}
+        {fileError !== undefined && (
+          <p className="text-sm text-destructive">
+            <T ns="test-bench" k="historyCard.couldntOpenTheFile" values={{ fileError }} />
+          </p>
+        )}
         {runs === undefined ? (
           error !== undefined ? (
-            <p className="text-sm text-destructive">Couldn’t read the runs: {errorMessage(error)}</p>
+            <p className="text-sm text-destructive">
+              <T ns="test-bench" k="historyCard.couldntReadTheRuns" values={{ value: errorMessage(error) }} />
+            </p>
           ) : (
             <p className="flex items-center gap-2 text-sm text-muted-foreground">
-              <LoaderCircleIcon className="size-4 animate-spin" /> Reading the runs…
+              <LoaderCircleIcon className="size-4 animate-spin" /> {tx('test-bench', 'history.readingRuns')}
             </p>
           )
         ) : list.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No runs yet.</p>
+          <p className="text-sm text-muted-foreground">{tx('test-bench', 'history.none')}</p>
         ) : (
           <ul className="-mx-5 flex flex-col divide-y border-t">
             {list.map((r) => {
@@ -154,10 +162,12 @@ export function HistoryCard({ reader }: { reader: RunReader }): ReactElement {
                 <li key={r.id} className={cn('flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-2.5', shown && 'bg-muted/40')}>
                   <div className="flex min-w-0 flex-1 flex-col">
                     <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                      <span className="min-w-0 break-words">{r.plan ?? 'Run'}</span>
-                      {r.dry === true && <Badge variant="secondary">Rehearsal</Badge>}
-                      {on && <Badge variant="success">On now</Badge>}
-                      {!on && r.ended !== 'completed' && <Badge variant="warning">Ended early</Badge>}
+                      <span className="min-w-0 break-words">{r.plan ?? tx('test-bench', 'bench.run.title')}</span>
+                      {r.dry === true && <Badge variant="secondary">{tx('test-bench', 'history.rehearsal')}</Badge>}
+                      {on && <Badge variant="success">{tx('test-bench', 'history.onNow')}</Badge>}
+                      {!on && r.ended !== 'completed' && (
+                        <Badge variant="warning">{tx('test-bench', 'status.run.endedEarly')}</Badge>
+                      )}
                     </span>
                     <span className="text-xs break-words text-muted-foreground">
                       {when(r.created_wall)}
@@ -176,7 +186,7 @@ export function HistoryCard({ reader }: { reader: RunReader }): ReactElement {
                         setFile(undefined);
                       }}
                     >
-                      {shown ? 'Close' : 'Open'}
+                      {shown ? tx('test-bench', 'history.close') : tx('test-bench', 'history.open')}
                     </Button>
                     {admin && !on && (
                       <DeleteButton
@@ -196,19 +206,25 @@ export function HistoryCard({ reader }: { reader: RunReader }): ReactElement {
           (data !== undefined ? (
             <RunReport data={data} />
           ) : loadError !== undefined ? (
-            <p className="text-sm text-destructive">Couldn’t read the run: {loadError}</p>
+            <p className="text-sm text-destructive">
+              <T ns="test-bench" k="historyCard.couldntReadTheRun" values={{ loadError }} />
+            </p>
           ) : (
             <p className="flex items-center gap-2 text-sm text-muted-foreground">
-              <LoaderCircleIcon className="size-4 animate-spin" /> Reading the run…
+              <LoaderCircleIcon className="size-4 animate-spin" /> {tx('test-bench', 'history.readingRun')}
             </p>
           ))}
         {file !== undefined && (
           <div className="flex flex-col gap-3">
             <div className="-mx-5 flex items-center justify-between gap-2 border-y bg-muted/40 px-5 py-2 text-sm">
               <span className="min-w-0 truncate">
-                <span className="font-medium">{file.data.meta.schedule.name ?? 'Run'}</span>{' '}
+                <span className="font-medium">{file.data.meta.schedule.name ?? tx('test-bench', 'bench.run.title')}</span>{' '}
                 <span className="text-muted-foreground">
-                  of {when(file.data.meta.created_wall)}, from {file.name}
+                  <T
+                    ns="test-bench"
+                    k="historyCard.ofFrom"
+                    values={{ value: when(file.data.meta.created_wall), name: file.name }}
+                  />
                 </span>
               </span>
               <Button
@@ -216,7 +232,7 @@ export function HistoryCard({ reader }: { reader: RunReader }): ReactElement {
                 size="icon"
                 variant="ghost"
                 className="size-8"
-                aria-label="Close the file"
+                aria-label={tx('test-bench', 'history.file.close')}
                 onClick={() => {
                   setFile(undefined);
                 }}
@@ -226,7 +242,9 @@ export function HistoryCard({ reader }: { reader: RunReader }): ReactElement {
             </div>
             <RunReport
               data={file.data}
-              note={`From a file saved ${new Date(file.exported).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}; the checks use this browser’s thresholds.`}
+              note={tx('test-bench', 'historyCard.fromAFileSavedTheChecksUse', {
+                value: new Date(file.exported).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+              })}
             />
           </div>
         )}

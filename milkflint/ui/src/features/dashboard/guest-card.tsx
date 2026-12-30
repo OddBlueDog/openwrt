@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Guest Wi-Fi on Home: the guest networks in name order, one at a time at
 // one column wide and two side by side wider, with arrows to the others. Each
 // says whether it's on, its Wi-Fi name and the devices on it now, with its
@@ -13,7 +15,6 @@ import { type ReactElement, useState } from 'react';
 import { QrCode } from '@/components/qr-code';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { formatNumber } from '@/lib/format';
 import { wifiQrText } from '@/lib/qr';
 import { pageLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
@@ -41,22 +42,20 @@ export function GuestCard(): ReactElement {
   const page = useWidgetInfo().size.w === 1 ? 1 : 2;
   const [start, setStart] = useState(0);
   const [joining, setJoining] = useState<{ label: string; code: Code }>();
-  const link = <WidgetLink to={pageLink('wifi-guest')}>Guest Wi-Fi</WidgetLink>;
+  const link = <WidgetLink to={pageLink('wifi-guest')}>{tx('dashboard', 'widget.guest-wifi.title')}</WidgetLink>;
   if (data === undefined) {
     return (
       <Widget aside={error === undefined ? undefined : link}>
-        <OffNote action={null}>
-          {error === undefined ? 'Reading the guest networks…' : 'The guest networks’ settings didn’t load.'}
-        </OffNote>
+        <OffNote action={null}>{error === undefined ? tx('dashboard', 'guest.loading') : tx('dashboard', 'guest.error')}</OffNote>
       </Widget>
     );
   }
   const nets = byName(data.nets.filter((n) => isGuestNetwork(n.id)));
   if (nets.length === 0) {
     return (
-      <Widget aside={<StateBadge tone="off">None</StateBadge>}>
-        <OffNote action={<WidgetLink to={pageLink('wifi-guest')}>Set one up</WidgetLink>}>
-          A network of its own for visitors, kept apart from your devices.
+      <Widget aside={<StateBadge tone="off">{tx('dashboard', 'tile.temperature.none')}</StateBadge>}>
+        <OffNote action={<WidgetLink to={pageLink('wifi-guest')}>{tx('dashboard', 'guest.setUp')}</WidgetLink>}>
+          {tx('dashboard', 'guest.intro')}
         </OffNote>
       </Widget>
     );
@@ -70,10 +69,13 @@ export function GuestCard(): ReactElement {
     <Widget
       status={
         paged
-          ? `${shown.length === 1 ? String(last) : `${String(first + 1)}–${String(last)}`} of ${String(nets.length)}`
+          ? tx('dashboard', 'guest.range', {
+              range: shown.length === 1 ? String(last) : `${String(first + 1)}–${String(last)}`,
+              total: nets.length,
+            })
           : nets.length === 1
             ? undefined
-            : `${String(nets.length)} networks`
+            : tx('dashboard', 'guest.count', { count: nets.length })
       }
       aside={
         paged ? (
@@ -82,7 +84,11 @@ export function GuestCard(): ReactElement {
               variant="ghost"
               size="icon"
               className="size-7"
-              aria-label={page === 1 ? 'The guest network before' : 'The guest networks before'}
+              aria-label={
+                page === 1
+                  ? tx('dashboard', 'guestCard.theGuestNetworkBefore')
+                  : tx('dashboard', 'guestCard.theGuestNetworksBefore')
+              }
               disabled={first === 0}
               onClick={() => {
                 setStart(Math.max(0, first - page));
@@ -94,7 +100,9 @@ export function GuestCard(): ReactElement {
               variant="ghost"
               size="icon"
               className="size-7"
-              aria-label={page === 1 ? 'The next guest network' : 'The next guest networks'}
+              aria-label={
+                page === 1 ? tx('dashboard', 'guestCard.theNextGuestNetwork') : tx('dashboard', 'guestCard.theNextGuestNetworks')
+              }
               disabled={last >= nets.length}
               onClick={() => {
                 setStart(Math.min(nets.length - page, first + page));
@@ -131,13 +139,17 @@ export function GuestCard(): ReactElement {
           {joining !== undefined && (
             <>
               <DialogHeader>
-                <DialogTitle>Join {joining.label} with a camera</DialogTitle>
-                <DialogDescription>Point a phone’s camera at it to join {joining.code.ssid}.</DialogDescription>
+                <DialogTitle>
+                  <T ns="dashboard" k="guestCard.joinWithACamera" values={{ label: joining.label }} />
+                </DialogTitle>
+                <DialogDescription>
+                  <T ns="dashboard" k="guest.join.description" values={{ ssid: joining.code.ssid }} />
+                </DialogDescription>
               </DialogHeader>
               <div className="flex justify-center">
                 <QrCode
                   text={wifiQrText(joining.code.ssid, joining.code.encryption, joining.code.password)}
-                  label={`QR code to join ${joining.code.ssid}`}
+                  label={tx('dashboard', 'guestCard.qRCodeToJoin', { ssid: joining.code.ssid })}
                   className="size-60 rounded-lg border p-1"
                 />
               </div>
@@ -172,24 +184,30 @@ function Network({
         </Link>
         <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
           <Dot tone={f.wifi.enabled ? 'success' : 'off'} />
-          {f.wifi.enabled ? 'On' : 'Off'}
+          {f.wifi.enabled ? tx('dashboard', 'state.on') : tx('dashboard', 'state.off')}
         </span>
       </div>
       <p className="truncate text-muted-foreground" title={code?.ssid}>
-        {code?.ssid ?? (f.wifi.enabled ? 'Not on the air' : 'Off the air')}
-        {f.wifi.enabled && ` · ${devices === undefined ? '…' : `${formatNumber(devices)} device${devices === 1 ? '' : 's'}`}`}
+        {code?.ssid ?? (f.wifi.enabled ? tx('dashboard', 'guest.notOnAir') : tx('dashboard', 'guest.offAir'))}
+        {f.wifi.enabled && ` · ${devices === undefined ? '…' : tx('dashboard', 'guest.devices', { count: devices })}`}
       </p>
       {code !== undefined && (
         <div className="flex min-w-0 items-center gap-1">
-          <span className="min-w-0 flex-1 truncate font-mono">{open ? 'No password' : shown ? code.password : '••••••••'}</span>
+          <span className="min-w-0 flex-1 truncate font-mono">
+            {open ? tx('dashboard', 'guest.noPassword') : shown ? code.password : '••••••••'}
+          </span>
           {!open && (
             <Button
               variant="ghost"
               size="icon"
               className="size-7 shrink-0"
-              aria-label={shown ? `Hide ${f.label}’s password` : `Show ${f.label}’s password`}
+              aria-label={
+                shown
+                  ? tx('dashboard', 'guestCard.hideSPassword', { label: f.label })
+                  : tx('dashboard', 'guestCard.showSPassword', { label: f.label })
+              }
               aria-pressed={shown}
-              title={shown ? 'Hide' : 'Show'}
+              title={shown ? tx('dashboard', 'guest.hide') : tx('dashboard', 'guest.show')}
               onClick={() => {
                 setShown((s) => !s);
               }}
@@ -201,8 +219,8 @@ function Network({
             variant="ghost"
             size="icon"
             className="size-7 shrink-0"
-            aria-label={`QR code to join ${f.label}`}
-            title="Join with a camera"
+            aria-label={tx('dashboard', 'guestCard.qRCodeToJoin2', { label: f.label })}
+            title={tx('dashboard', 'guest.joinHint')}
             onClick={() => {
               onJoin(code);
             }}

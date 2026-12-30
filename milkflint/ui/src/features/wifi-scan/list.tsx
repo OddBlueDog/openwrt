@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Every network the scan heard: a table on wide screens and a card per
 // network on a phone, filtered by band, by "only on your channels" and by
 // name, and sorted (strongest first to start; by name, hidden ones last; by
@@ -23,7 +25,7 @@ function Name({ n, shares }: { n: ScannedNetwork; shares: boolean }): ReactEleme
       <span className="flex min-w-0 flex-col">
         <span className={cn('flex min-w-0 items-center gap-1.5 font-medium', n.ssid === null && 'text-muted-foreground italic')}>
           {n.ssid === null && <EyeOffIcon className="size-3.5 shrink-0" aria-hidden />}
-          <span className="truncate">{n.ssid ?? 'Hidden network'}</span>
+          <span className="truncate">{n.ssid ?? tx('wifi-scan', 'detail.hidden')}</span>
         </span>
         <span className="truncate text-xs text-muted-foreground">
           <span className="font-mono">{n.bssid}</span>
@@ -54,26 +56,36 @@ function SecurityText({ n }: { n: ScannedNetwork }): ReactElement {
   );
 }
 
-const yourChannel = <Badge>Your channel</Badge>;
+const YourChannel = (): ReactElement => <Badge>{tx('wifi-scan', 'list.yourChannel')}</Badge>;
 
 /** Network, Signal and Channel sort; a hidden network's name and a missing signal last either way. */
 const columns: readonly Column<Blip>[] = [
   {
-    label: 'Network',
+    get label(): string {
+      return tx('wifi-scan', 'list.network');
+    },
     cell: ({ network: n, shares }) => <Name n={n} shares={shares} />,
     sort: ({ network: n }) => n.ssid ?? undefined,
-    sortLabel: 'By name',
+    get sortLabel(): string {
+      return tx('wifi-scan', 'list.sort.name');
+    },
     className: 'max-w-72',
   },
   {
-    label: 'Signal',
+    get label(): string {
+      return tx('wifi-scan', 'list.signal');
+    },
     cell: ({ network: n }) => <Signal n={n} />,
     sort: ({ network: n }) => n.signal ?? undefined,
     sortDescFirst: true,
-    sortLabel: 'Strongest first',
+    get sortLabel(): string {
+      return tx('wifi-scan', 'list.sort.signal');
+    },
   },
   {
-    label: 'Channel',
+    get label(): string {
+      return tx('wifi-scan', 'detail.channel');
+    },
     cell: ({ network: n, shares }) => (
       <>
         <span className="flex items-center gap-2 whitespace-nowrap tabular">
@@ -81,16 +93,24 @@ const columns: readonly Column<Blip>[] = [
             {channelRange(n)}
             <span className="text-muted-foreground"> · {n.width} MHz</span>
           </span>
-          {shares && yourChannel}
+          {shares && <YourChannel />}
         </span>
         <span className="block text-xs text-muted-foreground">{bandLabel(n.band)}</span>
       </>
     ),
     sort: ({ network: n }) => n.mhz,
-    sortLabel: 'By channel',
+    get sortLabel(): string {
+      return tx('wifi-scan', 'list.sort.channel');
+    },
   },
   { label: 'Wi-Fi', cell: ({ network: n }) => standardLabel(n.standard), className: 'whitespace-nowrap text-muted-foreground' },
-  { label: 'Security', cell: ({ network: n }) => <SecurityText n={n} />, className: 'whitespace-nowrap' },
+  {
+    get label(): string {
+      return tx('wifi-scan', 'detail.security');
+    },
+    cell: ({ network: n }) => <SecurityText n={n} />,
+    className: 'whitespace-nowrap',
+  },
 ];
 
 export function NetworkList({
@@ -132,10 +152,10 @@ export function NetworkList({
       .sort((a, b) => (b.network.signal ?? -200) - (a.network.signal ?? -200));
   }, [blips, band, mineOnly, query]);
   const empty = !scanned
-    ? 'Nothing yet: scan to see the networks around the router.'
+    ? tx('wifi-scan', 'list.nothing')
     : blips.length === 0
-      ? 'The scan heard no other network.'
-      : 'No network matches.';
+      ? tx('wifi-scan', 'list.none')
+      : tx('wifi-scan', 'list.noMatch');
   const pointer = (bssid: string): { onPointerEnter: () => void; onPointerLeave: () => void; onClick: () => void } => ({
     onPointerEnter: () => {
       onFocus(bssid);
@@ -153,7 +173,11 @@ export function NetworkList({
       {/* one row of filters: band, your channels, a name */}
       <div className={cn('flex flex-wrap items-center gap-x-5 gap-y-3 px-5 pb-4', blips.length === 0 && 'hidden')}>
         {bands.length > 1 && (
-          <div role="group" aria-label="Band" className="inline-flex w-fit gap-0.5 rounded-lg border p-0.5">
+          <div
+            role="group"
+            aria-label={tx('wifi-scan', 'detail.band')}
+            className="inline-flex w-fit gap-0.5 rounded-lg border p-0.5"
+          >
             {(['all', ...bands] as const).map((b) => (
               <Button
                 key={b}
@@ -166,7 +190,7 @@ export function NetworkList({
                   setBand(b);
                 }}
               >
-                {b === 'all' ? 'All bands' : bandLabel(b)}
+                {b === 'all' ? tx('wifi-scan', 'list.allBands') : bandLabel(b)}
               </Button>
             ))}
           </div>
@@ -174,7 +198,7 @@ export function NetworkList({
         <span className="flex items-center gap-2">
           <Switch id={`${id}-mine`} checked={mineOnly} onCheckedChange={setMineOnly} />
           <label htmlFor={`${id}-mine`} className="text-sm">
-            Only on your channels
+            {tx('wifi-scan', 'list.mineOnly')}
           </label>
         </span>
         <div className="relative w-full min-w-0 sm:ml-auto sm:w-56">
@@ -185,8 +209,8 @@ export function NetworkList({
           <Input
             type="search"
             value={query}
-            placeholder="Find a network"
-            aria-label="Find a network by name or address"
+            placeholder={tx('wifi-scan', 'list.find')}
+            aria-label={tx('wifi-scan', 'list.findLabel')}
             className="pl-9"
             onChange={(e) => {
               setQuery(e.target.value);
@@ -197,7 +221,7 @@ export function NetworkList({
 
       {/* a table on a wide card, a card per network on a narrow one, with a Sort menu */}
       <DataTable
-        label="Networks"
+        label={tx('wifi-scan', 'tab.networks')}
         columns={columns}
         rows={rows}
         rowKey={({ network: n }) => n.bssid}
@@ -238,11 +262,20 @@ export function NetworkList({
             </span>
             <span className="flex flex-col gap-1 pl-4.5 text-xs text-muted-foreground tabular">
               <span>
-                Channel {channelRange(n)} · {n.width} MHz · {bandLabel(n.band)} · {standardLabel(n.standard)}
+                <T
+                  ns="wifi-scan"
+                  k="list.channelMHz"
+                  values={{
+                    value: channelRange(n),
+                    width: n.width,
+                    value2: bandLabel(n.band),
+                    value3: standardLabel(n.standard),
+                  }}
+                />
               </span>
               <span className="flex flex-wrap items-center gap-2">
                 <SecurityText n={n} />
-                {shares && yourChannel}
+                {shares && <YourChannel />}
               </span>
             </span>
           </button>

@@ -59,9 +59,19 @@ function data(steering: TuningData['form']['steering'], pppoe: boolean, multiQue
     globals: 'globals',
     packetSteering: undefined,
     firewall: undefined,
-    sqm: { section: 'eth1', multiQueue, download, iqdiscOpts: undefined, targetMs: null },
+    // use_mq as it is, by hand or not: what Automatic does with it is tuning-model.test.ts's
+    sqm: {
+      section: 'eth1',
+      multiQueue,
+      multiQueueAuto: false,
+      priority: 'wifi',
+      download,
+      iqdiscOpts: undefined,
+      targetMs: null,
+    },
     wed: { milkflint: [], sqm: [], firewall: [] },
     accessPoint: false,
+    extraPasswords: false,
     pppoe,
   };
 }
@@ -82,8 +92,11 @@ test('multi-queue CAKE goes off where one CPU at a time feeds it, and back with 
   assert.equal(queueSwitch({ ...defaults, steering: 'openwrt' }, data('auto', true)), false);
   assert.equal(queueSwitch({ ...defaults, steering: 'off' }, data('auto', false)), false);
   // back to a spreading layout: on where Automatic gives it at the speed
-  // (1 Gbit/s on Ethernet, 500 Mbit/s on PPPoE), else left as one CAKE
+  // (1 Gbit/s on Ethernet, 600 Mbit/s with Ethernet first, 500 Mbit/s on PPPoE), else left as one CAKE
   assert.equal(queueSwitch({ ...defaults, steering: 'auto' }, data('off', false, false, 800_000)), undefined);
+  const ethernetFirst = { ...defaults, steering: 'auto', priority: 'ethernet' } as const;
+  assert.equal(queueSwitch(ethernetFirst, data('off', false, false, 550_000)), undefined);
+  assert.equal(queueSwitch(ethernetFirst, data('off', false, false, 800_000)), true);
   assert.equal(queueSwitch({ ...defaults, steering: 'rss' }, data('openwrt', false, false, 1_200_000)), true);
   assert.equal(queueSwitch({ ...defaults, steering: 'auto' }, data('off', true, false, 800_000)), true);
   assert.equal(queueSwitch({ ...defaults, steering: 'rps' }, data('off', true, false, 450_000)), undefined);

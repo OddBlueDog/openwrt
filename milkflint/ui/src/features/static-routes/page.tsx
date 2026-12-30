@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Static routes: the routes in /etc/config/network, IPv4 then IPv6, each with
 // whether it's in use now (netifd adds a route while its interface is up). A
 // row opens its side sheet; Add a route opens an empty one. A VPN tunnel's
@@ -28,13 +30,18 @@ import { deleteChanges, enabledChanges, type Route, routesOf } from './model';
 function InUse({ r, iface }: { r: Route; iface: InterfaceRow | undefined }): ReactElement {
   const vpn = r.vpn ? keeperOf(r.interface ?? '') : undefined;
   if (vpn !== undefined) return <OriginMark origin={vpn} />;
-  if (!r.enabled) return <Badge variant="secondary">Off</Badge>;
+  if (!r.enabled) return <Badge variant="secondary">{tx('static-routes', 'page.off')}</Badge>;
   if (iface?.state === undefined) return <span className="text-muted-foreground">—</span>;
-  if (iface.state === 'up') return <Badge variant="success">In use</Badge>;
-  if (iface.state === 'disabled') return <Badge variant="outline">{iface.name} is turned off</Badge>;
+  if (iface.state === 'up') return <Badge variant="success">{tx('static-routes', 'page.inUse')}</Badge>;
+  if (iface.state === 'disabled')
+    return (
+      <Badge variant="outline">
+        <T ns="static-routes" k="page.isTurnedOff" values={{ name: iface.name }} />
+      </Badge>
+    );
   return (
-    <Badge variant="outline" title={`netifd adds it once ${iface.name} is up`}>
-      Waiting for {iface.name}
+    <Badge variant="outline" title={tx('static-routes', 'page.netifdAddsItOnceIsUp', { name: iface.name })}>
+      <T ns="static-routes" k="page.waitingFor" values={{ name: iface.name }} />
     </Badge>
   );
 }
@@ -43,8 +50,8 @@ export function StaticRoutesPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Static routes"
-        description="Reach a network through another router at home, or straight out of an interface."
+        title={tx('static-routes', 'page.staticRoutes')}
+        description={tx('static-routes', 'page.reachANetworkThroughAnotherRouterAt')}
       />
       <PageBoundary>
         <StaticRoutes />
@@ -77,7 +84,7 @@ function StaticRoutes(): ReactElement {
     const ifaceOf = (r: Route): InterfaceRow | undefined => interfaces.find((i) => i.name === r.interface);
     return [
       {
-        label: 'Network',
+        label: tx('static-routes', 'page.network'),
         cell: (r) => (
           <span className="flex min-w-0 flex-col">
             <span className={cn('font-mono text-sm font-medium break-all', !r.enabled && 'text-muted-foreground')}>
@@ -85,7 +92,9 @@ function StaticRoutes(): ReactElement {
             </span>
             {(r.table !== undefined || r.others.length > 0) && (
               <span className="font-mono text-xs text-muted-foreground">
-                {[r.table === undefined ? undefined : `table ${r.table}`, ...r.others].filter((x) => x !== undefined).join(', ')}
+                {[r.table === undefined ? undefined : tx('static-routes', 'page.tableNumber', { table: r.table }), ...r.others]
+                  .filter((x) => x !== undefined)
+                  .join(', ')}
               </span>
             )}
           </span>
@@ -93,17 +102,17 @@ function StaticRoutes(): ReactElement {
         sort: (r) => r.target,
       },
       {
-        label: 'Gateway',
+        label: tx('static-routes', 'page.gateway'),
         cell: (r) =>
           r.gateway === undefined ? (
-            <span className="text-muted-foreground">None: on the interface</span>
+            <span className="text-muted-foreground">{tx('static-routes', 'page.noneOnTheInterface')}</span>
           ) : (
             <span className="font-mono text-xs break-all">{r.gateway}</span>
           ),
         sort: (r) => r.gateway,
       },
       {
-        label: 'Interface',
+        label: tx('static-routes', 'page.interface'),
         cell: (r) => (
           <span className="flex flex-col">
             <span className="font-mono text-xs">{r.interface ?? '—'}</span>
@@ -112,10 +121,14 @@ function StaticRoutes(): ReactElement {
         ),
         sort: (r) => r.interface,
       },
-      { label: 'Metric', cell: (r) => <span className="tabular">{r.metric ?? '—'}</span>, sort: (r) => Number(r.metric ?? 0) },
-      { label: 'In use', cell: (r) => <InUse r={r} iface={ifaceOf(r)} /> },
       {
-        label: 'On',
+        label: tx('static-routes', 'page.metric'),
+        cell: (r) => <span className="tabular">{r.metric ?? '—'}</span>,
+        sort: (r) => Number(r.metric ?? 0),
+      },
+      { label: tx('static-routes', 'page.inUse'), cell: (r) => <InUse r={r} iface={ifaceOf(r)} /> },
+      {
+        label: tx('static-routes', 'page.on'),
         hidden: true,
         className: 'w-24 text-right',
         cell: (r) =>
@@ -130,7 +143,7 @@ function StaticRoutes(): ReactElement {
                 }}
               />
               <RowButton
-                label={`Edit ${r.target}`}
+                label={tx('static-routes', 'page.edit', { target: r.target })}
                 icon={SquarePenIcon}
                 onClick={() => {
                   setOpen({ route: r });
@@ -147,8 +160,8 @@ function StaticRoutes(): ReactElement {
       <ApplyStatus state={state} />
       <Card className="pb-0">
         <CardHeading
-          title="Routes"
-          description="Kept in /etc/config/network, where LuCI’s Routing page shows them too."
+          title={tx('static-routes', 'page.routes')}
+          description={tx('static-routes', 'page.keptInEtcConfigNetworkWhereLuCIs')}
           action={
             <Button
               size="sm"
@@ -157,19 +170,18 @@ function StaticRoutes(): ReactElement {
                 setOpen({ route: undefined });
               }}
             >
-              <PlusIcon /> Add a route
+              <PlusIcon /> {tx('static-routes', 'page.addARoute')}
             </Button>
           }
         />
         <DataTable
-          label="Static routes"
+          label={tx('static-routes', 'page.staticRoutes')}
           columns={columns}
           rows={routes}
           rowKey={(r) => r.section}
           empty={
             <p className="mx-auto max-w-md py-6 text-center text-sm text-muted-foreground">
-              No static routes. The router reaches the internet and its own networks without one: add one for a network behind
-              another router at home.
+              {tx('static-routes', 'page.noStaticRoutesTheRouterReachesThe')}
             </p>
           }
           framed={false}
@@ -202,8 +214,8 @@ function StaticRoutes(): ReactElement {
       )}
       {deleting !== undefined && (
         <ConfirmDialog
-          title={`Delete the route to ${deleting.target}?`}
-          action="Delete"
+          title={tx('static-routes', 'page.deleteTheRouteTo', { target: deleting.target })}
+          action={tx('static-routes', 'routeSheet.delete')}
           onClose={() => {
             setDeleting(undefined);
           }}
@@ -213,7 +225,7 @@ function StaticRoutes(): ReactElement {
             void apply(deleteChanges(deleting));
           }}
         >
-          <p>It’s gone for good; turning it off keeps it for later.</p>
+          <p>{tx('static-routes', 'page.itsGoneForGoodTurningItOff')}</p>
         </ConfirmDialog>
       )}
     </div>

@@ -1,3 +1,5 @@
+import { priorityLabel, queueName } from './priority-labels';
+import { tx } from '@/i18n/core';
 import { CheckIcon, DownloadIcon, Gamepad2Icon, GlobeIcon, InfoIcon, PhoneIcon, VideoIcon } from 'lucide-react';
 import { memo, type ReactElement, use } from 'react';
 import { Button } from '@/components/ui/button';
@@ -12,13 +14,15 @@ const icons = { voice: PhoneIcon, gaming: Gamepad2Icon, video: VideoIcon, normal
 const levels = { Voice: 4, Video: 3, 'Best effort': 2, Bulk: 1, Background: 1 } as const;
 
 function QueueLevel({ queue, label }: { queue: keyof typeof levels | 'Custom map'; label?: string | undefined }): ReactElement {
-  if (queue === 'Custom map') return <span>Unknown · custom map</span>;
+  if (queue === 'Custom map') return <span>{tx('priorities', 'priorityOrder.unknownCustomMap')}</span>;
   const level = levels[queue];
   return (
     <div className="flex flex-col gap-1.5 @min-[40rem]/order:flex-row-reverse @min-[40rem]/order:items-center @min-[40rem]/order:justify-end @min-[40rem]/order:gap-2.5">
       <span>
-        {label ?? queue}
-        <span className="sr-only">, priority {5 - level} of 4</span>
+        {label ?? queueName(queue)}
+        <span className="sr-only">
+          {tx('priorities', 'priorityOrder.priority')} {5 - level} {tx('priorities', 'priorityOrder.of4')}
+        </span>
       </span>
       <span aria-hidden className="grid w-12 max-w-full shrink-0 grid-cols-4 gap-0.5">
         {[1, 2, 3, 4].map((n) => (
@@ -45,11 +49,15 @@ export const OrderTable = memo(function OrderTable({ priority, maps, select, eth
   return (
     <>
       <div className={cn('@container/order overflow-hidden', overview ? 'border-y' : 'rounded-lg border')}>
-        <table aria-label="Priority by queue" className="w-full table-fixed text-left text-xs @min-[32rem]/order:text-sm">
+        <table
+          aria-label={tx('priorities', 'priorityOrder.priorityByQueue')}
+          className="w-full table-fixed text-left text-xs @min-[32rem]/order:text-sm"
+        >
           <thead className="text-xs text-muted-foreground">
             <tr className="[&>th]:px-1 [&>th]:py-2 [&>th]:font-medium @min-[18rem]/order:[&>th]:px-2 @min-[32rem]/order:[&>th]:px-4">
               <th scope="col" className={overview ? 'w-[38%] @min-[36rem]/order:w-[26%]' : 'w-2/5'}>
-                Priority{overview && <span className="@min-[36rem]/order:hidden"> · DSCP</span>}
+                {tx('priorities', 'priorityOrder.priority2')}
+                {overview && <span className="@min-[36rem]/order:hidden"> {tx('priorities', 'priorityOrder.dSCP')}</span>}
               </th>
               {overview && (
                 <th scope="col" className="hidden w-[16%] @min-[36rem]/order:table-cell">
@@ -58,25 +66,32 @@ export const OrderTable = memo(function OrderTable({ priority, maps, select, eth
               )}
               <th scope="col">
                 {!shaping ? (
-                  'With Smart Queue'
+                  tx('priorities', 'priorityOrder.withSmartQueue')
                 ) : overview ? (
                   <>
-                    Internet<span className="hidden @min-[36rem]/order:inline"> · CAKE</span>
+                    {tx('priorities', 'priorityCheck.internet')}
+                    <span className="hidden @min-[36rem]/order:inline"> {tx('priorities', 'priorityOrder.cAKE')}</span>
                   </>
                 ) : (
                   'CAKE'
                 )}
               </th>
               <th scope="col">
-                {ethernet ? 'Ethernet' : (maps?.length ?? 0) > 0 ? 'Wi-Fi' : 'Wi-Fi default'}
-                {overview && !ethernet && <span className="hidden @min-[36rem]/order:inline"> · expected</span>}
+                {ethernet
+                  ? tx('priorities', 'priorityCheck.ethernet')
+                  : (maps?.length ?? 0) > 0
+                    ? 'Wi-Fi'
+                    : tx('priorities', 'priorityOrder.wiFiDefault')}
+                {overview && !ethernet && (
+                  <span className="hidden @min-[36rem]/order:inline"> {tx('priorities', 'priorityOrder.expected')}</span>
+                )}
               </th>
             </tr>
           </thead>
           <tbody>
             {rows.map(({ key, code, dscp, cake, tin, wifi }) => {
               const selected = key === priority;
-              const name = key.slice(0, 1).toUpperCase() + key.slice(1);
+              const name = priorityLabel(key);
               const mark = code + ' (' + String(dscp) + ')';
               const Icon = icons[key];
               const heading = (
@@ -138,10 +153,12 @@ export const OrderTable = memo(function OrderTable({ priority, maps, select, eth
                   <td>
                     <div className="grid gap-2">
                       {ethernet ? (
-                        'No Wi-Fi queue'
+                        tx('priorities', 'priorityOrder.noWiFiQueue')
                       ) : (
                         <>
-                          {overview && wifi.length > 1 && <span className="font-medium">Varies</span>}
+                          {overview && wifi.length > 1 && (
+                            <span className="font-medium">{tx('priorities', 'priorityOrder.varies')}</span>
+                          )}
                           {wifi.map((queue) => (
                             <QueueLevel key={queue} queue={queue} />
                           ))}
@@ -158,15 +175,15 @@ export const OrderTable = memo(function OrderTable({ priority, maps, select, eth
       {!overview && (
         <p className="text-sm text-muted-foreground">
           {shaping
-            ? 'Voice and Gaming share CAKE’s highest priority.'
-            : 'Smart Queue is off, so nothing sorts traffic by mark at your internet connection.'}{' '}
+            ? tx('priorities', 'priorityOrder.voiceAndGamingShareCAKEsHighestPriority')
+            : tx('priorities', 'priorityOrder.smartQueueIsOffSoNothingSorts')}{' '}
           {ethernet
-            ? 'Ethernet has no Wi-Fi category.'
+            ? tx('priorities', 'priorityOrder.ethernetHasNoWiFiCategory')
             : multiple
-              ? 'Wi-Fi queues vary across your access points.'
+              ? tx('priorities', 'priorityOrder.wiFiQueuesVaryAcrossYourAccess')
               : custom
-                ? 'Your Wi-Fi network uses a custom priority map.'
-                : 'On Wi-Fi, Gaming and Video share a queue.'}
+                ? tx('priorities', 'priorityOrder.yourWiFiNetworkUsesACustom')
+                : tx('priorities', 'priorityOrder.onWiFiGamingAndVideoShare')}
         </p>
       )}
     </>
@@ -179,7 +196,7 @@ export function PriorityOrder(props: OrderProps): ReactElement {
       <DialogTrigger asChild>
         <Button
           type="button"
-          aria-label="Show priority order"
+          aria-label={tx('priorities', 'priorityOrder.showPriorityOrder')}
           variant="ghost"
           size="icon"
           className="-my-1 size-7 text-muted-foreground hover:text-foreground"
@@ -189,8 +206,8 @@ export function PriorityOrder(props: OrderProps): ReactElement {
       </DialogTrigger>
       <DialogContent className="max-h-[90dvh] auto-rows-max overflow-y-auto p-4 sm:max-w-lg sm:p-6">
         <DialogHeader>
-          <DialogTitle>Priority order</DialogTitle>
-          <DialogDescription>More bars mean higher priority when the network is busy.</DialogDescription>
+          <DialogTitle>{tx('priorities', 'priorityOrder.priorityOrder')}</DialogTitle>
+          <DialogDescription>{tx('priorities', 'priorityOrder.moreBarsMeanHigherPriorityWhenThe')}</DialogDescription>
         </DialogHeader>
         <OrderTable {...props} />
       </DialogContent>

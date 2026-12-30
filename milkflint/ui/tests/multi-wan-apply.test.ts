@@ -17,7 +17,7 @@ const plan: Plan = {
 
 async function setup(t: TestContext, fail?: string) {
   const calls: string[] = [];
-  const state = { enabled: true, installed: 1, firewall: 0, readyAfter: 0, polls: 0 };
+  const state = { enabled: true, installed: 1, firewall: 0, readyAfter: 0, polls: 0, ddnsRefused: false };
   const interfaces = Object.fromEntries(
     plan.links.map((l) => [
       l.name,
@@ -41,6 +41,7 @@ async function setup(t: TestContext, fail?: string) {
       mwan3: [section('globals', 'globals', { enabled: '0', mf_strategy: 'backup' })],
     },
     (method, args) => {
+      if (method === 'uci.get' && args['config'] === 'ddns' && state.ddnsRefused) return [UbusStatus.permissionDenied];
       if (method === 'uci.get' || method === 'luci.getBuiltinEthernetPorts') return undefined;
       calls.push(method === 'uci.revert' ? method + ' ' + String(args['config']) : method);
       if (method === fail) return [UbusStatus.unknownError];
@@ -48,7 +49,7 @@ async function setup(t: TestContext, fail?: string) {
         case 'uci.changes':
           return [0, { changes: {} }];
         case 'uci.apply':
-          assert.deepEqual(args, { rollback: true, timeout: 60 });
+          assert.deepEqual(args, { rollback: true, timeout: 60, discard: true });
           return [0];
         case 'file.exec':
           assert.deepEqual(args, { command: '/sbin/fw4', params: ['check'] });
@@ -104,6 +105,17 @@ test('a missing package is detected on load and cannot be overwritten by an old 
   assert.deepEqual(calls, []);
 });
 
+test('removing a port stops before any writes if its Dynamic DNS references cannot be checked', async (t) => {
+  const { state, router, before, calls } = await setup(t);
+  router.apply(changes(plan, before));
+  const on = await loadConfig();
+  assert.ok(on);
+  state.ddnsRefused = true;
+  const remove = { ...plan, enabled: false, links: plan.links.filter((link) => link.name === 'wan') };
+  await assert.rejects(applyPlan(remove, on), /permissionDenied/);
+  assert.deepEqual(calls, []);
+});
+
 test('a partial staging error clears all affected configs without rolling back another transaction', async (t) => {
   const { calls, save } = await setup(t, 'uci.add');
   await assert.rejects(save, /uci.add/);
@@ -134,6 +146,39 @@ test('firewall rejection rolls back the modem port, zone and routing plan immedi
   assert.equal(state.polls, 0);
   assert.equal(calls.includes('uci.confirm'), false);
   assertRolledBack(calls);
+});
+
+test('a brief outage during each verification step retries the reads and confirmation, never the apply', async (t) => {
+  const { save, calls } = await setup(t);
+  const answer = globalThis.fetch;
+  const drop = new Set(['file.exec', 'rc.list', 'mwan3.status', 'uci.confirm']);
+  globalThis.fetch = (url, init) => {
+    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '[]') as { params: string[] }[];
+    for (const { params } of body) {
+      const method = params.slice(1, 3).join('.');
+      if (drop.delete(method)) return Promise.reject(new TypeError('moving the modem port'));
+    }
+    return answer(url, init);
+  };
+  await save();
+  assert.equal(drop.size, 0);
+  assert.equal(calls.filter((c) => c === 'uci.apply').length, 1);
+  assert.equal(calls.at(-1), 'uci.confirm');
+  assert.ok(!calls.includes('uci.rollback'));
+});
+
+test('a health check returning after the rollback deadline cannot confirm the plan', async (t) => {
+  const { save, calls } = await setup(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const answer = globalThis.fetch;
+  globalThis.fetch = (url, init) => {
+    if (typeof init?.body === 'string' && init.body.includes('"mwan3","status"')) now = 61_000;
+    return answer(url, init);
+  };
+  await assert.rejects(save);
+  assert.ok(calls.includes('mwan3.status'));
+  assert.ok(!calls.includes('uci.confirm'));
 });
 
 test('healthy trackers cannot confirm a missing firewall hook or default rule', async (t) => {

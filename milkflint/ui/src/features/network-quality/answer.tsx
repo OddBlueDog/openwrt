@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Network quality's opening answer: the score and its rating, the internet
 // ping, its worst, jitter and loss over the last 5 minutes, and each probe's
 // typical time (the gateway, the internet target, each DNS server). While the
@@ -17,15 +19,33 @@ import { type Probe, type ProbeSummary, rating, type Summary, summarizeDnsServer
 import { ScoreRing } from './score-ring';
 
 const probes: readonly { key: Probe; label: string; scaleMs: number }[] = [
-  { key: 'gateway', label: 'WAN gateway', scaleMs: 50 },
-  { key: 'internet', label: 'Internet', scaleMs: 200 },
-  { key: 'dns', label: 'DNS lookup', scaleMs: 400 },
+  {
+    key: 'gateway',
+    get label(): string {
+      return tx('network-quality', 'probe.gateway');
+    },
+    scaleMs: 50,
+  },
+  {
+    key: 'internet',
+    get label(): string {
+      return tx('network-quality', 'probe.internet');
+    },
+    scaleMs: 200,
+  },
+  {
+    key: 'dns',
+    get label(): string {
+      return tx('network-quality', 'probe.dns');
+    },
+    scaleMs: 400,
+  },
 ];
 
 /** A DNS server's row: its provider's name when it's one of the DNS page's. */
 function dnsRowLabel(d: DnsTarget): string {
   const name = providerName(d.key);
-  return name === undefined ? 'DNS lookup' : `DNS · ${name}`;
+  return name === undefined ? tx('network-quality', 'probe.dns') : tx('network-quality', 'dns.named', { name });
 }
 
 function ProbeBar({
@@ -51,7 +71,13 @@ function ProbeBar({
   const failing = summary.answered === 0 && !idle;
   const pct = idle ? 0 : value === undefined ? 100 : Math.min(100, (value / scaleMs) * 100);
   const tone = idle ? 'bg-muted-foreground/30' : failing ? 'bg-destructive' : pct > 66 ? 'bg-warning' : 'bg-success';
-  const none = silent ? 'no ping reply' : failing ? 'no answer' : unknown ? 'address not found' : '—';
+  const none = silent
+    ? tx('network-quality', 'probe.noPingReply')
+    : failing
+      ? tx('network-quality', 'probe.noAnswer')
+      : unknown
+        ? tx('network-quality', 'answer.addressNotFound')
+        : '—';
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5 py-2.5 sm:grid-cols-[9rem_minmax(0,1fr)_6rem]">
       <div className="min-w-0">
@@ -69,7 +95,9 @@ function ProbeBar({
       >
         {idle || value === undefined ? none : ms(value)}
         {!failing && !idle && summary.loss > 0 && (
-          <div className="text-xs font-normal text-warning">{formatPercent(summary.loss)} lost</div>
+          <div className="text-xs font-normal text-warning">
+            <T ns="network-quality" k="answer.lost" values={{ value: formatPercent(summary.loss) }} />
+          </div>
         )}
       </div>
     </div>
@@ -89,7 +117,7 @@ function Stat({ label, value, hint }: { label: string; value: string; hint: stri
 function Frame({ badge, description, children }: { badge: ReactNode; description: string; children: ReactNode }): ReactElement {
   return (
     <Card>
-      <CardHeading title="Quality now" status={description} action={badge} />
+      <CardHeading title={tx('network-quality', 'now.title')} status={description} action={badge} />
       <CardContent className="flex flex-col gap-5">{children}</CardContent>
     </Card>
   );
@@ -98,12 +126,11 @@ function Frame({ badge, description, children }: { badge: ReactNode; description
 /** The probe is off: what it does and costs, and how to turn it on. */
 export function QualityOff(): ReactElement {
   return (
-    <Frame badge={<Badge variant="outline">Off</Badge>} description="Nothing is measured">
-      <p className="max-w-prose text-sm">
-        Turn Network quality on at the top of the page and save to measure latency continuously. Each round sends one small ping
-        to the gateway and the internet target and a DNS query to each DNS server, and once a minute a ping to each of three test
-        servers.
-      </p>
+    <Frame
+      badge={<Badge variant="outline">{tx('network-quality', 'off.badge')}</Badge>}
+      description={tx('network-quality', 'off.description')}
+    >
+      <p className="max-w-prose text-sm">{tx('network-quality', 'off.body')}</p>
     </Frame>
   );
 }
@@ -122,9 +149,12 @@ export function QualityNow({
   const interval = status.interval ?? 5;
   if (samples.length === 0) {
     return (
-      <Frame badge={<Badge variant="info">Measuring</Badge>} description={`Measured every ${String(interval)} s`}>
-        <Note tone="info" icon={<LoaderCircleIcon className="animate-spin" />} title="Measuring…">
-          The first results arrive within a few seconds.
+      <Frame
+        badge={<Badge variant="info">{tx('network-quality', 'measuring.badge')}</Badge>}
+        description={tx('network-quality', 'measuring.description', { interval: String(interval) })}
+      >
+        <Note tone="info" icon={<LoaderCircleIcon className="animate-spin" />} title={tx('network-quality', 'measuring.title')}>
+          {tx('network-quality', 'measuring.body')}
         </Note>
       </Frame>
     );
@@ -140,12 +170,18 @@ export function QualityNow({
   });
   return (
     <Frame
-      badge={r === undefined ? <Badge variant="secondary">No score yet</Badge> : <Badge variant={r.tone}>{r.label}</Badge>}
-      description={`Over the last 5 minutes, measured every ${String(interval)} s`}
+      badge={
+        r === undefined ? (
+          <Badge variant="secondary">{tx('network-quality', 'now.noScore')}</Badge>
+        ) : (
+          <Badge variant={r.tone}>{r.label}</Badge>
+        )
+      }
+      description={tx('network-quality', 'now.description', { interval: String(interval) })}
     >
       {stale && (
-        <Note tone="warning" icon={<ActivityIcon />} title="No new measurements">
-          The probe hasn’t reported for a while; it restarts by itself if it stopped.
+        <Note tone="warning" icon={<ActivityIcon />} title={tx('network-quality', 'stale.title')}>
+          {tx('network-quality', 'stale.body')}
         </Note>
       )}
       <div className="grid gap-6 xl:grid-cols-2 xl:gap-0">
@@ -153,23 +189,44 @@ export function QualityNow({
           <div className="flex flex-col items-start gap-6 sm:flex-row sm:items-center">
             <ScoreRing score={summary.score} />
             <dl className="grid w-full grid-cols-2 gap-x-6 gap-y-4">
-              <Stat label="Ping" value={internet.typical === undefined ? '—' : ms(internet.typical)} hint="internet, typical" />
-              <Stat label="Worst" value={internet.worst === undefined ? '—' : ms(internet.worst)} hint="95th percentile" />
-              <Stat label="Jitter" value={summary.jitter === undefined ? '—' : ms(summary.jitter)} hint="change between pings" />
-              <Stat label="Loss" value={formatPercent(internet.loss)} hint="pings without answer" />
+              <Stat
+                label={tx('network-quality', 'stat.ping.label')}
+                value={internet.typical === undefined ? '—' : ms(internet.typical)}
+                hint={tx('network-quality', 'stat.ping.hint')}
+              />
+              <Stat
+                label={tx('network-quality', 'stat.worst.label')}
+                value={internet.worst === undefined ? '—' : ms(internet.worst)}
+                hint={tx('network-quality', 'stat.worst.hint')}
+              />
+              <Stat
+                label={tx('network-quality', 'stat.jitter.label')}
+                value={summary.jitter === undefined ? '—' : ms(summary.jitter)}
+                hint={tx('network-quality', 'stat.jitter.hint')}
+              />
+              <Stat
+                label={tx('network-quality', 'stat.loss.label')}
+                value={formatPercent(internet.loss)}
+                hint={tx('network-quality', 'stat.loss.hint')}
+              />
             </dl>
           </div>
           <p className="text-xs text-muted-foreground">
-            The score is out of 100, from internet latency, loss and jitter
-            {summary.dnsLeftOut ? '' : ', DNS speed'}
-            {summary.gatewaySilent ? '' : ' and the gateway'}.
+            <T
+              ns="network-quality"
+              k="answer.theScoreIsOutOf100From"
+              values={{
+                value: summary.dnsLeftOut ? '' : tx('network-quality', 'answer.dNSSpeed'),
+                value2: summary.gatewaySilent ? '' : tx('network-quality', 'answer.andTheGateway'),
+              }}
+            />
           </p>
         </div>
         <section aria-labelledby="nq-response" className="flex flex-col border-t pt-4 xl:border-t-0 xl:border-l xl:pt-0 xl:pl-6">
           <h3 id="nq-response" className="text-sm font-medium">
-            Response times
+            {tx('network-quality', 'response.title')}
           </h3>
-          <p className="text-xs text-muted-foreground">Typical values over the last 5 minutes</p>
+          <p className="text-xs text-muted-foreground">{tx('network-quality', 'response.description')}</p>
           <div className="divide-y">
             {probes.map((p) =>
               p.key === 'dns' && dnsTargets.length > 0 && recent.some((s) => s.dns_servers !== undefined) ? (
@@ -213,9 +270,7 @@ export function QualityNow({
             </p>
           ))}
           {summary.gatewaySilent && (
-            <p className="pt-2 text-xs text-muted-foreground">
-              The gateway doesn’t answer pings (common with providers), so it’s left out of the score.
-            </p>
+            <p className="pt-2 text-xs text-muted-foreground">{tx('network-quality', 'response.gatewaySilent')}</p>
           )}
         </section>
       </div>

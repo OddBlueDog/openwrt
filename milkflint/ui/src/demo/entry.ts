@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The demo's entry (`pnpm build:demo`): the real app, in front of a pretend
 // router held in this tab (fake-router.ts). Every load starts over: what a
 // visitor saved, and the theme they picked, go when they reload. Signed in
@@ -41,7 +42,7 @@ document.addEventListener(
         'fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-lg border bg-popover px-4 py-2 text-sm text-popover-foreground shadow-lg';
       document.body.append(note);
     }
-    note.textContent = 'LuCI isn’t part of the demo: on a router, this opens its advanced settings.';
+    note.textContent = tx('shell', 'demo.luci');
     note.hidden = false;
     clearTimeout(hide);
     hide = setTimeout(() => {

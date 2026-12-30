@@ -464,7 +464,7 @@ class Router {
     return this.exec([join(this.lib, 'run.sh'), ...args]);
   }
 
-  /** the iface hotplug, as hotplug-call runs it (sourced, in a subshell) */
+  /** The same script handles iface and net events, sourced in a subshell by hotplug-call. */
   hotplug(env: Record<string, string>): Promise<Run> {
     return this.exec(['-c', `. ${join(this.scripts, 'etc/hotplug.d/iface/11-sqm')}`], env);
   }
@@ -1048,26 +1048,42 @@ void describe('sqm-scripts', { concurrency: 8 }, () => {
     assert.deepEqual(touched(r, mark, 'eth1'), []);
   });
 
-  test(
-    'ifdown (netifd names no device): a queue whose device went with it is stopped, its ifb and state with it',
-    { skip },
-    async () => {
-      const r = new Router();
-      r.dev('pppoe-wan', 1, 1492);
-      r.sqm({ wan: { ...WAN, interface: 'pppoe-wan', use_mq: '0' }, guest: GUEST });
-      await r.run('start');
-      assertShaping(r, 'pppoe-wan');
-      r.gone('pppoe-wan');
-      const mark = r.calls().length;
-      assert.equal((await r.hotplug({ ACTION: 'ifdown', INTERFACE: 'wan' })).status, 0);
-      assert.equal(r.exists('ifb4pppoe-wan'), false);
-      assert.equal(r.stateFile('pppoe-wan'), undefined);
-      // the guest network's queue is on a device that's still there
-      assert.deepEqual(touched(r, mark, 'br-guest'), []);
-      assertShaping(r, 'br-guest');
-      assert.ok(!r.syslog().some((l) => l.startsWith('ERROR')), r.syslog().join('\n'));
-    },
-  );
+  for (const early of [false, true]) {
+    test(
+      `PPPoE teardown removes the ifb and state when ifdown comes ${early ? 'before' : 'after'} the device goes`,
+      { skip },
+      async () => {
+        const r = new Router();
+        r.dev('pppoe-wan', 1, 1492);
+        r.sqm({ wan: { ...WAN, interface: 'pppoe-wan', use_mq: '0' }, guest: GUEST });
+        await r.run('start');
+        assertShaping(r, 'pppoe-wan');
+        const mark = r.calls().length;
+        const down = { ACTION: 'ifdown', INTERFACE: 'wan' };
+        const remove = { ACTION: 'remove', INTERFACE: 'pppoe-wan' };
+        if (early) {
+          await r.hotplug(down);
+          assertShaping(r, 'pppoe-wan');
+        }
+        r.gone('pppoe-wan');
+        assert.equal((await r.hotplug(early ? remove : down)).status, 0);
+        assert.equal(r.exists('ifb4pppoe-wan'), false);
+        assert.equal(r.stateFile('pppoe-wan'), undefined);
+        // the guest network's queue is on a device that's still there
+        assert.deepEqual(touched(r, mark, 'br-guest'), []);
+        assertShaping(r, 'br-guest');
+
+        // A late remove for the old device must leave its replacement running.
+        r.dev('pppoe-wan', 1, 1492);
+        await r.hotplug({ ACTION: 'ifup', INTERFACE: 'wan', DEVICE: 'pppoe-wan' });
+        const up = r.calls().length;
+        await r.hotplug(remove);
+        assert.deepEqual(touched(r, up, 'pppoe-wan'), []);
+        assertShaping(r, 'pppoe-wan');
+        assert.ok(!r.syslog().some((l) => l.startsWith('ERROR')), r.syslog().join('\n'));
+      },
+    );
+  }
 
   test('ifdown of an interface whose device stays (wan6 on eth1): the queue keeps running', { skip }, async () => {
     const r = new Router();

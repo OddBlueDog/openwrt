@@ -6,6 +6,7 @@
 // it carried from the last (see use-dashboard.ts).
 import {
   type BuiltinPort,
+  clientMac,
   getDevices,
   getHostHints,
   getInterfaces,
@@ -22,14 +23,18 @@ import { mergeSeries } from '@/lib/merge-series';
 import { rate } from '@/lib/rates';
 import { getBoard, getInfo, memoryInUse, type Board, type SystemInfo } from '@/lib/api/system';
 import { getConfig, list, type Section } from '@/lib/api/uci';
+import { internetLink, loadUplinkSources, type Mwan3HealthMap, resolveUplinks } from '@/lib/api/uplinks';
 import { bandOf, describeRate, generationOf, getAccessPoints, getWirelessStatus, stationSnr } from '@/lib/api/wireless';
 import { deviceName } from '../clients/model';
 import { givenName, reservedIp } from '../clients/reservations';
+import { wanZone } from '../multi-wan/sections';
 import { type DirectionSummary, type OtherShapers, shapersOf, summarize } from '../sqm/cake';
 import type { HomeHistory } from './api';
 import { wiredDevices } from './model';
+import { BACKUP } from '../usb-internet/backup';
 import { type Port, portList, portsOf } from './ports';
 
+export const READINGS_KEY = ['dashboard', 'readings'] as const;
 export const POLL_MS = 2000;
 export const HISTORY = 60; // samples: 2 minutes
 
@@ -125,6 +130,8 @@ export interface Radio {
   up: boolean;
   /** No network switched on: off by choice (Networks & radios), not down. */
   off: boolean;
+  /** Waiting to start, choosing a channel, or listening for radar (DFS CAC). */
+  pending?: boolean | undefined;
   band: string | undefined;
   channel: number | undefined;
   htmode: string | undefined;
@@ -150,6 +157,8 @@ export interface Client {
   /** The addresses reserved for it, one per network (it always gets the one on the network it joins): the one on its network now first. */
   reservedIps: string[];
   ipv6: string[];
+  /** Radio name this station is associated on (e.g. radio0), when known. */
+  radio?: string | undefined;
   band: string | undefined;
   ssid: string | undefined;
   signal: number | undefined;
@@ -169,6 +178,13 @@ export interface Client {
   up: number | undefined;
 }
 
+/** A device on a cable, as far as the router can tell: what it's called and the address it answers on. */
+export interface WiredClient {
+  mac: string;
+  name: string | undefined;
+  ip: string;
+}
+
 /** One direction of Smart Queue's shaping, with its rate since the last sample. */
 export interface CakeDirection extends DirectionSummary {
   dev: string;
@@ -183,13 +199,20 @@ export interface Dashboard {
   stats: Stats;
   cpu: number | undefined;
   cores: (number | null)[];
+  /** The internet connection in use: wan6 when only IPv6 works. */
   wan: NetworkInterface | undefined;
   wan6: NetworkInterface | undefined;
+  /** The second connection over USB (../usb-internet), when there is one. */
+  wanUsb: NetworkInterface | undefined;
   lan: NetworkInterface | undefined;
   radios: Radio[];
   clients: Client[];
+  /** A missed station list makes a connection unsafe to classify as Ethernet. */
+  wifiIncomplete?: boolean;
   /** Devices online on the LAN's cables (answering, and not on the Wi-Fi); undefined when the router can't say. */
   wired: number | undefined;
+  /** Those devices: undefined when the router can't say. */
+  wiredClients: WiredClient[] | undefined;
   /** The MACs that answer the router, on any of its networks; undefined when it can't say. */
   answering: ReadonlySet<string> | undefined;
   /** The router's Ethernet ports: the WAN port first. */
@@ -241,6 +264,11 @@ export interface Readings {
   hints: Awaited<ReturnType<typeof getHostHints>>;
   dhcp: Awaited<ReturnType<typeof getConfig>>;
   sqm: Awaited<ReturnType<typeof getSqmStatus>> | undefined;
+  /** Optional Multi-WAN / uplink config and health (omitted in minimal test fixtures). */
+  mwan3?: Section[] | undefined;
+  network?: Section[] | undefined;
+  firewall?: Section[] | undefined;
+  mwan3Health?: Mwan3HealthMap | null | undefined;
   /** the access points with their live details (a second batched request) */
   live: Awaited<ReturnType<typeof getAccessPoints>>;
   /** when it was read: performance.now() (for rates), and epoch seconds (this browser's clock, for the charts) */
@@ -268,7 +296,7 @@ export function reservedFirstHere(
 }
 
 export async function getReadings(): Promise<Readings> {
-  const [board, info, stats, devices, interfaces, wireless, leases, hints, dhcp, sqm] = await Promise.all([
+  const [board, info, stats, devices, interfaces, wireless, leases, hints, dhcp, sqm, uplinks] = await Promise.all([
     getBoard(),
     getInfo(),
     getStats(),
@@ -279,19 +307,39 @@ export async function getReadings(): Promise<Readings> {
     getHostHints().catch(() => ({})),
     getConfig('dhcp').catch(() => []),
     getSqmStatus().catch(() => undefined),
+    loadUplinkSources().catch(() => ({ mwan3: [], network: [], firewall: [], health: null })),
   ]);
   const at = performance.now();
   const t = Date.now() / 1000;
   const live = await getAccessPoints(wireless);
+  const resolved = resolveUplinks(interfaces, uplinks, uplinks.health);
   // `pnpm dev` on the VM, which has no sensors: sample ones, so the Temperatures card shows (never in the built UI)
   if (import.meta.env.DEV && stats.temperatures.length === 0) {
     const { sampleTemperatures } = await import('@/dev/sample-sensors');
     const phys = Object.values(wireless).flatMap((r) =>
       r.disabled !== true && r.iwinfo?.phy !== undefined ? [r.iwinfo.phy] : [],
     );
-    stats.temperatures = sampleTemperatures(phys, interfaces.find((i) => i.interface === 'wan')?.device);
+    stats.temperatures = sampleTemperatures(phys, resolved.primaryV4?.device);
   }
-  return { board, info, stats, devices, interfaces, wireless, leases, hints, dhcp, sqm, live, at, t };
+  return {
+    board,
+    info,
+    stats,
+    devices,
+    interfaces,
+    wireless,
+    leases,
+    hints,
+    dhcp,
+    sqm,
+    mwan3: uplinks.mwan3,
+    network: uplinks.network,
+    firewall: uplinks.firewall,
+    mwan3Health: uplinks.health,
+    live,
+    at,
+    t,
+  };
 }
 
 /** What one reading hands the next: the counters rates start from, the history, each client's newest Wi-Fi generation. */
@@ -331,13 +379,18 @@ export function nextDashboard(
     .map(([name, r]) => {
       const mine = live.filter((l) => l.radio === name);
       const iw = mine[0]?.info;
+      const aps = (r.interfaces ?? []).filter((i) => i.config?.disabled !== true && (i.config?.mode ?? 'ap') === 'ap');
+      const carrier = mine.some((l) => devices[l.ifname]?.carrier === true);
+      const devUp = mine.some((l) => devices[l.ifname]?.up === true);
+      const pending = aps.length > 0 && (r.pending === true || (r.up && devUp && !carrier));
       return {
         name,
         phy: r.iwinfo?.phy,
         // on when a network broadcasts: a radio with none on (a fresh install) is up all the same,
         // and a network hostapd couldn't start has no link
-        up: r.up && mine.some((l) => devices[l.ifname]?.carrier === true),
-        off: (r.interfaces ?? []).length === 0,
+        up: r.up && carrier,
+        off: aps.length === 0,
+        ...(pending ? { pending: true } : {}),
         band: bandOf(iw?.frequency) ?? bandName(r.config?.band),
         channel: iw?.channel,
         htmode: iw?.htmode ?? r.config?.htmode,
@@ -346,28 +399,26 @@ export function nextDashboard(
         ssids: mine.flatMap((l) => (l.ssid !== undefined ? [l.ssid] : [])),
         clients: mine.reduce((n, l) => n + l.stations.length, 0),
         // an access point's tx is what its devices download
-        rateDown: mine.length === 0 ? undefined : sum(mine.map((l) => rateOf(l.ifname, 'tx'))),
-        rateUp: mine.length === 0 ? undefined : sum(mine.map((l) => rateOf(l.ifname, 'rx'))),
+        rateDown: mine.length === 0 ? undefined : sum(mine.flatMap((l) => l.netdevs).map((d) => rateOf(d, 'tx'))),
+        rateUp: mine.length === 0 ? undefined : sum(mine.flatMap((l) => l.netdevs).map((d) => rateOf(d, 'rx'))),
       };
     });
 
   // Names as All devices finds them. A device that moved network holds two leases a while: the newest is the one it uses.
   const left = (e: number | false | undefined): number => (e === false ? Infinity : (e ?? 0));
-  const leaseByMac = new Map(
-    [...leases].sort((a, b) => left(a.expires) - left(b.expires)).map((l) => [l.macaddr.toLowerCase(), l]),
-  );
-  const hintByMac = new Map(Object.entries(hints).map(([mac, h]) => [mac.toLowerCase(), h]));
+  const leaseByMac = new Map([...leases].sort((a, b) => left(a.expires) - left(b.expires)).map((l) => [clientMac(l.macaddr), l]));
+  const hintByMac = new Map(Object.entries(hints).map(([mac, h]) => [clientMac(mac), h]));
   // a device has a host section on each network it has a fixed address on
   const hostsByMac = new Map<string, Section[]>();
   for (const h of dhcp) {
     if (h['.type'] !== 'host') continue;
-    for (const mac of list(h, 'mac')) hostsByMac.set(mac.toLowerCase(), [...(hostsByMac.get(mac.toLowerCase()) ?? []), h]);
+    for (const mac of list(h, 'mac').map(clientMac)) hostsByMac.set(mac, [...(hostsByMac.get(mac) ?? []), h]);
   }
   const subnets = interfaces.flatMap((i) => (i['ipv4-address'] ?? []).map((a) => ({ ip: a.address, prefix: a.mask })));
   const seen = new Map<string, number>();
   const clients: Client[] = live.flatMap((l) =>
     l.stations.map((s): Client => {
-      const mac = s.mac.toLowerCase();
+      const mac = clientMac(s.mac);
       const lease = leaseByMac.get(mac);
       const hint = hintByMac.get(mac);
       const hosts = hostsByMac.get(mac) ?? [];
@@ -390,7 +441,8 @@ export function nextDashboard(
         ip: ip ?? reservedIps[0],
         reservedIps,
         ipv6: globalIpv6(hint?.ip6addrs),
-        band: bandOf(l.info?.frequency),
+        radio: l.radio,
+        band: bandOf(l.info?.frequency) ?? bandName(wireless[l.radio]?.config?.band),
         ssid: l.ssid,
         signal: s.signal_avg ?? s.signal,
         snr: stationSnr(s, l.info?.noise),
@@ -408,26 +460,46 @@ export function nextDashboard(
   );
   clients.sort((a, b) => (b.signal ?? -200) - (a.signal ?? -200));
 
-  const wan = interfaces.find((i) => i.interface === 'wan');
-  // PPPoE's IPv6 comes up as wan_6 when it has no wan6 of its own
-  const wan6 = interfaces.find((i) => i.interface === 'wan6') ?? interfaces.find((i) => i.interface === 'wan_6');
+  const uplinks = resolveUplinks(
+    interfaces,
+    { mwan3: r.mwan3 ?? [], network: r.network ?? [], firewall: r.firewall ?? [] },
+    r.mwan3Health,
+  );
+  const line = internetLink(uplinks);
+  const wan = line?.iface;
+  const wan6 = uplinks.primaryV6?.iface;
   const lan = interfaces.find((i) => i.interface === 'lan');
   // in access point mode the main router answers on the LAN too: it isn't one of the devices
   const gateway = lan?.route?.find((r) => r.target === '0.0.0.0' && r.mask === 0)?.nexthop;
+  const wifiIncomplete = live.some((ap) => ap.incomplete === true);
   const wired = wiredDevices(
-    neighbors,
+    wifiIncomplete ? undefined : neighbors,
     lan?.['ipv4-address']?.[0],
     new Set(clients.map((c) => c.mac)),
     new Set(gateway === undefined ? [] : [gateway]),
   );
+  const wiredClients =
+    wired &&
+    [...wired].map(([mac, ip]): WiredClient => ({
+      mac,
+      name: deviceName(givenName(hostsByMac.get(mac) ?? []), leaseByMac.get(mac)?.hostname, hintByMac.get(mac)?.name),
+      ip,
+    }));
 
   // an empty table is a router without the reader: nothing is known
   const answering =
     neighbors === undefined || neighbors.length === 0
       ? undefined
-      : new Set(neighbors.filter(isReachable).map((n) => n.mac.toLowerCase()));
+      : new Set(neighbors.filter(isReachable).map((n) => clientMac(n.mac)));
 
-  const ports = portsOf(portList(builtin, devices, wan), devices, interfaces, rateOf);
+  const wanZoneNames = [
+    ...new Set([
+      ...list(wanZone(r.firewall ?? []), 'network'),
+      ...uplinks.ipv4.map((u) => u.name),
+      ...uplinks.ipv6.map((u) => u.name),
+    ]),
+  ];
+  const ports = portsOf(portList(builtin, devices, wan), devices, interfaces, rateOf, wanZoneNames);
 
   // the internet line's: the queue on the WAN's device, a PPPoE session's or its port
   const queuesOk = queuesConfirmed(sqm);
@@ -476,9 +548,9 @@ export function nextDashboard(
     wanDown: rateOf(wanDev, 'rx') ?? freshSeed?.wanDown,
     wanUp: rateOf(wanDev, 'tx') ?? freshSeed?.wanUp,
     // An access point's tx is what clients download.
-    wifiDown: sum(live.map((ap) => rateOf(ap.ifname, 'tx'))) ?? freshSeed?.wifiDown,
-    wifiUp: sum(live.map((ap) => rateOf(ap.ifname, 'rx'))) ?? freshSeed?.wifiUp,
-    devices: clients.length + (wired ?? 0),
+    wifiDown: sum(live.flatMap((ap) => ap.netdevs).map((d) => rateOf(d, 'tx'))) ?? freshSeed?.wifiDown,
+    wifiUp: sum(live.flatMap((ap) => ap.netdevs).map((d) => rateOf(d, 'rx'))) ?? freshSeed?.wifiUp,
+    devices: clients.length + (wired?.size ?? 0),
     conntrack: stats.conntrack.count ?? undefined,
   };
   const history = appendSample(carry.history, sample);
@@ -490,12 +562,17 @@ export function nextDashboard(
       stats,
       cpu,
       cores,
-      wan,
+      // With no healthy alternative, the preferred lease can still be
+      // present. Home's connectivity badges must follow the failed probe.
+      wan: wan !== undefined && line !== undefined && wan.up !== line.usable ? { ...wan, up: line.usable } : wan,
       wan6,
+      wanUsb: interfaces.find((i) => i.interface === BACKUP),
       lan,
       radios,
       clients,
-      wired,
+      wifiIncomplete,
+      wired: wired?.size,
+      wiredClients,
       answering,
       ports,
       cake,

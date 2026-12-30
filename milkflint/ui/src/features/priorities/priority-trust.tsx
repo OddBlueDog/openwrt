@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
 import { SwitchField } from '@/components/form';
@@ -13,8 +15,8 @@ import { PriorityDevicePicker } from './priority-device-picker';
 import { deviceFor, type PriorityDevice } from './priority-devices';
 
 function summary(trust: boolean, count: number): string {
-  if (count === 0) return trust ? 'Trust all' : 'Ignore all';
-  return (trust ? 'Trust all except ' : 'Trust only ') + String(count);
+  if (count === 0) return trust ? tx('priorities', 'priorityTrust.trustAll') : tx('priorities', 'priorityTrust.ignoreAll');
+  return (trust ? tx('priorities', 'priorityTrust.trustAllExcept') : tx('priorities', 'priorityTrust.trustOnly')) + String(count);
 }
 
 export function DeviceTrust({
@@ -30,12 +32,21 @@ export function DeviceTrust({
   const [input, setInput] = useState('');
   const { trustDevices, trustExceptions, watchPriority } = values;
   const problem = trustProblem(draft ?? trustExceptions);
-  const title = trustDevices ? 'Ignore markings from' : 'Trust markings from';
+  const title = trustDevices
+    ? tx('priorities', 'priorityTrust.ignoreMarkingsFrom')
+    : tx('priorities', 'priorityTrust.trustMarkingsFrom');
   const names = trustExceptions.map((address) => deviceFor(devices, address)?.name ?? address);
   return (
     <div className="divide-y">
       <p className="pb-4 font-medium">
-        {summary(trustDevices, names.length)} · Alerts {watchPriority ? 'on' : 'off'}
+        <T
+          ns="priorities"
+          k="priorityTrust.alerts"
+          values={{
+            value: summary(trustDevices, names.length),
+            value2: watchPriority ? tx('priorities', 'priorityRuleReview.on') : tx('priorities', 'priorityRuleReview.off'),
+          }}
+        />
       </p>
       <form.Field name="trustDevices">
         {(field) => (
@@ -43,21 +54,23 @@ export function DeviceTrust({
             field={field}
             layout="toggle"
             id="trust-devices"
-            label="Trust device markings by default"
-            hint="Let devices on the main LAN request priority after explicit rules run."
-            why="Ignored marks become Normal before gaming presets and automatic detection. Automatic priorities clear network control marks. Guest policy stays separate."
+            label={tx('priorities', 'priorityTrust.trustDeviceMarkingsByDefault')}
+            hint={tx('priorities', 'priorityTrust.letDevicesOnTheMainLANRequest')}
+            why={tx('priorities', 'priorityTrust.whyIgnoredMarksBecome')}
           />
         )}
       </form.Field>
       <div className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
         <div className="min-w-0 flex-1 basis-48">
           <p className="font-medium">{title}</p>
-          <p className="text-xs wrap-anywhere text-muted-foreground">{names.length === 0 ? 'No exceptions' : names.join(', ')}</p>
+          <p className="text-xs wrap-anywhere text-muted-foreground">
+            {names.length === 0 ? tx('priorities', 'priorityTrust.noExceptions') : names.join(', ')}
+          </p>
           {names.length > 0 && (
             <p className="mt-1 text-xs text-muted-foreground">
               {trustDevices
-                ? 'Switching the default will trust only these devices.'
-                : 'Switching the default will ignore only these devices.'}
+                ? tx('priorities', 'priorityTrust.switchingTheDefaultWillTrustOnlyThese')
+                : tx('priorities', 'priorityTrust.switchingTheDefaultWillIgnoreOnlyThese')}
             </p>
           )}
         </div>
@@ -70,7 +83,7 @@ export function DeviceTrust({
             setInput('');
           }}
         >
-          Choose devices
+          {tx('priorities', 'priorityTrust.chooseDevices')}
         </Button>
       </div>
       <form.Field name="watchPriority">
@@ -79,9 +92,9 @@ export function DeviceTrust({
             field={field}
             layout="toggle"
             id="watch-priority"
-            label="High priority alerts"
-            hint="Warn after 12 seconds of Gaming or Voice traffic at 2 Mbit/s or more."
-            why="The router checks each device every four seconds, including marks set by rules. A busy call can trigger an alert. Alerts never slow or block traffic."
+            label={tx('priorities', 'priorityTrust.highPriorityAlerts')}
+            hint={tx('priorities', 'priorityTrust.warnAfter12SecondsOfGamingOr')}
+            why={tx('priorities', 'priorityTrust.whyTheRouterChecks')}
           />
         )}
       </form.Field>
@@ -94,12 +107,19 @@ export function DeviceTrust({
         >
           <DialogContent className="max-h-[88dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto p-4 text-sm sm:max-w-xl sm:p-6">
             <DialogHeader>
-              <DialogTitle>{title} selected devices</DialogTitle>
+              <DialogTitle>
+                <T ns="priorities" k="priorityTrust.selectedDevices" values={{ title }} />
+              </DialogTitle>
               <DialogDescription>
-                {trustDevices
-                  ? 'Other main LAN devices can request priority.'
-                  : 'Other main LAN devices have their marks cleared.'}{' '}
-                Save to apply changes.
+                <T
+                  ns="priorities"
+                  k="priorityTrust.saveToApplyChanges"
+                  values={{
+                    value: trustDevices
+                      ? tx('priorities', 'priorityTrust.otherMainLANDevicesCanRequestPriority')
+                      : tx('priorities', 'priorityTrust.otherMainLANDevicesHaveTheirMarks'),
+                  }}
+                />
               </DialogDescription>
             </DialogHeader>
             <PriorityDevicePicker
@@ -123,7 +143,7 @@ export function DeviceTrust({
                   edit(undefined);
                 }}
               >
-                Cancel
+                {tx('common', 'cancel')}
               </Button>
               <Button
                 type="button"
@@ -133,7 +153,7 @@ export function DeviceTrust({
                   edit(undefined);
                 }}
               >
-                Use selection
+                {tx('priorities', 'priorityTrust.useSelection')}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -157,27 +177,36 @@ export function PriorityAlerts({
   if (watch.unavailable || stale)
     return (
       <Note tone="warning" icon={<TriangleAlertIcon />}>
-        High priority alerts are unavailable. The router couldn’t read device counters. Priorities still apply.
+        {tx('priorities', 'priorityTrust.highPriorityAlertsAreUnavailableTheRouter')}
       </Note>
     );
   if (!watch.full && watch.alerts.length === 0) return null;
   return (
-    <Note tone="warning" icon={<TriangleAlertIcon />} title="High priority usage">
-      <ul aria-label="High priority alerts" className="grid max-h-28 gap-1 overflow-y-auto pr-2">
+    <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('priorities', 'priorityTrust.highPriorityUsage')}>
+      <ul aria-label={tx('priorities', 'priorityTrust.highPriorityAlerts')} className="grid max-h-28 gap-1 overflow-y-auto pr-2">
         {watch.alerts.map((a) => {
           const name = deviceFor(devices, a.device)?.name;
           return (
             <li key={a.device + a.priority} className="wrap-anywhere tabular">
-              {name === undefined ? a.device : name + ' (' + a.device + ')'} · {a.priority === 'voice' ? 'Voice' : 'Gaming'} ·{' '}
-              {formatBitrate(a.bps)} · {a.seconds} s
+              <T
+                ns="priorities"
+                k="priorityTrust.s"
+                values={{
+                  value: name === undefined ? a.device : name + ' (' + a.device + ')',
+                  value2:
+                    a.priority === 'voice' ? tx('priorities', 'priorityMatch.voice') : tx('priorities', 'priorityTrust.gaming'),
+                  value3: formatBitrate(a.bps),
+                  seconds: a.seconds,
+                }}
+              />
             </li>
           );
         })}
       </ul>
       {watch.alerts.length > 0 && (
-        <p className="mt-1 text-xs">Check matching rules and device trust. Traffic continues unchanged.</p>
+        <p className="mt-1 text-xs">{tx('priorities', 'priorityTrust.checkMatchingRulesAndDeviceTrustTraffic')}</p>
       )}
-      {watch.full && <p>Monitoring is at capacity. Some devices may be missing.</p>}
+      {watch.full && <p>{tx('priorities', 'priorityTrust.monitoringIsAtCapacitySomeDevicesMay')}</p>}
     </Note>
   );
 }

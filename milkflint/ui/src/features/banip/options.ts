@@ -51,12 +51,11 @@ export const OPTIONS = {
   ban_ifv4: list('interface'),
   ban_ifv6: list('interface'),
   ban_fetchcmd: { type: 'enum', values: ['uclient-fetch', 'wget', 'curl'], apply: 'restart' },
-  ban_fetchparm: { type: 'string', pattern: '^[A-Za-z0-9 =:,./_-]{1,200}$', apply: 'restart' },
   ban_trigger: list('interface'),
   ban_triggerdelay: n(1, 300, '20'),
   ban_fetchretry: n(1, 99, '5'),
   ban_fetchinsecure: b('0'),
-  // the personal key a list with "{authkey}" in its address needs (urlhaus: abuse.ch's)
+  // the personal key a list with "{authkey}" in its address needs (threatfox: abuse.ch's)
   ban_authkey: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$', apply: 'restart' },
   ban_nftcount: b('0'),
   ban_nicelimit: n(-20, 19, '0'),
@@ -136,7 +135,7 @@ export type OptionName = keyof typeof OPTIONS;
 export const OPTION_NAMES = Object.keys(OPTIONS) as OptionName[];
 
 export const ITEMS: Record<ItemKind, string> = {
-  device: '^[A-Za-z0-9._@:-]{1,15}$',
+  device: '^[A-Za-z0-9._@][A-Za-z0-9._@-]{0,14}$',
   interface: '^[A-Za-z0-9_]{1,15}$',
   feed: '^[a-z0-9]{3,15}$|^allowlist$|^blocklist$',
   country: '^[a-z]{2}$',
@@ -171,10 +170,11 @@ function portsOk(v: string): boolean {
 
 function regexOk(term: string): boolean {
   const t = term.replace(/^(first|last):/, '');
-  if (t === '') return false;
+  // banIP combines the terms. A back-reference would change its meaning,
+  // and a pattern matching an empty line would match every log entry.
+  if (/\\[1-9]/.test(t.replaceAll('\\\\', ''))) return false;
   try {
-    new RegExp(t);
-    return true;
+    return !new RegExp(t).test('');
   } catch {
     return false;
   }

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Performance tuning's live views, every 2 s: each CPU and the network work
 // it does, and how long each network thread waits for a CPU (the kernel's
 // scheduler statistics). Read only: they show what the settings lead to.
@@ -19,13 +20,15 @@ export function WorkCard({ live }: { live: { data: NetworkLive | undefined; erro
   return (
     <Card>
       <CardHeading
-        title="Where the work runs"
-        description="Live, every 2 s: each CPU and the network work it does. Hover an item for what it is."
+        title={tx('tuning', 'live.work.title')}
+        description={tx('tuning', 'live.work.description')}
         action={badge !== undefined && <Badge variant={badge.variant}>{badge.text}</Badge>}
       />
       <CardContent className="flex flex-col gap-4">
         {data === undefined ? (
-          <p className="text-sm text-muted-foreground">{error === undefined ? 'Loading…' : 'Not available on this router.'}</p>
+          <p className="text-sm text-muted-foreground">
+            {error === undefined ? tx('tuning', 'live.loading') : tx('tuning', 'live.work.unavailable')}
+          </p>
         ) : (
           <>
             <p className="text-sm">{pathSentence(data)}</p>
@@ -54,7 +57,9 @@ const figure = 'text-right whitespace-nowrap tabular';
 /** The threads as listed (Ethernet's, then Wi-Fi's rings and its sending thread); nothing sorts, as live rows would jump. */
 const threadColumns: readonly Column<ThreadNow>[] = [
   {
-    label: 'Thread',
+    get label(): string {
+      return tx('tuning', 'live.waits.thread');
+    },
     cell: (t) => (
       <span className="flex min-w-0 flex-col">
         <span>{t.role}</span>
@@ -64,9 +69,27 @@ const threadColumns: readonly Column<ThreadNow>[] = [
       </span>
     ),
   },
-  { label: 'Busy', cell: (t) => (t.load === undefined ? '…' : formatPercent(t.load)), className: figure },
-  { label: 'Waiting', cell: (t) => (t.waiting === undefined ? '…' : waitingText(t.waiting)), className: figure },
-  { label: 'Per wake', cell: (t) => (t.waitPerRunUs === undefined ? '…' : usText(t.waitPerRunUs)), className: figure },
+  {
+    get label(): string {
+      return tx('tuning', 'live.waits.busy');
+    },
+    cell: (t) => (t.load === undefined ? '…' : formatPercent(t.load)),
+    className: figure,
+  },
+  {
+    get label(): string {
+      return tx('tuning', 'live.waits.waiting');
+    },
+    cell: (t) => (t.waiting === undefined ? '…' : waitingText(t.waiting)),
+    className: figure,
+  },
+  {
+    get label(): string {
+      return tx('tuning', 'live.waits.perWake');
+    },
+    cell: (t) => (t.waitPerRunUs === undefined ? '…' : usText(t.waitPerRunUs)),
+    className: figure,
+  },
 ];
 
 /**
@@ -79,37 +102,34 @@ export function WaitsCard({ status, live }: { status: TuningStatus | undefined; 
   const threads = live?.threads ?? [];
   return (
     <Card>
-      <CardHeading
-        title="Waiting for a CPU"
-        description="Live, every 2 s: how long each network thread was ready to run while other work held its CPU."
-      />
+      <CardHeading title={tx('tuning', 'live.waits.title')} description={tx('tuning', 'live.waits.description')} />
       <CardContent className="flex flex-col gap-3">
         {kernel !== undefined && !kernel.waits ? (
-          <p className="text-sm text-muted-foreground">This image’s kernel doesn’t record how long threads wait for a CPU.</p>
+          <p className="text-sm text-muted-foreground">{tx('tuning', 'live.waits.notRecorded')}</p>
         ) : live === undefined ? (
-          <p className="text-sm text-muted-foreground">Loading…</p>
+          <p className="text-sm text-muted-foreground">{tx('tuning', 'live.loading')}</p>
         ) : threads.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No network driver threads on this router.</p>
+          <p className="text-sm text-muted-foreground">{tx('tuning', 'live.waits.noThreads')}</p>
         ) : (
           <>
             <DataTable
-              label="Network threads"
+              label={tx('tuning', 'live.networkThreads')}
               columns={threadColumns}
               rows={threads}
               rowKey={(t) => t.name}
-              empty="No network driver threads on this router."
+              empty={tx('tuning', 'live.waits.noThreads')}
               framed={false}
               cards={false}
             />
-            <p className="text-xs text-muted-foreground">
-              Busy is its share of one CPU; waiting, the time it was ready to run but another thread or softirq work held its CPU;
-              per wake, how long that took on average each time it got the CPU.
-            </p>
+            <p className="text-xs text-muted-foreground">{tx('tuning', 'live.waits.explained')}</p>
+            {live.ethSoftirq && <p className="text-xs text-muted-foreground">{tx('tuning', 'live.waits.softirq')}</p>}
           </>
         )}
         {kernel?.hz !== null && kernel?.hz !== undefined && (
           <div className="border-t">
-            <InfoRow label="Kernel ticks">{`${String(kernel.hz)} a second, fixed in the image`}</InfoRow>
+            <InfoRow label={tx('tuning', 'live.waits.ticks')}>
+              {tx('tuning', 'live.waits.ticksValue', { hz: String(kernel.hz) })}
+            </InfoRow>
           </div>
         )}
       </CardContent>

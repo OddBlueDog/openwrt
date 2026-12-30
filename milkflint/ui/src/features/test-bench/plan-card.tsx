@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 import { InfoIcon, LoaderCircleIcon, PlayIcon } from 'lucide-react';
 import { type ReactElement, useEffect, useMemo, useState } from 'react';
 import { CardHeading } from '@/components/card-heading';
@@ -56,7 +59,7 @@ function PresetPicker({ value, onChange }: { value: PresetId; onChange: (p: Pres
   return (
     <div
       role="group"
-      aria-label="Plan"
+      aria-label={tx('test-bench', 'plan.card.title')}
       className="grid grid-cols-2 gap-0.5 rounded-md border p-0.5 sm:inline-grid sm:w-fit sm:grid-cols-4"
     >
       {presets.map((p) => (
@@ -127,7 +130,7 @@ function Seconds({
           className="h-7 w-16 text-right tabular"
           onChange={onChange}
         />
-        <span className="text-xs text-muted-foreground">s</span>
+        <span className="text-xs text-muted-foreground">{tx('test-bench', 'plan.card.secondsUnit')}</span>
       </div>
     </div>
   );
@@ -141,7 +144,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
     <div className={gridClass}>
       <Seconds
         id="tb-idle"
-        label="Idle first"
+        label={tx('test-bench', 'plan.custom.idle')}
         value={c.idleS}
         min={0}
         onChange={(v) => {
@@ -150,7 +153,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
       />
       <Seconds
         id="tb-load"
-        label="Each load"
+        label={tx('test-bench', 'plan.custom.load')}
         value={c.loadS}
         min={MIN_PHASE_S}
         onChange={(v) => {
@@ -159,7 +162,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
       />
       <Toggle
         id="tb-down"
-        label="Download"
+        label={tx('test-bench', 'phase.wanDown')}
         checked={c.download}
         onChange={(v) => {
           set('download', v);
@@ -167,7 +170,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
       />
       <Toggle
         id="tb-up"
-        label="Upload"
+        label={tx('test-bench', 'phase.wanUp')}
         checked={c.upload}
         onChange={(v) => {
           set('upload', v);
@@ -175,7 +178,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
       />
       <Toggle
         id="tb-both"
-        label="Both ways at once"
+        label={tx('test-bench', 'plan.custom.both')}
         checked={c.both}
         onChange={(v) => {
           set('both', v);
@@ -183,7 +186,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
       />
       <Toggle
         id="tb-everyone"
-        label="Everyone downloads"
+        label={tx('test-bench', 'plan.label.everyone')}
         checked={c.everyone}
         onChange={(v) => {
           set('everyone', v);
@@ -191,7 +194,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
       />
       <Toggle
         id="tb-d2d"
-        label="Device to device"
+        label={tx('test-bench', 'phase.d2d')}
         checked={c.d2d}
         onChange={(v) => {
           set('d2d', v);
@@ -199,7 +202,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
       />
       <Toggle
         id="tb-dns"
-        label="DNS and pages"
+        label={tx('test-bench', 'phase.dns')}
         checked={c.dns}
         onChange={(v) => {
           set('dns', v);
@@ -207,7 +210,7 @@ function CustomOptions({ c, onChange }: { c: CustomPlan; onChange: (c: CustomPla
       />
       <Toggle
         id="tb-household"
-        label="Busy household"
+        label={tx('test-bench', 'phase.household')}
         checked={c.household}
         onChange={(v) => {
           set('household', v);
@@ -232,12 +235,12 @@ function SitesField({ sites, onSites }: { sites: readonly string[]; onSites: (s:
   return (
     <div className="flex flex-col gap-1.5 border-b py-2.5 sm:col-span-2">
       <Label htmlFor="tb-sites" className="font-normal">
-        More sites for DNS and pages
+        {tx('test-bench', 'plan.sites.label')}
       </Label>
       <Input
         id="tb-sites"
         value={text}
-        placeholder="example.org, news.example.com"
+        placeholder={'example.org, news.example.com'}
         autoCapitalize="none"
         autoCorrect="off"
         spellCheck={false}
@@ -248,10 +251,13 @@ function SitesField({ sites, onSites }: { sites: readonly string[]; onSites: (s:
       />
       <span className={cn('text-xs', parsed.bad.length > 0 || over ? 'text-warning' : 'text-muted-foreground')}>
         {parsed.bad.length > 0
-          ? `Not a site's name, left out: ${parsed.bad.join(', ')}`
+          ? tx('test-bench', 'planCard.notASitesNameLeftOut', { value: parsed.bad.join(', ') })
           : over
-            ? `At most ${String(MAX_CUSTOM_SITES)}: the first ${String(MAX_CUSTOM_SITES)} are used.`
-            : `Besides ${SITES.map((x) => x.site).join(', ')}. Devices load each one's icon, and the router looks up its name.`}
+            ? tx('test-bench', 'planCard.atMostTheFirstAreUsed', {
+                MAX_CUSTOM_SITES: String(MAX_CUSTOM_SITES),
+                MAX_CUSTOM_SITES2: String(MAX_CUSTOM_SITES),
+              })
+            : tx('test-bench', 'planCard.besidesDevicesLoadEachOnesIconAnd', { value: SITES.map((x) => x.site).join(', ') })}
       </span>
     </div>
   );
@@ -280,16 +286,14 @@ function Settings({
     <div className={gridClass}>
       <div className={cn(rowClass, 'sm:col-span-2')}>
         <div className="flex flex-col">
-          <Label htmlFor="tb-dry">Rehearsal</Label>
-          <span className="text-xs text-muted-foreground">
-            No traffic: every device only marks when each phase starts, a check of the timing.
-          </span>
+          <Label htmlFor="tb-dry">{tx('test-bench', 'history.rehearsal')}</Label>
+          <span className="text-xs text-muted-foreground">{tx('test-bench', 'plan.settings.dry')}</span>
         </div>
         <Switch id="tb-dry" checked={dry} onCheckedChange={onDry} />
       </div>
       <div className={rowClass}>
         <Label htmlFor="tb-latency" className="font-normal">
-          Internet latency to
+          {tx('test-bench', 'plan.settings.latency')}
         </Label>
         <Select
           value={options.latency}
@@ -311,7 +315,7 @@ function Settings({
       </div>
       <div className={rowClass}>
         <Label htmlFor="tb-budget" className="font-normal">
-          Data, each device
+          {tx('test-bench', 'plan.settings.budget')}
         </Label>
         <div className="flex items-center gap-1.5">
           <NumberInput
@@ -342,7 +346,7 @@ function Settings({
       {import.meta.env.DEV && (
         <div className={cn(rowClass, 'sm:col-span-2')}>
           <Label htmlFor="tb-endpoint" className="font-normal">
-            Loads go to (development)
+            {tx('test-bench', 'plan.settings.endpoint')}
           </Label>
           <Select
             value={options.endpoint}
@@ -354,8 +358,8 @@ function Settings({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="dev">This dev server</SelectItem>
-              <SelectItem value="cloudflare">Cloudflare</SelectItem>
+              <SelectItem value="dev">{tx('test-bench', 'plan.settings.endpointDev')}</SelectItem>
+              <SelectItem value="cloudflare">{tx('test-bench', 'planCard.cloudflare')}</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -363,11 +367,14 @@ function Settings({
       {!dry && (
         <p className="pt-2.5 text-xs text-muted-foreground sm:col-span-2">
           {!wan
-            ? 'This plan sends nothing through your internet line.'
+            ? tx('test-bench', 'plan.settings.noInternet')
             : estimate === undefined
-              ? 'Loads fill the line for as long as each lasts; with Smart Queue off, how much they move depends on your line.'
-              : `At Smart Queue's speeds this plan moves up to about ${mb(estimate.down)} down and ${mb(estimate.up)} up. A device stops its loads at its data limit.`}{' '}
-          {wan && options.endpoint === 'cloudflare' && "Downloads and uploads go to Cloudflare's speed test."}
+              ? tx('test-bench', 'plan.settings.fillsLine')
+              : tx('test-bench', 'planCard.atSmartQueuesSpeedsThisPlanMoves', {
+                  value: mb(estimate.down),
+                  value2: mb(estimate.up),
+                })}{' '}
+          {wan && options.endpoint === 'cloudflare' && tx('test-bench', 'plan.settings.cloudflare')}
         </p>
       )}
     </div>
@@ -437,11 +444,11 @@ export function PlanCard({
   };
   return (
     <Card>
-      <CardHeading title="Plan" description={presets.find((p) => p.id === preset)?.description} />
+      <CardHeading title={tx('test-bench', 'plan.card.title')} description={presets.find((p) => p.id === preset)?.description} />
       <CardContent className="flex flex-col gap-4">
         <div className={cn(rowClass, 'border-b-0 py-0')}>
           <Label htmlFor="tb-name" className="font-normal">
-            Name
+            {tx('test-bench', 'member.name.label')}
           </Label>
           <Input
             id="tb-name"
@@ -486,7 +493,9 @@ export function PlanCard({
                     </span>
                     {roles !== '' && <span className="truncate text-xs text-muted-foreground">{roles}</span>}
                   </span>
-                  <span className="shrink-0 text-xs text-muted-foreground tabular">{String(Math.round(p.dur / 1000))} s</span>
+                  <span className="shrink-0 text-xs text-muted-foreground tabular">
+                    <T ns="test-bench" k="planCard.s" values={{ value: String(Math.round(p.dur / 1000)) }} />
+                  </span>
                 </li>
               );
             })}
@@ -502,7 +511,15 @@ export function PlanCard({
       </CardContent>
       <CardFooter className="flex flex-wrap items-center justify-between gap-3 border-t">
         <span className="text-sm text-muted-foreground">
-          {String(members.length)} {members.length === 1 ? 'device' : 'devices'} · {clockText(length)} in all
+          <T
+            ns="test-bench"
+            k="planCard.inAll"
+            values={{
+              length: String(members.length),
+              value: members.length === 1 ? tx('test-bench', 'planCard.device') : tx('test-bench', 'planCard.devices'),
+              value2: clockText(length),
+            }}
+          />
         </span>
         <Button
           type="button"
@@ -512,21 +529,32 @@ export function PlanCard({
             setConfirming(true);
           }}
         >
-          <PlayIcon /> Start
+          <PlayIcon /> {tx('test-bench', 'plan.start')}
         </Button>
       </CardFooter>
       <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Start {dry ? 'a rehearsal' : 'the run'}?</DialogTitle>
+            <DialogTitle>
+              <T
+                ns="test-bench"
+                k="planCard.start"
+                values={{ value: dry ? tx('test-bench', 'planCard.aRehearsal') : tx('test-bench', 'planCard.theRun') }}
+              />
+            </DialogTitle>
             <DialogDescription>
-              {runTitle} on {String(members.length)} {members.length === 1 ? 'device' : 'devices'}, {clockText(length)} long,
-              starting a few seconds after you press Start. Any device can stop it, and it stops by itself at the end.
+              {runTitle} {tx('test-bench', 'planCard.on')} {String(members.length)}{' '}
+              {members.length === 1 ? tx('test-bench', 'planCard.device') : tx('test-bench', 'planCard.devices')},{' '}
+              {clockText(length)}
+              {carryOn(tx('test-bench', 'planCard.longStartingAFewSecondsAfterYou'))}
               {!dry &&
                 wan &&
                 (estimate === undefined
-                  ? ' Its loads fill your internet line while they run.'
-                  : ` Its loads fill your internet line while they run: up to about ${mb(estimate.down)} down and ${mb(estimate.up)} up.`)}
+                  ? tx('test-bench', 'planCard.itsLoadsFillYourInternetLineWhile')
+                  : tx('test-bench', 'planCard.itsLoadsFillYourInternetLineWhile2', {
+                      value: mb(estimate.down),
+                      value2: mb(estimate.up),
+                    }))}
             </DialogDescription>
           </DialogHeader>
           {error !== undefined && <p className="text-sm text-destructive">{error}</p>}
@@ -538,10 +566,14 @@ export function PlanCard({
                 setConfirming(false);
               }}
             >
-              Cancel
+              {tx('test-bench', 'history.delete.cancel')}
             </Button>
             <Button type="button" disabled={starting} onClick={() => void start()}>
-              {starting ? <LoaderCircleIcon className="animate-spin" /> : <PlayIcon />} Start
+              <T
+                ns="test-bench"
+                k="planCard.start2"
+                values={{ value: starting ? <LoaderCircleIcon className="animate-spin" /> : <PlayIcon /> }}
+              />
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The live state of each band, at the top of its card on the Wi-Fi page: on
 // or off, what it runs on, devices, throughput now, airtime and signal.
 import { useState } from 'react';
@@ -66,10 +67,10 @@ interface Previous {
 export function modeLabel(htmode: string | undefined): string | undefined {
   const m = /^(EHT|HE|VHT|HT|NOHT)(\d*)/.exec(htmode ?? '');
   if (m === null) return undefined;
-  const gen = { EHT: 'Wi-Fi 7', HE: 'Wi-Fi 6', VHT: 'Wi-Fi 5', HT: 'Wi-Fi 4', NOHT: 'Legacy' }[
+  const gen = { EHT: 'Wi-Fi 7', HE: 'Wi-Fi 6', VHT: 'Wi-Fi 5', HT: 'Wi-Fi 4', NOHT: tx('wifi', 'live.mode.legacy') }[
     m[1] as 'EHT' | 'HE' | 'VHT' | 'HT' | 'NOHT'
   ];
-  return m[2] === undefined || m[2] === '' ? gen : `${gen} · ${m[2]} MHz`;
+  return m[2] === undefined || m[2] === '' ? gen : tx('wifi', 'live.mHz', { gen, value: m[2] });
 }
 
 /** "Channel 36", or "Channels 36–48 (primary 36)" when it's wider than 20 MHz. */
@@ -77,8 +78,9 @@ export function channelLabel(b: Pick<LiveBand, 'channel' | 'block'>): string | u
   if (b.channel === undefined) return undefined;
   const first = b.block?.[0];
   const last = b.block?.at(-1);
-  if (first === undefined || last === undefined || first === last) return `Channel ${String(b.channel)}`;
-  return `Channels ${String(first)}–${String(last)} (primary ${String(b.channel)})`;
+  if (first === undefined || last === undefined || first === last)
+    return tx('wifi', 'live.channel', { channel: String(b.channel) });
+  return tx('wifi', 'live.channels', { first: String(first), last: String(last), channel: String(b.channel) });
 }
 
 /** What's kept from one sample to the next: the counters rates are worked out from, the sparklines, and since when a network's been missing. */
@@ -171,12 +173,13 @@ export function liveStep(
     const ap = mine.find((a) => !onExtraNetwork(a.networks)) ?? mine[0];
     const guestAps = mine.filter((a) => onExtraNetwork(a.networks));
     const info = ap?.info;
-    const counters = mine.flatMap((a) => devices[a.ifname]?.statistics ?? []);
+    const netdevs = mine.flatMap((a) => a.netdevs);
+    const counters = netdevs.flatMap((d) => devices[d]?.statistics ?? []);
     const stats =
       counters.length === 0
         ? undefined
         : { rx_bytes: counters.reduce((n, c) => n + c.rx_bytes, 0), tx_bytes: counters.reduce((n, c) => n + c.tx_bytes, 0) };
-    const ifnames = mine.map((a) => a.ifname).join(' ');
+    const ifnames = netdevs.join(' ');
     const survey = surveys.get(ap?.ifname ?? '')?.find((s) => s.mhz === info?.frequency);
 
     // rates and airtime since the previous sample of this band's access points

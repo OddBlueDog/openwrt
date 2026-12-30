@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // The banIP page's model: what banIP's state means in words, a feed's
 // direction and port limit as banIP works them out, the presets, the memory
 // a selection needs (the router's own estimate, bin/banip.uc, done here too
@@ -14,25 +16,37 @@ import { effective, type OptionName, type Options } from './options';
 export type Tone = 'success' | 'warning' | 'muted' | 'info' | 'destructive';
 
 const STAGES: Record<string, string> = {
-  setup: 'setting up its table',
-  lists: 'fetching and loading the lists',
-  domains: 'looking up the domain names in your lists',
+  get setup(): string {
+    return tx('banip', 'model.settingUpItsTable');
+  },
+  get lists(): string {
+    return tx('banip', 'model.fetchingAndLoadingTheLists');
+  },
+  get domains(): string {
+    return tx('banip', 'model.lookingUpTheDomainNamesInYour');
+  },
 };
 
 const ERRORS: Record<string, string> = {
-  table_missing: 'Its rules aren’t loaded: something removed them.',
-  'no wan interfaces': 'It didn’t find the internet connection. Is the internet up?',
-  'no wan devices': 'It didn’t find the internet port. Is the internet up?',
+  get table_missing(): string {
+    return tx('banip', 'stateError.tableMissing');
+  },
+  get 'no wan interfaces'(): string {
+    return tx('banip', 'stateError.noWanInterfaces');
+  },
+  get 'no wan devices'(): string {
+    return tx('banip', 'stateError.noWanDevices');
+  },
 };
 
 /** banIP's error line in words (they're its own log lines) */
 export function errorWords(reason: string | null | undefined): string {
-  if (reason === null || reason === undefined || reason === '') return 'It stopped with an error.';
+  if (reason === null || reason === undefined || reason === '') return tx('banip', 'stateError.none');
   const known = ERRORS[reason] ?? Object.entries(ERRORS).find(([k]) => reason.includes(k))?.[1];
   if (known !== undefined) return known;
-  if (reason.includes('download utility')) return 'It found nothing to download with.';
-  if (reason.includes('terminated unexpectedly')) return 'Its service stopped unexpectedly.';
-  return `It stopped: “${reason}”.`;
+  if (reason.includes('download utility')) return tx('banip', 'stateError.noDownloader');
+  if (reason.includes('terminated unexpectedly')) return tx('banip', 'stateError.terminated');
+  return tx('banip', 'stateError.other', { reason });
 }
 
 export interface StateWords {
@@ -44,35 +58,39 @@ export interface StateWords {
 export function describeState(s: BanipStatus): StateWords {
   switch (s.state ?? 'off') {
     case 'off':
-      return { tone: 'muted', label: 'Off', text: 'Nothing is blocked. Choose how much to block below, then turn it on.' };
+      return { tone: 'muted', label: tx('banip', 'state.off.label'), text: tx('banip', 'state.off.text') };
     case 'ap':
       return {
         tone: 'muted',
-        label: 'Not used',
-        text: 'In access point mode the main router faces the internet, so banIP stays off here.',
+        label: tx('banip', 'state.ap.label'),
+        text: tx('banip', 'state.ap.text'),
       };
     case 'updating': {
       const r = s.run;
       const stage = STAGES[r?.stage ?? ''] ?? 'starting';
       const n =
         r?.expected !== null && r?.expected !== undefined && r.expected > 0
-          ? ` (${String(r.done ?? 0)} of ${String(r.expected)})`
+          ? tx('banip', 'model.of', { value: String(r.done ?? 0), expected: String(r.expected) })
           : '';
-      return { tone: 'info', label: 'Updating lists', text: `banIP is ${stage}${r?.stage === 'lists' ? n : ''}.` };
+      return {
+        tone: 'info',
+        label: tx('banip', 'state.updating.label'),
+        text: tx('banip', 'model.banIPIs', { stage, value: r?.stage === 'lists' ? n : '' }),
+      };
     }
     case 'protecting':
       return {
         tone: 'success',
-        label: 'Protecting',
-        text: 'Connections from the listed addresses, and to them where a list says so, are blocked.',
+        label: tx('banip', 'state.protecting.label'),
+        text: tx('banip', 'state.protecting.text'),
       };
     case 'error':
-      return { tone: 'destructive', label: 'Error', text: errorWords(s.reason) };
+      return { tone: 'destructive', label: tx('banip', 'state.error.label'), text: errorWords(s.reason) };
     case 'stopped':
       return {
         tone: 'warning',
-        label: 'Stopped',
-        text: 'It’s on, but its service isn’t running: nothing is blocked until it starts.',
+        label: tx('banip', 'state.stopped.label'),
+        text: tx('banip', 'state.stopped.text'),
       };
   }
 }
@@ -82,9 +100,7 @@ export function describeState(s: BanipStatus): StateWords {
  * chosen yet the switch starts the Recommended lists (the page's toggle).
  */
 export function turnOnText(nothingChosen: boolean): string {
-  return nothingChosen
-    ? 'Turning it on downloads the Recommended lists and loads them into the router’s firewall. They use some of the router’s memory (Protection shows how much) and are downloaded again on a schedule, early in the morning by default.'
-    : 'Turning it on downloads the lists chosen under Protection and loads them into the router’s firewall. They use some of the router’s memory (shown there) and are downloaded again on the schedule under Updates.';
+  return nothingChosen ? tx('banip', 'turnOn.nothingChosen') : tx('banip', 'turnOn.chosen');
 }
 
 // ---- a feed's direction and port limit ---------------------------------------------------
@@ -136,9 +152,18 @@ export function portLimit(flag: string | null | undefined): PortLimit | null {
 }
 
 export function limitText(l: PortLimit): string {
-  const names: Record<string, string> = { '53': 'DNS', '80': 'web', '443': 'web', '853': 'DNS over TLS' };
+  const names: Record<string, string> = {
+    '53': 'DNS',
+    '80': tx('banip', 'limit.web'),
+    '443': tx('banip', 'limit.web'),
+    '853': tx('banip', 'limit.dnsOverTls'),
+  };
   const known = [...new Set(l.ports.map((p) => names[p]).filter((x) => x !== undefined))];
-  return `${l.protocols.map((p) => p.toUpperCase()).join(' and ')} ports ${l.ports.join(', ')}${known.length > 0 ? ` (${known.join(', ')})` : ''}`;
+  const protocols = listFormat().format(l.protocols.map((p) => p.toUpperCase()));
+  const ports = l.ports.join(', ');
+  return known.length > 0
+    ? tx('banip', 'limit.portsNamed', { protocols, ports, services: known.join(', ') })
+    : tx('banip', 'limit.ports', { protocols, ports });
 }
 
 // ---- presets --------------------------------------------------------------------------
@@ -361,10 +386,18 @@ export function parseEntry(raw: string): Entry {
 }
 
 export const ENTRY_PROBLEMS: Record<string, string> = {
-  indent: 'Starts with a space: banIP reads the entry from the first column.',
-  extra: 'More than one entry on the line (a comment starts with #).',
-  address: 'Not an address banIP takes (no leading zeros, /32 or /128 at most; not loopback, link-local or 0.0.0.0).',
-  unknown: 'Not an address, network, MAC address or domain name.',
+  get indent(): string {
+    return tx('banip', 'entryProblem.indent');
+  },
+  get extra(): string {
+    return tx('banip', 'entryProblem.extra');
+  },
+  get address(): string {
+    return tx('banip', 'entryProblem.address');
+  },
+  get unknown(): string {
+    return tx('banip', 'entryProblem.unknown');
+  },
 };
 
 export interface ListSummary {
@@ -430,21 +463,43 @@ export function insideConflicts(
 const SERVICES: Record<string, string> = {
   '21': 'FTP',
   '22': 'SSH',
-  '23': 'Telnet',
-  '25': 'mail (SMTP)',
+  get '23'(): string {
+    return tx('banip', 'model.telnet');
+  },
+  get '25'(): string {
+    return tx('banip', 'service.mail');
+  },
   '53': 'DNS',
-  '80': 'web',
-  '123': 'time (NTP)',
-  '443': 'web (HTTPS)',
-  '445': 'Windows sharing',
-  '853': 'DNS over TLS',
-  '1433': 'SQL Server',
+  get '80'(): string {
+    return tx('banip', 'service.web');
+  },
+  get '123'(): string {
+    return tx('banip', 'service.time');
+  },
+  get '443'(): string {
+    return tx('banip', 'service.https');
+  },
+  get '445'(): string {
+    return tx('banip', 'service.windowsSharing');
+  },
+  get '853'(): string {
+    return tx('banip', 'limit.dnsOverTls');
+  },
+  get '1433'(): string {
+    return tx('banip', 'model.sQLServer');
+  },
   '1900': 'UPnP',
   '3306': 'MySQL',
-  '3389': 'Remote Desktop',
-  '5060': 'internet phone (SIP)',
+  get '3389'(): string {
+    return tx('banip', 'service.remoteDesktop');
+  },
+  get '5060'(): string {
+    return tx('banip', 'service.sip');
+  },
   '5900': 'VNC',
-  '8080': 'web',
+  get '8080'(): string {
+    return tx('banip', 'service.web');
+  },
   '51820': 'WireGuard',
 };
 
@@ -452,7 +507,7 @@ const SERVICES: Record<string, string> = {
 export function serviceOf(d: Pick<Drop, 'proto' | 'sport' | 'dport'>): string {
   if (d.proto === 'icmp' || d.proto === 'icmpv6') {
     const t = d.sport;
-    if ((d.proto === 'icmp' && t === '8') || (d.proto === 'icmpv6' && t === '128')) return 'ping';
+    if ((d.proto === 'icmp' && t === '8') || (d.proto === 'icmpv6' && t === '128')) return tx('banip', 'service.ping');
     return d.proto === 'icmp' ? 'ICMP' : 'ICMPv6';
   }
   const name = SERVICES[d.dport];
@@ -470,19 +525,20 @@ export interface DropWords {
 }
 
 export function describeDrop(d: Drop): DropWords {
-  if (d.dir === 'out') return { direction: 'From your network', outside: d.dst, inside: d.src, service: serviceOf(d) };
+  if (d.dir === 'out')
+    return { direction: tx('banip', 'drop.fromNetwork'), outside: d.dst, inside: d.src, service: serviceOf(d) };
   if (d.dir === 'pre') {
     const kinds: Record<string, string> = {
-      icmp: 'ICMP flood',
-      syn: 'SYN flood',
-      udp: 'UDP flood',
-      tcp: 'odd TCP flags',
+      icmp: tx('banip', 'drop.icmpFlood'),
+      syn: tx('banip', 'drop.synFlood'),
+      udp: tx('banip', 'drop.udpFlood'),
+      tcp: tx('banip', 'drop.tcpFlags'),
       ct: 'out-of-state',
     };
-    return { direction: kinds[d.kind] ?? 'Before the lists', outside: d.src, inside: null, service: serviceOf(d) };
+    return { direction: kinds[d.kind] ?? tx('banip', 'drop.beforeLists'), outside: d.src, inside: null, service: serviceOf(d) };
   }
   return {
-    direction: d.out === '' ? 'To the router' : 'To a device',
+    direction: d.out === '' ? tx('banip', 'drop.toRouter') : tx('banip', 'drop.toDevice'),
     outside: d.src,
     inside: d.out === '' ? null : d.dst,
     service: serviceOf(d),
@@ -533,14 +589,30 @@ export function parseLogLine(line: string): LogLine | null {
 
 /** a run's result for a set, in words */
 export const RESULTS: Record<string, string> = {
-  download: 'its download failed (the backup was used, if there is one)',
-  failed: 'couldn’t be processed',
-  empty: 'was empty',
-  load: 'couldn’t be loaded into the firewall',
-  incomplete: 'has no address or rule',
-  unknown: 'isn’t in the catalogue any more',
-  skipped: 'not needed in allowlist-only mode',
-  nokey: 'was skipped: it needs an Auth-Key',
+  get download(): string {
+    return tx('banip', 'result.download');
+  },
+  get failed(): string {
+    return tx('banip', 'result.failed');
+  },
+  get empty(): string {
+    return tx('banip', 'result.empty');
+  },
+  get load(): string {
+    return tx('banip', 'result.load');
+  },
+  get incomplete(): string {
+    return tx('banip', 'result.incomplete');
+  },
+  get unknown(): string {
+    return tx('banip', 'result.unknown');
+  },
+  get skipped(): string {
+    return tx('banip', 'result.skipped');
+  },
+  get nokey(): string {
+    return tx('banip', 'result.nokey');
+  },
 };
 
 /** A list whose address needs a personal key (banIP's "{authkey}"): banIP skips it until ban_authkey is set. */
@@ -551,11 +623,36 @@ export function needsKey(f: { url_4?: string | null | undefined; url_6?: string 
 // ---- countries ------------------------------------------------------------------------------
 
 export const REGIONS: readonly { id: string; title: string }[] = [
-  { id: 'RIPE', title: 'Europe, the Middle East and Central Asia' },
-  { id: 'ARIN', title: 'North America' },
-  { id: 'LACNIC', title: 'Latin America and the Caribbean' },
-  { id: 'APNIC', title: 'Asia and the Pacific' },
-  { id: 'AFRINIC', title: 'Africa' },
+  {
+    id: 'RIPE',
+    get title(): string {
+      return tx('banip', 'region.ripe');
+    },
+  },
+  {
+    id: 'ARIN',
+    get title(): string {
+      return tx('banip', 'region.arin');
+    },
+  },
+  {
+    id: 'LACNIC',
+    get title(): string {
+      return tx('banip', 'region.lacnic');
+    },
+  },
+  {
+    id: 'APNIC',
+    get title(): string {
+      return tx('banip', 'region.apnic');
+    },
+  },
+  {
+    id: 'AFRINIC',
+    get title(): string {
+      return tx('banip', 'region.afrinic');
+    },
+  },
 ];
 
 /** The chosen countries that are where the router is (its Wi-Fi country): blocking them blocks your own internet provider's customers and services. */
@@ -575,17 +672,16 @@ export function daySeries(values: readonly number[], slots = 288): number[] {
 }
 
 export function scheduleText(schedule: string, time: string, day: number): string {
-  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   switch (schedule) {
     case 'off':
-      return 'Not updated on a schedule';
+      return tx('banip', 'schedule.off');
     case '6h':
-      return `Every 6 hours, from ${time}`;
+      return tx('banip', 'schedule.sixHours', { time });
     case '12h':
-      return `Twice a day, at ${time} and 12 hours later`;
+      return tx('banip', 'schedule.twelveHours', { time });
     case 'weekly':
-      return `${days[day] ?? 'Sunday'}s at ${time}`;
+      return tx('banip', 'schedule.weekly', { day: ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][day] ?? 'sun', time });
     default:
-      return `Every day at ${time}`;
+      return tx('banip', 'schedule.daily', { time });
   }
 }

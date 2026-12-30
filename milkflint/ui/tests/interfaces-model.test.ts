@@ -11,6 +11,7 @@ import {
   type InterfaceRow,
   interfaceRows,
   servesPage,
+  stopUplinkWarning,
 } from '../src/features/interfaces/model.ts';
 import type { BuiltinPort, NetworkDevice, NetworkInterface } from '../src/lib/api/network.ts';
 import { formErrors } from '../src/lib/form/errors.ts';
@@ -111,6 +112,15 @@ test('devices: the board’s ports, bridges and VLANs, not the switch’s own po
   assert.ok(deviceRows([], [], devices).some((r) => r.name === 'eth0'));
 });
 
+test('the internet comes in on a port whose VLAN it runs on, too', () => {
+  const vlan = [...network, section('interface', 'mfwan_lan1', { device: 'lan1.35', proto: 'dhcp' })];
+  const rows = deviceRows(vlan, ports, { 'lan1.35': { devtype: 'vlan' }, 'eth1.20': { devtype: 'vlan' } });
+  assert.deepEqual(
+    rows.filter((r) => r.internet).map((r) => r.name),
+    ['lan1', 'eth1', 'lan1.35'],
+  );
+});
+
 test('a device’s MAC address goes in a section of its own, as LuCI adds one', () => {
   const lan1 = deviceRows(network, ports, {}).find((r) => r.name === 'lan1');
   assert.ok(lan1);
@@ -146,4 +156,65 @@ test('a device’s MAC address must be one it can have, its MTU in LuCI’s rang
   for (const mtu of ['575', '9201', '1500.5', '01500', '0576']) {
     assert.deepEqual(Object.keys(formErrors(deviceFormSchema, { macaddr: '', mtu })), ['mtu'], mtu);
   }
+});
+
+test('deviceRows marks parent port as internet for custom-named 802.1q VLANs and LuCI wan2', () => {
+  const customNet = [
+    ...network,
+    section('device', 'isp2_vlan', { type: '8021q', ifname: 'lan2', vid: '35', name: 'isp2_v35' }),
+    section('interface', 'wan2', { device: 'isp2_v35', proto: 'dhcp' }),
+  ];
+  const firewall = [section('zone', 'wan_z', { name: 'wan', network: ['wan', 'wan2'] })];
+  const rows = deviceRows(customNet, ports, { isp2_v35: { devtype: 'vlan' } }, firewall);
+  assert.deepEqual(
+    rows.filter((r) => r.internet).map((r) => r.name),
+    ['lan2', 'eth1', 'isp2_v35'],
+  );
+});
+
+test('stopUplinkWarning distinguishes last online uplink from Multi-WAN failover', () => {
+  const firewall = [section('zone', 'wan_z', { name: 'wan', network: ['wan', 'wan6', 'mfwan_lan1'] })];
+  const bothUp = [
+    { name: 'wan', state: 'up' as const, proto: 'dhcp' },
+    { name: 'mfwan_lan1', state: 'up' as const, proto: 'dhcp' },
+    { name: 'wan6', state: 'up' as const, proto: 'dhcpv6' },
+    { name: 'lan', state: 'up' as const, proto: 'static' },
+  ];
+  assert.equal(stopUplinkWarning('wan', bothUp, firewall), 'failover-v4');
+  assert.equal(stopUplinkWarning('mfwan_lan1', bothUp, firewall), 'failover-v4');
+  assert.equal(stopUplinkWarning('wan6', bothUp, firewall), 'no-ipv6');
+  assert.equal(stopUplinkWarning('lan', bothUp, firewall), 'none');
+
+  const onlyLan1Up = [
+    { name: 'wan', state: 'down' as const, proto: 'dhcp' },
+    { name: 'mfwan_lan1', state: 'up' as const, proto: 'dhcp' },
+  ];
+  assert.equal(stopUplinkWarning('mfwan_lan1', onlyLan1Up, firewall), 'no-internet');
+});
+
+test('stopUplinkWarning: a modem’s own address or a VPN client left up is not other internet', () => {
+  const firewall = [section('zone', 'wan_z', { name: 'wan', network: ['wan', 'wan6', 'modem', 'wg0', 'wan2'] })];
+  const up = (name: string, proto: string, route?: NetworkInterface['route']): NetworkInterface => ({
+    interface: name,
+    up: true,
+    proto,
+    route,
+  });
+  const v4 = [{ target: '0.0.0.0', mask: 0, nexthop: '203.0.113.1' }];
+  const wan = up('wan', 'dhcp', v4);
+  const modem = up('modem', 'static', []);
+  const wg0 = up('wg0', 'wireguard', v4);
+  const stop = (name: string, ifaces: NetworkInterface[]) => {
+    const net = ifaces.map((i) => section('interface', i.interface, { proto: i.proto }));
+    return stopUplinkWarning(name, interfaceRows(net, [], ifaces), firewall, [], ifaces);
+  };
+  assert.equal(stop('wan', [wan, modem, wg0]), 'no-internet');
+  assert.equal(stop('modem', [wan, modem, wg0]), 'none');
+  assert.equal(stop('wg0', [wan, modem, wg0]), 'none');
+  // a second line of any kind still is
+  assert.equal(stop('wan', [wan, modem, up('wan2', 'pppoe', v4)]), 'failover-v4');
+  assert.equal(stop('wan2', [wan, up('wan2', 'dhcp', v4)]), 'failover-v4');
+  const v6 = [{ target: '::', mask: 0, nexthop: 'fe80::1' }];
+  assert.equal(stop('wan6', [wan, up('wan6', 'dhcpv6', v6), up('wan2', 'dhcpv6', v6)]), 'failover-v6');
+  assert.equal(stop('wan6', [wan, up('wan6', 'dhcpv6', v6), up('wan2', 'dhcp', v4)]), 'no-ipv6');
 });

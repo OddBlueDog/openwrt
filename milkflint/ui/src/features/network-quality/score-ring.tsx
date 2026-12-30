@@ -1,9 +1,12 @@
 import type { ReactElement } from 'react';
+import { useT } from '@/i18n';
+import { formatNumber } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { rating } from './score';
 
 /** The 0-100 score as a ring in its rating's colour; `compact` for the dashboard. */
 export function ScoreRing({ score, compact = false }: { score: number | undefined; compact?: boolean }): ReactElement {
+  const t = useT('network-quality');
   const r = rating(score ?? 0);
   const circumference = 2 * Math.PI * 42;
   const color = r.tone === 'success' ? 'var(--success)' : r.tone === 'warning' ? 'var(--warning)' : 'var(--destructive)';
@@ -26,8 +29,10 @@ export function ScoreRing({ score, compact = false }: { score: number | undefine
         )}
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <span className={cn('font-semibold tracking-tight tabular', compact ? 'text-2xl' : 'text-4xl')}>{score ?? '—'}</span>
-        {!compact && <span className="text-xs text-muted-foreground">of 100</span>}
+        <span className={cn('font-semibold tracking-tight tabular', compact ? 'text-2xl' : 'text-4xl')}>
+          {score === undefined ? '—' : formatNumber(score)}
+        </span>
+        {!compact && <span className="text-xs text-muted-foreground">{t('score.of')}</span>}
       </div>
     </div>
   );

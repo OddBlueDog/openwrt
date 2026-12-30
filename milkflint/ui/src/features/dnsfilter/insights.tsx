@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // What the filter is doing, as the AdGuard Home page shows its own:
 // lookups and blocked every five minutes over the last day (by the hour from
 // an older router), the busiest names and
@@ -21,12 +23,19 @@ import { type Live, useLive } from '@/lib/query/use-live';
 import { agoLabels } from '../dashboard/model';
 import { clearFigures, type LastLookup, type TopList, type TopRow } from './api';
 import { outcomeText, toForm, tookText, typeName } from './model';
-import { dnsFilterQueries, type Lookups, useFilterWrite, useLookups } from './queries';
+import { type Lookups, dnsFilterQueries, useFilterWrite, useHousehold, useLookups } from './queries';
+import { useAppName } from '../device-control/queries';
 
 const TOP_LABELS: Record<TopList, string> = {
-  blocked: 'Most blocked',
-  allowed: 'Most asked',
-  devices: 'Devices',
+  get blocked(): string {
+    return tx('dnsfilter', 'insights.mostBlocked');
+  },
+  get allowed(): string {
+    return tx('dnsfilter', 'insights.mostAsked');
+  },
+  get devices(): string {
+    return tx('dnsfilter', 'insights.devices');
+  },
 };
 
 /** Rows a table shows at a time. */
@@ -36,7 +45,7 @@ const PAGE = 50;
 const KEPT_MOST = 2000;
 
 /** Where its switches are, for a part that is off. */
-const SWITCHES = 'Turn it on under Updates and what it does, above.';
+const switchesText = (): string => tx('dnsfilter', 'insights.turnItOnUnderUpdatesAndWhat');
 
 export function Insights(): ReactElement {
   const { data } = useSuspenseQuery(dnsFilterQueries.settings());
@@ -47,8 +56,8 @@ export function Insights(): ReactElement {
     <Card>
       <CardHeading
         icon={BarChart3Icon}
-        title="What it is doing"
-        description="The last day, kept in the router’s memory only: gone at a restart, never written anywhere."
+        title={tx('dnsfilter', 'insights.whatItIsDoing')}
+        description={tx('dnsfilter', 'insights.theLastDayKeptInTheRouters')}
         action={
           <Button
             size="sm"
@@ -58,7 +67,7 @@ export function Insights(): ReactElement {
               write.mutate(clearFigures);
             }}
           >
-            <EraserIcon /> Clear
+            <EraserIcon /> {tx('dnsfilter', 'insights.clear')}
           </Button>
         }
       />
@@ -66,13 +75,19 @@ export function Insights(): ReactElement {
         {saved.stats ? (
           <LookupsPart />
         ) : (
-          <Part title="Lookups and blocked">
-            <Off what="Count lookups" />
+          <Part title={tx('dnsfilter', 'insights.lookupsAndBlocked')}>
+            <Off what={tx('dnsfilter', 'page.countLookups')} />
           </Part>
         )}
-        <Part title="Busiest">{saved.statsNames ? <Busiest /> : <Off what="Keep the busiest names and devices" />}</Part>
-        <Part title="The last lookups">
-          {saved.recent ? <LastLookups listName={(id) => names.get(id) ?? id} /> : <Off what="Keep the last lookups" />}
+        <Part title={tx('dnsfilter', 'insights.busiest')}>
+          {saved.statsNames ? <Busiest /> : <Off what={tx('dnsfilter', 'page.keepTheBusiestNamesAndDevices')} />}
+        </Part>
+        <Part title={tx('dnsfilter', 'insights.theLastLookups')}>
+          {saved.recent ? (
+            <LastLookups listName={(id) => names.get(id) ?? id} />
+          ) : (
+            <Off what={tx('dnsfilter', 'page.keepTheLastLookups')} />
+          )}
         </Part>
       </CardContent>
     </Card>
@@ -95,7 +110,7 @@ function Part({ title, children }: { title: string; children: ReactNode }): Reac
 function Off({ what }: { what: string }): ReactElement {
   return (
     <p className="text-sm text-muted-foreground">
-      {what} is off. {SWITCHES}
+      <T ns="dnsfilter" k="insights.isOff" values={{ what, SWITCHES: switchesText() }} />
     </p>
   );
 }
@@ -104,7 +119,13 @@ function Off({ what }: { what: string }): ReactElement {
 function LookupsPart(): ReactElement {
   const lookups = useLookups();
   return (
-    <Part title={lookups.view === undefined ? 'Lookups and blocked' : `Lookups and blocked, the last ${lookups.view.last}`}>
+    <Part
+      title={
+        lookups.view === undefined
+          ? tx('dnsfilter', 'insights.lookupsAndBlocked')
+          : tx('dnsfilter', 'insights.lookupsAndBlockedTheLast', { last: lookups.view.last })
+      }
+    >
       <LookupsBody lookups={lookups} />
     </Part>
   );
@@ -130,7 +151,7 @@ export function LookupsBody({
   if (view === undefined)
     return (
       <p className="text-sm text-muted-foreground">
-        {error === undefined ? 'Reading its figures…' : 'The filter didn’t answer.'}
+        {error === undefined ? tx('dnsfilter', 'insights.readingItsFigures') : tx('dnsfilter', 'insights.theFilterDidntAnswer')}
       </p>
     );
   const { series, totals } = view;
@@ -150,7 +171,7 @@ export function LookupsBody({
         className={widget ? (alone ? 'min-h-28 @2xl/home:min-h-12' : 'h-28') : 'h-36'}
         fill={alone}
         keyBeside={alone}
-        empty={totals.asked === 0 ? 'No lookups counted yet' : undefined}
+        empty={totals.asked === 0 ? tx('dnsfilter', 'insights.noLookupsCountedYet') : undefined}
         dots={series.dots}
       />
       {!widget && view.since !== undefined && <p className="text-sm text-muted-foreground">{view.since}</p>}
@@ -172,7 +193,11 @@ export function BusiestLists(): ReactElement {
   const allowed = useLive(dnsFilterQueries.top('allowed'));
   const devices = useLive(dnsFilterQueries.top('devices'));
   const empty = (top: Live<TopRow[]>, none: string): string =>
-    top.data !== undefined ? none : top.error === undefined ? 'Reading its figures…' : 'The filter didn’t answer.';
+    top.data !== undefined
+      ? none
+      : top.error === undefined
+        ? tx('dnsfilter', 'insights.readingItsFigures')
+        : tx('dnsfilter', 'insights.theFilterDidntAnswer');
   const ranked = (top: Live<TopRow[]>): { name: string; count: number }[] =>
     (top.data ?? []).slice(0, ON_HOME).map((r) => ({ name: r.key, count: r.count }));
   const names = new Map((devices.data ?? []).map((r) => [r.key, r.name ?? undefined]));
@@ -183,21 +208,21 @@ export function BusiestLists(): ReactElement {
         title={TOP_LABELS.blocked}
         rows={ranked(blocked)}
         color="bg-chart-2"
-        empty={empty(blocked, 'Nothing blocked yet.')}
+        empty={empty(blocked, tx('dnsfilter', 'insights.nothingBlockedYet'))}
       />
       <Ranked
         widget
         title={TOP_LABELS.allowed}
         rows={ranked(allowed)}
         color="bg-chart-1"
-        empty={empty(allowed, 'Nothing asked for yet.')}
+        empty={empty(allowed, tx('dnsfilter', 'insights.nothingAskedForYet'))}
       />
       <Ranked
         widget
-        title="Busiest devices"
+        title={tx('dnsfilter', 'insights.busiestDevices')}
         rows={ranked(devices)}
         color="bg-chart-1"
-        empty={empty(devices, 'No devices counted yet.')}
+        empty={empty(devices, tx('dnsfilter', 'insights.noDevicesCountedYet'))}
         nameOf={(key) => names.get(key)}
       />
     </RankedLists>
@@ -208,16 +233,27 @@ function Busiest(): ReactElement {
   const [list, setList] = useState<TopList>('blocked');
   const top = useLive(dnsFilterQueries.top(list));
   const columns: Column<TopRow>[] = [
-    { label: list === 'devices' ? 'Device' : 'Name', cell: (r) => r.name ?? r.key, sort: (r) => r.name ?? r.key },
-    { label: 'Lookups', cell: (r) => formatNumber(r.count), sort: (r) => r.count, sortDescFirst: true },
+    {
+      label: list === 'devices' ? tx('dnsfilter', 'insights.device') : tx('dnsfilter', 'insights.name'),
+      cell: (r) => r.name ?? r.key,
+      sort: (r) => r.name ?? r.key,
+    },
+    { label: tx('dnsfilter', 'insights.lookups'), cell: (r) => formatNumber(r.count), sort: (r) => r.count, sortDescFirst: true },
     ...(list === 'devices'
-      ? [{ label: 'Blocked', cell: (r: TopRow) => formatNumber(r.blocked), sort: (r: TopRow) => r.blocked, sortDescFirst: true }]
+      ? [
+          {
+            label: tx('dnsfilter', 'insights.blocked'),
+            cell: (r: TopRow) => formatNumber(r.blocked),
+            sort: (r: TopRow) => r.blocked,
+            sortDescFirst: true,
+          },
+        ]
       : []),
   ];
   return (
     <>
       <Segmented
-        label="Busiest"
+        label={tx('dnsfilter', 'insights.busiest')}
         value={list}
         options={(['blocked', 'allowed', 'devices'] as const).map((v) => ({ value: v, label: TOP_LABELS[v] }))}
         onChange={setList}
@@ -229,8 +265,10 @@ function Busiest(): ReactElement {
         rows={top.data ?? []}
         rowKey={(r) => r.key}
         pageSize={PAGE}
-        defaultOrder="Busiest first"
-        empty={top.data === undefined ? 'Reading its figures…' : 'Nothing counted yet.'}
+        defaultOrder={tx('dnsfilter', 'insights.defaultOrderBusiestFirst')}
+        empty={
+          top.data === undefined ? tx('dnsfilter', 'insights.readingItsFigures') : tx('dnsfilter', 'insights.nothingCountedYet')
+        }
       />
     </>
   );
@@ -239,16 +277,34 @@ function Busiest(): ReactElement {
 /** The last lookups: as many as it shows are asked for, 50 more at a time. */
 function LastLookups({ listName }: { listName: (id: string) => string }): ReactElement {
   const [count, setCount] = useState(PAGE);
+  const names = new Map(useHousehold().who.map((w) => [w.id, w.name]));
   const recent = useLive(dnsFilterQueries.recent(count));
+  const appName = useAppName();
   const data = recent.data;
   const columns: Column<LastLookup>[] = [
-    { label: 'When', cell: (r) => <span className="tabular">{clockText(r.when, true)}</span> },
-    { label: 'Device', cell: (r) => r.device },
-    { label: 'Name', cell: (r) => <span className="break-all">{r.name}</span> },
-    { label: 'Type', cell: (r) => typeName(r.type) },
-    { label: 'What was done', cell: (r) => outcomeText(r.outcome, r.lists.map(listName)) },
+    { label: tx('dnsfilter', 'insights.when'), cell: (r) => <span className="tabular">{clockText(r.when, true)}</span> },
     {
-      label: 'Took',
+      label: tx('dnsfilter', 'insights.device'),
+      cell: (r) => {
+        const group = r.group === undefined ? undefined : names.get(r.group);
+        // a device on its own goes by the same name: once is enough
+        if (group === undefined || group === r.device) return r.device;
+        return (
+          <div>
+            <div>{r.device}</div>
+            <div className="text-xs text-muted-foreground">{group}</div>
+          </div>
+        );
+      },
+    },
+    { label: tx('dnsfilter', 'insights.name'), cell: (r) => <span className="break-all">{r.name}</span> },
+    { label: tx('dnsfilter', 'insights.type'), cell: (r) => typeName(r.type) },
+    {
+      label: tx('dnsfilter', 'insights.whatWasDone'),
+      cell: (r) => outcomeText(r.outcome, r.lists.map(listName), r.apps?.map(appName)),
+    },
+    {
+      label: tx('dnsfilter', 'insights.took'),
       cell: (r) => <span className="tabular">{tookText(r.took_us)}</span>,
       sort: (r) => r.took_us,
       sortDescFirst: true,
@@ -257,12 +313,12 @@ function LastLookups({ listName }: { listName: (id: string) => string }): ReactE
   return (
     <>
       <DataTable
-        label="The last lookups"
+        label={tx('dnsfilter', 'insights.theLastLookups')}
         columns={columns}
         rows={data?.rows ?? []}
         rowKey={(r) => r.key}
-        defaultOrder="Newest first"
-        empty={data === undefined ? 'Reading the last lookups…' : 'None yet.'}
+        defaultOrder={tx('dnsfilter', 'insights.defaultOrderNewestFirst')}
+        empty={data === undefined ? tx('dnsfilter', 'insights.readingTheLastLookups') : tx('dnsfilter', 'insights.noneYet')}
       />
       {data !== undefined && data.more && (
         <ShowMore

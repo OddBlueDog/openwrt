@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Whether the queue sorts by mark, and whether replies get their mark back.
 // Traffic priorities sets both while it's on (./managed.ts).
 import { Link } from '@tanstack/react-router';
@@ -29,28 +30,28 @@ export function QueueMode({
     values.restoreDscp !== data.form.restoreDscp || (values.restoreDscp && values.prioritise !== data.form.prioritise);
   const sortDownloads = installing || (editingMarks ? restoreDscp : data.squash.squash_ingress === '0');
   const downloadsTinned = prioritise && sortDownloads;
-  const mode = prioritise ? 'By traffic type' : 'Simple';
+  const mode = prioritise ? tx('sqm', 'queueMode.byTrafficType') : tx('sqm', 'queueMode.simple');
   const downloads = restoreDscp
     ? downloadsTinned
-      ? 'Download priorities kept'
-      : 'Priorities for Wi-Fi only'
+      ? tx('sqm', 'queueMode.downloadPrioritiesKept')
+      : tx('sqm', 'queueMode.prioritiesForWiFiOnly')
     : downloadsTinned
-      ? 'Provider’s download priorities'
-      : 'Download priorities off';
+      ? tx('sqm', 'queueMode.providersDownloadPriorities')
+      : tx('sqm', 'queueMode.downloadPrioritiesOff');
   return (
     <div className="grid gap-5 py-3.5 text-sm">
       <div className="grid gap-1">
         <p className="font-medium">
-          {managed && downloadsTinned && restoreDscp ? 'Set by Traffic priorities' : mode + ' · ' + downloads}
+          {managed && downloadsTinned && restoreDscp ? tx('sqm', 'queueMode.setByTrafficPriorities') : mode + ' · ' + downloads}
         </p>
         {managed && (
           <p className="text-muted-foreground">
             <Link {...pageLink('priorities')} className="font-medium link">
-              Traffic priorities
+              {tx('sqm', 'page.trafficPriorities')}
             </Link>{' '}
             {downloadsTinned && restoreDscp
-              ? 'needs the queue to sort by mark, and puts these back when you turn it off.'
-              : 'is on, but these were changed since. Use its recommended settings there, or turn it off to choose here.'}
+              ? tx('sqm', 'queueMode.needsTheQueueToSortByMark')
+              : tx('sqm', 'queueMode.isOnButTheseWereChangedSince')}
           </p>
         )}
       </div>
@@ -60,22 +61,22 @@ export function QueueMode({
             field={field}
             id="mode"
             layout="stacked"
-            label="Mode"
+            label={tx('sqm', 'mode.label')}
             hint={
               prioritise
                 ? downloadsTinned
                   ? restoreDscp
-                    ? 'Use priority marks to put calls and games ahead of file transfers.'
-                    : 'Uploads use device marks. Downloads use your provider’s marks.'
-                  : 'Use priority marks on uploads only.'
-                : 'Share the connection fairly without sorting traffic by priority.'
+                    ? tx('sqm', 'queueMode.usePriorityMarksToPutCallsAnd')
+                    : tx('sqm', 'queueMode.uploadsUseDeviceMarksDownloadsUseYour')
+                  : tx('sqm', 'queueMode.usePriorityMarksOnUploadsOnly')
+                : tx('sqm', 'queueMode.shareTheConnectionFairlyWithoutSortingTraffic')
             }
             why={
               prioritise
                 ? downloadsTinned
-                  ? 'CAKE uses DSCP marks to group uploads and downloads by priority with layer_cake.qos.'
-                  : 'CAKE uses DSCP marks to group uploads by priority with layer_cake.qos. Turn on Keep devices’ priorities on downloads to apply the same priorities to replies.'
-                : 'CAKE shares the line fairly between connections with piece_of_cake.qos. Small flows such as calls and games still go first.'
+                  ? tx('sqm', 'queueMode.cAKEUsesDSCPMarksToGroupUploads')
+                  : tx('sqm', 'queueMode.cAKEUsesDSCPMarksToGroupUploads2')
+                : tx('sqm', 'queueMode.cAKESharesTheLineFairlyBetweenConnections')
             }
           >
             {(control) => (
@@ -90,8 +91,8 @@ export function QueueMode({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="simple">Simple</SelectItem>
-                  <SelectItem value="layer">Prioritise by traffic type</SelectItem>
+                  <SelectItem value="simple">{tx('sqm', 'queueMode.simple')}</SelectItem>
+                  <SelectItem value="layer">{tx('sqm', 'more.prioritise')}</SelectItem>
                 </SelectContent>
               </Select>
             )}
@@ -105,23 +106,19 @@ export function QueueMode({
               field={field}
               id="restoreDscp"
               layout="toggle"
-              label="Keep devices’ priorities on downloads"
+              label={tx('sqm', 'dscp.label')}
               hint={
                 prioritise
-                  ? 'Give replies the same priority as the outgoing traffic.'
-                  : 'Wi-Fi can use the priority a device requested for replies. In Simple mode, Smart Queue treats all priorities equally.'
+                  ? tx('sqm', 'queueMode.giveRepliesTheSamePriorityAsThe')
+                  : tx('sqm', 'queueMode.wiFiCanUseThePriorityA')
               }
-              status={values.enabled ? undefined : 'Needs Smart Queue on.'}
+              status={values.enabled ? undefined : tx('sqm', 'dscp.needsOn')}
               why={
                 <>
-                  A device can mark a call as urgent or a backup as low priority using DSCP. Replies may lose that mark. This
-                  switch copies the outgoing mark back onto replies so Wi-Fi can use it.
-                  {prioritise && ' In traffic type mode, CAKE can use it too.'}
+                  {tx('sqm', 'queueMode.aDeviceCanMarkACallAs')}
+                  {prioritise && tx('sqm', 'queueMode.inTrafficTypeModeCAKECanUse')}
                   {!restoreDscp && data.squash.squash_dscp === '0' && (
-                    <span className="mt-1 block">
-                      Downloads keep your provider’s marks now (set in LuCI). This needs CAKE to clear them, so they’re cleared,
-                      and stay so if you turn it off again.
-                    </span>
+                    <span className="mt-1 block">{tx('sqm', 'dscp.providerMarks')}</span>
                   )}
                 </>
               }

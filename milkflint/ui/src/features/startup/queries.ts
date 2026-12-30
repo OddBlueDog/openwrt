@@ -5,7 +5,7 @@ import { getServices, type InitAction, readRcLocal, runInit, saveRcLocal } from 
 import type { Service } from './model';
 
 export const startupQueries = {
-  services: (): RouterQuery<Service[]> => settingsQuery(['startup', 'services'], getServices),
+  services: (): RouterQuery<Service[]> => settingsQuery(['startup', 'services'], () => getServices()),
   rcLocal: (): RouterQuery<string> => settingsQuery(['startup', 'rc-local'], readRcLocal),
 };
 

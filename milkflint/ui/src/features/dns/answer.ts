@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { formatLocale } from '@/i18n/intl';
 // The DNS page's opening answer, in plain words from the saved settings: who
 // your devices ask, where the router sends their lookups, and what the cache
 // and protection do. Plain functions, so ui/tests can run them.
@@ -25,23 +27,27 @@ const capital = (s: string): string => (s.startsWith('your ') ? `Y${s.slice(1)}`
 export function dnsAnswer(f: DnsForm, routerIp: string, adguard: boolean, outside?: OutsideDns): DnsAnswer {
   const own = [...splitAddresses(f.devices.ipv4), ...splitAddresses(f.devices.ipv6)];
   const devices: DnsAnswer['devices'] = f.devices.own
-    ? { who: 'own', value: 'Your own server', text: `At ${own.join(', ')}. Guest networks keep using the router.` }
+    ? {
+        who: 'own',
+        value: tx('dns', 'answer.devices.own.value'),
+        text: tx('dns', 'answer.atGuestNetworksKeepUsingTheRouter', { value: own.join(', ') }),
+      }
     : outside?.how === 'front'
       ? {
           who: 'outside',
           value: outsideName(outside),
-          text: 'On the router: it answers on port 53 in place of dnsmasq. It was set up outside MilkFlint.',
+          text: tx('dns', 'answer.devices.outside.text'),
         }
       : adguard
         ? {
             who: 'adguard',
             value: 'AdGuard Home',
-            text: 'On the router: it filters each lookup first, and what it doesn’t block goes on as below.',
+            text: tx('dns', 'answer.devices.adguard.text'),
           }
         : {
             who: 'router',
-            value: 'This router',
-            text: `At ${routerIp}. It also answers names on your network, such as name.${f.domain}.`,
+            value: tx('dns', 'answer.devices.router.value'),
+            text: tx('dns', 'answer.atItAlsoAnswersNamesOnYour', { routerIp, domain: f.domain }),
           };
 
   const picks = serverPicks(f);
@@ -53,39 +59,48 @@ export function dnsAnswer(f: DnsForm, routerIp: string, adguard: boolean, outsid
           encrypted: false,
           outside: true,
           text:
-            `On the router, at ${outside.addr}#${String(outside.port)}` +
-            (outside.file === undefined || outside.file === null || outside.file === '' ? '.' : ` (from ${outside.file}).`) +
-            (f.mode === 'auto' ? '' : ' dnsmasq also sends some to the servers chosen below.'),
+            tx('dns', 'answer.onTheRouterAt', { addr: outside.addr, port: String(outside.port) }) +
+            (outside.file === undefined || outside.file === null || outside.file === ''
+              ? '.'
+              : tx('dns', 'answer.from', { file: outside.file })) +
+            (f.mode === 'auto' ? '' : tx('dns', 'answer.upstream.outside.also')),
         }
       : f.mode === 'auto'
         ? {
-            value: 'Your provider',
+            value: tx('dns', 'answer.upstream.auto.value'),
             encrypted: false,
-            text: 'Your internet provider’s DNS servers. Your provider sees every lookup.',
+            text: tx('dns', 'answer.upstream.auto.text'),
           }
         : {
             // two named; more: the first and how many others ("Cloudflare and 3 more")
-            value: capital(names.length <= 2 ? joinNames(names) : `${names[0] ?? ''} and ${String(names.length - 1)} more`),
+            value: capital(
+              names.length <= 2
+                ? joinNames(names)
+                : tx('dns', 'answer.andMore', { value: names[0] ?? '', value2: String(names.length - 1) }),
+            ),
             encrypted: f.mode === 'encrypted',
             text: describe(f.mode, picks, f.pair, f.proto),
           };
 
   const size = f.cacheSize === '' ? DEFAULT_CACHE_SIZE : f.cacheSize;
   const cache = !f.cacheOn
-    ? 'Every lookup goes out to the DNS server.'
-    : `Keeps up to ${Number(size).toLocaleString('en-GB')} answers${f.quick ? `, and reuses expired ones for up to ${keepLabel(f.keepHours)}` : ''}.`;
+    ? tx('dns', 'answer.protection.cacheOff')
+    : tx('dns', 'answer.keepsUpToAnswers', {
+        value: Number(size).toLocaleString(formatLocale()),
+        value2: f.quick ? tx('dns', 'answer.andReusesExpiredOnesForUpTo', { value: keepLabel(f.keepHours) }) : '',
+      });
   const caught = f.devices.own
     ? undefined
     : f.intercept
-      ? 'Catches devices with their own DNS.'
-      : 'Devices set to their own DNS aren’t caught.';
-  const blocked = blockDotOn(f) ? 'Blocks their own DNS over TLS and QUIC.' : undefined;
-  const rebind = f.rebind ? 'Rebinding protection on.' : 'Rebinding protection off.';
+      ? tx('dns', 'answer.protection.catches')
+      : tx('dns', 'answer.protection.notCaught');
+  const blocked = blockDotOn(f) ? tx('dns', 'answer.blocksTheirOwnDNSOverTLSAnd') : undefined;
+  const rebind = f.rebind ? tx('dns', 'answer.protection.rebindOn') : tx('dns', 'answer.protection.rebindOff');
   return {
     devices,
     upstream,
     protection: {
-      value: f.cacheOn ? 'Cache on' : 'Cache off',
+      value: f.cacheOn ? tx('dns', 'answer.protection.on') : tx('dns', 'answer.protection.off'),
       text: [cache, caught, blocked, rebind].filter((x) => x !== undefined).join(' '),
     },
   };
@@ -101,18 +116,21 @@ export function outsideNote(o: OutsideDns, mode: Mode): { title: string; text: s
   const name = outsideName(o);
   if (o.how === 'front')
     return {
-      title: `${name} answers your devices’ lookups`,
-      text: `It was set up outside MilkFlint and answers on port 53 in place of dnsmasq, so these settings only reach lookups it passes on to dnsmasq. Change where lookups go in ${name} itself.`,
+      title: tx('dns', 'outside.front.title', { name }),
+      text: tx('dns', 'outside.front.text', { name }),
     };
   return {
-    title: `${name} handles DNS on this router`,
-    status: `Lookups go to ${name}, set up outside MilkFlint${mode === 'auto' ? '.' : ', and to the servers below.'}`,
+    title: tx('dns', 'outside.forward.title', { name }),
+    status: tx('dns', 'answer.lookupsGoToSetUpOutsideMilkFlint', {
+      name,
+      value: mode === 'auto' ? '.' : tx('dns', 'answer.andToTheServersBelow'),
+    }),
     text:
-      `It was set up outside MilkFlint, and dnsmasq sends lookups to it. ` +
+      tx('dns', 'answer.itWasSetUpOutsideMilkFlintAnd') +
       (mode === 'auto'
-        ? 'Choosing servers here would add them next to it, and dnsmasq would split lookups between both. '
-        : 'The servers chosen here get lookups too: dnsmasq splits them between both. ') +
-      `Change where lookups go in ${name} itself, or remove it first.`,
+        ? tx('dns', 'answer.choosingServersHereWouldAddThemNext')
+        : tx('dns', 'answer.theServersChosenHereGetLookupsToo')) +
+      tx('dns', 'answer.changeWhereLookupsGoInItselfOr', { name }),
   };
 }
 
@@ -123,13 +141,13 @@ export function outsideNote(o: OutsideDns, mode: Mode): { title: string; text: s
 export function moreSummary(f: DnsForm, flags: { uncovered: boolean; invalid: boolean }): string | undefined {
   const names = f.records.length;
   const odd = [
-    flags.invalid ? 'needs a fix' : undefined,
-    flags.uncovered ? 'not on every guest network yet' : undefined,
-    f.intercept && !f.devices.own ? 'catches devices’ own DNS' : undefined,
-    blockDotOn(f) ? 'blocks their DNS over TLS' : undefined,
-    f.rebind ? undefined : 'rebinding protection off',
-    f.domain === 'lan' ? undefined : `domain ${f.domain}`,
-    names === 0 ? undefined : `${String(names)} custom ${names === 1 ? 'name' : 'names'}`,
+    flags.invalid ? tx('dns', 'more.needsFix') : undefined,
+    flags.uncovered ? tx('dns', 'more.uncovered') : undefined,
+    f.intercept && !f.devices.own ? tx('dns', 'more.intercept') : undefined,
+    blockDotOn(f) ? tx('dns', 'answer.blocksTheirDNSOverTLS') : undefined,
+    f.rebind ? undefined : tx('dns', 'more.rebindOff'),
+    f.domain === 'lan' ? undefined : tx('dns', 'answer.domain', { domain: f.domain }),
+    names === 0 ? undefined : tx('dns', 'answer.customNames', { count: names }),
   ].filter((x) => x !== undefined);
   return odd.length === 0 ? undefined : odd.join(' · ');
 }

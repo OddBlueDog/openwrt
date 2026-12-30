@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Interfaces & devices, as LuCI's Network → Interfaces shows them. Each
 // interface is set up by the page that keeps it (Internet has wan and wan6,
 // LAN & DHCP has lan, a guest network or subnet its own page, a VPN tunnel
@@ -11,11 +12,12 @@ import { z } from 'zod';
 import { type BuiltinPort, type NetworkDevice, type NetworkInterface, PPP_ERRORS, USER_REQUEST } from '@/lib/api/network';
 import { sectionChanges } from '@/lib/api/owned';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
+import { isInternetLink } from '@/lib/api/uplinks';
 import { isMac } from '@/lib/schemas';
 import { portLabel } from '../dashboard/ports';
 import { zoneTitles } from '../firewall/model';
 import type { FeatureId } from '../ids';
-import { isWanPort } from '../multi-wan/sections';
+import { isWanPort, wanZone } from '../multi-wan/sections';
 import { extraLabels, extraPage, isExtraNetwork } from '../networks';
 import { OVPN, SERVER } from '../remote-access/sections';
 import { isTunnelName } from '../vpn-client/sections';
@@ -31,22 +33,31 @@ export interface Keeper {
 
 /** The page that keeps an interface; undefined for one made in LuCI. */
 export function keeperOf(name: string): Keeper | undefined {
-  if (name === 'wan' || name === 'wan6') return { page: 'internet', title: 'Internet' };
-  if (isWanPort(name)) return { page: 'multi-wan', title: 'Multi-WAN' };
-  if (name === 'lan') return { page: 'lan', title: 'LAN & DHCP' };
+  if (name === 'wan' || name === 'wan6') return { page: 'internet', title: tx('interfaces', 'model.internet') };
+  if (isWanPort(name)) return { page: 'multi-wan', title: tx('interfaces', 'model.multiWAN') };
+  if (name === 'lan') return { page: 'lan', title: tx('interfaces', 'model.lANDHCP') };
   if (isExtraNetwork(name)) return extraPage(name);
-  if (isTunnelName(name)) return { page: 'vpn-client', title: 'Send through a VPN' };
-  if (name === SERVER || name === OVPN) return { page: 'remote-access', title: 'Remote access' };
+  if (isTunnelName(name)) return { page: 'vpn-client', title: tx('interfaces', 'model.sendThroughAVPN') };
+  if (name === SERVER || name === OVPN) return { page: 'remote-access', title: tx('interfaces', 'model.remoteAccess') };
   return undefined;
 }
 
 const protocols: Readonly<Record<string, string>> = {
-  static: 'Static address',
-  dhcp: 'DHCP client',
-  dhcpv6: 'DHCPv6 client',
+  get static(): string {
+    return tx('interfaces', 'model.staticAddress');
+  },
+  get dhcp(): string {
+    return tx('interfaces', 'model.dHCPClient');
+  },
+  get dhcpv6(): string {
+    return tx('interfaces', 'model.dHCPv6Client');
+  },
   pppoe: 'PPPoE',
   wireguard: 'WireGuard',
-  none: 'Unmanaged',
+  amneziawg: 'AmneziaWG',
+  get none(): string {
+    return tx('interfaces', 'model.unmanaged');
+  },
 };
 
 /** "DHCP client" for dhcp; a protocol without words of its own as netifd names it. */
@@ -78,9 +89,9 @@ export interface InterfaceRow {
 }
 
 function labelOf(name: string, network: readonly Section[], milkflint: readonly Section[]): string | undefined {
-  if (name === 'wan6') return 'Internet (IPv6)';
-  if (isWanPort(name)) return 'Internet · LAN ' + name.slice('mfwan_lan'.length);
-  if (name === 'loopback') return 'The router itself';
+  if (name === 'wan6') return tx('interfaces', 'model.internetIPv6');
+  if (isWanPort(name)) return tx('interfaces', 'model.internetLAN') + name.slice('mfwan_lan'.length);
+  if (name === 'loopback') return tx('interfaces', 'model.theRouterItself');
   if (isExtraNetwork(name)) return extraLabels(milkflint)[name];
   if (isTunnelName(name)) return tunnelLabel(name, milkflint, network);
   return zoneTitles[name];
@@ -128,6 +139,43 @@ export function servesPage(row: InterfaceRow, host: string | undefined): boolean
   return host === undefined ? undefined : row.addresses.some((a) => a.split('/')[0] === host);
 }
 
+export type StopWarning = 'none' | 'no-internet' | 'failover-v4' | 'no-ipv6' | 'failover-v6';
+
+/**
+ * What stopping an interface will do to internet access, taking Multi-WAN and
+ * other active WAN-zone uplinks into account instead of assuming only `wan` / `wan6`.
+ */
+export function stopUplinkWarning(
+  name: string,
+  rows: readonly Pick<InterfaceRow, 'name' | 'state' | 'proto'>[],
+  firewall?: readonly Section[],
+  mwan3?: readonly Section[],
+  live: readonly NetworkInterface[] = [],
+): StopWarning {
+  const zoneNets = list(wanZone(firewall ?? []), 'network');
+  const mwanIfaces = (mwan3 ?? []).filter((s) => s['.type'] === 'interface').map((s) => s['.name']);
+  const isV6 = (n: string, proto?: string): boolean =>
+    n === 'wan6' ||
+    n.endsWith('_6') ||
+    proto === 'dhcpv6' ||
+    (mwan3 ?? []).some((s) => s['.type'] === 'interface' && s['.name'] === n && str(s, 'family') === 'ipv6');
+  const isUplink = (n: string, proto?: string): boolean =>
+    n === 'wan' ||
+    n === 'wan6' ||
+    isWanPort(n) ||
+    mwanIfaces.includes(n) ||
+    (zoneNets.includes(n) && isInternetLink(n, proto, isV6(n, proto) ? 'ipv6' : 'ipv4', live));
+
+  const target = rows.find((r) => r.name === name);
+  if (!isUplink(name, target?.proto)) return 'none';
+  const v6 = isV6(name, target?.proto);
+  const otherUp = rows.some(
+    (r) => r.name !== name && isUplink(r.name, r.proto) && isV6(r.name, r.proto) === v6 && r.state === 'up',
+  );
+  if (v6) return otherUp ? 'failover-v6' : 'no-ipv6';
+  return otherUp ? 'failover-v4' : 'no-internet';
+}
+
 // ---- Devices ----
 
 export interface DeviceRow {
@@ -153,15 +201,16 @@ function kindOf(section: Section | undefined, live: NetworkDevice | undefined, p
   if (port !== undefined) {
     // "LAN 1", "WAN", or "LAN port" for one named otherwise (eth0)
     const label = portLabel(port);
-    return label === port.device ? 'LAN port' : label;
+    return label === port.device ? tx('interfaces', 'model.lANPort') : label;
   }
   const type = str(section, 'type');
-  if (type === 'bridge' || live?.devtype === 'bridge') return 'Bridge';
+  if (type === 'bridge' || live?.devtype === 'bridge') return tx('interfaces', 'model.bridge');
   const vid = str(section, 'vid');
   const on = str(section, 'ifname');
-  if (type !== undefined && VLAN_TYPES.has(type)) return vid === undefined || on === undefined ? 'VLAN' : `VLAN ${vid} on ${on}`;
+  if (type !== undefined && VLAN_TYPES.has(type))
+    return vid === undefined || on === undefined ? 'VLAN' : tx('interfaces', 'model.vLANOn', { vid, on });
   if (live?.devtype === 'vlan') return 'VLAN';
-  return type ?? 'Ethernet';
+  return type ?? tx('interfaces', 'model.ethernet');
 }
 
 /**
@@ -175,13 +224,33 @@ export function deviceRows(
   network: readonly Section[],
   ports: readonly BuiltinPort[],
   live: Readonly<Record<string, NetworkDevice>> | undefined,
+  firewall?: readonly Section[],
 ): DeviceRow[] {
   const sections = network.filter((s) => s['.type'] === 'device' && str(s, 'name') !== undefined);
   const sectionOf = (name: string): Section | undefined => sections.find((s) => str(s, 'name') === name);
   const kinds = new Set(['bridge', 'vlan', ...(ports.length === 0 ? ['ethernet'] : [])]);
+  const wanZoneNets = new Set(list(wanZone(firewall ?? []), 'network'));
+  const vlanParents = new Map(
+    sections
+      .filter((s) => VLAN_TYPES.has(str(s, 'type') ?? ''))
+      .flatMap((s) => {
+        const name = str(s, 'name');
+        const parent = str(s, 'ifname');
+        return name !== undefined && parent !== undefined ? [[name, parent] as const] : [];
+      }),
+  );
   const wanDevices = network
-    .filter((s) => s['.type'] === 'interface' && (s['.name'] === 'wan' || isWanPort(s['.name'])))
-    .map((s) => str(s, 'device'));
+    .filter(
+      (s) =>
+        s['.type'] === 'interface' &&
+        (s['.name'] === 'wan' || isWanPort(s['.name']) || /^wan\d+$/.test(s['.name']) || wanZoneNets.has(s['.name'])),
+    )
+    .map((s) => str(s, 'device'))
+    // on a VLAN of a port (dotted name or custom-named 802.1q device), the internet comes in on the port too
+    .flatMap((d) => {
+      const parent = d === undefined ? undefined : (vlanParents.get(d) ?? d.split('.')[0]);
+      return [d, parent, parent?.split('.')[0]];
+    });
   const names = [
     ...ports.map((p) => p.device),
     ...sections.map((s) => str(s, 'name') ?? ''),
@@ -220,12 +289,12 @@ export const deviceFormSchema = z
       ctx.addIssue({
         code: 'custom',
         path: ['macaddr'],
-        message: 'Six pairs of 0–9 and a–f with colons, such as 02:1a:2b:3c:4d:5e; the first pair even.',
+        message: tx('interfaces', 'model.sixPairsOf09AndA'),
       });
     }
     // LuCI's range; no leading zero, as uci reads numbers the way C does (0576 is octal)
     if (f.mtu !== '' && !(/^[1-9]\d{2,3}$/.test(f.mtu) && Number(f.mtu) >= 576 && Number(f.mtu) <= 9200)) {
-      ctx.addIssue({ code: 'custom', path: ['mtu'], message: 'A number from 576 to 9200.' });
+      ctx.addIssue({ code: 'custom', path: ['mtu'], message: tx('interfaces', 'model.aNumberFrom576To9200') });
     }
   });
 export type DeviceForm = z.infer<typeof deviceFormSchema>;

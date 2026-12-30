@@ -22,7 +22,16 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
     call: async (object: string, method: string, params: Record<string, unknown>, schema: { parse: (v: unknown) => unknown }) => {
       const { answer } = await import('./router');
       let raw = answer('busy', object, method, params);
-      if (counted.many && `${object} ${method}` === 'milkflint.traffic usage') {
+      if (object === 'milkflint.traffic' && method === 'usage' && params['group'] === 'layer7') {
+        raw = {
+          columns: ['layer7', 'rx_bytes', 'tx_bytes'],
+          data: [
+            ['DNS', 512, 0],
+            [null, 768, 0],
+            ['DNS', 512, 0],
+          ],
+        };
+      } else if (counted.many && `${object} ${method}` === 'milkflint.traffic usage') {
         raw = {
           columns: ['mac', 'ip', 'conns', 'rx_bytes', 'rx_pkts', 'tx_bytes', 'tx_pkts'],
           data: Array.from({ length: 60 }, (_, i) => [
@@ -89,6 +98,19 @@ test('busiest first; Download sorts biggest first, turns round, then busiest fir
   expect(screen.getByRole('columnheader', { name: 'Share' }).getByRole('button').elements()).toHaveLength(0);
 });
 
+test('application view groups traffic before sorting and keeps unknown traffic under Other', async () => {
+  const screen = await draw();
+  await screen.getByRole('radio', { name: 'Applications' }).click();
+  const table = screen.getByRole('table', { name: 'Data usage by application' });
+  await expect.element(table.getByText('DNS')).toBeVisible();
+  const rows = table.getByRole('row').elements();
+  expect(rows).toHaveLength(3);
+  expect(rows[1]?.textContent).toContain('DNS');
+  expect(rows[2]?.textContent).toContain('Other');
+  await screen.getByRole('radio', { name: 'Devices' }).click();
+  await expect.element(screen.getByRole('table', { name: 'Data usage by device' })).toBeVisible();
+});
+
 test('a long list: 50 at a time with Show more, sorted as a whole', async () => {
   counted.many = true;
   const screen = await draw();
@@ -109,6 +131,7 @@ test('each device shows its IPv4 address and MAC, each with a copy button that d
   const screen = await draw();
   const row = screen.getByRole('row').filter({ hasText: '5c:e9:1e:00:00:a0' });
   await expect.element(row.getByText('192.168.1.100')).toBeVisible();
+  await expect.element(row.getByText('Apple, Inc.')).toBeVisible();
   await row.getByRole('button', { name: 'Copy lounge-apple-tv-4k IP address' }).click();
   await expect.element(row.getByRole('button', { name: 'Copied lounge-apple-tv-4k IP address' })).toBeVisible();
   await row.getByRole('button', { name: 'Copy lounge-apple-tv-4k MAC address' }).click();

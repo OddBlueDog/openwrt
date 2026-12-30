@@ -1,12 +1,10 @@
 import { ShieldXIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 import { banipQueries } from './queries';
 
 export const feature = {
   id: 'banip',
-  title: 'banIP',
-  description: 'Blocks addresses known for attacks, and any you choose, at the router.',
   icon: ShieldXIcon,
   group: 'blocking',
   order: 50,
@@ -18,4 +16,4 @@ export const feature = {
   prefetch: (client) => {
     client.query(banipQueries.config()).catch(() => undefined);
   },
-} satisfies Feature;
+} satisfies FeatureDef;

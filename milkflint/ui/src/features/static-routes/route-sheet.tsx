@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A static route in a side sheet: the network, the gateway (empty: on the
 // interface itself), the interface it goes out on, and under More settings
 // its metric and routing table. What LuCI set that the page doesn't edit is
@@ -15,6 +16,8 @@ import { formErrors } from '@/lib/form/errors';
 import { useSheetForm } from '@/lib/form/use-sheet-form';
 import type { InterfaceRow } from '../interfaces/model';
 import { type Route, routeChanges, routeForm, routeFormSchema } from './model';
+
+const mainTable = 'main';
 
 const families = [
   { value: 'ipv4', label: 'IPv4' },
@@ -54,14 +57,15 @@ export function RouteSheet({
   const { form } = settings;
   const errors = formErrors(schema, f);
   const v6 = f.family === 'ipv6';
-  const more = [f.metric === '' ? undefined : `metric ${f.metric}`, f.table === '' ? undefined : `table ${f.table}`].filter(
-    (x) => x !== undefined,
-  );
+  const more = [
+    f.metric === '' ? undefined : tx('static-routes', 'routeSheet.metricValue', { metric: f.metric }),
+    f.table === '' ? undefined : tx('static-routes', 'page.tableNumber', { table: f.table }),
+  ].filter((x) => x !== undefined);
 
   return (
     <EditorSheet
-      title={route === undefined ? 'Add a route' : route.target}
-      description="Traffic for the network goes to the gateway, or straight out of the interface when there’s none."
+      title={route === undefined ? tx('static-routes', 'page.addARoute') : route.target}
+      description={tx('static-routes', 'routeSheet.trafficForTheNetworkGoesToThe')}
       onClose={onClose}
       focusSheet={route !== undefined}
       status={
@@ -73,7 +77,7 @@ export function RouteSheet({
               disabled={applying}
               onClick={onDelete}
             >
-              <Trash2Icon /> Delete
+              <Trash2Icon /> {tx('static-routes', 'routeSheet.delete')}
             </Button>
           )}
           {failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
@@ -82,10 +86,10 @@ export function RouteSheet({
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button disabled={Object.keys(errors).length > 0 || !settings.dirty || submitting || applying} onClick={settings.save}>
-            {route === undefined ? 'Add the route' : 'Save'}
+            {route === undefined ? tx('static-routes', 'routeSheet.addTheRoute') : tx('common', 'save')}
           </Button>
         </>
       }
@@ -94,7 +98,13 @@ export function RouteSheet({
         {route === undefined && (
           <form.Field name="family">
             {(field) => (
-              <SegmentedField field={field} id={`${id}-family`} label="Addresses" layout="stacked" options={families} />
+              <SegmentedField
+                field={field}
+                id={`${id}-family`}
+                label={tx('static-routes', 'routeSheet.addresses')}
+                layout="stacked"
+                options={families}
+              />
             )}
           </form.Field>
         )}
@@ -103,13 +113,13 @@ export function RouteSheet({
             <TextField
               field={field}
               id={`${id}-target`}
-              label="Network"
+              label={tx('static-routes', 'page.network')}
               layout="stacked"
               trim
               className="font-mono"
               showError={f.target !== ''}
               placeholder={v6 ? 'fd00:20::/64' : '10.0.20.0/24'}
-              hint="The addresses it reaches, with their prefix length. One address on its own reaches just that one."
+              hint={tx('static-routes', 'routeSheet.theAddressesItReachesWithTheirPrefix')}
             />
           )}
         </form.Field>
@@ -118,12 +128,12 @@ export function RouteSheet({
             <TextField
               field={field}
               id={`${id}-gateway`}
-              label="Gateway"
+              label={tx('static-routes', 'page.gateway')}
               layout="stacked"
               trim
               className="font-mono"
               placeholder={v6 ? 'fd00::2' : '192.168.1.2'}
-              hint="The router that reaches it. Empty: the network is on the interface itself."
+              hint={tx('static-routes', 'routeSheet.theRouterThatReachesItEmptyThe')}
             />
           )}
         </form.Field>
@@ -132,9 +142,9 @@ export function RouteSheet({
             <SelectField
               field={field}
               id={`${id}-interface`}
-              label="Interface"
+              label={tx('static-routes', 'page.interface')}
               layout="stacked"
-              placeholder="Choose one"
+              placeholder={tx('static-routes', 'routeSheet.chooseOne')}
               options={interfaces.map((i) => ({
                 value: i.name,
                 label: (
@@ -144,13 +154,19 @@ export function RouteSheet({
                   </span>
                 ),
               }))}
-              hint="Where it goes out. The route is there while this interface is up."
+              hint={tx('static-routes', 'routeSheet.whereItGoesOutTheRouteIs')}
             />
           )}
         </form.Field>
         <form.Field name="enabled">
           {(field) => (
-            <SwitchField field={field} id={`${id}-on`} label="On" layout="stacked" hint="Off keeps it here without adding it." />
+            <SwitchField
+              field={field}
+              id={`${id}-on`}
+              label={tx('static-routes', 'page.on')}
+              layout="stacked"
+              hint={tx('static-routes', 'routeSheet.offKeepsItHereWithoutAddingIt')}
+            />
           )}
         </form.Field>
         <MoreSettings
@@ -163,13 +179,13 @@ export function RouteSheet({
               <TextField
                 field={field}
                 id={`${id}-metric`}
-                label="Metric"
+                label={tx('static-routes', 'page.metric')}
                 layout="stacked"
                 trim
                 inputMode="numeric"
                 className="tabular"
                 placeholder="0"
-                hint="Between routes to the same network, the lowest metric wins."
+                hint={tx('static-routes', 'routeSheet.betweenRoutesToTheSameNetworkThe')}
               />
             )}
           </form.Field>
@@ -178,18 +194,18 @@ export function RouteSheet({
               <TextField
                 field={field}
                 id={`${id}-table`}
-                label="Routing table"
+                label={tx('static-routes', 'routeSheet.routingTable')}
                 layout="stacked"
                 trim
                 className="font-mono"
-                placeholder="main"
-                hint="For policy routing: a rule sends some traffic to the table. Empty: the main table, which everything uses."
+                placeholder={mainTable}
+                hint={tx('static-routes', 'routeSheet.forPolicyRoutingARuleSendsSome')}
               />
             )}
           </form.Field>
         </MoreSettings>
         {route !== undefined && route.others.length > 0 && (
-          <Note tone="info" icon={<InfoIcon />} title="Also set in LuCI, and kept">
+          <Note tone="info" icon={<InfoIcon />} title={tx('static-routes', 'routeSheet.alsoSetInLuCIAndKept')}>
             <span className="font-mono text-xs">{route.others.join(', ')}</span>
           </Note>
         )}

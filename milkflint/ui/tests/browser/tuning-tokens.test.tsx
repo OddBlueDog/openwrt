@@ -87,6 +87,35 @@ function renderTuning(): ReturnType<typeof renderWithProviders> {
   );
 }
 
+test('WED previews the active limits and unchanged DNS before any save, and Cancel writes nothing', async () => {
+  const limit = section('speed_limit', 'sl_aabbcc000001', { mac: 'aa:bb:cc:00:00:01', download: '20000' });
+  const filter = section('dnsfilter', 'dnsfilter', { enabled: '1' });
+  router.config['milkflint']?.push(limit, filter);
+  router.config['sqm'] = [section('queue', 'wan', { interface: 'eth1', enabled: '1', download: '25000' })];
+  const screen = await renderTuning();
+  await expect.element(screen.getByText('Essentials', { exact: true })).toBeVisible();
+  const wed = screen.getByRole('switch', { name: 'Hardware offloading (WED)' });
+  await expect.element(wed).toBeEnabled();
+  await wed.click();
+  const apply = screen.getByRole('button', { name: 'Save & apply' });
+  await apply.click();
+  const dialog = page.getByRole('dialog', { name: 'Turn hardware offloading (WED) on?' });
+  await expect.element(dialog.getByText(/Smart Queue on eth1/)).toBeVisible();
+  await expect.element(dialog.getByText(/The speed limit of 1 device/)).toBeVisible();
+  await expect.element(dialog.getByText(/Unchanged: .*DNS/)).toBeVisible();
+  expect(router.changes).toEqual([]);
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+  expect(router.changes).toEqual([]);
+  await apply.click();
+  await dialog.getByRole('button', { name: 'Save, restart later' }).click();
+  await vi.waitFor(() => {
+    expect(router.config['sqm']?.[0]?.['enabled']).toBe('0');
+  });
+  expect(router.config['milkflint']).toContainEqual(filter);
+  expect(router.config['milkflint']).toContainEqual(limit);
+});
+
 test('Restore defaults clears a lone token opt-out and explains when the running driver will change', async () => {
   const screen = await renderTuning();
   const restore = screen.getByRole('button', { name: 'Restore defaults' });

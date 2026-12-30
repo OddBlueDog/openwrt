@@ -1,9 +1,11 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { type ReactElement, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { delayMs } from '../sqm/cake';
 import type { PriorityData } from './model';
-import { type ClassIndex, classNames, directions } from '../sqm/priority-classes';
+import { sideLabel, type ClassIndex, classNames, directions } from '../sqm/priority-classes';
 import { duration, rateText, utilisation } from '../sqm/priority-figures';
 import type { Evidence } from './priority-watch';
 
@@ -27,11 +29,11 @@ export function Compare({
   const current = { tin, evidence, note, settings };
   return (
     <details>
-      <summary className="cursor-pointer font-medium">Compare two runs</summary>
+      <summary className="cursor-pointer font-medium">{tx('priorities', 'priorityCompare.compareTwoRuns')}</summary>
       <div className="mt-2 grid gap-2 text-xs">
-        <p>Change only the rule’s priority. Repeat the same task on the same device with a fresh connection after each save.</p>
+        <p>{tx('priorities', 'priorityCompare.changeOnlyTheRulesPriorityRepeatThe')}</p>
         <label htmlFor="watch-note">
-          Workload notes for this tab
+          {tx('priorities', 'priorityCompare.workloadNotesForThisTab')}
           <Input
             id="watch-note"
             value={note}
@@ -42,15 +44,19 @@ export function Compare({
           />
         </label>
         <p>
-          Current · {classNames[tin]} · {settings}
+          <T ns="priorities" k="priorityCompare.current" values={{ value: classNames[tin], settings }} />
         </p>
         {saved && (
           <>
             <p>
-              Retained · {classNames[saved.tin]} · {saved.settings} · {saved.note}
+              <T
+                ns="priorities"
+                k="priorityCompare.retained"
+                values={{ value: classNames[saved.tin], settings: saved.settings, note: saved.note }}
+              />
             </p>
             {saved.evidence === evidence ? (
-              <p>Start another watch to compare it with this run.</p>
+              <p>{tx('priorities', 'priorityCompare.startAnotherWatchToCompareItWith')}</p>
             ) : (
               directions.map((side) => {
                 const a = saved.evidence[side],
@@ -60,21 +66,28 @@ export function Compare({
                   q
                     ? [
                         duration(q.seconds),
-                        q.mode ?? 'Unknown',
+                        q.mode ?? tx('priorities', 'priorityCompare.unknown'),
                         rateText(q.limit),
-                        String(q.queues) + ' queues',
+                        tx('priorities', 'priorityCompare.queues', { count: q.queues }),
                         q.use === undefined ? '—' : utilisation(q.use),
                       ].join(' · ')
-                    : 'Unavailable';
+                    : tx('priorities', 'priorityActivity.unavailable');
                 return (
                   <div key={side}>
-                    <strong>{side}</strong>
-                    <p>Retained · {describe(a)}</p>
-                    <p>Current · {describe(b)}</p>
+                    <strong>{sideLabel(side)}</strong>
+                    <p>
+                      <T ns="priorities" k="priorityCompare.retained2" values={{ value: describe(a) }} />
+                    </p>
+                    <p>
+                      <T ns="priorities" k="priorityCompare.current2" values={{ value: describe(b) }} />
+                    </p>
                     <p>
                       {waits !== undefined
-                        ? 'Highest busy average · ' + delayMs(waits[0]) + ' then ' + delayMs(waits[1])
-                        : 'Coverage or conditions differ. No delay comparison.'}
+                        ? tx('priorities', 'priorityCompare.highestBusyAverage') +
+                          delayMs(waits[0]) +
+                          tx('priorities', 'priorityCompare.then') +
+                          delayMs(waits[1])
+                        : tx('priorities', 'priorityCompare.coverageOrConditionsDifferNoDelayComparison')}
                     </p>
                   </div>
                 );
@@ -91,7 +104,7 @@ export function Compare({
               keep(current);
             }}
           >
-            {saved ? 'Replace retained run' : 'Retain in this tab'}
+            {saved ? tx('priorities', 'priorityCompare.replaceRetainedRun') : tx('priorities', 'priorityCompare.retainInThisTab')}
           </Button>
           {saved && (
             <Button
@@ -102,7 +115,7 @@ export function Compare({
                 keep(undefined);
               }}
             >
-              Forget run
+              {tx('priorities', 'priorityCompare.forgetRun')}
             </Button>
           )}
         </div>

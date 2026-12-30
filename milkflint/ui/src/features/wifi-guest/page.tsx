@@ -1,3 +1,4 @@
+import { tx } from '@/i18n';
 // Guest Wi-Fi: the visitors' front door to the guest networks. Each one is a
 // subnet like any other (Subnets & VLANs lists it too, and edits it with the
 // same sheet); this page is what a host needs: each guest network on or off,
@@ -111,63 +112,58 @@ function GuestWifi(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Guest Wi-Fi"
-        description="Wi-Fi of its own for visitors: the internet, but none of your devices. Each guest network is a subnet, on Subnets & VLANs too."
+        title={tx('wifi-guest', 'page.title')}
+        description={tx('wifi-guest', 'page.wiFiOfItsOwnForVisitors')}
         actions={
           nets.length > 0 &&
           freeGuest !== undefined && (
             <Button variant="outline" onClick={add}>
               <PlusIcon />
-              Add a guest network
+              {tx('wifi-guest', 'add.title')}
             </Button>
           )
         }
       />
       <div className="flex flex-col gap-4">
         {wed.on && listed.length > 0 && (
-          <WedNotice title="Speed limits are off: hardware offloading (WED) is on">
-            The router’s chip forwards established connections by itself, past a network’s speed limit, so the limits were turned
-            off for it. They come back as they were when WED is turned off; setting one here turns WED off instead. Each network
-            still reaches only what its settings let it.
+          <WedNotice title={tx('wifi-guest', 'wed.title')}>
+            {tx('wifi-guest', 'page.theRoutersChipForwardsEstablishedConnectionsBy')}
           </WedNotice>
         )}
         <ApplyStatus state={state} />
         {nets.length === 0 ? (
           <Card>
-            <CardHeading
-              title="No guest network yet"
-              description="A Wi-Fi name of its own for visitors, with a code to join by camera and, if you like, a speed limit. Every setting can change before it’s saved."
-            />
+            <CardHeading title={tx('wifi-guest', 'empty.title')} description={tx('wifi-guest', 'page.aWiFiNameOfItsOwn')} />
             <CardContent className="flex flex-col items-start gap-3">
               <Button onClick={add}>
                 <PlusIcon />
-                Add a guest network
+                {tx('wifi-guest', 'add.title')}
               </Button>
               <p className="text-sm text-muted-foreground">
-                For smart-home devices, cameras or a work laptop, add a subnet on{' '}
+                {tx('wifi-guest', 'page.forSmartHomeDevicesCamerasOrA')}{' '}
                 <Link {...pageLink('subnets')} className="font-medium link">
-                  Subnets &amp; VLANs
+                  {tx('wifi-guest', 'page.subnetsVLANs')}
                 </Link>
-                : it can reach exactly what you choose.
+                {tx('wifi-guest', 'page.itCanReachExactlyWhatYouChoose')}
               </p>
             </CardContent>
           </Card>
         ) : (
           list(
-            nets.length === 1 ? 'Your guest network' : 'Your guest networks',
-            'On the air now, with its devices. Edit for every setting: its name and password, speed limit, ports and what it can reach.',
+            nets.length === 1 ? tx('wifi-guest', 'page.yourGuestNetwork') : tx('wifi-guest', 'page.yourGuestNetworks'),
+            tx('wifi-guest', 'page.onTheAirNowWithItsDevices'),
             nets,
           )
         )}
         {others.length > 0 &&
           list(
-            'Other networks',
-            'Made for your own things rather than visitors, so each reaches what its settings let it, not just the internet. Edit changes any of it here; new ones are added on Subnets & VLANs.',
+            tx('wifi-guest', 'page.otherNetworks'),
+            tx('wifi-guest', 'page.madeForYourOwnThingsRatherThan'),
             others,
             <>
-              Subnets with Wi-Fi of their own, from{' '}
+              {tx('wifi-guest', 'page.subnetsWithWiFiOfTheirOwn')}{' '}
               <Link {...pageLink('subnets')} className="font-medium link">
-                Subnets &amp; VLANs
+                {tx('wifi-guest', 'page.subnetsVLANs')}
               </Link>
               .
             </>,

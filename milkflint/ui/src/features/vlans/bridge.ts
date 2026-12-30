@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The switch side of VLANs: the LAN's bridge (br-lan, the Flint 2's five LAN
 // ports) and the VLANs it carries, as OpenWrt's DSA guide sets them up and
 // LuCI's bridge VLAN filtering shows them. With no VLAN in use the bridge is
@@ -20,7 +21,7 @@ export type Owner =
   | { kind: 'lan' }
   /** a guest or VLAN network: its bridge has the VLAN's device as a port */
   | { kind: 'extra'; id: ExtraId }
-  /** a network set up in LuCI on the VLAN's device (br-lan.30): kept, its VLAN ID followed */
+  /** a network set up in LuCI, on the VLAN's device (br-lan.30) or on a bridge with it as a port: kept, its VLAN ID followed */
   | { kind: 'iface'; name: string }
   /** no network here: frames only pass between its ports */
   | { kind: 'none' };
@@ -84,16 +85,51 @@ export function netKey(id: ExtraId): string {
   return `net:${id}`;
 }
 
-/** "br-lan.20" -> ["br-lan", "20"] when `bridge` is the part before the dot. */
-function vlanDevice(device: string | undefined, bridge: string): string | undefined {
-  if (device?.startsWith(`${bridge}.`) !== true) return undefined;
-  const vid = device.slice(bridge.length + 1);
-  return /^\d{1,4}$/.test(vid) ? vid : undefined;
+/** A bridge's VLANs that have names (`list alias`), by name: netifd takes br-lan.iot for br-lan.30. LuCI has no field for one. */
+function vlanAliases(network: readonly Section[], bridge: string): ReadonlyMap<string, string> {
+  return new Map(
+    network
+      .filter((s) => s['.type'] === 'bridge-vlan' && str(s, 'device') === bridge)
+      .flatMap((s) => list(s, 'alias').map((a): [string, string] => [a, str(s, 'vlan') ?? ''])),
+  );
 }
 
-function portLabel(device: string): string {
+/** "br-lan.20" -> "20" when `bridge` is the part before the dot; a VLAN's alias as its ID, looked up first as netifd does. */
+export function vlanDevice(device: string | undefined, bridge: string, network: readonly Section[]): string | undefined {
+  if (device?.startsWith(`${bridge}.`) !== true) return undefined;
+  const id = device.slice(bridge.length + 1);
+  return vlanAliases(network, bridge).get(id) ?? (/^\d{1,4}$/.test(id) ? id : undefined);
+}
+
+function portLabel(device: string, wan: boolean): string {
   const lan = /^lan(\d+)$/.exec(device);
-  return lan === null ? device : `LAN ${lan[1] ?? ''}`;
+  return wan ? 'WAN' : lan === null ? device : `LAN ${lan[1] ?? ''}`;
+}
+
+/**
+ * Each port's primary VLAN as netifd settles it. It goes through the VLANs by
+ * ID: the last one marked `*` takes the port's untagged frames, and with none
+ * marked the first that has it untagged does. So `lan3`, or LuCI's
+ * "untagged" with "primary" left off, is the port's primary VLAN when no
+ * other claims it; read as written, the port would seem to lead nowhere.
+ */
+export function withPrimaries<T extends VlanEntry>(vlans: readonly T[]): T[] {
+  const primary = new Map<string, number>();
+  for (const v of [...vlans].sort((a, b) => Number(a.vid) - Number(b.vid)))
+    for (const [port, m] of Object.entries(v.members))
+      if (m.pvid || (!m.tagged && !primary.has(port))) primary.set(port, Number(v.vid));
+  return vlans.map((v) => ({
+    ...v,
+    members: Object.fromEntries(
+      Object.entries(v.members).map(([port, m]) => [port, { ...m, pvid: primary.get(port) === Number(v.vid) }]),
+    ),
+  }));
+}
+
+/** The network set up in LuCI on `device`: one with an address first, rather than its IPv6 half (iot6). */
+function ifaceOn(network: readonly Section[], device: string): string | undefined {
+  const on = network.filter((s) => s['.type'] === 'interface' && s['.name'] !== 'lan' && str(s, 'device') === device);
+  return (on.find((s) => str(s, 'proto') === 'static') ?? on[0])?.['.name'];
 }
 
 /**
@@ -128,9 +164,9 @@ export function readL2(
     const dot = lanDevice.lastIndexOf('.');
     const base = dot < 0 ? undefined : lanDevice.slice(0, dot);
     const s = bridgeNamed(network, base);
-    if (base !== undefined && s !== undefined && vlanDevice(lanDevice, base) !== undefined) {
+    if (base !== undefined && s !== undefined && vlanDevice(lanDevice, base, network) !== undefined) {
       bridgeSection = s;
-      mainVid = vlanDevice(lanDevice, base);
+      mainVid = vlanDevice(lanDevice, base, network);
     }
   }
   const extraBridges: Partial<Record<ExtraId, ExtraBridge>> = {};
@@ -147,19 +183,29 @@ export function readL2(
   // LuCI's VLAN filtering box ticked with no VLANs in it is still one network: the kernel puts
   // every port untagged on VLAN 1 (its default PVID), so it reads as plain
   const filtering = vlanSections.length > 0;
-  const ports: PortInfo[] = [
-    ...builtin.filter((p) => p.role !== 'wan').map((p) => p.device),
-    ...bridgePorts.filter((p) => !builtin.some((b) => b.device === p)),
-  ].map((device) => ({ device, label: portLabel(device) }));
+  // the internet port too, once it's been put in the bridge (an IPTV feed, or a router used as a switch)
+  const board = builtin.filter((p) => p.role !== 'wan').map((p) => p.device);
+  const ports: PortInfo[] = [...board, ...bridgePorts.filter((p) => !board.includes(p))].map((device) => ({
+    device,
+    label: portLabel(
+      device,
+      builtin.some((p) => p.role === 'wan' && p.device === device),
+    ),
+  }));
   const bridge: Bridge = { section: bridgeSection['.name'], name, ports: bridgePorts, filtering };
 
   const ownerOf = (vid: string): Owner => {
     if (vid === (mainVid ?? '1')) return { kind: 'lan' };
-    const device = `${name}.${vid}`;
-    const extra = (Object.entries(extraBridges) as [ExtraId, ExtraBridge][]).find(([, b]) => b.ports.includes(device));
+    const isIts = (device: string | undefined): boolean => vlanDevice(device, name, network) === vid;
+    const extra = (Object.entries(extraBridges) as [ExtraId, ExtraBridge][]).find(([, b]) => b.ports.some(isIts));
     if (extra !== undefined) return { kind: 'extra', id: extra[0] };
-    const iface = network.find((s) => s['.type'] === 'interface' && s['.name'] !== 'lan' && str(s, 'device') === device);
-    return iface === undefined ? { kind: 'none' } : { kind: 'iface', name: iface['.name'] };
+    // LuCI's network on the VLAN's device, or on a bridge of its own with that as a port (as the subnets here are)
+    const devices = [
+      ...new Set(network.filter((s) => s['.type'] === 'interface').map((s) => str(s, 'device') ?? '')),
+      ...network.filter((s) => s['.type'] === 'device' && str(s, 'type') === 'bridge').map((s) => str(s, 'name') ?? ''),
+    ].filter((device) => isIts(device) || (device !== name && list(bridgeNamed(network, device), 'ports').some(isIts)));
+    const iface = devices.map((device) => ifaceOn(network, device)).find((x) => x !== undefined);
+    return iface === undefined ? { kind: 'none' } : { kind: 'iface', name: iface };
   };
   const labelOf = (vid: string): string =>
     str(
@@ -173,17 +219,19 @@ export function readL2(
     const members: Members = Object.fromEntries(bridgePorts.map((p) => [p, { tagged: false, pvid: true }]));
     vlans = [{ key: MAIN_KEY, vid: '1', owner: { kind: 'lan' }, local: true, label: '', members }];
   } else {
-    vlans = vlanSections.map((s): VlanEntry => {
-      const vid = str(s, 'vlan') ?? '';
-      return {
-        key: s['.name'],
-        vid,
-        owner: ownerOf(vid),
-        local: bool(s, 'local', true),
-        label: labelOf(vid),
-        members: membersOf(list(s, 'ports')),
-      };
-    });
+    vlans = withPrimaries(
+      vlanSections.map((s): VlanEntry => {
+        const vid = str(s, 'vlan') ?? '';
+        return {
+          key: s['.name'],
+          vid,
+          owner: ownerOf(vid),
+          local: bool(s, 'local', true),
+          label: labelOf(vid),
+          members: membersOf(list(s, 'ports')),
+        };
+      }),
+    );
     if (!vlans.some((v) => v.owner.kind === 'lan')) {
       vlans.unshift({ key: MAIN_KEY, vid: mainVid ?? '1', owner: { kind: 'lan' }, local: true, label: '', members: {} });
     }
@@ -191,7 +239,7 @@ export function readL2(
   // a network whose bridge has a VLAN device the bridge has no section for: its VLAN, with no ports yet
   for (const [id, b] of Object.entries(extraBridges) as [ExtraId, ExtraBridge][]) {
     if (vlans.some((v) => v.owner.kind === 'extra' && v.owner.id === id)) continue;
-    const vid = b.ports.map((p) => vlanDevice(p, name)).find((x) => x !== undefined);
+    const vid = b.ports.map((p) => vlanDevice(p, name, network)).find((x) => x !== undefined);
     if (vid !== undefined)
       vlans.push({ key: netKey(id), vid, owner: { kind: 'extra', id }, local: true, label: '', members: {} });
   }
@@ -228,6 +276,44 @@ export function needsFiltering(vlans: readonly VlanEntry[]): boolean {
 export function attachment(vlans: readonly VlanEntry[], id: ExtraId, bridge: string): string | undefined {
   const v = vlanOf(vlans, id);
   return v !== undefined && hasPorts(v) ? `${bridge}.${v.vid}` : undefined;
+}
+
+/**
+ * Whatever else in the network config sits on a VLAN whose ID changes, moved
+ * with it: every interface on br-lan.30 (LuCI's network and its IPv6 half),
+ * another bridge that has it as a port, and the VLAN device's own settings
+ * (a section named br-lan.30 with its MTU or MAC address). One that names the
+ * VLAN by its alias needs nothing. `ours` are the bridges written elsewhere.
+ */
+function followVids(
+  bridge: string,
+  vlans: readonly VlanEntry[],
+  network: readonly Section[],
+  ours: ReadonlySet<string>,
+): Wanted[] {
+  const moved = new Map<string, string>();
+  for (const v of vlans) {
+    const was = str(
+      network.find((s) => s['.type'] === 'bridge-vlan' && s['.name'] === v.key),
+      'vlan',
+    );
+    if (was !== undefined && was !== v.vid) moved.set(`${bridge}.${was}`, `${bridge}.${v.vid}`);
+  }
+  if (moved.size === 0) return [];
+  const next = (device: string | undefined): string | undefined => (device === undefined ? undefined : moved.get(device));
+  return network.flatMap((s): Wanted[] => {
+    const type = s['.type'];
+    if (type !== 'interface' && type !== 'device') return [];
+    const values: Wanted['values'] = {};
+    for (const option of type === 'interface' ? ['device'] : ['name', 'ifname']) {
+      const to = next(str(s, option));
+      if (to !== undefined) values[option] = to;
+    }
+    const ports = list(s, 'ports');
+    if (type === 'device' && !ours.has(s['.name']) && ports.some((p) => moved.has(p)))
+      values['ports'] = ports.map((p) => next(p) ?? p);
+    return Object.keys(values).length === 0 ? [] : [{ config: 'network', type, name: s['.name'], values }];
+  });
 }
 
 /** A free section name for a VLAN: vlan20, else vlan20_2… */
@@ -274,7 +360,7 @@ export function l2Wanted(
   for (const [id, b] of Object.entries(bridges) as [ExtraId, ExtraBridge][]) {
     if (!isExtraNetwork(id)) continue;
     const want = filtering ? attachment(vlans, id, bridge.name) : undefined;
-    const kept = b.ports.filter((p) => vlanDevice(p, bridge.name) === undefined);
+    const kept = b.ports.filter((p) => vlanDevice(p, bridge.name, network) === undefined);
     wanted.push({
       config: 'network',
       type: 'device',
@@ -297,10 +383,17 @@ export function l2Wanted(
 
   const owned: Owned[] = d.sections.map((name) => ({ config: 'network', name }));
   if (filtering) {
+    const ours = new Set([bridge.section, ...Object.values(bridges).map((b) => b.section)]);
+    // before the LAN's own move, which has the last word on what's on its device
+    wanted.unshift(...followVids(bridge.name, vlans, network, ours));
     const taken = new Set(network.map((s) => s['.name']));
+    // one LuCI has with no port on it is LuCI's to delete, not a side effect of another VLAN's save
+    const wasEmpty = (v: VlanEntry): boolean =>
+      network.some((s) => s['.type'] === 'bridge-vlan' && s['.name'] === v.key && list(s, 'ports').length === 0);
     for (const v of vlans) {
-      // a VLAN nothing uses goes: one with no ports, unless it's the LAN's or a LuCI network's
-      if (!hasPorts(v) && v.owner.kind !== 'lan' && v.owner.kind !== 'iface') continue;
+      // a VLAN nothing uses goes: one with no ports, unless it's the LAN's, a LuCI network's or came that way
+      if (!hasPorts(v) && v.owner.kind !== 'lan' && v.owner.kind !== 'iface' && !(v.owner.kind === 'none' && wasEmpty(v)))
+        continue;
       const name = d.sections.includes(v.key) ? v.key : sectionName(v.vid, taken);
       taken.add(name);
       wanted.push({
@@ -309,9 +402,6 @@ export function l2Wanted(
         name,
         values: { device: bridge.name, vlan: v.vid, ports: specsOf(v.members, order), local: v.local ? undefined : '0' },
       });
-      // a LuCI network on a VLAN follows its VLAN ID
-      if (v.owner.kind === 'iface')
-        wanted.push({ config: 'network', type: 'interface', name: v.owner.name, values: { device: `${bridge.name}.${v.vid}` } });
     }
   }
 
@@ -327,6 +417,6 @@ export function l2Wanted(
 
 /** A membership's flags in LuCI's words: "Untagged, primary", "Tagged". */
 export function memberText(m: Member | undefined): string {
-  if (m === undefined) return 'Not a member';
-  return `${m.tagged ? 'Tagged' : 'Untagged'}${m.pvid ? ', primary' : ''}`;
+  if (m === undefined) return tx('vlans', 'bridge.notAMember');
+  return `${m.tagged ? tx('vlans', 'bridge.tagged') : tx('vlans', 'bridge.untagged')}${m.pvid ? tx('vlans', 'bridge.primary') : ''}`;
 }

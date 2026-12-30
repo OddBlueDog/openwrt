@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Wi-Fi roaming: 802.11r (Fast Transition), 802.11k (neighbour reports),
 // 802.11v (BSS transition) and OpenWrt's usteer steering daemon. Off by
 // default so nothing runs in the background on a single router.
@@ -35,7 +37,7 @@ import {
 } from './model';
 import { roamingQueries, useSyncRoaming } from './queries';
 
-const plural = (n: number, one: string, many: string): string => `${String(n)} ${n === 1 ? one : many}`;
+const roamingSyntax = { basicWpad: 'wpad-basic', fullWpad: 'wpad-mbedtls', domain: '4f57' } as const;
 
 function Summary({ saved, status }: { saved: RoamingForm; status: RoamingStatus | undefined }): ReactElement {
   const standards = enabledStandards(saved);
@@ -44,42 +46,47 @@ function Summary({ saved, status }: { saved: RoamingForm; status: RoamingStatus 
 
   const usteerBadge =
     status?.usteer_running === true ? (
-      <Badge variant="success">Running</Badge>
+      <Badge variant="success">{tx('wifi-roaming', 'page.running')}</Badge>
     ) : saved.usteer ? (
-      <Badge variant="warning">Stopped</Badge>
+      <Badge variant="warning">{tx('wifi-roaming', 'page.stopped')}</Badge>
     ) : (
-      <Badge variant="secondary">Off</Badge>
+      <Badge variant="secondary">{tx('wifi-roaming', 'page.off')}</Badge>
     );
 
   return (
-    <Answer columns={3} label="Wi-Fi roaming summary">
+    <Answer columns={3} label={tx('wifi-roaming', 'page.wiFiRoamingSummary')}>
       <AnswerCell
-        title="Roaming"
+        title={tx('wifi-roaming', 'page.roaming')}
         value={
           <>
-            {roamingOn ? <Badge variant="success">On</Badge> : <Badge variant="secondary">Off</Badge>}
+            {roamingOn ? (
+              <Badge variant="success">{tx('wifi-roaming', 'page.on')}</Badge>
+            ) : (
+              <Badge variant="secondary">{tx('wifi-roaming', 'page.off')}</Badge>
+            )}
             {roamingOn && <span className="text-sm font-medium text-foreground">{standards.join(' · ')}</span>}
           </>
         }
-        action={<GoLink to={pageLink('mesh')}>Set up wireless mesh</GoLink>}
+        action={<GoLink to={pageLink('mesh')}>{tx('wifi-roaming', 'page.setUpWirelessMesh')}</GoLink>}
       >
-        {roamingOn
-          ? 'Use the same Wi-Fi name, password and mobility domain on every AP.'
-          : 'Turn on when you have more than one access point sharing the same Wi-Fi name.'}
+        {roamingOn ? tx('wifi-roaming', 'page.useTheSameWiFiNamePassword') : tx('wifi-roaming', 'page.turnOnWhenYouHaveMoreThan')}
       </AnswerCell>
-      <AnswerCell title="Steering (usteer)" value={usteerBadge}>
+      <AnswerCell title={tx('wifi-roaming', 'page.steeringUsteer')} value={usteerBadge}>
         {status?.usteer_running === true
-          ? `Tracking ${plural(status.local_nodes, 'local radio', 'local radios')} and sharing neighbour lists.`
+          ? tx('wifi-roaming', 'page.trackingCountPluralOneOtherAndSharing', { count: status.local_nodes })
           : saved.usteer
-            ? 'Configured, waiting for usteer to start.'
-            : 'Off — nothing runs in the background.'}
+            ? tx('wifi-roaming', 'page.configuredWaitingForUsteerToStart')
+            : tx('wifi-roaming', 'page.offNothingRunsInTheBackground')}
       </AnswerCell>
-      <AnswerCell title="Neighbour APs" value={<Figure>{status === undefined ? '–' : String(neighbors.length)}</Figure>}>
+      <AnswerCell
+        title={tx('wifi-roaming', 'page.neighbourAPs')}
+        value={<Figure>{status === undefined ? '–' : String(neighbors.length)}</Figure>}
+      >
         {neighbors.length > 0
-          ? 'Other APs seen over your network by usteer.'
+          ? tx('wifi-roaming', 'page.otherAPsSeenOverYourNetworkBy')
           : saved.usteer
-            ? 'None seen yet. Empty is normal on a single router.'
-            : 'Turn on usteer to see other access points.'}
+            ? tx('wifi-roaming', 'page.noneSeenYetEmptyIsNormalOn')
+            : tx('wifi-roaming', 'page.turnOnUsteerToSeeOtherAccess')}
       </AnswerCell>
     </Answer>
   );
@@ -87,7 +94,9 @@ function Summary({ saved, status }: { saved: RoamingForm; status: RoamingStatus 
 
 const neighborColumns: readonly Column<RoamingNeighbor>[] = [
   {
-    label: 'Network',
+    get label(): string {
+      return tx('wifi-roaming', 'page.network');
+    },
     cell: (n) => <span className="font-medium text-foreground">{n.ssid ?? '—'}</span>,
     sort: (n) => n.ssid ?? '',
   },
@@ -97,18 +106,24 @@ const neighborColumns: readonly Column<RoamingNeighbor>[] = [
     sort: (n) => n.bssid ?? n.node,
   },
   {
-    label: 'Band',
+    get label(): string {
+      return tx('wifi-roaming', 'page.band');
+    },
     cell: (n) => <span className="text-sm text-muted-foreground tabular">{formatFreq(n.freq)}</span>,
     sort: (n) => n.freq ?? 0,
   },
   {
-    label: 'Clients',
+    get label(): string {
+      return tx('wifi-roaming', 'page.clients');
+    },
     cell: (n) => <span className="tabular">{n.n_assoc === null ? '—' : String(n.n_assoc)}</span>,
     sort: (n) => n.n_assoc ?? -1,
     sortDescFirst: true,
   },
   {
-    label: 'Load',
+    get label(): string {
+      return tx('wifi-roaming', 'page.load');
+    },
     cell: (n) => <span className="text-muted-foreground tabular">{n.load === null ? '—' : `${String(n.load)}%`}</span>,
     sort: (n) => n.load ?? -1,
     sortDescFirst: true,
@@ -118,7 +133,10 @@ const neighborColumns: readonly Column<RoamingNeighbor>[] = [
 export function WifiRoamingPage(): ReactElement {
   return (
     <>
-      <PageHeader title="Wi-Fi roaming" description="Smooth handoff between this router and your other access points." />
+      <PageHeader
+        title={tx('wifi-roaming', 'page.wiFiRoaming')}
+        description={tx('wifi-roaming', 'page.smoothHandoffBetweenThisRouterAndYour')}
+      />
       <PageBoundary>
         <RoamingBody />
       </PageBoundary>
@@ -143,7 +161,7 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
     saved: data.form,
     onSave: async (values) => {
       const end = await apply(toChanges(values, data.wireless, data.usteer, data.milkflint, status?.wpad_full !== false), {
-        note: 'Wi-Fi roaming settings saved.',
+        note: tx('wifi-roaming', 'page.wiFiRoamingSettingsSaved'),
       });
       if (end.phase === 'done' && !end.nothingChanged) {
         try {
@@ -172,12 +190,13 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
         {status?.wpad_full === false && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Full wpad not installed</AlertTitle>
+            <AlertTitle>{tx('wifi-roaming', 'page.fullWpadNotInstalled')}</AlertTitle>
             <AlertDescription>
               <p>
-                This router appears to be running <span className="font-mono">wpad-basic</span>, which has no 802.11v BSS
-                transition (an access point set up with it wouldn’t start), so it stays off. Install{' '}
-                <span className="font-mono">wpad-mbedtls</span> for full roaming support.
+                {tx('wifi-roaming', 'page.thisRouterAppearsToBeRunning')}{' '}
+                <span className="font-mono">{roamingSyntax.basicWpad}</span>
+                {tx('wifi-roaming', 'page.whichHasNo80211vBSSTransition')}{' '}
+                <span className="font-mono">{roamingSyntax.fullWpad}</span> {tx('wifi-roaming', 'page.forFullRoamingSupport')}
               </p>
             </AlertDescription>
           </Alert>
@@ -187,7 +206,10 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
 
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,34rem)_minmax(0,1fr)]">
           <Card>
-            <CardHeading title="Settings" description="Copy the same settings onto every OpenWrt AP sharing your Wi-Fi name." />
+            <CardHeading
+              title={tx('wifi-roaming', 'page.settings')}
+              description={tx('wifi-roaming', 'page.copyTheSameSettingsOntoEveryOpenWrt')}
+            />
             <CardContent className="flex flex-col">
               <div className="divide-y border-t">
                 <form.Field name="ieee80211r">
@@ -195,11 +217,10 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                     <SwitchField
                       field={field}
                       id={`${id}-11r`}
-                      label="Fast Transition (802.11r)"
-                      {...explain(
-                        'Cuts reconnect time when moving between APs. Leave off if mixing with older APs or devices that do not support 802.11r.',
-                        ['wireless.<iface>.ieee80211r'],
-                      )}
+                      label={tx('wifi-roaming', 'page.fastTransition80211r')}
+                      {...explain(tx('wifi-roaming', 'page.cutsReconnectTimeWhenMovingBetweenAPs'), [
+                        'wireless.<iface>.ieee80211r',
+                      ])}
                     />
                   )}
                 </form.Field>
@@ -210,12 +231,12 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                       <TextField
                         field={field}
                         id={`${id}-md`}
-                        label="Mobility domain"
+                        label={tx('wifi-roaming', 'page.mobilityDomain')}
                         maxLength={4}
                         className="max-w-28 font-mono uppercase"
-                        placeholder="4f57"
+                        placeholder={roamingSyntax.domain}
                         trim
-                        {...explain('Four hex characters shared by every AP in your roaming group. Must match on every AP.', [
+                        {...explain(tx('wifi-roaming', 'page.fourHexCharactersSharedByEveryAP'), [
                           'wireless.<iface>.mobility_domain',
                         ])}
                       />
@@ -228,8 +249,8 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                     <SwitchField
                       field={field}
                       id={`${id}-11k`}
-                      label="Neighbour reports (802.11k)"
-                      {...explain('Tells devices which nearby APs share this network so they scan less before roaming.', [
+                      label={tx('wifi-roaming', 'page.neighbourReports80211k')}
+                      {...explain(tx('wifi-roaming', 'page.tellsDevicesWhichNearbyAPsShareThis'), [
                         'wireless.<iface>.ieee80211k',
                       ])}
                     />
@@ -241,17 +262,16 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                     <SwitchField
                       field={field}
                       id={`${id}-11v`}
-                      label="BSS transition (802.11v)"
+                      label={tx('wifi-roaming', 'page.bSSTransition80211v')}
                       disabled={status?.wpad_full === false}
                       status={
                         status?.wpad_full === false ? (
-                          <span className="text-xs text-warning">Needs the full wpad.</span>
+                          <span className="text-xs text-warning">{tx('wifi-roaming', 'page.needsTheFullWpad')}</span>
                         ) : undefined
                       }
-                      {...explain(
-                        'Lets the router suggest a stronger AP when signal drops. Devices may ignore it if they prefer.',
-                        ['wireless.<iface>.bss_transition'],
-                      )}
+                      {...explain(tx('wifi-roaming', 'page.letsTheRouterSuggestAStrongerAP'), [
+                        'wireless.<iface>.bss_transition',
+                      ])}
                     />
                   )}
                 </form.Field>
@@ -261,17 +281,16 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                     <SwitchField
                       field={field}
                       id={`${id}-usteer`}
-                      label="Steering helper (usteer)"
+                      label={tx('wifi-roaming', 'page.steeringHelperUsteer')}
                       disabled={!usteerInstalled}
                       status={
                         !usteerInstalled ? (
-                          <span className="text-xs text-warning">Package usteer is not installed.</span>
+                          <span className="text-xs text-warning">{tx('wifi-roaming', 'page.packageUsteerIsNotInstalled')}</span>
                         ) : undefined
                       }
-                      {...explain(
-                        'Shares neighbour lists across OpenWrt APs on your LAN and nudges sticky clients via 802.11v.',
-                        ['usteer.@usteer[-1].enabled'],
-                      )}
+                      {...explain(tx('wifi-roaming', 'page.sharesNeighbourListsAcrossOpenWrtAPsOn'), [
+                        'usteer.@usteer[-1].enabled',
+                      ])}
                     />
                   )}
                 </form.Field>
@@ -279,7 +298,11 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
 
               {unsupportedFtAps.length > 0 && (
                 <Note tone="info" icon={<InfoIcon />} className="pb-3">
-                  Open or OWE networks ({unsupportedFtAps.map((a) => a.ssid).join(', ')}) skip 802.11r automatically.
+                  <T
+                    ns="wifi-roaming"
+                    k="page.openOrOWENetworksSkip80211r"
+                    values={{ value: unsupportedFtAps.map((a) => a.ssid).join(', ') }}
+                  />
                 </Note>
               )}
 
@@ -289,12 +312,9 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                     <SwitchField
                       field={field}
                       id={`${id}-ft-ds`}
-                      label="Fast Transition over LAN"
+                      label={tx('wifi-roaming', 'page.fastTransitionOverLAN')}
                       disabled={!values.ieee80211r}
-                      {...explain(
-                        'Runs the 802.11r handshake over Ethernet between APs. Off (over the air) is more reliable on most phones.',
-                        ['wireless.<iface>.ft_over_ds'],
-                      )}
+                      {...explain(tx('wifi-roaming', 'page.runsThe80211rHandshakeOverEthernet'), ['wireless.<iface>.ft_over_ds'])}
                     />
                   )}
                 </form.Field>
@@ -304,8 +324,8 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                     <SwitchField
                       field={field}
                       id={`${id}-all`}
-                      label="Apply to all home networks"
-                      {...explain('Applies these settings to every non-guest AP interface. Guest networks stay separate.', [
+                      label={tx('wifi-roaming', 'page.applyToAllHomeNetworks')}
+                      {...explain(tx('wifi-roaming', 'page.appliesTheseSettingsToEveryNonGuest'), [
                         'milkflint.roaming.apply_all',
                         'milkflint.roaming.iface',
                       ])}
@@ -316,7 +336,9 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                 {!values.applyAll && (
                   <div className="flex flex-col gap-2 py-3">
                     {data.aps.length === 0 ? (
-                      <p className="text-sm text-muted-foreground">No home Wi-Fi networks configured yet.</p>
+                      <p className="text-sm text-muted-foreground">
+                        {tx('wifi-roaming', 'page.noHomeWiFiNetworksConfiguredYet')}
+                      </p>
                     ) : (
                       data.aps.map((ap) => {
                         const checked = values.selected.includes(ap.name);
@@ -337,7 +359,7 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
                             <span className="font-medium text-foreground">{ap.ssid}</span>
                             {ap.band !== '' && <Badge variant="outline">{bandLabel(ap.band)}</Badge>}
                             <span className="font-mono text-xs text-muted-foreground">{ap.name}</span>
-                            {ap.disabled && <Badge variant="secondary">Off</Badge>}
+                            {ap.disabled && <Badge variant="secondary">{tx('wifi-roaming', 'page.off')}</Badge>}
                           </label>
                         );
                       })
@@ -349,16 +371,19 @@ function RoamingSettings({ data, status }: { data: RoamingData; status: RoamingS
           </Card>
 
           <Card className="pb-0">
-            <CardHeading title="Neighbour APs" description="Other access points sharing steering data with usteer on your LAN." />
+            <CardHeading
+              title={tx('wifi-roaming', 'page.neighbourAPs')}
+              description={tx('wifi-roaming', 'page.otherAccessPointsSharingSteeringDataWith')}
+            />
             <DataTable
-              label="Neighbour access points"
+              label={tx('wifi-roaming', 'page.neighbourAccessPoints')}
               columns={neighborColumns}
               rows={neighbors}
               rowKey={(n) => n.bssid ?? n.node}
               empty={
                 data.form.usteer
-                  ? 'No other usteer APs seen yet. Enable usteer on your other OpenWrt APs on the same LAN.'
-                  : 'Steering (usteer) is off. Turn it on when running multiple access points.'
+                  ? tx('wifi-roaming', 'page.noOtherUsteerAPsSeenYetEnable')
+                  : tx('wifi-roaming', 'page.steeringUsteerIsOffTurnItOn')
               }
               framed={false}
               inset

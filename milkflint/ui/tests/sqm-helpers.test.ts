@@ -4,7 +4,17 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { delayMs, directionsOf, ifbOf, othersText, shapersOf, summarize } from '../src/features/sqm/cake.ts';
 import { isDeviceShaper } from '../src/features/speed-limit.ts';
-import { cakeTargetMs, GSO, optValue, takesWhole, wholeOf, wholeSetting, wholeValue, withOpts } from '../src/features/sqm/gso.ts';
+import {
+  cakeTargetMs,
+  GSO,
+  NO_SPLIT_GSO_KBIT,
+  optValue,
+  takesWhole,
+  wholeOf,
+  wholeSetting,
+  wholeValue,
+  withOpts,
+} from '../src/features/sqm/gso.ts';
 import {
   MULTI_QUEUE_ETH_KBIT,
   MULTI_QUEUE_PPPOE_KBIT,
@@ -15,6 +25,7 @@ import {
   usesMultiQueue,
 } from '../src/features/sqm/multi-queue.ts';
 import type { CakeQdisc } from '../src/lib/api/stats.ts';
+import { priorities } from '../src/lib/steering-priority.ts';
 
 test('a managed keyword is replaced, the rest stay in order', () => {
   assert.equal(withOpts('nat dual-dsthost split-gso', GSO, ['no-split-gso']), 'nat dual-dsthost no-split-gso');
@@ -63,34 +74,43 @@ test('CAKE’s target is a twentieth of its rtt', () => {
   assert.equal(cakeTargetMs('rtt 50'), null);
 });
 
-test('taking GRO packets whole', () => {
-  assert.equal(takesWhole(499_999, 'auto'), false);
-  assert.equal(takesWhole(500_000, 'auto'), true);
-  assert.equal(takesWhole(1_000, 'on'), true);
-  assert.equal(takesWhole(1_000_000, 'off'), false);
+test('taking GRO packets whole: from 1 Gbit/s with Ethernet first, 500 Mbit/s with Wi-Fi first, unless chosen', () => {
+  assert.deepEqual(NO_SPLIT_GSO_KBIT, { ethernet: 1_000_000, wifi: 500_000 });
+  assert.equal(takesWhole(500_000, 'auto', 'ethernet'), false);
+  assert.equal(takesWhole(999_999, 'auto', 'ethernet'), false);
+  assert.equal(takesWhole(1_000_000, 'auto', 'ethernet'), true);
+  assert.equal(takesWhole(499_999, 'auto', 'wifi'), false);
+  assert.equal(takesWhole(500_000, 'auto', 'wifi'), true);
+  // a choice wins with either
+  for (const priority of priorities) {
+    assert.equal(takesWhole(1_000, 'on', priority), true);
+    assert.equal(takesWhole(2_000_000, 'off', priority), false);
+  }
   for (const w of ['auto', 'on', 'off'] as const) assert.equal(wholeSetting(wholeValue(w)), w);
   assert.equal(wholeSetting('2'), 'auto');
 });
 
-test('multi-queue CAKE goes with the download speed and the line, unless chosen', () => {
-  // Ethernet: one CAKE keeps up with about 1 Gbit/s (GRO)
-  assert.equal(multiQueueThresholdKbit(false), MULTI_QUEUE_ETH_KBIT);
-  assert.equal(MULTI_QUEUE_ETH_KBIT, 1_000_000);
-  assert.equal(usesMultiQueue(500_000, 'auto', false), false);
-  assert.equal(usesMultiQueue(950_000, 'auto', false), false);
-  assert.equal(usesMultiQueue(999_999, 'auto', false), false);
-  assert.equal(usesMultiQueue(1_000_000, 'auto', false), true);
-  // PPPoE: from 500 Mbit/s, as before
-  assert.equal(multiQueueThresholdKbit(true), MULTI_QUEUE_PPPOE_KBIT);
+test('multi-queue CAKE goes with the download speed, the line and the priority, unless chosen', () => {
+  assert.deepEqual(MULTI_QUEUE_ETH_KBIT, { ethernet: 600_000, wifi: 1_000_000 });
   assert.equal(MULTI_QUEUE_PPPOE_KBIT, 500_000);
-  assert.equal(usesMultiQueue(450_000, 'auto', true), false);
-  assert.equal(usesMultiQueue(499_999, 'auto', true), false);
-  assert.equal(usesMultiQueue(500_000, 'auto', true), true);
-  assert.equal(usesMultiQueue(950_000, 'auto', true), true);
-  // a choice wins on either line
-  for (const pppoe of [false, true]) {
-    assert.equal(usesMultiQueue(20_000, 'on', pppoe), true);
-    assert.equal(usesMultiQueue(2_000_000, 'off', pppoe), false);
+  // Ethernet line, Ethernet first: from 600 Mbit/s
+  assert.equal(multiQueueThresholdKbit(false, 'ethernet'), 600_000);
+  assert.equal(usesMultiQueue(599_999, 'auto', false, 'ethernet'), false);
+  assert.equal(usesMultiQueue(600_000, 'auto', false, 'ethernet'), true);
+  // ... Wi-Fi first: from 1 Gbit/s
+  assert.equal(multiQueueThresholdKbit(false, 'wifi'), 1_000_000);
+  assert.equal(usesMultiQueue(999_999, 'auto', false, 'wifi'), false);
+  assert.equal(usesMultiQueue(1_000_000, 'auto', false, 'wifi'), true);
+  // PPPoE: from 500 Mbit/s with either
+  for (const priority of priorities) {
+    assert.equal(multiQueueThresholdKbit(true, priority), MULTI_QUEUE_PPPOE_KBIT);
+    assert.equal(usesMultiQueue(499_999, 'auto', true, priority), false);
+    assert.equal(usesMultiQueue(500_000, 'auto', true, priority), true);
+    // a choice wins on either line
+    for (const pppoe of [false, true]) {
+      assert.equal(usesMultiQueue(20_000, 'on', pppoe, priority), true);
+      assert.equal(usesMultiQueue(2_000_000, 'off', pppoe, priority), false);
+    }
   }
   for (const c of ['auto', 'on', 'off'] as const) assert.equal(multiQueueSetting(multiQueueValue(c)), c);
   assert.equal(multiQueueSetting(undefined), 'auto');
@@ -99,22 +119,34 @@ test('multi-queue CAKE goes with the download speed and the line, unless chosen'
 
 test('the multi-queue choice shown is what the queue does', () => {
   // no queue yet: the setting
-  assert.equal(multiQueueOf(undefined, undefined, 0, false), 'auto');
-  assert.equal(multiQueueOf('0', undefined, 800_000, false), 'off');
+  assert.equal(multiQueueOf(undefined, undefined, 0, false, 'ethernet'), 'auto');
+  assert.equal(multiQueueOf('0', undefined, 800_000, false, 'ethernet'), 'off');
   // use_mq as the setting gives at this speed on this line: the setting
-  assert.equal(multiQueueOf(undefined, true, 1_200_000, false), 'auto');
-  assert.equal(multiQueueOf(undefined, false, 900_000, false), 'auto');
-  assert.equal(multiQueueOf(undefined, true, 900_000, true), 'auto');
-  assert.equal(multiQueueOf(undefined, false, 50_000, true), 'auto');
-  assert.equal(multiQueueOf('1', true, 50_000, false), 'on');
-  assert.equal(multiQueueOf('0', false, 1_200_000, false), 'off');
-  // use_mq set elsewhere (LuCI), or by the old 500 Mbit/s rule on an Ethernet
-  // line, to something else: shown as it is, and saved so
-  assert.equal(multiQueueOf(undefined, true, 900_000, false), 'on');
-  assert.equal(multiQueueOf(undefined, false, 900_000, true), 'off');
-  assert.equal(multiQueueOf(undefined, true, 50_000, true), 'on');
-  assert.equal(multiQueueOf('1', false, 900_000, false), 'off');
-  assert.equal(multiQueueOf('0', true, 50_000, false), 'on');
+  assert.equal(multiQueueOf(undefined, true, 800_000, false, 'ethernet'), 'auto');
+  assert.equal(multiQueueOf(undefined, false, 800_000, false, 'wifi'), 'auto');
+  assert.equal(multiQueueOf(undefined, false, 550_000, false, 'ethernet'), 'auto');
+  assert.equal(multiQueueOf(undefined, true, 550_000, true, 'ethernet'), 'auto');
+  assert.equal(multiQueueOf(undefined, false, 50_000, true, 'wifi'), 'auto');
+  assert.equal(multiQueueOf('1', true, 50_000, false, 'ethernet'), 'on');
+  assert.equal(multiQueueOf('0', false, 1_200_000, false, 'ethernet'), 'off');
+  // use_mq set elsewhere (LuCI) to something else: shown as it is, and saved so
+  assert.equal(multiQueueOf(undefined, false, 800_000, false, 'ethernet'), 'off');
+  assert.equal(multiQueueOf(undefined, true, 800_000, false, 'wifi'), 'on');
+  assert.equal(multiQueueOf(undefined, false, 900_000, true, 'wifi'), 'off');
+  assert.equal(multiQueueOf(undefined, true, 50_000, true, 'ethernet'), 'on');
+  assert.equal(multiQueueOf('1', false, 900_000, false, 'ethernet'), 'off');
+  assert.equal(multiQueueOf('0', true, 50_000, false, 'ethernet'), 'on');
+});
+
+test('one CAKE that splits every group never has more than multi-queue’s threshold to do', () => {
+  // whichever the priority: below multi-queue's threshold one CAKE may split; from it on, it's either several
+  // CAKEs or whole groups. Wi-Fi first has one CAKE up to 1 Gbit/s only because it takes groups whole from 500
+  for (const priority of priorities) {
+    for (let kbit = 100_000; kbit <= 2_500_000; kbit += 50_000) {
+      const oneSplitting = !usesMultiQueue(kbit, 'auto', false, priority) && !takesWhole(kbit, 'auto', priority);
+      assert.ok(!oneSplitting || kbit < 600_000, `${priority} ${String(kbit)}`);
+    }
+  }
 });
 
 const cake = (dev: string, over: Partial<CakeQdisc> = {}): CakeQdisc => ({ kind: 'cake', dev, ...over });
@@ -256,13 +288,17 @@ test('one direction’s figures: added over queues, delays from the busiest tin 
 });
 
 test('the GRO choice to show: the setting, or what the queue does when LuCI changed it', () => {
-  assert.equal(wholeOf(undefined, 'nat no-split-gso', 800_000), 'auto');
-  assert.equal(wholeOf(undefined, 'nat', 300_000), 'auto');
+  assert.equal(wholeOf(undefined, 'nat no-split-gso', 1_000_000, 'ethernet'), 'auto');
+  assert.equal(wholeOf(undefined, 'nat', 800_000, 'ethernet'), 'auto');
+  assert.equal(wholeOf(undefined, 'nat no-split-gso', 800_000, 'wifi'), 'auto');
+  assert.equal(wholeOf(undefined, 'nat', 300_000, 'wifi'), 'auto');
   // taken out, or put in, by hand
-  assert.equal(wholeOf(undefined, 'nat', 800_000), 'off');
-  assert.equal(wholeOf(undefined, 'no-split-gso', 300_000), 'on');
-  assert.equal(wholeOf('1', 'nat', 300_000), 'off');
-  assert.equal(wholeOf('0', 'nat', 800_000), 'off');
+  assert.equal(wholeOf(undefined, 'nat', 1_000_000, 'ethernet'), 'off');
+  assert.equal(wholeOf(undefined, 'no-split-gso', 800_000, 'ethernet'), 'on');
+  assert.equal(wholeOf(undefined, 'nat', 800_000, 'wifi'), 'off');
+  assert.equal(wholeOf(undefined, 'no-split-gso', 300_000, 'wifi'), 'on');
+  assert.equal(wholeOf('1', 'nat', 300_000, 'ethernet'), 'off');
+  assert.equal(wholeOf('0', 'nat', 1_800_000, 'ethernet'), 'off');
   // no queue: the setting
-  assert.equal(wholeOf('1', null, 0), 'on');
+  assert.equal(wholeOf('1', null, 0, 'ethernet'), 'on');
 });

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Backup & reset: save the settings to a file (restoring one is LuCI's, in a
 // new tab), restart the router, or erase everything. A factory reset asks
 // for "reset" typed out, and says what the router is afterwards: no
@@ -19,8 +21,8 @@ import { useRestart, useSaveBackup } from './queries';
 type Busy = 'restarting' | 'resetting' | undefined;
 
 /** What a factory reset leaves the router as. */
-const AFTER_RESET =
-  'The router comes back as new, at http://192.168.1.1/, with no admin password and Wi-Fi off: only a device on a cable can sign in.';
+const RESET_WORD = 'reset';
+const afterResetText = (): string => tx('backup-reset', 'page.theRouterComesBackAsNewAt');
 
 /** One of the page's actions: what it does on the left, its button on the right (below on a phone). */
 function Action({ title, children, action }: { title: string; children: ReactNode; action: ReactNode }): ReactElement {
@@ -44,7 +46,7 @@ export function BackupResetPage(): ReactElement {
   const backupMutation = useSaveBackup();
   const restartMutation = useRestart();
   const saving = backupMutation.isPending;
-  const error = backupMutation.error === null ? undefined : errorMessage(backupMutation.error);
+  const error = restartMutation.error ?? backupMutation.error;
   const busy: Busy = !restartMutation.isPending
     ? undefined
     : restartMutation.variables === 'restart'
@@ -52,60 +54,71 @@ export function BackupResetPage(): ReactElement {
       : 'resetting';
 
   const backup = (): void => {
+    restartMutation.reset();
     backupMutation.mutate();
   };
 
   const run = (what: 'restart' | 'reset'): void => {
     setDialog(undefined);
+    backupMutation.reset();
     restartMutation.mutate(what);
   };
 
   return (
     <>
-      <PageHeader
-        title="Backup & reset"
-        description="Save your settings to a file, restart the router, or go back to factory settings."
-      />
+      <PageHeader title={tx('backup-reset', 'page.backupReset')} description={tx('backup-reset', 'description')} />
       <div className="flex flex-col gap-4">
         {busy !== undefined && (
           <Alert variant="info" role="status">
             <LoaderCircleIcon className="animate-spin" />
-            <AlertTitle>{busy === 'restarting' ? 'Restarting…' : 'Resetting to factory settings…'}</AlertTitle>
+            <AlertTitle>
+              {busy === 'restarting' ? tx('backup-reset', 'busy.restarting') : tx('backup-reset', 'busy.resetting')}
+            </AlertTitle>
             <AlertDescription>
               {busy === 'restarting'
-                ? 'This usually takes about a minute. The page reloads when the router is back.'
-                : `${AFTER_RESET} Plug a cable in to set it up again.`}
+                ? tx('backup-reset', 'busy.restartingBody')
+                : tx('backup-reset', 'page.plugACableInToSetIt', { AFTER_RESET: afterResetText() })}
             </AlertDescription>
           </Alert>
         )}
-        {error !== undefined && (
+        {error !== null && (
           <Alert variant="destructive" role="alert">
             <TriangleAlertIcon />
-            <AlertTitle>Backup failed</AlertTitle>
-            <AlertDescription>{error}</AlertDescription>
+            <AlertTitle>
+              {restartMutation.error === null
+                ? tx('backup-reset', 'error.backup')
+                : restartMutation.variables === 'restart'
+                  ? tx('backup-reset', 'restart.title')
+                  : tx('backup-reset', 'reset.title')}
+            </AlertTitle>
+            <AlertDescription>{errorMessage(error)}</AlertDescription>
           </Alert>
         )}
         <Card className="gap-0 divide-y py-0">
           <Action
-            title="Backup"
+            title={tx('backup-reset', 'backup.title')}
             action={
               <>
                 <Button variant="outline" onClick={backup} disabled={busy !== undefined || saving}>
-                  {saving ? <LoaderCircleIcon className="animate-spin" /> : <DownloadIcon />} Download backup
+                  <T
+                    ns="backup-reset"
+                    k="page.downloadBackup"
+                    values={{ value: saving ? <LoaderCircleIcon className="animate-spin" /> : <DownloadIcon /> }}
+                  />
                 </Button>
                 <Button variant="ghost" asChild>
                   <a href="/cgi-bin/luci/admin/system/flash">
-                    Restore in LuCI <ArrowRightIcon />
+                    {tx('backup-reset', 'backup.restore')} <ArrowRightIcon />
                   </a>
                 </Button>
               </>
             }
           >
-            <p>All your settings in one file, passwords included. Keep a copy before big changes.</p>
-            <p className="mt-1">Restoring one is done in LuCI, OpenWrt’s own interface, on its Backup / Flash Firmware page.</p>
+            <p>{tx('backup-reset', 'backup.body')}</p>
+            <p className="mt-1">{tx('backup-reset', 'page.restoringOneIsDoneInLuCIOpenWrts')}</p>
           </Action>
           <Action
-            title="Restart"
+            title={tx('backup-reset', 'restart.title')}
             action={
               <Button
                 variant="outline"
@@ -114,14 +127,14 @@ export function BackupResetPage(): ReactElement {
                 }}
                 disabled={busy !== undefined}
               >
-                <PowerIcon /> Restart router
+                <PowerIcon /> {tx('backup-reset', 'restart.button')}
               </Button>
             }
           >
-            Internet and Wi-Fi drop for about a minute. Settings are kept; you’ll need to sign in again.
+            {tx('backup-reset', 'restart.body')}
           </Action>
           <Action
-            title="Factory reset"
+            title={tx('backup-reset', 'reset.title')}
             action={
               <Button
                 variant="destructive"
@@ -131,11 +144,11 @@ export function BackupResetPage(): ReactElement {
                 }}
                 disabled={busy !== undefined}
               >
-                <RotateCcwIcon /> Reset to factory settings
+                <RotateCcwIcon /> {tx('backup-reset', 'reset.button')}
               </Button>
             }
           >
-            Erases every setting and goes back to how the router was after the firmware was installed. {AFTER_RESET}
+            <T ns="backup-reset" k="page.erasesEverySettingAndGoesBackTo" values={{ AFTER_RESET: afterResetText() }} />
           </Action>
         </Card>
       </div>
@@ -150,18 +163,24 @@ export function BackupResetPage(): ReactElement {
           {dialog === 'reset' ? (
             <>
               <DialogHeader>
-                <DialogTitle>Erase all settings?</DialogTitle>
+                <DialogTitle>{tx('backup-reset', 'reset.dialog.title')}</DialogTitle>
                 <DialogDescription>
-                  This can’t be undone except by restoring a backup. Type{' '}
-                  <span className="font-mono font-semibold text-foreground">reset</span> to confirm.
+                  <T
+                    ns="backup-reset"
+                    k="reset.dialog.description"
+                    values={{
+                      word: RESET_WORD,
+                      typed: (text) => <span className="font-mono font-semibold text-foreground">{text}</span>,
+                    }}
+                  />
                 </DialogDescription>
               </DialogHeader>
-              <Note tone="warning" icon={<TriangleAlertIcon />} title="Afterwards Wi-Fi is off">
-                {AFTER_RESET}
+              <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('backup-reset', 'reset.dialog.wifiOff')}>
+                {afterResetText()}
               </Note>
               <BackupFirst />
               <div className="flex flex-col gap-2">
-                <Label htmlFor="confirm-reset">Type reset to confirm</Label>
+                <Label htmlFor="confirm-reset">{tx('backup-reset', 'reset.dialog.label', { word: RESET_WORD })}</Label>
                 <Input
                   id="confirm-reset"
                   autoComplete="off"
@@ -178,24 +197,24 @@ export function BackupResetPage(): ReactElement {
                     setDialog(undefined);
                   }}
                 >
-                  Cancel
+                  {tx('common', 'cancel')}
                 </Button>
                 <Button
                   variant="destructive"
-                  disabled={confirmText.trim().toLowerCase() !== 'reset'}
+                  disabled={confirmText.trim().toLowerCase() !== RESET_WORD}
                   onClick={() => {
                     run('reset');
                   }}
                 >
-                  Erase and restart
+                  {tx('backup-reset', 'reset.dialog.confirm')}
                 </Button>
               </DialogFooter>
             </>
           ) : (
             <>
               <DialogHeader>
-                <DialogTitle>Restart the router?</DialogTitle>
-                <DialogDescription>The internet and Wi-Fi drop for about a minute while it restarts.</DialogDescription>
+                <DialogTitle>{tx('backup-reset', 'restart.dialog.title')}</DialogTitle>
+                <DialogDescription>{tx('backup-reset', 'restart.dialog.description')}</DialogDescription>
               </DialogHeader>
               <DialogFooter>
                 <Button
@@ -204,14 +223,14 @@ export function BackupResetPage(): ReactElement {
                     setDialog(undefined);
                   }}
                 >
-                  Cancel
+                  {tx('common', 'cancel')}
                 </Button>
                 <Button
                   onClick={() => {
                     run('restart');
                   }}
                 >
-                  Restart
+                  {tx('backup-reset', 'restart.title')}
                 </Button>
               </DialogFooter>
             </>

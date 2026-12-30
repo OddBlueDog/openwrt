@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The tailnet's other devices: whether each is online and how it's reached,
 // and in its sheet its addresses, what it shares and a ping.
 import { ActivityIcon, ChevronRightIcon, LoaderCircleIcon } from 'lucide-react';
@@ -30,7 +32,7 @@ function PeerSheet({ peer, now, onClose }: { peer: Peer; now: number; onClose: (
   return (
     <EditorSheet
       title={peer.name}
-      description={about === '' ? 'In your tailnet' : about}
+      description={about === '' ? tx('tailscale', 'devices.inYourTailnet') : about}
       focusSheet
       onClose={onClose}
       status={
@@ -46,40 +48,47 @@ function PeerSheet({ peer, now, onClose }: { peer: Peer; now: number; onClose: (
             if (address !== undefined) ping.mutate(address);
           }}
         >
-          {ping.isPending ? <LoaderCircleIcon className="animate-spin" /> : <ActivityIcon />}
-          Ping
+          <T
+            ns="tailscale"
+            k="devices.ping"
+            values={{ value: ping.isPending ? <LoaderCircleIcon className="animate-spin" /> : <ActivityIcon /> }}
+          />
         </Button>
       }
     >
       <div className="flex flex-col px-6 py-3">
-        <InfoRow label="State">
+        <InfoRow label={tx('tailscale', 'devices.state')}>
           <Badge variant={state.tone}>{state.text}</Badge>
         </InfoRow>
-        {way !== undefined && <InfoRow label="Reached">{way}</InfoRow>}
+        {way !== undefined && <InfoRow label={tx('tailscale', 'devices.reached')}>{way}</InfoRow>}
         {peer.via === 'direct' && peer.through !== null && (
-          <InfoRow label="At">
-            <Copyable value={peer.through} label="where it’s reached" />
+          <InfoRow label={tx('tailscale', 'devices.at')}>
+            <Copyable value={peer.through} label={tx('tailscale', 'devices.whereItsReached')} />
           </InfoRow>
         )}
         {peer.dns_name !== null && (
-          <InfoRow label="Name">
-            <Copyable value={peer.dns_name} label="its name" />
+          <InfoRow label={tx('tailscale', 'devices.name')}>
+            <Copyable value={peer.dns_name} label={tx('tailscale', 'devices.itsName')} />
           </InfoRow>
         )}
         {peer.addresses.map((a, i) => (
-          <InfoRow key={a} label={i === 0 ? 'Address' : ''}>
-            <Copyable value={a} label="its address" />
+          <InfoRow key={a} label={i === 0 ? tx('tailscale', 'devices.address') : ''}>
+            <Copyable value={a} label={tx('tailscale', 'devices.itsAddress')} />
           </InfoRow>
         ))}
         {(peer.rx > 0 || peer.tx > 0) && (
-          <InfoRow label="Since Tailscale started">
+          <InfoRow label={tx('tailscale', 'devices.sinceTailscaleStarted')}>
             <Traffic down={peer.rx} up={peer.tx} />
           </InfoRow>
         )}
-        {peer.tags.length > 0 && <InfoRow label="Tags">{peer.tags.map((t) => t.replace(/^tag:/, '')).join(', ')}</InfoRow>}
-        {peer.shared_in && <InfoRow label="From">Another tailnet</InfoRow>}
-        {peer.exit_option && <InfoRow label="Exit node">Can be used as one</InfoRow>}
-        {peer.routes.length > 0 && <InfoRow label="Shares">{peer.routes.join(', ')}</InfoRow>}
+        {peer.tags.length > 0 && (
+          <InfoRow label={tx('tailscale', 'devices.tags')}>{peer.tags.map((t) => t.replace(/^tag:/, '')).join(', ')}</InfoRow>
+        )}
+        {peer.shared_in && <InfoRow label={tx('tailscale', 'devices.from')}>{tx('tailscale', 'devices.anotherTailnet')}</InfoRow>}
+        {peer.exit_option && (
+          <InfoRow label={tx('tailscale', 'devices.exitNode')}>{tx('tailscale', 'devices.canBeUsedAsOne')}</InfoRow>
+        )}
+        {peer.routes.length > 0 && <InfoRow label={tx('tailscale', 'devices.shares')}>{peer.routes.join(', ')}</InfoRow>}
       </div>
     </EditorSheet>
   );
@@ -88,7 +97,7 @@ function PeerSheet({ peer, now, onClose }: { peer: Peer; now: number; onClose: (
 function columnsFor(now: number, open: (id: string) => void): Column<Peer>[] {
   return [
     {
-      label: 'Device',
+      label: tx('tailscale', 'devices.device'),
       sort: (p) => p.name,
       cell: (p) => (
         <button
@@ -104,7 +113,7 @@ function columnsFor(now: number, open: (id: string) => void): Column<Peer>[] {
       ),
     },
     {
-      label: 'State',
+      label: tx('tailscale', 'devices.state'),
       sort: (p) => (p.online ? 0 : 1),
       cell: (p) => {
         const s = peerState(p, now);
@@ -112,14 +121,19 @@ function columnsFor(now: number, open: (id: string) => void): Column<Peer>[] {
       },
     },
     {
-      label: 'Address',
+      label: tx('tailscale', 'devices.address'),
       sort: (p) => p.addresses[0],
-      cell: (p) => (p.addresses[0] === undefined ? '' : <Copyable value={p.addresses[0]} label={`${p.name}’s address`} />),
+      cell: (p) =>
+        p.addresses[0] === undefined ? (
+          ''
+        ) : (
+          <Copyable value={p.addresses[0]} label={tx('tailscale', 'devices.sAddress', { name: p.name })} />
+        ),
     },
-    { label: 'System', sort: (p) => systemName(p.os), cell: (p) => systemName(p.os) },
+    { label: tx('tailscale', 'devices.system'), sort: (p) => systemName(p.os), cell: (p) => systemName(p.os) },
     {
-      label: 'Reached',
-      title: 'How this router reaches it, while they talk',
+      label: tx('tailscale', 'devices.reached'),
+      title: tx('tailscale', 'devices.howThisRouterReachesItWhileThey'),
       cell: (p) => <span className="text-muted-foreground">{reachedText(p)}</span>,
     },
   ];
@@ -138,18 +152,21 @@ export function DevicesCard({ status, now }: { status: TailscaleStatus; now: num
   return (
     <Card className="gap-4 pb-0">
       <CardHeading
-        title="Devices in your tailnet"
+        title={tx('tailscale', 'devices.devicesInYourTailnet')}
         status={
           peers.length < peers_total
-            ? `The first ${String(peers.length)} of ${String(peers_total)}, those online first.`
+            ? tx('tailscale', 'devices.theFirstOfThoseOnlineFirst', {
+                length: String(peers.length),
+                peers_total: String(peers_total),
+              })
             : undefined
         }
         action={
           peers.length >= FIND_FROM && (
             <Input
               type="search"
-              aria-label="Find a device"
-              placeholder="Find a device"
+              aria-label={tx('tailscale', 'devices.findADevice')}
+              placeholder={tx('tailscale', 'devices.findADevice')}
               className="w-48"
               value={find}
               onChange={(e) => {
@@ -160,7 +177,7 @@ export function DevicesCard({ status, now }: { status: TailscaleStatus; now: num
         }
       />
       <DataTable
-        label="Devices in your tailnet"
+        label={tx('tailscale', 'devices.devicesInYourTailnet')}
         columns={columns}
         rows={shown}
         rowKey={(p) => p.id}
@@ -169,10 +186,10 @@ export function DevicesCard({ status, now }: { status: TailscaleStatus; now: num
         pageSize={PAGE}
         empty={
           peers.length === 0
-            ? 'Only this router so far. Install Tailscale on your phone or laptop and sign in the same way: it shows up here.'
-            : 'No device matches.'
+            ? tx('tailscale', 'devices.onlyThisRouterSoFarInstallTailscale')
+            : tx('tailscale', 'devices.noDeviceMatches')
         }
-        defaultOrder="Online first"
+        defaultOrder={tx('tailscale', 'devices.defaultOrderOnlineFirst')}
       />
       {peer !== undefined && (
         <PeerSheet

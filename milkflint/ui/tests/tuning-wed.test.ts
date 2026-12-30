@@ -609,3 +609,29 @@ test('the devices’ speed limits stop applying while WED is on, and are counted
   assert.deepEqual(on.milkflint['sl_aabbcc000001'], before.milkflint['sl_aabbcc000001']);
   assert.equal(wedRestores(configOf(on)).deviceLimits, 2);
 });
+
+test('WED on and off leaves the chosen DNS filter and the DNS intercept intact in both the UI and router guard', () => {
+  for (const selected of ['adguardhome', 'dnsfilter']) {
+    const state = household();
+    state.milkflint['adguardhome'] = {
+      '.type': 'adguardhome',
+      enabled: selected === 'adguardhome' ? '1' : '0',
+      router_login: '1',
+      fallback: '0',
+    };
+    state.milkflint['dnsfilter'] = { '.type': 'dnsfilter', enabled: selected === 'dnsfilter' ? '1' : '0', preset: 'balanced' };
+    state.firewall['dns_lan'] = { '.type': 'redirect', src: 'lan', src_dport: '53', target: 'DNAT' };
+    const on = applied(state, wedOnChanges(configOf(state)));
+    const off = applied(on, wedOffChanges(configOf(on)));
+    const guardOn = run(['guard'], withWed(state)).state;
+    const back = structuredClone(guardOn);
+    back.milkflint['wifi'] = unset(sec(back, 'milkflint', 'wifi'), 'wed');
+    const guardOff = run(['guard'], back).state;
+    for (const saved of [on, off, guardOn, guardOff]) {
+      for (const section of ['adguardhome', 'dnsfilter']) assert.deepEqual(saved.milkflint[section], state.milkflint[section]);
+      assert.deepEqual(saved.firewall['dns_lan'], state.firewall['dns_lan']);
+    }
+    assert.equal(guardOn.firewall['cfg01']?.['flow_offloading_hw'], '1');
+    assert.equal(guardOff.sqm['eth1']?.['enabled'], '1');
+  }
+});

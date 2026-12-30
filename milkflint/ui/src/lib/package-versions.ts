@@ -1,19 +1,16 @@
+import { tx } from '@/i18n/core';
 // How a package's versions read on the Updates cards, and apk's order of them.
-import type { UpdateInfo } from '@/lib/api/packages';
+import type { PackageName, UpdateInfo } from '@/lib/api/packages';
 
-/** MilkFlint's package feed, where each version's source is kept (sources/<package>/<version>/SOURCE.txt). */
-export const FEED_SITE = 'https://milkflint-packages.pages.dev';
-
-/** The package's version as apk gives it ("1.9.1-r1005": the -r number is MilkFlint's build number, upstream's + 1000). */
+/** The package's version as apk gives it, including its build number. */
 export function versionLabel(v: string | null | undefined): string {
   return v === null || v === undefined || v === '' ? 'unknown' : v;
 }
 
-/** Upstream's own release number of one of MilkFlint's builds: 5 for 1.9.1-r1005 (MilkFlint's are upstream's + 1000). */
-export function upstreamRelease(v: string | null | undefined): number | undefined {
-  const m = /-r([0-9]+)$/.exec(v ?? '');
-  const n = m === null ? NaN : Number(m[1]);
-  return Number.isNaN(n) ? undefined : n >= 1000 ? n - 1000 : n;
+/** Local revisions start at r1000 and can advance independently of upstream. */
+export function packageSource(name: PackageName, version: string): string | undefined {
+  if (!/^[0-9][0-9a-z.]*-r[1-9][0-9]{3,}$/.test(version)) return undefined;
+  return `https://milkflint-packages.pages.dev/sources/${name}/${version}/SOURCE.txt`;
 }
 
 /** apk's order of two versions (0.107.80-r1 after 0.107.79-r3), numbers as numbers. */
@@ -55,8 +52,10 @@ export function updateChoice(installed: string | null | undefined, u: UpdateInfo
 /** The Updates card's "Newest tested" row: the version, or why there's none. */
 export function newestText(u: UpdateInfo | null | undefined, latest: string | undefined): string {
   if (latest !== undefined) return versionLabel(latest);
-  if (u?.error === 'feed') return 'couldn’t reach the feed';
-  return u?.checked === null || u?.checked === undefined ? 'not checked yet' : 'no tested update for this release yet';
+  if (u?.error === 'feed') return tx('api', 'packageVersions.couldntReachTheFeed');
+  return u?.checked === null || u?.checked === undefined
+    ? tx('api', 'packageVersions.notCheckedYet')
+    : tx('api', 'packageVersions.noTestedUpdateForThisReleaseYet');
 }
 
 export interface RunMessage {
@@ -70,23 +69,27 @@ export function lastRunMessage(u: UpdateInfo | null | undefined, label: string):
   const error = (text: string): RunMessage => ({ tone: 'error', text });
   if (u.action === 'check') {
     if (u.ok) return undefined;
-    return error(u.error === 'feed' ? 'The router couldn’t reach MilkFlint’s package feed.' : 'The last check didn’t work.');
+    return error(
+      u.error === 'feed'
+        ? tx('api', 'packageVersions.theRouterCouldntReachMilkFlintsPackageFeed')
+        : tx('api', 'packageVersions.theLastCheckDidntWork'),
+    );
   }
   if (u.action !== 'install') return undefined;
   const now = versionLabel(u.installed);
-  if (u.ok) return { tone: 'success', text: `Installed ${now}.` };
+  if (u.ok) return { tone: 'success', text: tx('api', 'packageVersions.installed', { now }) };
   const back =
     u.back_on === true
-      ? `, so ${now} is back on.`
+      ? tx('api', 'packageVersions.soIsBackOn', { now })
       : u.back_on === false
-        ? `, and the version before couldn’t go back on, so ${now} stays installed.`
+        ? tx('api', 'packageVersions.andTheVersionBeforeCouldntGoBack', { now })
         : '.';
   const reasons: Record<string, string> = {
-    feed: 'The router couldn’t reach MilkFlint’s package feed, so nothing changed.',
-    version: 'That version isn’t one MilkFlint has tested with this release, so nothing changed.',
-    settings: `That version can’t read ${label}’s settings, which a newer version changed${back}`,
-    after: `${label} didn’t work with that version${back}`,
-    install: `The package didn’t install${back}`,
+    feed: tx('api', 'packageVersions.theRouterCouldntReachMilkFlintsPackageFeed2'),
+    version: tx('api', 'packageVersions.thatVersionIsntOneMilkFlintHasTested'),
+    settings: tx('api', 'packageVersions.thatVersionCantReadSSettingsWhich', { label, back }),
+    after: tx('api', 'packageVersions.didntWorkWithThatVersion', { label, back }),
+    install: tx('api', 'packageVersions.thePackageDidntInstall', { back }),
   };
-  return error(reasons[u.error ?? ''] ?? `The last install didn’t work${back}`);
+  return error(reasons[u.error ?? ''] ?? tx('api', 'packageVersions.theLastInstallDidntWork', { back }));
 }

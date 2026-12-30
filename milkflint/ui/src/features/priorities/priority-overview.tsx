@@ -1,3 +1,7 @@
+import { priorityLabel, queueName } from './priority-labels';
+import { readStateLabel } from '../sqm/priority-readings';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { Link } from '@tanstack/react-router';
 import { ArrowDownIcon, ArrowUpIcon, ChevronRightIcon, CircleHelpIcon, GlobeIcon, NetworkIcon, WifiIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, use, useId, useState } from 'react';
@@ -8,14 +12,14 @@ import { Card, CardContent, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { SheetDescription, SheetTitle } from '@/components/ui/sheet';
-import { formatBitrate } from '@/lib/format';
+import { formatBitrate, listText } from '@/lib/format';
 import { pageLink } from '@/lib/router';
 import { focusAfterRender } from '@/lib/focus';
 import { useOpenWifiMap } from '../priority-entry';
 import { qosMapChoice } from '../wifi/qos-map';
 import type { PriorityAp } from './api';
 import { isOn, type PriorityData, type PriorityForm } from './model';
-import { classNames, directions, type ClassIndex } from '../sqm/priority-classes';
+import { sideLabel, classNames, directions, type ClassIndex } from '../sqm/priority-classes';
 import { classShare, runningWash } from '../sqm/priority-diagnostics';
 import { directionText, queueLabel } from '../sqm/priority-figures';
 import { categories, diffserv4, markingLabel, parseMark, priorityMap, userPriority, wifiQueues } from './priority-match';
@@ -27,14 +31,19 @@ import type { PriorityReadings } from './priority-readings';
 import { restoredByWorker } from './priority-diagnostics';
 
 type Priority = Service['priority'];
-const title = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const wifiBand = (band: string) => ({ '2g': '2.4 GHz', '5g': '5 GHz', '6g': '6 GHz' })[band] ?? band;
 const apName = (ap: PriorityAp) =>
-  [ap.ssid === '' ? 'Unnamed' : ap.ssid, wifiBand(ap.band), ap.iface].filter(Boolean).join(' · ');
+  [ap.ssid === '' ? tx('priorities', 'priorityOverview.unnamed') : ap.ssid, wifiBand(ap.band), ap.iface]
+    .filter(Boolean)
+    .join(' · ');
 
 function lookup(dscp: number, map: string): string {
   const up = userPriority(dscp, map);
-  return up === undefined ? 'Unknown' : (categories[up] ?? 'Unknown') + ' · UP ' + String(up);
+  return up === undefined
+    ? tx('priorities', 'priorityCompare.unknown')
+    : (categories[up] === undefined ? tx('priorities', 'priorityCompare.unknown') : queueName(categories[up])) +
+        tx('priorities', 'priorityOverview.uP') +
+        String(up);
 }
 
 export function MarkLookup({ apply }: { apply?: (mark: number) => void }): ReactElement {
@@ -45,10 +54,10 @@ export function MarkLookup({ apply }: { apply?: (mark: number) => void }): React
   const fields = (
     <div className="grid justify-items-start gap-2">
       <label htmlFor={id} className="grid gap-1">
-        DSCP name or number
+        {tx('priorities', 'priorityOverview.dSCPNameOrNumber')}
         <Input
           id={id}
-          placeholder="EF or 0–63"
+          placeholder={tx('priorities', 'priorityOverview.eFOr063')}
           value={text}
           onChange={(e) => {
             edit(e.target.value);
@@ -56,18 +65,27 @@ export function MarkLookup({ apply }: { apply?: (mark: number) => void }): React
         />
       </label>
       {number === undefined ? (
-        text !== '' && <p role="status">Enter a DSCP name or a number from 0 to 63.</p>
+        text !== '' && <p role="status">{tx('priorities', 'priorityOverview.enterADSCPNameOrANumber')}</p>
       ) : (
         <>
           <p role="status">
-            {markingLabel(number)} if unchanged · Diffserv4 · {classNames[diffserv4(number)]} ·{' '}
-            {ethernet
-              ? 'Ethernet has no Wi-Fi category'
-              : ((maps?.length ?? 0) > 0 ? 'Wi-Fi · ' : 'Wi-Fi default · ') +
-                [...new Set((maps && maps.length > 0 ? maps : ['']).map((map) => lookup(number, map)))].join(' / ')}
+            <T
+              ns="priorities"
+              k="priorityOverview.ifUnchangedDiffserv4"
+              values={{
+                value: markingLabel(number),
+                value2: classNames[diffserv4(number)],
+                value3: ethernet
+                  ? tx('priorities', 'priorityOverview.ethernetHasNoWiFiCategory')
+                  : ((maps?.length ?? 0) > 0
+                      ? tx('priorities', 'priorityOverview.wiFi')
+                      : tx('priorities', 'priorityOverview.wiFiDefault')) +
+                    [...new Set((maps && maps.length > 0 ? maps : ['']).map((map) => lookup(number, map)))].join(' / '),
+              }}
+            />
           </p>
           {(number === 48 || number === 56) && (
-            <p>Automatic priorities reset remaining CS6 and CS7 marks to Normal on the main LAN.</p>
+            <p>{tx('priorities', 'priorityOverview.automaticPrioritiesResetRemainingCS6AndCS7')}</p>
           )}
           {apply && (
             <Button
@@ -78,7 +96,7 @@ export function MarkLookup({ apply }: { apply?: (mark: number) => void }): React
                 apply(number);
               }}
             >
-              Use as incoming filter
+              {tx('priorities', 'priorityOverview.useAsIncomingFilter')}
             </Button>
           )}
         </>
@@ -87,7 +105,9 @@ export function MarkLookup({ apply }: { apply?: (mark: number) => void }): React
   );
   return apply ? (
     <details className="text-xs">
-      <summary className="cursor-pointer py-2 font-medium hover:text-primary">Look up a mark</summary>
+      <summary className="cursor-pointer py-2 font-medium hover:text-primary">
+        {tx('priorities', 'priorityOverview.lookUpAMark')}
+      </summary>
       {fields}
     </details>
   ) : (
@@ -98,67 +118,66 @@ export function MarkLookup({ apply }: { apply?: (mark: number) => void }): React
 function EligibleNetworks({ shaping }: { shaping: boolean }): ReactElement {
   return (
     <div className="grid gap-4">
-      <SheetTitle>Eligible networks</SheetTitle>
-      <SheetDescription>
-        Rules apply to outgoing internet traffic from devices on your LAN, guest networks and routed VLANs.
-      </SheetDescription>
+      <SheetTitle>{tx('priorities', 'priorityOverview.eligibleNetworks')}</SheetTitle>
+      <SheetDescription>{tx('priorities', 'priorityOverview.rulesApplyToOutgoingInternetTrafficFrom')}</SheetDescription>
       <section className="grid gap-2">
-        <h3 className="font-semibold">Which devices qualify?</h3>
-        <p>
-          The router needs a main LAN. It checks active local networks with static addresses. Devices must use an address in their
-          network’s range.
-        </p>
-        <p>Local transfers, traffic from the router and masquerading zones are excluded.</p>
+        <h3 className="font-semibold">{tx('priorities', 'priorityOverview.whichDevicesQualify')}</h3>
+        <p>{tx('priorities', 'priorityOverview.theRouterNeedsAMainLANIt')}</p>
+        <p>{tx('priorities', 'priorityOverview.localTransfersTrafficFromTheRouterAnd')}</p>
       </section>
       <section className="grid gap-2 border-t pt-4">
-        <h3 className="font-semibold">Main LAN</h3>
-        <p>Networks on the same interface follow these rules in order.</p>
+        <h3 className="font-semibold">{tx('priorities', 'priorityOverview.mainLAN')}</h3>
+        <p>{tx('priorities', 'priorityOverview.networksOnTheSameInterfaceFollowThese')}</p>
         <ol className="grid list-decimal gap-2 pl-5">
           <li>
-            <strong>Explicit rules.</strong> The first match wins. Unmarked means DSCP 0 on arrival.
+            <strong>{tx('priorities', 'priorityOverview.explicitRules')}</strong>{' '}
+            {tx('priorities', 'priorityOverview.theFirstMatchWinsUnmarkedMeansDSCP')}
           </li>
           <li>
-            <strong>Device trust.</strong> Ignored marks become Normal. Automatic priorities reset remaining CS6 and CS7 to Normal
-            and stop. Other marks stay.
+            <strong>{tx('priorities', 'priorityOverview.deviceTrust')}</strong>{' '}
+            {tx('priorities', 'priorityOverview.ignoredMarksBecomeNormalAutomaticPrioritiesReset')}
           </li>
           <li>
-            <strong>Gaming presets.</strong> These check unmarked packets even with Automatic off.
+            <strong>{tx('priorities', 'priorityOverview.gamingPresets')}</strong>{' '}
+            {tx('priorities', 'priorityOverview.theseCheckUnmarkedPacketsEvenWithAutomatic')}
           </li>
           <li>
-            <strong>Automatic priorities.</strong> Teams audio requests Voice. Teams video and Zoom request Video. Transfer
-            detection runs last. The router checks addresses, ports and counters without reading packet contents.
+            <strong>{tx('priorities', 'priorityOverview.automaticPriorities')}</strong>{' '}
+            {tx('priorities', 'priorityOverview.teamsAudioRequestsVoiceTeamsVideoAnd')}
           </li>
         </ol>
       </section>
       <section className="grid gap-2 border-t pt-4">
-        <h3 className="font-semibold">Separate guests and VLANs</h3>
-        <p>
-          Explicit rules run first. Automatic priorities then keep only CS0, LE and CS1. With Automatic off, marks stay as they
-          are.
-        </p>
+        <h3 className="font-semibold">{tx('priorities', 'priorityOverview.separateGuestsAndVLANs')}</h3>
+        <p>{tx('priorities', 'priorityOverview.explicitRulesRunFirstAutomaticPrioritiesThen')}</p>
       </section>
       <p className="border-t pt-4">
         {shaping ? (
           <>
-            While Smart Queue is on, a device that a routing policy sends another way is skipped, even for sites it reaches
-            directly. Check{' '}
+            {tx('priorities', 'priorityOverview.whileSmartQueueIsOnADevice')}{' '}
             <Link className="link" {...pageLink('vpn-client')}>
-              Send through a VPN
+              {tx('priorities', 'priorityOverview.sendThroughAVPN')}
             </Link>{' '}
-            and{' '}
+            {tx('priorities', 'priorityOverview.and')}{' '}
             <Link className="link" {...pageLink('tailscale')}>
-              Tailscale
+              {tx('menu', 'page.tailscale.title')}
             </Link>
             .
           </>
         ) : (
-          'Devices that go through a VPN, or through a second internet connection, are included. A VPN hides the mark of the traffic inside it from the internet.'
+          tx('priorities', 'priorityOverview.devicesThatGoThroughAVPNOr')
         )}{' '}
-        The{' '}
-        <Link className="link" {...pageLink('firewall')}>
-          Firewall
-        </Link>{' '}
-        can still block or re-mark a match. Speed limits still apply.
+        <T
+          ns="priorities"
+          k="priorityOverview.firewallEffects"
+          values={{
+            link: (text) => (
+              <Link className="link" {...pageLink('firewall')}>
+                {text}
+              </Link>
+            ),
+          }}
+        />
       </p>
     </div>
   );
@@ -178,18 +197,20 @@ function Networks({
   for (const ap of aps) groups.set(ap.map, [...(groups.get(ap.map) ?? []), ap]);
   return (
     <div className="grid gap-4">
-      <SheetTitle>Wi-Fi to devices</SheetTitle>
-      <SheetDescription>
-        Enabled access points in your settings. Choosing one previews its map. Your rules still cover all eligible networks.
-      </SheetDescription>
-      {aps.length === 0 && <p>No enabled access points confirmed. The comparison uses the image default.</p>}
+      <SheetTitle>{tx('priorities', 'priorityOverview.wiFiToDevices')}</SheetTitle>
+      <SheetDescription>{tx('priorities', 'priorityOverview.enabledAccessPointsInYourSettingsChoosing')}</SheetDescription>
+      {aps.length === 0 && <p>{tx('priorities', 'priorityOverview.noEnabledAccessPointsConfirmedTheComparison')}</p>}
       {[...groups].map(([map, group]) => (
         <section key={map} className="grid gap-3 border-t pt-3">
           <h3 className="font-semibold">
             {map === 'unknown'
-              ? 'Radio unavailable'
-              : { edge: 'MilkFlint default', openwrt: 'OpenWrt', custom: 'Custom map' }[qosMapChoice(map)]}{' '}
-            · {title(priority)} → {lookup(priorityMap[priority].dscp, map)}
+              ? tx('priorities', 'priorityOverview.radioUnavailable')
+              : {
+                  edge: tx('priorities', 'priorityOverview.milkFlintDefault'),
+                  openwrt: 'OpenWrt',
+                  custom: tx('priorities', 'priorityMatch.customMap'),
+                }[qosMapChoice(map)]}{' '}
+            · {priorityLabel(priority)} → {lookup(priorityMap[priority].dscp, map)}
           </h3>
           {group.map((ap) => (
             <div key={ap.iface} className="grid justify-items-start gap-1">
@@ -200,12 +221,12 @@ function Networks({
                   type="button"
                   variant="link"
                   className="min-h-11"
-                  aria-label={'Preview ' + apName(ap)}
+                  aria-label={tx('priorities', 'priorityOverview.preview') + apName(ap)}
                   onClick={() => {
                     pick(ap.iface);
                   }}
                 >
-                  Preview
+                  {tx('priorities', 'priorityOverview.preview')}
                 </Button>
                 {ap.editable ? (
                   <Button
@@ -216,17 +237,17 @@ function Networks({
                       open(ap.iface);
                     }}
                   >
-                    Wi-Fi driver <ChevronRightIcon />
+                    {tx('priorities', 'priorityOverview.wiFiDriver')} <ChevronRightIcon />
                   </Button>
                 ) : (
-                  <span className="text-xs">Manage in LuCI · Wireless</span>
+                  <span className="text-xs">{tx('priorities', 'priorityOverview.manageInLuCIWireless')}</span>
                 )}
               </div>
             </div>
           ))}
           {map !== '' && map !== 'unknown' && (
             <details>
-              <summary className="cursor-pointer">QoS map</summary>
+              <summary className="cursor-pointer">{tx('priorities', 'priorityOverview.qoSMap')}</summary>
               <code className="text-xs">{map}</code>
             </details>
           )}
@@ -239,7 +260,7 @@ function Networks({
           pick('');
         }}
       >
-        Compare networks
+        {tx('priorities', 'priorityOverview.compareNetworks')}
       </Button>
     </div>
   );
@@ -264,70 +285,79 @@ function PriorityGuide({
   const byQueue = shaping && !byWorker;
   const flags = byQueue
     ? ([
-        ['Restore replies in settings', data.sqm.form.restoreDscp],
-        ['Kernel learning', lan.status?.dscp_learn],
-        ['Kernel restoration', lan.status?.dscp_restore],
-        ['Running wash', runningWash(queues.lines.Download?.source)],
+        [tx('priorities', 'priorityOverview.restoreRepliesInSettings'), data.sqm.form.restoreDscp],
+        [tx('priorities', 'priorityOverview.kernelLearning'), lan.status?.dscp_learn],
+        [tx('priorities', 'priorityOverview.kernelRestoration'), lan.status?.dscp_restore],
+        [tx('priorities', 'priorityOverview.runningWash'), runningWash(queues.lines.Download?.source)],
       ] as const)
-    : ([['Restored on the way to your devices', byWorker ? restored === 'router' : undefined]] as const);
+    : ([
+        [tx('priorities', 'priorityOverview.restoredOnTheWayToYourDevices'), byWorker ? restored === 'router' : undefined],
+      ] as const);
   return (
     <div className="grid gap-5">
       <header className="grid gap-1">
-        <SheetTitle>How priorities work</SheetTitle>
-        <SheetDescription>
-          DSCP is a priority label on a packet. More bars mean higher priority when the line is busy. No bandwidth is reserved.
-        </SheetDescription>
+        <SheetTitle>{tx('priorities', 'priorityOverview.howPrioritiesWork')}</SheetTitle>
+        <SheetDescription>{tx('priorities', 'priorityOverview.dSCPIsAPriorityLabelOnA')}</SheetDescription>
       </header>
       <section className="grid gap-2">
-        <h3 className="font-semibold">Look up a mark</h3>
+        <h3 className="font-semibold">{tx('priorities', 'priorityOverview.lookUpAMark')}</h3>
         <MarkLookup />
       </section>
       <section className="grid gap-2 border-t pt-4">
-        <h3 className="font-semibold">{title(priority)} on the internet</h3>
+        <h3 className="font-semibold">
+          <T ns="priorities" k="priorityOverview.onTheInternet" values={{ value: priorityLabel(priority) }} />
+        </h3>
         <p>
-          Matching packets request {output.code} ({output.dscp}).{' '}
-          {shaping
-            ? 'CAKE calls this class ' +
-              output.cake +
-              '. A firewall rule, packet priority or CAKE mark mask can change the result.'
-            : 'Smart Queue is off, so your router sends them in the order they come. Your provider may use the mark or ignore it.'}
+          <T
+            ns="priorities"
+            k="priorityOverview.matchingPacketsRequest"
+            values={{
+              code: output.code,
+              dscp: output.dscp,
+              value: shaping
+                ? tx('priorities', 'priorityOverview.classDetail', { name: queueName(output.cake) })
+                : tx('priorities', 'priorityOverview.smartQueueIsOffSoYourRouter'),
+            }}
+          />
         </p>
-        {shaping && (
-          <p>Traffic over a class’s priority limit gives way to other classes. Keep heavy transfers out of Voice and Gaming.</p>
-        )}
+        {shaping && <p>{tx('priorities', 'priorityOverview.trafficOverAClasssPriorityLimitGives')}</p>}
       </section>
       <section className="grid gap-2 border-t pt-4">
-        <h3 className="font-semibold">Replies to your device</h3>
+        <h3 className="font-semibold">{tx('priorities', 'priorityOverview.repliesToYourDevice')}</h3>
         <p>
           {byQueue
-            ? 'CAKE can restore the outgoing mark before choosing a download class. These readings can’t confirm a specific reply.'
+            ? tx('priorities', 'priorityOverview.cAKECanRestoreTheOutgoingMarkBefore')
             : restored === 'nowhere'
-              ? 'This router’s kernel can’t put the outgoing mark back on replies without Smart Queue. They keep the mark they arrive with.'
+              ? tx('priorities', 'priorityOverview.thisRoutersKernelCantPutTheOutgoing')
               : restored === 'retrying'
-                ? 'The router couldn’t set up putting the outgoing mark back on replies, and is trying again. Until then they keep the mark they arrive with.'
-                : 'The router notes the mark each connection sends with and puts it back on the replies, for Wi-Fi to use. They reach your router in the order your provider sends them.'}
+                ? tx('priorities', 'priorityOverview.theRouterCouldntSetUpPuttingThe')
+                : tx('priorities', 'priorityOverview.theRouterNotesTheMarkEachConnection')}
         </p>
         <dl className="divide-y">
           {flags.map(([label, value]) => (
             <div key={label} className="flex items-baseline justify-between gap-3 py-2">
               <dt className="text-muted-foreground">{label}</dt>
-              <dd className="font-medium">{value === true ? 'On' : value === false ? 'Off' : 'Unknown'}</dd>
+              <dd className="font-medium">
+                {value === true
+                  ? tx('priorities', 'priorityOverview.on')
+                  : value === false
+                    ? tx('priorities', 'priorityActivity.off')
+                    : tx('priorities', 'priorityCompare.unknown')}
+              </dd>
             </div>
           ))}
         </dl>
         <p>
           {ethernet
-            ? 'Ethernet has no Wi-Fi category. Local transfers bypass the internet queues.'
-            : 'If ' +
-              output.code +
-              ' reaches the access point unchanged, expect ' +
-              [...new Set((maps && maps.length > 0 ? maps : ['']).map((map) => lookup(output.dscp, map)))].join(' / ') +
-              '. Airtime and the device’s own transmissions can differ.'}
+            ? tx('priorities', 'priorityOverview.ethernetHasNoWiFiCategoryLocal')
+            : tx('priorities', 'priorityOverview.expectedQueue', {
+                code: output.code,
+                queues: [...new Set((maps && maps.length > 0 ? maps : ['']).map((map) => lookup(output.dscp, map)))].join(' / '),
+              })}
         </p>
       </section>
       <p className="text-xs text-muted-foreground">
-        Previewing a network leaves your settings unchanged. Rules, alerts and transfer detection use router processing time when
-        enabled.
+        {tx('priorities', 'priorityOverview.previewingANetworkLeavesYourSettingsUnchanged')}
       </p>
     </div>
   );
@@ -339,14 +369,20 @@ function Explanation({ priority, data }: { priority: Priority; data: PriorityDat
   const { tin } = priorityMap[priority];
   const peer = priorities.find((key) => key !== priority && priorityMap[key].tin === tin);
   const categories = wifiQueues(priority, maps);
-  const others = priorities.filter((key) => key !== priority && wifiQueues(key, maps).join() === categories.join()).map(title);
+  const others = priorities
+    .filter((key) => key !== priority && wifiQueues(key, maps).join() === categories.join())
+    .map(priorityLabel);
   const share = classShare[tin];
   const speeds =
     share && shaping
       ? (['downloadMbit', 'uploadMbit'] as const).flatMap((key) => {
           const mbit = Number(line[key]);
           return Number.isFinite(mbit) && mbit > 0
-            ? [formatBitrate(mbit * 1e6 * share.fraction) + (key === 'downloadMbit' ? ' down' : ' up')]
+            ? [
+                tx('priorities', key === 'downloadMbit' ? 'priorityOverview.downSpeed' : 'priorityOverview.upSpeed', {
+                  rate: formatBitrate(mbit * 1e6 * share.fraction),
+                }),
+              ]
             : [];
         })
       : [];
@@ -354,30 +390,36 @@ function Explanation({ priority, data }: { priority: Priority; data: PriorityDat
     <div role="status" className="grid gap-1">
       <p className="font-medium">
         {shaping &&
-          title(priority) +
-            (peer !== undefined ? ' shares the top internet class with ' + title(peer) : ' has its own internet class') +
+          priorityLabel(priority) +
+            (peer !== undefined
+              ? tx('priorities', 'priorityOverview.sharesTheTopInternetClassWith') + priorityLabel(peer)
+              : tx('priorities', 'priorityOverview.hasItsOwnInternetClass')) +
             '. '}
         {ethernet
-          ? 'Ethernet has no Wi-Fi category.'
+          ? tx('priorities', 'priorityOrder.ethernetHasNoWiFiCategory')
           : categories.length > 1
-            ? 'Wi-Fi priority varies by network.'
+            ? tx('priorities', 'priorityOverview.wiFiPriorityVariesByNetwork')
             : categories[0] === 'Custom map'
-              ? 'Wi-Fi priority is unknown.'
+              ? tx('priorities', 'priorityOverview.wiFiPriorityIsUnknown')
               : others.length > 0
-                ? 'On Wi-Fi' + (shaping ? ' it' : ', ' + title(priority)) + ' shares a queue with ' + others.join(' and ') + '.'
-                : 'Wi-Fi uses ' + String(categories[0]) + '.'}
+                ? tx('priorities', 'priorityOverview.onWiFi') +
+                  (shaping ? tx('priorities', 'priorityOverview.it') : ', ' + priorityLabel(priority)) +
+                  tx('priorities', 'priorityOverview.sharesAQueueWith') +
+                  listText(others) +
+                  '.'
+                : tx('priorities', 'priorityOverview.wiFiUses') + queueName(categories[0] ?? 'Custom map') + '.'}
       </p>
       <p className="text-xs text-muted-foreground tabular">
         {!shaping
-          ? 'Your internet connection has no classes while Smart Queue is off. The bars show where Smart Queue would put this traffic.'
+          ? tx('priorities', 'priorityOverview.yourInternetConnectionHasNoClassesWhile')
           : tin === 0
-            ? 'Background waits behind everything else but keeps a small share of a busy line.'
+            ? tx('priorities', 'priorityOverview.backgroundWaitsBehindEverythingElseButKeeps')
             : !share
-              ? 'Normal uses whatever the classes above it leave free.'
+              ? tx('priorities', 'priorityOverview.normalUsesWhateverTheClassesAboveIt')
               : classNames[tin] +
-                ' keeps priority up to ' +
+                tx('priorities', 'priorityOverview.keepsPriorityUpTo') +
                 String(share.fraction * 100) +
-                '% of the line' +
+                tx('priorities', 'priorityOverview.ofTheLine') +
                 (speeds.length > 0 ? ' · ' + speeds.join(' · ') : '')}
       </p>
     </div>
@@ -427,44 +469,66 @@ function RunningNow({
   const shaping = data.sqm.form.enabled;
   const active = isOn(saved);
   const restored = active ? lan.status?.restored : undefined;
-  const state = lan.changed ? 'Changed' : lan.status?.classifier_state;
+  const state = lan.status?.classifier_state;
   const count = saved.custom ? saved.rules.filter((r) => r.enabled).length : saved.rules.length;
   const apMaps = new Set(aps.map((ap) => ap.map)).size;
-  const status = !active ? 'Paused' : state !== undefined ? title(state) : lan.state === 'Ready' ? 'Status unknown' : lan.state;
+  const status = !active
+    ? tx('priorities', 'priorityOverview.paused')
+    : lan.changed
+      ? tx('priorities', 'priorityOverview.changed')
+      : state === 'active'
+        ? tx('priorities', 'priorityMatch.active')
+        : state === 'off'
+          ? tx('priorities', 'priorityActivity.off')
+          : state === 'uncertain'
+            ? tx('priorities', 'priorityMatch.uncertain')
+            : lan.state === 'Ready'
+              ? tx('priorities', 'priorityOverview.statusUnknown')
+              : readStateLabel(lan.state);
   return (
     <Card aria-labelledby="priority-now" className="@container/now gap-0 py-0">
       <CardTitle id="priority-now" className="border-b px-5 pt-4 pb-3">
-        Running now
+        {tx('priorities', 'priorityOverview.runningNow')}
       </CardTitle>
       <CardContent className="grid grid-cols-1 divide-y px-4 text-sm @min-[40rem]/now:grid-cols-3 @min-[40rem]/now:divide-x @min-[40rem]/now:divide-y-0 @min-[40rem]/now:px-0 [&_button]:h-auto [&_button]:min-h-8 [&_button]:justify-start [&_button]:gap-0.5 [&_button]:px-0 [&_button]:text-xs [&>section]:flex [&>section]:min-w-0 [&>section]:flex-col [&>section]:gap-2 [&>section]:py-3 @min-[40rem]/now:[&>section]:px-4 @min-[55rem]/overview:[&>section]:py-4">
         <section>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="flex items-center gap-2 font-medium">
-              <NetworkIcon className="size-4 text-muted-foreground" aria-hidden /> LAN rules
+              <NetworkIcon className="size-4 text-muted-foreground" aria-hidden /> {tx('priorities', 'priorityOverview.lANRules')}
             </h3>
-            <Badge variant={status === 'Active' ? 'success' : lan.changed || state === 'uncertain' ? 'warning' : 'secondary'}>
+            <Badge
+              variant={
+                active && !lan.changed && state === 'active'
+                  ? 'success'
+                  : lan.changed || state === 'uncertain'
+                    ? 'warning'
+                    : 'secondary'
+              }
+            >
               {status}
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            {saved.automatic && 'Automatic on · '}
-            {count} {count === 1 ? 'rule' : 'rules'} {saved.custom ? 'enabled' : 'saved'}
-            {!saved.custom && saved.rules.length > 0 && ' · Custom rules paused'}
+            {saved.automatic && tx('priorities', 'priorityOverview.automaticOn')}
+            {count} {tx('priorities', 'presetDialog.ruleWord', { count })}{' '}
+            {saved.custom ? tx('priorities', 'priorityOverview.enabled') : tx('priorities', 'priorityOverview.saved')}
+            {!saved.custom && saved.rules.length > 0 && tx('priorities', 'priorityOverview.customRulesPaused')}
           </p>
           <div className="mt-auto flex flex-wrap gap-x-4">
             <Button type="button" variant="link" aria-haspopup="dialog" onClick={eligible}>
-              Eligible networks <ChevronRightIcon />
+              {tx('priorities', 'priorityOverview.eligibleNetworks')} <ChevronRightIcon />
             </Button>
             {(values.automatic || values.custom) && (
               <Button type="button" variant="link" aria-haspopup="dialog" onClick={trust}>
-                Device trust and alerts <ChevronRightIcon />
+                {tx('priorities', 'priorityOverview.deviceTrustAndAlerts')} <ChevronRightIcon />
               </Button>
             )}
           </div>
         </section>
-        <section aria-label="Internet queues">
+        <section aria-label={tx('priorities', 'priorityOverview.internetQueues')}>
           <h3 className="flex min-h-6 items-center gap-2 font-medium">
-            <GlobeIcon className="size-4 text-muted-foreground" aria-hidden /> Internet queues
+            <GlobeIcon className="size-4 text-muted-foreground" aria-hidden />{' '}
+            {tx('priorities', 'priorityOverview.internetQueues')}
           </h3>
           {shaping ? (
             <dl className="grid grid-cols-2 gap-2 text-xs tabular @min-[40rem]/now:grid-cols-1">
@@ -480,7 +544,7 @@ function RunningNow({
                   >
                     <dt className="flex items-center gap-1.5 text-muted-foreground">
                       <Icon aria-hidden className="size-4" />
-                      {side}
+                      {sideLabel(side)}
                     </dt>
                     <dd className="text-sm font-medium @min-[40rem]/now:text-xs">{mode}</dd>
                     {detail !== mode ? (
@@ -493,42 +557,49 @@ function RunningNow({
               })}
             </dl>
           ) : (
-            <p className="text-xs text-muted-foreground">Smart Queue is off. Nothing sorts by mark here.</p>
+            <p className="text-xs text-muted-foreground">{tx('priorities', 'priorityOverview.smartQueueIsOffNothingSortsBy')}</p>
           )}
           <Button variant="link" type="button" className="mt-auto" onClick={shaping ? settings : setup}>
-            {shaping ? 'Queue settings' : 'Set up Smart Queue'} <ChevronRightIcon />
+            {shaping ? tx('priorities', 'priorityDashboard.queueSettings') : tx('priorities', 'priorityOverview.setUpSmartQueue')}{' '}
+            <ChevronRightIcon />
           </Button>
         </section>
         <section>
           <h3 className="flex min-h-6 items-center gap-2 font-medium">
-            <WifiIcon className="size-4 text-muted-foreground" aria-hidden /> Wi-Fi to devices
+            <WifiIcon className="size-4 text-muted-foreground" aria-hidden /> {tx('priorities', 'priorityOverview.wiFiToDevices')}
           </h3>
           <p className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
-            <span>{mapIssue ?? String(aps.length) + (aps.length === 1 ? ' network' : ' networks')}</span>
+            <span>
+              {mapIssue ??
+                String(aps.length) +
+                  (aps.length === 1
+                    ? tx('priorities', 'priorityOverview.network')
+                    : tx('priorities', 'priorityOverview.networks'))}
+            </span>
             <span aria-hidden>·</span>
             <span>
               {mapIssue !== undefined || aps.length === 0
-                ? 'Default map shown'
+                ? tx('priorities', 'priorityOverview.defaultMapShown')
                 : apMaps > 1
-                  ? String(apMaps) + ' configured maps'
+                  ? String(apMaps) + tx('priorities', 'priorityOverview.configuredMaps')
                   : aps[0]?.map === 'unknown'
-                    ? 'Unknown map'
+                    ? tx('priorities', 'priorityOverview.unknownMap')
                     : aps.length === 1
-                      ? 'Configured access point'
-                      : 'Same map'}
+                      ? tx('priorities', 'priorityOverview.configuredAccessPoint')
+                      : tx('priorities', 'priorityOverview.sameMap')}
             </span>
           </p>
           {restored !== undefined && restored !== null && (
             <p className="text-xs text-muted-foreground">
               {restored === 'nowhere'
-                ? 'Downloads don’t get their mark back.'
+                ? tx('priorities', 'priorityOverview.downloadsDontGetTheirMarkBack')
                 : restored === 'retrying'
-                  ? 'Downloads don’t get their mark back yet.'
-                  : 'Downloads get their connection’s mark back.'}
+                  ? tx('priorities', 'priorityOverview.downloadsDontGetTheirMarkBackYet')
+                  : tx('priorities', 'priorityOverview.downloadsGetTheirConnectionsMarkBack')}
             </p>
           )}
           <Button type="button" variant="link" className="mt-auto" aria-haspopup="dialog" onClick={networks}>
-            View networks <ChevronRightIcon />
+            {tx('priorities', 'priorityOverview.viewNetworks')} <ChevronRightIcon />
           </Button>
         </section>
       </CardContent>
@@ -554,16 +625,26 @@ export function PriorityOverview(props: OverviewProps): ReactElement {
   const network = aps.find((ap) => ap.iface === iface);
   const diffserv = directions.every((side) => queueLabel(data.sqm, readings.queues, side) === 'Diffserv4');
   const hasMatches = isOn(saved);
-  const items: TabItem<PriorityView>[] = [{ id: 'map', label: tabLabel('Priority map', 'Map') }];
-  if (shaping) items.push({ id: 'activity', label: tabLabel('Priority activity', 'Queues') });
-  if (hasMatches) items.push({ id: 'matches', label: tabLabel('Match activity', 'Matches') });
+  const items: TabItem<PriorityView>[] = [
+    { id: 'map', label: tabLabel(tx('priorities', 'priorityOverview.priorityMap'), tx('priorities', 'priorityOverview.map')) },
+  ];
+  if (shaping)
+    items.push({
+      id: 'activity',
+      label: tabLabel(tx('priorities', 'priorityOverview.priorityActivity'), tx('priorities', 'priorityOverview.queues')),
+    });
+  if (hasMatches)
+    items.push({
+      id: 'matches',
+      label: tabLabel(tx('priorities', 'priorityOverview.matchActivity'), tx('priorities', 'priorityOverview.matches')),
+    });
   const current = items.some(({ id }) => id === view) ? view : 'map';
   return (
     <div id="priority-details" className="@container/overview">
       <div className="grid min-w-0 grid-cols-1 items-start gap-4 @min-[55rem]/overview:grid-cols-[minmax(0,1fr)_minmax(17rem,28%)]">
         <Card className="@container/monitor gap-0 pt-4">
           <Tabs<PriorityView>
-            label="Priority details"
+            label={tx('priorities', 'priorityOverview.priorityDetails')}
             prefix="priority"
             value={current}
             onChange={changeView}
@@ -575,13 +656,13 @@ export function PriorityOverview(props: OverviewProps): ReactElement {
               <div className="grid min-w-0 grid-cols-1 gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="font-semibold">What gets priority</h2>
+                    <h2 className="font-semibold">{tx('priorities', 'priorityOverview.whatGetsPriority')}</h2>
                     <p className="text-xs text-muted-foreground">
                       {diffserv
-                        ? 'Select a traffic type to compare queues.'
+                        ? tx('priorities', 'priorityOverview.selectATrafficTypeToCompareQueues')
                         : shaping
-                          ? 'Preview how traffic would queue with priorities on.'
-                          : 'Select a traffic type to see its mark and Wi-Fi queue.'}
+                          ? tx('priorities', 'priorityOverview.previewHowTrafficWouldQueueWithPriorities')
+                          : tx('priorities', 'priorityOverview.selectATrafficTypeToSeeIts')}
                     </p>
                   </div>
                   <Select
@@ -592,16 +673,20 @@ export function PriorityOverview(props: OverviewProps): ReactElement {
                   >
                     <SelectTrigger
                       id="priority-network"
-                      aria-label="Delivery to device"
+                      aria-label={tx('priorities', 'priorityOverview.deliveryToDevice')}
                       className="w-full max-w-full @min-[27rem]:w-auto @min-[27rem]:max-w-[54%]"
                     >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="compare">
-                        {aps.length > 1 ? 'Compare networks' : aps.length === 1 ? 'Wi-Fi network' : 'Wi-Fi default'}
+                        {aps.length > 1
+                          ? tx('priorities', 'priorityOverview.compareNetworks')
+                          : aps.length === 1
+                            ? tx('priorities', 'priorityOverview.wiFiNetwork')
+                            : tx('priorities', 'priorityOrder.wiFiDefault')}
                       </SelectItem>
-                      <SelectItem value="ethernet">Ethernet</SelectItem>
+                      <SelectItem value="ethernet">{tx('priorities', 'priorityCheck.ethernet')}</SelectItem>
                       {aps.map((ap) => (
                         <SelectItem key={ap.iface} value={'ap-' + ap.iface}>
                           {apName(ap)}
@@ -621,7 +706,7 @@ export function PriorityOverview(props: OverviewProps): ReactElement {
                         filter(priority);
                       }}
                     >
-                      Show {title(priority)} rules <ChevronRightIcon />
+                      {tx('priorities', 'priorityOverview.showRulesOf', { name: priorityLabel(priority) })} <ChevronRightIcon />
                     </Button>
                   )}
                   {shaping && (
@@ -634,9 +719,11 @@ export function PriorityOverview(props: OverviewProps): ReactElement {
                       }}
                     >
                       {directions.every((side) => readings.queues.lines[side]?.mode === 'besteffort') ? (
-                        'View queue activity'
+                        tx('priorities', 'priorityOverview.viewQueueActivity')
                       ) : (
-                        <>View {classNames[output.tin]} activity</>
+                        <>
+                          <T ns="priorities" k="priorityOverview.viewActivity" values={{ value: classNames[output.tin] }} />
+                        </>
                       )}{' '}
                       <ChevronRightIcon />
                     </Button>
@@ -650,7 +737,7 @@ export function PriorityOverview(props: OverviewProps): ReactElement {
                       show('guide');
                     }}
                   >
-                    <CircleHelpIcon aria-hidden /> DSCP guide and lookup
+                    <CircleHelpIcon aria-hidden /> {tx('priorities', 'priorityOverview.dSCPGuideAndLookup')}
                   </Button>
                 </div>
               </div>

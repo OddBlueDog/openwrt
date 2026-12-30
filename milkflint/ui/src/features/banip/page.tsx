@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Security → banIP: blocking addresses known for attacks (banIP's feeds),
 // countries and networks, and your own allowlist and blocklist, at the
 // router's firewall. The status at the top (with its lookup and the day of
@@ -34,9 +35,24 @@ import { LicenseCard } from './license-card';
 
 type TabId = 'protection' | 'lists' | 'activity';
 const TABS: { id: TabId; label: string }[] = [
-  { id: 'protection', label: 'Protection' },
-  { id: 'lists', label: 'Your lists' },
-  { id: 'activity', label: 'Activity' },
+  {
+    id: 'protection',
+    get label(): string {
+      return tx('banip', 'page.tab.protection');
+    },
+  },
+  {
+    id: 'lists',
+    get label(): string {
+      return tx('banip', 'page.tab.lists');
+    },
+  },
+  {
+    id: 'activity',
+    get label(): string {
+      return tx('banip', 'page.tab.activity');
+    },
+  },
 ];
 
 export function BanipPage(): ReactElement {
@@ -78,7 +94,7 @@ export function BanipPage(): ReactElement {
   const header = (
     <PageHeader
       title="banIP"
-      description="Blocks connections from addresses known for attacks, and to the ones your devices should never reach, at the router."
+      description={tx('banip', 'page.description')}
       actions={
         c?.installed === true && c.mode !== 'ap' ? (
           <Button
@@ -88,7 +104,7 @@ export function BanipPage(): ReactElement {
               setAdvanced(true);
             }}
           >
-            <SlidersHorizontalIcon /> Advanced
+            <SlidersHorizontalIcon /> {tx('banip', 'page.advanced')}
           </Button>
         ) : undefined
       }
@@ -119,15 +135,12 @@ export function BanipPage(): ReactElement {
         {header}
         <Alert>
           <PackageXIcon />
-          <AlertTitle>Not in this firmware</AlertTitle>
+          <AlertTitle>{tx('banip', 'page.missing.title')}</AlertTitle>
           <AlertDescription>
-            <p>
-              banIP’s package isn’t installed on this router. MilkFlint’s images include it, off until you turn it on: install the
-              newest release to get it.
-            </p>
+            <p>{tx('banip', 'page.missing.body')}</p>
             <Button size="sm" variant="outline" className="mt-2" asChild>
               <Link {...pageLink('upgrade')}>
-                <ArrowUpCircleIcon /> Upgrade
+                <ArrowUpCircleIcon /> {tx('banip', 'page.missing.upgrade')}
               </Link>
             </Button>
           </AlertDescription>
@@ -143,7 +156,7 @@ export function BanipPage(): ReactElement {
   const empty = plainFeeds(c.options ?? {}).length === 0 && (c.options?.['ban_feed'] ?? []).length === 0;
   const toggle = (on: boolean): void => {
     if (!on) {
-      run('toggle', () => enableBanip(false), 'banIP is off: nothing is blocked, and its rules are gone.');
+      run('toggle', () => enableBanip(false), tx('banip', 'page.applied.off'));
       return;
     }
     // a preset card picked under Protection and not saved yet wins; with nothing chosen at all, Recommended
@@ -163,9 +176,7 @@ export function BanipPage(): ReactElement {
         }
         await enableBanip(true);
       },
-      title !== undefined
-        ? `banIP is on, with the ${title} lists: it’s downloading and loading them now.`
-        : 'banIP is on: it’s loading the lists now.',
+      title !== undefined ? tx('banip', 'page.banIPIsOnWithTheListsIts', { title }) : tx('banip', 'page.applied.on'),
     );
   };
 
@@ -177,17 +188,14 @@ export function BanipPage(): ReactElement {
         {c.mode === 'ap' && (
           <Alert variant="info">
             <InfoIcon />
-            <AlertTitle>Not used in access point mode</AlertTitle>
+            <AlertTitle>{tx('banip', 'page.ap.title')}</AlertTitle>
             <AlertDescription>
-              <p>
-                Another router faces the internet and filters what reaches your network, so banIP stays off here. Run it on that
-                router.
-              </p>
+              <p>{tx('banip', 'page.ap.body')}</p>
               <Link
                 {...pageLink('mode')}
                 className="mt-1 inline-flex w-fit items-center gap-0.5 font-medium link underline-offset-4"
               >
-                Operating mode
+                {tx('banip', 'page.ap.mode')}
                 <ChevronRightIcon className="size-4" />
               </Link>
             </AlertDescription>
@@ -200,14 +208,10 @@ export function BanipPage(): ReactElement {
           nothingChosen={empty}
           onToggle={toggle}
           onUpdate={() => {
-            run(
-              'update',
-              () => runAction('reload'),
-              'Updating: banIP downloads every list again, then loads the ones that changed.',
-            );
+            run('update', () => runAction('reload'), tx('banip', 'page.applied.updating'));
           }}
           onRestart={() => {
-            run('restart', () => runAction('restart'), 'Starting banIP again.');
+            run('restart', () => runAction('restart'), tx('banip', 'page.applied.restarting'));
           }}
           onChanged={() => {
             status.refresh();
@@ -230,9 +234,9 @@ export function BanipPage(): ReactElement {
         )}
         <PackageUpdatesCard
           name="banip"
-          title="Updates"
-          notes="New banIP versions reach this card after MilkFlint has tested them with this page."
-          backNote="Your settings stay as they are."
+          title={tx('banip', 'protection.updates.title')}
+          notes={tx('banip', 'page.notes')}
+          backNote={tx('banip', 'page.backNote')}
           onInstalled={reload}
         />
         <LicenseCard s={s} />
@@ -249,7 +253,7 @@ export function BanipPage(): ReactElement {
             run(
               'advanced',
               () => saveOptions(changes),
-              c.enabled === true ? 'Saved. banIP restarts with them, keeping the lists it has.' : 'Saved.',
+              c.enabled === true ? tx('banip', 'page.applied.savedRestarts') : tx('banip', 'page.applied.saved'),
             );
           }}
         />

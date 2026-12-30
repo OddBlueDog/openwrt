@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import { getIwinfo, getWirelessStatus } from '@/lib/api/wireless';
 import { call } from '@/lib/ubus';
@@ -73,7 +74,9 @@ export async function startScan(phys: readonly string[]): Promise<void> {
     z.object({ started: z.boolean().optional(), error: z.string().optional() }),
   );
   if (res.error !== undefined)
-    throw new Error(res.error === 'busy' ? 'A scan is already running.' : `The router refused the scan (${res.error}).`);
+    throw new Error(
+      res.error === 'busy' ? tx('wifi-scan', 'error.busy') : tx('wifi-scan', 'error.refused', { error: res.error }),
+    );
 }
 
 /** The last scan: running, or what it found. */

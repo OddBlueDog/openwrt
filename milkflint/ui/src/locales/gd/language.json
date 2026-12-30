@@ -1,0 +1,18 @@
+{
+  "choose.title": "Cànan an rùtair seo",
+  "choose.description": "Chì thu na duilleagan seo sa chànan a thaghas tu an-seo air gach uidheam. Le ‘Fèin-obrachail’, cleachdaidh gach uidheam cànan a bhrabhsair fhèin ma tha an cànan sin air an liosta.",
+  "choose.label": "Cànan",
+  "auto.label": "Fèin-obrachail",
+  "auto.hint": "Cànan brabhsair gach uidheim. Air an uidheam seo: {name}.",
+  "partial": "{share, number, percent} air eadar-theangachadh. Nochdaidh an còrr sa Bheurla.",
+  "luci.title": "LuCI",
+  "luci.description": "Cleachdaidh na roghainnean adhartach ann an LuCI an cànan seo ma tha e ri fhaighinn ann an LuCI. ’S urrainn dhut pacaidean cànain LuCI a chur ris le manaidsear nam pacaidean.",
+  "luci.following": "Tha LuCI ann an {name}.",
+  "luci.auto": "Seallaidh LuCI cànan gach brabhsair, o na pacaidean a tha aige: {list}.",
+  "luci.autoNone": "Chan eil pacaid cànain aig LuCI, mar sin seallaidh e Beurla.",
+  "luci.missing": "Chan eil pacaid {name} aig LuCI, mar sin seallaidh e Beurla. Gus tè a chur ris, ruith <code>apk update && apk add luci-i18n-base-{pack}</code> air an rùtar, an uairsin tagh {name} an-seo a-rithist.",
+  "luci.none": "Chan eil eadar-theangachadh {name} aig LuCI, mar sin seallaidh e Beurla.",
+  "about.title": "Mu na h-eadar-theangachaidhean",
+  "about.body": "Chaidh an eadar-aghaidh a sgrìobhadh sa Bheurla an toiseach. Chleachd sinn inntleachd fhuadain agus eadar-theangachadh le inneal airson nan cànanan eile. Tha fàilte air ceartachaidhean. Nochdaidh teacsa nach deach eadar-theangachadh fhathast sa Bheurla.",
+  "error.notSaved": "Cha do shàbhail an rùtar an cànan ({error})."
+}

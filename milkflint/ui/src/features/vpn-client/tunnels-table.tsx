@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The tunnels, highest first: a device two of them name goes through the
 // higher one. Each row moves up and down and switches on and off at once (as
 // the firewall's rules do), and opens its sheet to edit.
@@ -41,8 +42,8 @@ function MoveButtons({ r, count, actions }: { r: Row; count: number; actions: Tu
         variant="ghost"
         size="icon"
         className="size-8 text-muted-foreground hover:text-foreground"
-        aria-label={`Move ${name} up`}
-        title="Move up"
+        aria-label={tx('vpn-client', 'tunnelsTable.moveUp', { name })}
+        title={tx('vpn-client', 'tunnelsTable.moveUp2')}
         disabled={r.index === 0 || actions.busy}
         onClick={() => {
           actions.move(r.t, -1);
@@ -54,8 +55,8 @@ function MoveButtons({ r, count, actions }: { r: Row; count: number; actions: Tu
         variant="ghost"
         size="icon"
         className="size-8 text-muted-foreground hover:text-foreground"
-        aria-label={`Move ${name} down`}
-        title="Move down"
+        aria-label={tx('vpn-client', 'tunnelsTable.moveDown', { name })}
+        title={tx('vpn-client', 'tunnelsTable.moveDown2')}
         disabled={r.index === count - 1 || actions.busy}
         onClick={() => {
           actions.move(r.t, 1);
@@ -71,7 +72,7 @@ function OnSwitch({ r, actions }: { r: Row; actions: TunnelActions }): ReactElem
   return (
     <Switch
       checked={r.t.enabled}
-      aria-label={`${labelOf(r.t)} on`}
+      aria-label={tx('vpn-client', 'tunnelsTable.on', { value: labelOf(r.t) })}
       disabled={actions.busy}
       onCheckedChange={(v) => {
         actions.toggle(r.t, v);
@@ -86,8 +87,8 @@ function EditButton({ r, actions }: { r: Row; actions: TunnelActions }): ReactEl
       variant="ghost"
       size="icon"
       className="size-8 text-muted-foreground hover:text-foreground"
-      aria-label={`Edit ${labelOf(r.t)}`}
-      title="Edit"
+      aria-label={tx('vpn-client', 'tunnelsTable.edit', { value: labelOf(r.t) })}
+      title={tx('vpn-client', 'tunnelsTable.edit2')}
       onClick={() => {
         actions.open(r.t);
       }}
@@ -102,7 +103,7 @@ function NameCell({ t }: { t: TunnelForm }): ReactElement {
     <span className="flex min-w-0 flex-col">
       <span className="truncate font-medium">{labelOf(t)}</span>
       <span className="truncate text-xs text-muted-foreground">
-        {kindName(t.kind)} · <span className="font-mono">{serverText(t)}</span>
+        {kindName(t)} · <span className="font-mono">{serverText(t)}</span>
       </span>
     </span>
   );
@@ -112,7 +113,7 @@ function WhoCell({ t, tunnels, data }: { t: TunnelForm; tunnels: readonly Tunnel
   const taken = takenText(tunnels, t);
   return (
     <span className="flex min-w-0 flex-col">
-      <span className="line-clamp-2">{t.enabled ? whoSummary(t, data) : 'No one while it’s off'}</span>
+      <span className="line-clamp-2">{t.enabled ? whoSummary(t, data) : tx('vpn-client', 'tunnelsTable.noOneWhileItsOff')}</span>
       {taken !== undefined && <span className="text-xs text-muted-foreground">{taken}</span>}
     </span>
   );
@@ -145,13 +146,13 @@ export function TunnelsTable({
   const rows: Row[] = tunnels.map((t, index) => ({
     t,
     index,
-    live: lives.get(t.name) ?? { tone: 'off', word: 'Off', text: '' },
+    live: lives.get(t.name) ?? { tone: 'off', word: tx('vpn-client', 'conn.off.badge'), text: '' },
   }));
   const count = rows.length;
   // one tunnel has no order to change
   const order: Column<Row>[] = [
     {
-      label: 'Order',
+      label: tx('vpn-client', 'tunnelsTable.order'),
       className: 'w-24',
       cell: (r) => (
         <span className="flex items-center gap-1">
@@ -163,19 +164,24 @@ export function TunnelsTable({
   ];
   const columns: Column<Row>[] = [
     ...(count > 1 ? order : []),
-    { label: 'Tunnel', className: 'max-w-72', cell: (r) => <NameCell t={r.t} /> },
+    { label: tx('vpn-client', 'tunnelsTable.tunnel'), className: 'max-w-72', cell: (r) => <NameCell t={r.t} /> },
     {
-      label: 'Who uses it',
+      label: tx('vpn-client', 'whoCard.title'),
       className: 'max-w-64 text-sm',
       cell: (r) => <WhoCell t={r.t} tunnels={tunnels} data={data} />,
     },
-    { label: 'State', cell: (r) => <StateCell live={r.live} /> },
-    { label: 'On', className: 'w-14', cell: (r) => <OnSwitch r={r} actions={actions} /> },
-    { label: 'Edit', className: 'w-12 py-1 text-right', hidden: true, cell: (r) => <EditButton r={r} actions={actions} /> },
+    { label: tx('vpn-client', 'tunnelsTable.state'), cell: (r) => <StateCell live={r.live} /> },
+    { label: tx('vpn-client', 'answer.kill.on'), className: 'w-14', cell: (r) => <OnSwitch r={r} actions={actions} /> },
+    {
+      label: tx('vpn-client', 'tunnelsTable.edit2'),
+      className: 'w-12 py-1 text-right',
+      hidden: true,
+      cell: (r) => <EditButton r={r} actions={actions} />,
+    },
   ];
   return (
     <DataTable
-      label="VPN tunnels, highest first"
+      label={tx('vpn-client', 'tunnelsTable.vPNTunnelsHighestFirst')}
       columns={columns}
       rows={rows}
       rowKey={(r) => r.t.name}

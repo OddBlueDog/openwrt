@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 // Radar detection (DFS) on the 5 GHz band. Some 5 GHz channels are shared
 // with weather and military radar: before using one the router listens for
 // radar (a minute, longer on weather radar channels), and when it hears any
@@ -52,8 +55,8 @@ function blockOfEvent(ev: RadarEvent): { block: number[]; width: number } | unde
 
 function where(ev: RadarEvent): string {
   const b = blockOfEvent(ev);
-  if (b === undefined) return 'the channel';
-  return `${describeChannels(b.block)}${b.width > 20 ? ` (${String(b.width)} MHz)` : ''}`;
+  if (b === undefined) return tx('wifi', 'radar.where.unknown');
+  return `${describeChannels(b.block)}${b.width > 20 ? tx('wifi', 'radar.mHz', { width: String(b.width) }) : ''}`;
 }
 
 /**
@@ -63,7 +66,7 @@ function where(ev: RadarEvent): string {
  */
 function offLimits(ev: RadarEvent, dfs: ReadonlySet<number>): string {
   const hit = (blockOfEvent(ev)?.block ?? []).filter((c) => dfs.has(c));
-  return hit.length > 0 ? describeChannels(hit) : 'its radar channels';
+  return hit.length > 0 ? describeChannels(hit) : tx('wifi', 'radar.offLimits.unknown');
 }
 
 interface Row {
@@ -91,21 +94,26 @@ function rowsOf(events: readonly RadarEvent[], dfs: ReadonlySet<number>): Row[] 
         rows.push({
           ms: ev.ms,
           kind: 'info',
-          text: `Radar check started on ${where(ev)}${f.cac_time === undefined ? '' : `, ${f.cac_time.replace(/s$/, ' s')}`}`,
+          text: tx('wifi', 'radar.radarCheckStartedOn', {
+            value: where(ev),
+            value2: f.cac_time === undefined ? '' : `, ${f.cac_time.replace(/s$/, ' s')}`,
+          }),
         });
         break;
       case 'CAC-COMPLETED':
-        if (f.success === '1') rows.push({ ms: ev.ms, kind: 'ok', text: `No radar heard: ${where(ev)} in use` });
+        if (f.success === '1')
+          rows.push({ ms: ev.ms, kind: 'ok', text: tx('wifi', 'radar.noRadarHeardInUse', { value: where(ev) }) });
         else if (f.radar_detected === '1')
-          rows.push({ ms: ev.ms, kind: 'radar', text: `Radar heard during the check of ${where(ev)}` });
-        else rows.push({ ms: ev.ms, kind: 'stopped', text: `The radar check of ${where(ev)} didn’t finish` });
+          rows.push({ ms: ev.ms, kind: 'radar', text: tx('wifi', 'radar.radarHeardDuringTheCheckOf', { value: where(ev) }) });
+        else
+          rows.push({ ms: ev.ms, kind: 'stopped', text: tx('wifi', 'radar.theRadarCheckOfDidntFinish', { value: where(ev) }) });
         break;
       case 'LEFT':
         if (f.state !== 'ENABLED' && prev === 'CAC-START')
           rows.push({
             ms: ev.ms,
             kind: 'stopped',
-            text: 'The radar check stopped before it finished: the settings were reloaded, or the network stopped',
+            text: tx('wifi', 'radar.log.cacStopped'),
           });
         break;
       case 'RADAR-DETECTED':
@@ -114,43 +122,58 @@ function rowsOf(events: readonly RadarEvent[], dfs: ReadonlySet<number>): Row[] 
           kind: 'radar',
           text:
             f.scan === '1'
-              ? `Radar heard during a radar scan of ${where(ev)}, ${f.after ?? '?'} s in: ${offLimits(ev, dfs)} off limits for 30 minutes`
-              : `Radar heard while on ${where(ev)}: ${offLimits(ev, dfs)} off limits for 30 minutes`,
+              ? tx('wifi', 'radar.radarHeardDuringARadarScanOf', {
+                  value: where(ev),
+                  value2: f.after ?? '?',
+                  value3: offLimits(ev, dfs),
+                })
+              : tx('wifi', 'radar.radarHeardWhileOnOffLimitsFor', { value: where(ev), value2: offLimits(ev, dfs) }),
         });
         break;
       case 'SCAN-START':
         rows.push({
           ms: ev.ms,
           kind: 'info',
-          text: `Radar scan of ${where(ev)} started, ${f.seconds ?? '?'} s (5 GHz off meanwhile)`,
+          text: tx('wifi', 'radar.radarScanOfStartedS5GHz', { value: where(ev), value2: f.seconds ?? '?' }),
         });
         break;
       case 'SCAN-END':
-        if (f.reason === 'watchdog')
-          rows.push({ ms: ev.ms, kind: 'stopped', text: 'The radar scan stopped unexpectedly; its watchdog brought 5 GHz back' });
+        if (f.reason === 'watchdog') rows.push({ ms: ev.ms, kind: 'stopped', text: tx('wifi', 'radar.log.scanWatchdog') });
         else if (f.result === 'clear')
-          rows.push({ ms: ev.ms, kind: 'ok', text: `Radar scan of ${where(ev)}: no radar heard in ${f.listened ?? '?'} s` });
+          rows.push({
+            ms: ev.ms,
+            kind: 'ok',
+            text: tx('wifi', 'radar.radarScanOfNoRadarHeardIn', { value: where(ev), value2: f.listened ?? '?' }),
+          });
         else if (f.result === 'stopped')
-          rows.push({ ms: ev.ms, kind: 'stopped', text: `Radar scan of ${where(ev)} stopped after ${f.listened ?? '?'} s` });
+          rows.push({
+            ms: ev.ms,
+            kind: 'stopped',
+            text: tx('wifi', 'radar.radarScanOfStoppedAfterS', { value: where(ev), value2: f.listened ?? '?' }),
+          });
         break;
       case 'NEW-CHANNEL':
-        rows.push({ ms: ev.ms, kind: 'info', text: `Moved the network to channel ${f.chan ?? '?'}` });
+        rows.push({ ms: ev.ms, kind: 'info', text: tx('wifi', 'radar.movedTheNetworkToChannel', { value: f.chan ?? '?' }) });
         break;
       case 'NOP-FINISHED': {
         const chans = blockOfEvent(ev)?.block ?? [];
         if (nop !== undefined && ev.ms - nop.ms < 5000) {
           nop.channels.push(...chans);
           nop.ms = ev.ms;
-          nop.row.text = `${describeChannels(nop.channels)} usable again, 30 minutes after radar`;
+          nop.row.text = tx('wifi', 'radar.usableAgain30MinutesAfterRadar', { value: describeChannels(nop.channels) });
         } else {
-          const row: Row = { ms: ev.ms, kind: 'ok', text: `${describeChannels(chans)} usable again, 30 minutes after radar` };
+          const row: Row = {
+            ms: ev.ms,
+            kind: 'ok',
+            text: tx('wifi', 'radar.usableAgain30MinutesAfterRadar', { value: describeChannels(chans) }),
+          };
           rows.push(row);
           nop = { row, channels: [...chans], ms: ev.ms };
         }
         break;
       }
       case 'PRE-CAC-EXPIRED':
-        rows.push({ ms: ev.ms, kind: 'info', text: `The earlier radar check of ${where(ev)} expired` });
+        rows.push({ ms: ev.ms, kind: 'info', text: tx('wifi', 'radar.theEarlierRadarCheckOfExpired', { value: where(ev) }) });
         break;
       default:
         rows.push({ ms: ev.ms, kind: 'info', text: ev.event });
@@ -197,30 +220,52 @@ function Status({ radar }: { radar: Radar }): ReactElement {
   return (
     <div className="flex flex-col gap-3">
       {blocked.length > 0 && (
-        <Note tone="warning" icon={<TriangleAlertIcon />} title={`Radar heard${heard === undefined ? '' : ` ${time(heard.ms)}`}`}>
-          {capitalize(describeChannels(blocked.map((c) => c.channel)))} {blocked.length === 1 ? 'is' : 'are'} off limits for about{' '}
-          {String(Math.max(1, Math.ceil(left / 60)))} more minutes.
+        <Note
+          tone="warning"
+          icon={<TriangleAlertIcon />}
+          title={tx('wifi', 'radar.radarHeard', { value: heard === undefined ? '' : ` ${time(heard.ms)}` })}
+        >
+          <T
+            ns="wifi"
+            k="radar.blockedUntil"
+            values={{
+              channels: describeChannels(
+                blocked.map((c) => c.channel),
+                true,
+              ),
+              minutes: Math.max(1, Math.ceil(left / 60)),
+            }}
+          />
         </Note>
       )}
       {checking !== undefined && (
-        <Note tone="info" icon={<LoaderCircleIcon className="motion-safe:animate-spin" />} title="Listening for radar">
-          Checking {where(checking)}: about {String(Math.max(1, Math.ceil((checking.ms + cacS * 1000 - now) / 1000)))} s left. The
-          5 GHz network is off until it&apos;s done.
+        <Note
+          tone="info"
+          icon={<LoaderCircleIcon className="motion-safe:animate-spin" />}
+          title={tx('wifi', 'radar.status.listening')}
+        >
+          <T
+            ns="wifi"
+            k="radar.checkingAboutSLeftThe5GHz"
+            values={{ value: where(checking), value2: String(Math.max(1, Math.ceil((checking.ms + cacS * 1000 - now) / 1000))) }}
+          />
         </Note>
       )}
       {blocked.length === 0 && checking === undefined && (
         <Note
           tone="success"
           icon={<CheckCircle2Icon />}
-          title={heard === undefined ? 'No radar heard' : `Last radar heard ${time(heard.ms)}`}
+          title={
+            heard === undefined ? tx('wifi', 'radar.status.none') : tx('wifi', 'radar.lastRadarHeard', { value: time(heard.ms) })
+          }
         >
           {heard === undefined
             ? first === undefined
               ? radar.logging === false
-                ? 'Nothing logged: the radar log is off.'
-                : 'Nothing logged yet: the router keeps its radar events from now on.'
-              : `Since ${time(first.ms)}, when the log starts.`
-            : `While on ${where(heard)}. Its radar channels were off limits for 30 minutes and are usable again.`}
+                ? tx('wifi', 'radar.status.logOff')
+                : tx('wifi', 'radar.status.logEmpty')
+              : tx('wifi', 'radar.sinceWhenTheLogStarts', { value: time(first.ms) })
+            : tx('wifi', 'radar.whileOnItsRadarChannelsWereOff', { value: where(heard) })}
         </Note>
       )}
     </div>
@@ -230,9 +275,9 @@ function Status({ radar }: { radar: Radar }): ReactElement {
 /** The radar channels by state now. */
 function Channels({ radar }: { radar: Radar }): ReactElement | null {
   const groups = [
-    { state: 'available', label: 'Checked, usable at once' },
-    { state: 'usable', label: 'Need a radar check first' },
-    { state: 'unavailable', label: 'Off limits after radar' },
+    { state: 'available', label: tx('wifi', 'radar.channels.available') },
+    { state: 'usable', label: tx('wifi', 'radar.channels.usable') },
+    { state: 'unavailable', label: tx('wifi', 'radar.channels.unavailable') },
   ]
     .map((g) => ({ ...g, channels: radar.channels.filter((c) => c.state === g.state).map((c) => c.channel) }))
     .filter((g) => g.channels.length > 0);
@@ -262,14 +307,14 @@ function Log({ radar }: { radar: Radar }): ReactElement {
   const off =
     radar.logging === false ? (
       <p className="text-sm text-muted-foreground">
-        The radar log is off, so new radar checks and radar aren&apos;t kept. Turn it on on the{' '}
+        {tx('wifi', 'radar.theRadarLogIsOffSoNew')}{' '}
         <Link {...pageLink('logs', 'radar')} className="font-medium text-foreground underline underline-offset-2">
-          Logs
-        </Link>{' '}
-        page.
+          {tx('wifi', 'radar.logs')}
+        </Link>
+        {carryOn(tx('wifi', 'radar.page'))}
       </p>
     ) : undefined;
-  if (rows.length === 0) return off ?? <p className="text-sm text-muted-foreground">No radar checks or radar logged yet.</p>;
+  if (rows.length === 0) return off ?? <p className="text-sm text-muted-foreground">{tx('wifi', 'radar.log.empty')}</p>;
   const shown = all ? rows : rows.slice(0, SHOWN);
   return (
     <div className="flex flex-col gap-2">
@@ -292,7 +337,7 @@ function Log({ radar }: { radar: Radar }): ReactElement {
             setAll((a) => !a);
           }}
         >
-          {all ? 'Show fewer' : `Show all ${String(rows.length)}`}
+          {all ? tx('wifi', 'showFewer') : tx('wifi', 'airtimeCard.showAll', { length: String(rows.length) })}
         </Button>
       )}
     </div>
@@ -305,15 +350,12 @@ export function RadarCard({ id, className }: { id?: string; className?: string }
 
   return (
     <Card id={id} className={cn('scroll-mt-20', className)}>
-      <CardHeading
-        title="Radar detection"
-        description="Some 5 GHz channels are shared with weather and military radar. Before using them the router listens for radar (about a minute, with 5 GHz off), and if it hears any it leaves them for 30 minutes. What it has heard and done, kept on the router."
-      />
+      <CardHeading title={tx('wifi', 'state.radarLink')} description={tx('wifi', 'radar.description')} />
       <CardContent className="flex flex-col gap-4">
         {bands.map((b) =>
           b.radar === undefined ? (
             <p key={b.radio} className="text-sm text-muted-foreground">
-              Unknown: this firmware doesn’t report it.
+              {tx('wifi', 'unknownFirmware')}
             </p>
           ) : (
             <div key={b.radio} className="flex flex-col gap-4">

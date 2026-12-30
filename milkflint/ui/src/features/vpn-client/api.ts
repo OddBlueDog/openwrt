@@ -5,6 +5,7 @@
 // knows, to pick from. A site taken off the list needs nothing more from
 // here: the router flushes the sets itself (features/vpn's vpn-direct),
 // however the list changed.
+import { readAwg } from '@/lib/api/amneziawg';
 import {
   getHostHints,
   getInterfaces,
@@ -14,7 +15,7 @@ import {
   type NetworkInterface,
   prefixLength,
 } from '@/lib/api/network';
-import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { bool, emptyIfMissing, getConfig, list, missingConfig, type Section, str } from '@/lib/api/uci';
 import { getOpenvpnConfig, getOvpnStatus, NO_OVPN } from '@/lib/api/openvpn';
 import { getWgStatus, type WgStatus } from '@/lib/api/wireguard';
 import { lanZone, parseFirewall, wanZone } from '../firewall/model';
@@ -86,8 +87,8 @@ export async function loadClient(): Promise<ClientData> {
   const [network, firewall, sqm, milkflint, interfaces, status, ovpn, openvpn, leases, hints, agh, dhcp] = await Promise.all([
     getConfig('network'),
     getConfig('firewall'),
-    getConfig('sqm').catch(() => undefined),
-    getConfig('milkflint').catch((): Section[] => []),
+    getConfig('sqm').catch(missingConfig),
+    getConfig('milkflint').catch(emptyIfMissing),
     getInterfaces().catch((): NetworkInterface[] => []),
     getWgStatus().catch(() => noWg),
     getOvpnStatus().catch(() => NO_OVPN),
@@ -96,7 +97,7 @@ export async function loadClient(): Promise<ClientData> {
     getLeases().catch(() => []),
     getHostHints().catch(() => ({})),
     getAdGuardStatus().catch(() => undefined),
-    getConfig('dhcp').catch((): Section[] => []),
+    getConfig('dhcp').catch(emptyIfMissing),
   ]);
   const cfg = parseFirewall(firewall);
   const names = presentTunnels(network);
@@ -210,6 +211,7 @@ export async function loadClient(): Promise<ClientData> {
       ...t,
       label: meta?.['.type'] === TUNNEL_META_TYPE ? (str(meta, 'label') ?? '') : '',
       enabled: on,
+      awg: readAwg(iface),
       privateKey: str(iface, 'private_key') ?? '',
       addresses: kind === 'wireguard' ? list(iface, 'addresses') : [],
       // OpenVPN's: the page's own, which ovpn-event sets the device to (else what fits on the line)
@@ -259,6 +261,7 @@ export async function loadClient(): Promise<ClientData> {
 
   return {
     installed: status.installed,
+    amneziawg: status.amneziawg,
     openvpn: ovpn.installed && openvpn !== undefined,
     tunnels,
     direct: directOf(dhcp),

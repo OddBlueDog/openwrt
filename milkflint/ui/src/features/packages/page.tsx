@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The Packages page: what the user added to the firmware, and what the last
 // upgrade couldn't bring along, to install again from here. Upgrading takes
 // packages along by itself (../upgrade).
@@ -32,11 +34,9 @@ function Missing({ data }: { data: PackageStatus }): ReactElement {
   return (
     <Card>
       <CardHeading
-        title="Left behind by an upgrade"
+        title={tx('packages', 'page.leftBehindByAnUpgrade')}
         status={
-          luci
-            ? 'From the list LuCI saved. It can name packages that others brought in, so pick only the ones you use.'
-            : 'An upgrade couldn’t bring these. The next one tries again, or pick what to install now from the router’s software sources.'
+          luci ? tx('packages', 'page.fromTheListLuCISavedItCan') : tx('packages', 'page.anUpgradeCouldntBringTheseTheNext')
         }
       />
       <CardContent className="flex flex-col gap-3">
@@ -45,17 +45,21 @@ function Missing({ data }: { data: PackageStatus }): ReactElement {
             <Note
               tone="info"
               icon={<LoaderCircleIcon className="animate-spin" />}
-              title={progress.current === null ? 'Reading the package lists…' : `Installing ${progress.current}…`}
+              title={
+                progress.current === null
+                  ? tx('packages', 'page.readingThePackageLists')
+                  : tx('packages', 'page.installing', { current: progress.current })
+              }
             >
-              You can leave this page: the router carries on.
+              {tx('packages', 'page.youCanLeaveThisPageTheRouter')}
             </Note>
           ) : progress.error !== null || failed.length > 0 ? (
-            <Note tone="warning" icon={<TriangleAlertIcon />} title="Some packages couldn’t be installed">
+            <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('packages', 'page.somePackagesCouldntBeInstalled')}>
               {progress.error !== null
                 ? packageError(progress.error)
                 : failed.every((p) => p.reason !== null)
-                  ? 'The reason is under each one.'
-                  : 'Check the router’s internet connection and its free space, then try again.'}
+                  ? tx('packages', 'page.theReasonIsUnderEachOne')
+                  : tx('packages', 'page.checkTheRoutersInternetConnectionAndIts')}
             </Note>
           ) : null}
         </div>
@@ -74,10 +78,10 @@ function Missing({ data }: { data: PackageStatus }): ReactElement {
                   setPicked(new Set(e.target.checked ? missing.map((p) => p.name) : []));
                 }}
               />
-              Select all
+              {tx('packages', 'page.selectAll')}
             </label>
             <span className="text-muted-foreground tabular">
-              {names.length} of {missing.length} selected
+              <T ns="packages" k="page.ofSelected" values={{ length: names.length, length2: missing.length }} />
             </span>
           </div>
         )}
@@ -102,9 +106,9 @@ function Missing({ data }: { data: PackageStatus }): ReactElement {
                   {p.reason !== null && <span className="text-muted-foreground">{reasonText(p.reason)}</span>}
                 </span>
                 {p.name === progress.current ? (
-                  <Badge variant="info">Installing</Badge>
+                  <Badge variant="info">{tx('packages', 'page.installing2')}</Badge>
                 ) : progress.failed.includes(p.name) ? (
-                  <Badge variant="warning">Failed</Badge>
+                  <Badge variant="warning">{tx('packages', 'page.failed')}</Badge>
                 ) : null}
               </label>
             </li>
@@ -117,7 +121,7 @@ function Missing({ data }: { data: PackageStatus }): ReactElement {
         )}
       </CardContent>
       <CardFooter className="flex-wrap justify-between">
-        <p className="text-sm text-muted-foreground">Their services may start by themselves.</p>
+        <p className="text-sm text-muted-foreground">{tx('packages', 'page.theirServicesMayStartByThemselves')}</p>
         <div className="flex w-full flex-col-reverse gap-2 sm:w-auto sm:flex-row">
           {/* LuCI's list isn't the router's to change */}
           {!luci && (
@@ -129,7 +133,7 @@ function Missing({ data }: { data: PackageStatus }): ReactElement {
                 forget.mutate(names);
               }}
             >
-              Take off the list
+              {tx('packages', 'page.takeOffTheList')}
             </Button>
           )}
           <Button
@@ -139,7 +143,9 @@ function Missing({ data }: { data: PackageStatus }): ReactElement {
               action.mutate(names);
             }}
           >
-            {names.length === 0 ? 'Install' : `Install ${count(names.length, 'package')}`}
+            {names.length === 0
+              ? tx('packages', 'page.install')
+              : tx('packages', 'page.install2', { value: count(names.length, 'package') })}
           </Button>
         </div>
       </CardFooter>
@@ -155,15 +161,15 @@ function Added({ data }: { data: PackageStatus }): ReactElement {
   return (
     <Card>
       <CardHeading
-        title="Added by you"
-        description="What you installed on top of the firmware. The packages these bring in for themselves aren’t listed."
+        title={tx('packages', 'page.addedByYou')}
+        description={tx('packages', 'page.whatYouInstalledOnTopOfThe')}
         action={
           long && (
             <Input
               className="w-48"
               type="search"
-              placeholder="Filter packages"
-              aria-label="Filter packages"
+              placeholder={tx('packages', 'page.filterPackages')}
+              aria-label={tx('packages', 'page.filterPackages')}
               value={filter}
               onChange={(e) => {
                 setFilter(e.target.value);
@@ -174,13 +180,13 @@ function Added({ data }: { data: PackageStatus }): ReactElement {
       />
       <CardContent>
         {!known ? (
-          <Note tone="warning" icon={<TriangleAlertIcon />} title="Can’t tell which packages you added">
-            The router couldn’t read the list of what came with the firmware.
+          <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('packages', 'page.cantTellWhichPackagesYouAdded')}>
+            {tx('packages', 'page.theRouterCouldntReadTheListOf')}
           </Note>
         ) : added.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No added packages are installed.</p>
+          <p className="text-sm text-muted-foreground">{tx('packages', 'page.noAddedPackagesAreInstalled')}</p>
         ) : shown.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No matching packages.</p>
+          <p className="text-sm text-muted-foreground">{tx('packages', 'page.noMatchingPackages')}</p>
         ) : (
           <ul className="divide-y">
             {shown.map((p) => (
@@ -208,10 +214,14 @@ function PackageLists({ data }: { data: PackageStatus }): ReactElement {
       {data.installing ? (
         <Card>
           <CardContent>
-            <Note tone="info" icon={<LoaderCircleIcon className="animate-spin" />} title="Putting your packages back">
-              The router is installing the ones the upgrade brought along.{' '}
+            <Note
+              tone="info"
+              icon={<LoaderCircleIcon className="animate-spin" />}
+              title={tx('packages', 'page.puttingYourPackagesBack')}
+            >
+              {tx('packages', 'page.theRouterIsInstallingTheOnesThe')}{' '}
               <Link {...pageLink('upgrade')} className="font-medium link">
-                See how it’s going
+                {tx('packages', 'page.seeHowItsGoing')}
               </Link>
             </Note>
           </CardContent>
@@ -221,11 +231,17 @@ function PackageLists({ data }: { data: PackageStatus }): ReactElement {
       )}
       <Added data={data} />
       <p className="text-sm text-muted-foreground">
-        A{' '}
-        <Link {...pageLink('upgrade')} className="font-medium link">
-          firmware upgrade
-        </Link>{' '}
-        that keeps your settings brings these along, wherever the new firmware has them.
+        <T
+          ns="packages"
+          k="page.upgrade"
+          values={{
+            link: (text) => (
+              <Link {...pageLink('upgrade')} className="font-medium link">
+                {text}
+              </Link>
+            ),
+          }}
+        />
       </p>
     </div>
   );
@@ -236,17 +252,17 @@ export function PackagesPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Packages"
-        description="See what you added, and install again what an upgrade couldn’t bring."
+        title={tx('packages', 'page.packages')}
+        description={tx('packages', 'page.seeWhatYouAddedAndInstallAgain')}
         actions={
           <>
             <Button variant="outline" onClick={status.refresh}>
               <RefreshCwIcon />
-              Refresh
+              {tx('packages', 'page.refresh')}
             </Button>
             <Button asChild variant="outline">
               <a href="/cgi-bin/luci/admin/system/package-manager" target="_blank" rel="noreferrer">
-                Browse in LuCI
+                {tx('packages', 'page.browseInLuCI')}
                 <ExternalLinkIcon />
               </a>
             </Button>

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import type { Conn } from '../lan/connections-api';
 import { type EndpointContext, localEndpoint, outsideSources, unsupportedOwner } from './priority-context';
@@ -12,16 +13,16 @@ export function usableOwner(ip: string, context?: EndpointContext): boolean {
 }
 
 export function connectionProblem(c: Conn, context?: EndpointContext): string | undefined {
-  if (c.owner === 'router') return 'Traffic from the router itself is outside LAN rules.';
-  if (c.inbound) return 'This connection was started from outside. Choose an outgoing connection.';
+  if (c.owner === 'router') return tx('priorities', 'priorityEligibility.trafficFromTheRouterItselfIsOutside');
+  if (c.inbound) return tx('priorities', 'priorityEligibility.thisConnectionWasStartedFromOutsideChoose');
   if (address.safeParse(c.owner).success && !unsupportedOwner(c.owner, context) && outsideSources(c.owner, context))
-    return 'This address is outside the home, guest and VLAN networks that priority rules cover.';
-  if (!usableOwner(c.owner, context)) return 'No eligible client address. Router and remote access traffic are excluded.';
-  if (c.l4 !== 'udp' && c.l4 !== 'tcp') return 'Only TCP and UDP services can be used here.';
+    return tx('priorities', 'priorityEligibility.thisAddressIsOutsideTheHomeGuest');
+  if (!usableOwner(c.owner, context)) return tx('priorities', 'priorityEligibility.noEligibleClientAddressRouterAndRemote');
+  if (c.l4 !== 'udp' && c.l4 !== 'tcp') return tx('priorities', 'priorityEligibility.onlyTCPAndUDPServicesCanBe');
   if (!address.safeParse(c.remote).success || [c.owner, c.remote].some((ip) => ip.includes(':') !== (c.l3 === 'ipv6')))
-    return 'Check the owner and server IP versions before creating a rule.';
+    return tx('priorities', 'priorityEligibility.checkTheOwnerAndServerIPVersions');
   if (deviceKey(c.owner) === deviceKey(c.remote) || localEndpoint(c.remote, context))
-    return 'Local, router and special destinations are outside internet priorities.';
-  if (!validPort(c.rport)) return 'This connection has no valid remote service port.';
+    return tx('priorities', 'priorityEligibility.localRouterAndSpecialDestinationsAreOutside');
+  if (!validPort(c.rport)) return tx('priorities', 'priorityEligibility.thisConnectionHasNoValidRemoteService');
   return undefined;
 }

@@ -1,20 +1,19 @@
+import { tx } from '@/i18n/core';
 // What the page can tell a reader without another reading: why a saved rule
 // has matched nothing, and which saved rule already takes a connection.
 // Both follow the worker's chains (priorities/nft.rs).
 import { isIpv4, isMac } from '@/lib/schemas';
 import type { Conn } from '../lan/connections-api';
 import { type DeviceIndex, ruleTakes, sourceOf } from './priority-candidates';
-import { type PriorityContext, routeSkip, sourceNetwork } from './priority-context';
+import { devicePolicy, type PolicyPage, type PriorityContext, routeSkip, sourceNetwork } from './priority-context';
 import { type PriorityDevice, deviceKey } from './priority-devices';
 import { connectionProblem } from './priority-eligibility';
 import { markingLabel } from './priority-match';
 import { type PriorityRule, ruleProblem } from './priority-presets';
 
-export interface SilentReason {
-  kind: 'route' | 'guest' | 'mark' | 'absent';
-  title: string;
-  text: string;
-}
+export type SilentReason = { title: string; text: string } & (
+  { kind: 'route'; policy: PolicyPage } | { kind: 'guest' | 'mark' | 'absent' }
+);
 
 /**
  * Why a rule that has matched nothing can't, or isn't likely to: the first
@@ -33,32 +32,34 @@ export function silentReason(
   const frame = isMac(key) ? key : device?.mac;
   const single = isMac(key) || (!key.includes('/') && (isIpv4(key) || key.includes(':')));
   const addresses = isMac(key) ? (device?.ips ?? []) : single ? [key] : [];
-  if (single && (addresses.length > 0 ? addresses : ['']).some((ip) => routeSkip(ip, frame, context) === 'skipped'))
+  const policy = single ? devicePolicy(addresses.length > 0 ? addresses : [''], frame, context) : undefined;
+  if (policy !== undefined && policy !== 'unknown')
     return {
       kind: 'route',
-      title: 'A routing policy skips this device',
-      text: 'A VPN or routing policy picks this device’s route, and priority rules leave such a device alone, even for sites that go direct.',
+      policy,
+      title: tx('priorities', 'priorityFinder.aRoutingPolicySkipsThisDevice'),
+      text: tx('priorities', 'priorityReasons.aVPNOrRoutingPolicyPicksThis'),
     };
   if (rule.preset === true && addresses.length > 0 && addresses.every((ip) => sourceNetwork(ip, context)?.main === false))
     return {
       kind: 'guest',
-      title: 'This device is on a guest or VLAN network',
-      text: 'Gaming presets run on the main network only. An explicit rule for unmarked traffic runs on every network.',
+      title: tx('priorities', 'priorityReasons.thisDeviceIsOnAGuestOr'),
+      text: tx('priorities', 'priorityReasons.gamingPresetsRunOnTheMainNetwork'),
     };
   if (rule.preset !== true && rule.matchDscp !== undefined && rule.matchDscp !== 0)
     return {
       kind: 'mark',
-      title: 'This rule waits for traffic the device has marked itself',
+      title: tx('priorities', 'priorityReasons.thisRuleWaitsForTrafficTheDevice'),
       text:
-        'Existing DSCP is set to ' +
+        tx('priorities', 'priorityReasons.existingDSCPIsSetTo') +
         markingLabel(rule.matchDscp) +
-        ', so only packets that arrive with that mark count. Most devices and apps send unmarked traffic.',
+        tx('priorities', 'priorityReasons.soOnlyPacketsThatArriveWithThat'),
     };
   if (known && single && device === undefined)
     return {
       kind: 'absent',
-      title: 'The router doesn’t see this device now',
-      text: 'It may be switched off, or using a different address than the one in this rule.',
+      title: tx('priorities', 'priorityReasons.theRouterDoesntSeeThisDeviceNow'),
+      text: tx('priorities', 'priorityReasons.itMayBeSwitchedOffOrUsing'),
     };
   return undefined;
 }

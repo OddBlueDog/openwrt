@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Port forwards as a table: forwards from the internet grouped by where they
 // go, the redirects inside the network (the DNS page's intercept), and the
 // ports devices opened themselves with UPnP, which are miniupnpd's to manage
@@ -38,7 +39,7 @@ interface Group {
 }
 
 function zoneName(name: string | undefined, data: FirewallData): string {
-  return name === undefined || name === '*' ? 'Any zone' : zoneTitle(name, data.cfg);
+  return name === undefined || name === '*' ? tx('port-forwards', 'table.anyZone') : zoneTitle(name, data.cfg);
 }
 
 /** Forwards from the internet first, each kind of redirect grouped by where it comes from and goes. */
@@ -46,8 +47,9 @@ function groupsOf(data: FirewallData): Group[] {
   const byKey = new Map<string, Group>();
   const wan = wanZone(data.cfg)?.name ?? 'wan';
   // always a group for forwards from the internet into the home network, to open a port from
-  byKey.set(`forwards from ${wan} to lan`, {
-    key: `forwards from ${wan} to lan`,
+  const home = tx('port-forwards', 'forwardsTable.fromTo', { kind: 'forward', source: wan, dest: 'lan' });
+  byKey.set(home, {
+    key: home,
     from: zoneName(wan, data),
     to: zoneName('lan', data),
     internet: true,
@@ -57,11 +59,20 @@ function groupsOf(data: FirewallData): Group[] {
     const internet = isInternetForward(r, data.cfg);
     const dest =
       r.target !== 'DNAT' ? 'snat' : r.destIp === undefined ? 'router' : (r.dest ?? zoneForIp(data, r.destIp) ?? 'lan');
-    const key = `${internet ? 'forwards' : 'redirects'} from ${r.src ?? '*'} to ${dest}`;
+    const key = tx('port-forwards', 'forwardsTable.fromTo', {
+      kind: internet ? 'forward' : 'redirect',
+      source: r.src ?? '*',
+      dest,
+    });
     const group = byKey.get(key) ?? {
       key,
       from: zoneName(r.src, data),
-      to: dest === 'snat' ? 'Source NAT' : dest === 'router' ? 'Router' : zoneName(dest, data),
+      to:
+        dest === 'snat'
+          ? tx('port-forwards', 'table.sourceNat')
+          : dest === 'router'
+            ? tx('port-forwards', 'table.router')
+            : zoneName(dest, data),
       internet,
       rows: [],
     };
@@ -86,7 +97,7 @@ function Notes({ r, data }: { r: Redirect; data: FirewallData }): ReactElement |
   if (isDmz(r))
     notes.push(
       <Badge key="dmz" variant="warning" className="h-5 px-2">
-        every port (DMZ)
+        {tx('port-forwards', 'table.note.dmz')}
       </Badge>,
     );
   if (r.destIp !== undefined && unreservedDevice(data, r.destIp) !== undefined) {
@@ -95,9 +106,9 @@ function Notes({ r, data }: { r: Redirect; data: FirewallData }): ReactElement |
         key="res"
         variant="warning"
         className="h-5 px-2 font-normal"
-        title="The device can get another address, and then the forward stops working: reserve it (edit, or All devices)."
+        title={tx('port-forwards', 'forwardsTable.theDeviceCanGetAnotherAddressAnd')}
       >
-        address not reserved
+        {tx('port-forwards', 'table.note.notReserved')}
       </Badge>,
     );
   }
@@ -107,16 +118,16 @@ function Notes({ r, data }: { r: Redirect; data: FirewallData }): ReactElement |
         key="loop"
         variant="outline"
         className="h-5 px-2 font-normal"
-        title="NAT loopback is off: it works from outside only"
+        title={tx('port-forwards', 'table.note.noLoopback.title')}
       >
-        no loopback
+        {tx('port-forwards', 'table.note.noLoopback')}
       </Badge>,
     );
   }
   if (r.target !== 'DNAT')
     notes.push(
       <span key="snat" className="text-xs text-muted-foreground">
-        source NAT: edit it in LuCI
+        {tx('port-forwards', 'table.note.sourceNat')}
       </span>,
     );
   return notes.length === 0 ? null : <span className="flex flex-wrap items-center gap-1.5">{notes}</span>;
@@ -161,7 +172,7 @@ function RowAction({ r, actions }: { r: Redirect; actions: Actions }): ReactElem
   if (editable(r)) {
     return (
       <RowButton
-        label={`Edit ${title}`}
+        label={tx('port-forwards', 'forwardsTable.edit', { title })}
         icon={SquarePenIcon}
         onClick={() => {
           actions.editForward(r);
@@ -171,17 +182,17 @@ function RowAction({ r, actions }: { r: Redirect; actions: Actions }): ReactElem
   }
   return (
     <RowButton
-      label={`Delete ${title}`}
+      label={tx('port-forwards', 'forwardsTable.delete', { title })}
       icon={Trash2Icon}
       disabled={actions.applying}
       onClick={() => {
         actions.confirm({
-          title: `Delete ${title}?`,
+          title: tx('port-forwards', 'forwardsTable.delete2', { title }),
           body:
             managed === undefined
-              ? 'It’s gone for good; turning it off keeps it for later.'
-              : `The ${managed.title} page made it, and adds it back when you next save there.`,
-          action: 'Delete',
+              ? tx('port-forwards', 'table.confirm.body')
+              : tx('port-forwards', 'forwardsTable.thePageMadeItAndAddsIt', { title: managed.title }),
+          action: tx('firewall', 'delete.action'),
           changes: [{ op: 'delete', config: 'firewall', section: r.section }],
         });
       }}
@@ -192,13 +203,13 @@ function RowAction({ r, actions }: { r: Redirect; actions: Actions }): ReactElem
 function UpnpHeader({ data, count }: { data: FirewallData; count: number }): ReactElement {
   return (
     <GroupHeader
-      title={<span className="font-medium">Opened by devices (UPnP)</span>}
-      count={count}
-      noun={['port', 'ports']}
+      title={<span className="font-medium">{tx('port-forwards', 'table.upnp.title')}</span>}
+      size={tx('port-forwards', 'table.upnp.size', { n: count })}
       action={
         <Button variant="ghost" size="sm" className="h-7 text-xs text-muted-foreground hover:text-foreground" asChild>
           <Link {...pageLink('upnp')}>
-            {data.upnp === true ? 'UPnP settings' : 'Turn UPnP on'} <ChevronRightIcon />
+            {data.upnp === true ? tx('port-forwards', 'table.upnp.settings') : tx('port-forwards', 'table.upnp.turnOn')}{' '}
+            <ChevronRightIcon />
           </Link>
         </Button>
       }
@@ -207,14 +218,15 @@ function UpnpHeader({ data, count }: { data: FirewallData; count: number }): Rea
 }
 
 function upnpEmpty(data: FirewallData, mappings: readonly UpnpMapping[] | undefined): string | undefined {
-  if (data.upnp !== true)
-    return 'UPnP is off: games and consoles can’t open the ports they need themselves, and may report a strict NAT type.';
-  if (mappings === undefined) return 'Loading…';
-  return mappings.length === 0 ? 'No device has opened a port right now.' : undefined;
+  if (data.upnp !== true) return tx('port-forwards', 'table.upnp.off');
+  if (mappings === undefined) return tx('port-forwards', 'table.upnp.loading');
+  return mappings.length === 0 ? tx('port-forwards', 'table.upnp.none') : undefined;
 }
 
 const upnpLeft = (m: UpnpMapping): string =>
-  m.remaining === null ? 'open until UPnP restarts' : `closes in ${formatDuration(m.remaining)}`;
+  m.remaining === null
+    ? tx('port-forwards', 'table.upnp.untilRestart')
+    : tx('port-forwards', 'forwardsTable.closesIn', { value: formatDuration(m.remaining) });
 
 /** A row: a forward (or redirect) in the firewall config, or a port a device opened with UPnP, under the same headings. */
 type Row = { kind: 'forward'; r: Redirect } | { kind: 'upnp'; m: UpnpMapping };
@@ -252,12 +264,12 @@ function Toggle({ r, actions }: { r: Redirect; actions: Actions }): ReactElement
   );
 }
 
-const anyone = <span className="text-xs text-muted-foreground">anyone</span>;
+const anyone = (): ReactElement => <span className="text-xs text-muted-foreground">{tx('port-forwards', 'table.anyone')}</span>;
 
 function forwardColumns(data: FirewallData, counters: Counters | undefined, actions: Actions): Column<Row>[] {
   return [
     {
-      label: 'Name',
+      label: tx('port-forwards', 'table.column.name'),
       className: 'max-w-72',
       cell: (row) =>
         row.kind === 'forward' ? (
@@ -268,42 +280,42 @@ function forwardColumns(data: FirewallData, counters: Counters | undefined, acti
         ) : (
           <span className="flex min-w-0 flex-col gap-0.5">
             <span className="truncate font-medium" title={row.m.description}>
-              {row.m.description === '' ? 'No description' : row.m.description}
+              {row.m.description === '' ? tx('port-forwards', 'table.upnp.noDescription') : row.m.description}
             </span>
             <span className="text-xs text-muted-foreground">{upnpLeft(row.m)}</span>
           </span>
         ),
     },
     {
-      label: 'Internet port',
+      label: tx('port-forwards', 'table.column.internetPort'),
       className: 'text-xs whitespace-nowrap',
       cell: (row) => (row.kind === 'forward' ? internetPort(row.r) : `${row.m.proto.toLowerCase()} ${String(row.m.ext_port)}`),
     },
     {
-      label: 'Goes to',
+      label: tx('port-forwards', 'table.column.goesTo'),
       cell: (row) => (row.kind === 'forward' ? <ToCell r={row.r} data={data} /> : <UpnpTo m={row.m} data={data} />),
     },
     {
-      label: 'Only from',
+      label: tx('port-forwards', 'table.column.onlyFrom'),
       cell: (row) =>
         row.kind === 'forward' && row.r.srcIp.length > 0 ? (
           <span className="font-mono text-xs">{row.r.srcIp.join(' ')}</span>
         ) : (
-          anyone
+          anyone()
         ),
     },
     {
-      label: 'Hits',
+      label: tx('port-forwards', 'table.column.hits'),
       className: 'text-right text-xs tabular',
       cell: (row) =>
         row.kind === 'forward' ? (
-          <span title="Connections since the firewall last started">{hitsText(counters?.nat.get(row.r.label))}</span>
+          <span title={tx('port-forwards', 'table.hits.title')}>{hitsText(counters?.nat.get(row.r.label))}</span>
         ) : (
           <span className="text-muted-foreground">–</span>
         ),
     },
     {
-      label: 'On',
+      label: tx('port-forwards', 'table.column.on'),
       className: 'w-14',
       // a UPnP port is miniupnpd's: no switch, just whose it is
       cell: (row) =>
@@ -314,7 +326,7 @@ function forwardColumns(data: FirewallData, counters: Counters | undefined, acti
         ),
     },
     {
-      label: 'Edit',
+      label: tx('port-forwards', 'table.column.edit'),
       className: 'w-12 py-1 text-right',
       hidden: true,
       cell: (row) => row.kind === 'forward' && <RowAction r={row.r} actions={actions} />,
@@ -338,7 +350,9 @@ function ForwardCard({
     const { m } = row;
     return (
       <div className="flex flex-col gap-1 px-4 py-3">
-        <span className="text-sm font-medium">{m.description === '' ? 'No description' : m.description}</span>
+        <span className="text-sm font-medium">
+          {m.description === '' ? tx('port-forwards', 'table.upnp.noDescription') : m.description}
+        </span>
         <span className="text-xs break-all tabular">
           {m.proto.toLowerCase()} {m.ext_port} →{' '}
           {data.names.byIp.has(m.int_addr) ? (
@@ -361,7 +375,7 @@ function ForwardCard({
         <Name r={r} />
         {hits !== undefined && (
           <span className="shrink-0 text-xs text-muted-foreground tabular">
-            {hitsText(hits)} {hits === 1 ? 'hit' : 'hits'}
+            {tx('firewall', 'rulesTable.matches', { count: hits, total: hitsText(hits) })}
           </span>
         )}
       </span>
@@ -371,14 +385,14 @@ function ForwardCard({
       </span>
       {r.srcIp.length > 0 && (
         <span className="text-xs break-all text-muted-foreground">
-          only from <span className="font-mono">{r.srcIp.join(' ')}</span>
+          {tx('port-forwards', 'forwardsTable.onlyFrom')} <span className="font-mono">{r.srcIp.join(' ')}</span>
         </span>
       )}
       <Notes r={r} data={data} />
       <span className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-2 text-xs text-muted-foreground">
           <Toggle r={r} actions={actions} />
-          <span aria-hidden="true">{r.enabled ? 'On' : 'Off'}</span>
+          <span aria-hidden="true">{r.enabled ? tx('port-forwards', 'table.column.on') : tx('port-forwards', 'table.off')}</span>
         </span>
         <RowAction r={r} actions={actions} />
       </span>
@@ -406,7 +420,7 @@ export function ForwardsTable({
         actions.editForward(undefined);
       }}
     >
-      <PlusIcon /> Open a port
+      <PlusIcon /> {tx('port-forwards', 'answer.openPort')}
     </HeaderButton>
   );
   const groups = [
@@ -415,20 +429,19 @@ export function ForwardsTable({
       header: (
         <GroupHeader
           title={<Path from={g.from} to={g.to} />}
-          count={g.rows.length}
-          noun={g.internet ? ['forward', 'forwards'] : ['redirect', 'redirects']}
+          size={tx('port-forwards', g.internet ? 'table.size.forwards' : 'table.size.redirects', { n: g.rows.length })}
           {...(g.internet ? { action: openPort } : {})}
         />
       ),
       rows: g.rows.map((r): Row => ({ kind: 'forward', r })),
       // only the internet's group is there with nothing in it
-      empty: 'No ports are forwarded. Games and consoles that use UPnP open what they need themselves.',
+      empty: tx('port-forwards', 'table.empty'),
     })),
     ...(upnp === undefined
       ? []
       : [
           {
-            key: 'opened by devices (UPnP)',
+            key: tx('port-forwards', 'table.upnp.title'),
             header: <UpnpHeader data={data} count={upnp.length} />,
             rows: upnp.map((m): Row => ({ kind: 'upnp', m })),
             empty: upnpEmpty(data, mappings),
@@ -439,11 +452,11 @@ export function ForwardsTable({
   return (
     <div className="flex flex-col gap-3">
       <DataTable
-        label="Port forwards"
+        label={tx('port-forwards', 'header.title')}
         columns={columns}
         groups={groups}
         rowKey={rowKey}
-        empty="No port forwards."
+        empty={tx('port-forwards', 'forwards-table.empty')}
         wide="lg"
         card={(row) => <ForwardCard row={row} data={data} counters={counters} actions={actions} />}
         rowProps={(row) =>
@@ -461,10 +474,7 @@ export function ForwardsTable({
             : {}
         }
       />
-      <p className="max-w-prose text-xs text-muted-foreground">
-        To test a forward, connect from outside, e.g. a phone on mobile data: from home it only works with NAT loopback. Hits
-        count connections since the firewall last started.
-      </p>
+      <p className="max-w-prose text-xs text-muted-foreground">{tx('port-forwards', 'table.test')}</p>
     </div>
   );
 }

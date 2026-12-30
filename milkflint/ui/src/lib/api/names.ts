@@ -1,6 +1,7 @@
 import { deviceName } from '@/features/clients/model';
 import { getConfig, list, type Section, str } from '@/lib/api/uci';
 import {
+  clientMac,
   getDhcpLeases,
   getHostHints,
   getNeighbors,
@@ -16,7 +17,7 @@ export function namesFrom(
   leased: Map<string, string | undefined>,
   hinted: Map<string, string | undefined>,
 ): Map<string, string> {
-  const lower = (m: Map<string, string | undefined>) => new Map([...m].map(([k, v]) => [k.toLowerCase(), v] as const));
+  const lower = (m: Map<string, string | undefined>) => new Map([...m].map(([k, v]) => [clientMac(k), v] as const));
   const g = lower(given);
   const l = lower(leased);
   const h = lower(hinted);
@@ -29,10 +30,10 @@ export function namesFrom(
 }
 
 /** Lease hostnames by MAC: IPv6 first, so an IPv4 name wins, and a lease with no name never erases one. */
-export function leasedNames(v4: Lease[], v6: Lease6[]): Map<string, string | undefined> {
+export function leasedNames(v4: readonly Lease[], v6: readonly Lease6[]): Map<string, string | undefined> {
   const leased = new Map<string, string | undefined>();
   for (const l of [...v6, ...v4]) {
-    if (l.hostname !== undefined && l.hostname !== '') leased.set(l.macaddr ?? '', l.hostname);
+    if (l.hostname !== undefined && l.hostname !== '' && l.macaddr !== undefined) leased.set(clientMac(l.macaddr), l.hostname);
   }
   return leased;
 }
@@ -47,13 +48,17 @@ export function givenNames(dhcp: readonly Section[]): Map<string, string> {
   for (const h of dhcp) {
     const name = str(h, 'name');
     if (h['.type'] !== 'host' || name === undefined || name === '') continue;
-    for (const mac of list(h, 'mac')) if (!given.has(mac.toLowerCase())) given.set(mac.toLowerCase(), name);
+    for (const mac of list(h, 'mac').map(clientMac)) if (!given.has(mac)) given.set(mac, name);
   }
   return given;
 }
 
 /** The names from what the router said: its leases, host hints and dhcp config. */
-export function namesFromRouter(leases: { v4: Lease[]; v6: Lease6[] }, hints: HostHints, dhcp: Section[]): Map<string, string> {
+export function namesFromRouter(
+  leases: { v4: readonly Lease[]; v6: readonly Lease6[] },
+  hints: HostHints,
+  dhcp: readonly Section[],
+): Map<string, string> {
   const given = new Map<string, string | undefined>(givenNames(dhcp));
   const hinted = new Map(Object.entries(hints).map(([mac, h]) => [mac, h.name] as const));
   return namesFrom(given, leasedNames(leases.v4, leases.v6), hinted);
@@ -86,7 +91,7 @@ export function addressNamesFrom(
   const out = new Map<string, AddressName>();
   const add = (addr: string | undefined, rawMac: string | undefined) => {
     if (addr === undefined || addr === '' || rawMac === undefined || rawMac === '' || out.has(addr)) return;
-    const mac = rawMac.toLowerCase();
+    const mac = clientMac(rawMac);
     const name = names.get(mac);
     out.set(addr, name === undefined ? { mac } : { mac, name });
   };
@@ -124,7 +129,7 @@ export function frameAddressNamesFrom(
   const seen = new Set<string>();
   const add = (addr: string | undefined, rawMac: string | undefined, onWire: boolean) => {
     if (addr === undefined || addr === '' || rawMac === undefined || rawMac === '') return;
-    const mac = rawMac.toLowerCase();
+    const mac = clientMac(rawMac);
     if (onWire) seen.add(mac);
     else if (!seen.has(mac)) return;
     if (out.has(addr)) return;

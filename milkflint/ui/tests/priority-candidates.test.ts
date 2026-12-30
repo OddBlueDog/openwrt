@@ -36,8 +36,7 @@ const context: PriorityContext = {
     { prefix: '10.2.0.0/16', network: 'net2', main: false },
   ],
   routeSkips: [],
-  zones: { lan: 'lan', guest: 'guest' },
-  hasMarkRules: true,
+  zones: { lan: ['lan'], guest: ['guest'] },
   hasDscpRules: true,
 };
 const known = { mac, name: 'Console', ips: [owner, v6] };

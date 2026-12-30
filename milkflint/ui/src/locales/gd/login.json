@@ -1,0 +1,16 @@
+{
+  "tagline": "Rèidh fo eallach.",
+  "title": "Clàraich a-steach",
+  "expired": "Thàinig an seisean agad gu crìoch. Clàraich a-steach a-rithist gus leantainn air adhart.",
+  "loggedOut": "Chlàraich thu a-mach.",
+  "password": "Facal-faire an rianaire",
+  "passwordHint": "Facal-faire root an rùtair, an aon fhacal-faire a dh’iarras LuCI ort.",
+  "error.service": "Chan eil seirbheis clàraidh a-steach an rùtair a’ freagairt. Ath-thòisich an rùtar is feuch ris a-rithist an uairsin.",
+  "error.wrongPassword": "Facal-faire cearr.",
+  "error.unreachable": "Chan eil an rùtar a’ freagairt. Thoir sùil air a’ cheangal.",
+  "submit": "Clàraich a-steach",
+  "new.title": "Ùr no air ath-shuidheachadh?",
+  "new.body": "Chan eil facal-faire aig an rùtar fhathast. Fàg am bogsa bàn is clàraich a-steach. Gus an suidhich thu facal-faire, ’s urrainn do dhuine sam bith a tha ceangailte ris an rùtar le càball an aon rud a dhèanamh. Cho luath ’s a chlàraicheas tu a-steach, suidhich facal-faire air an duilleag ‘Inntrigeadh dhan rùtar’ fo ‘Tèarainteachd’.",
+  "joinBench": "Gabh pàirt ann am being-deuchainn",
+  "luci": "Adhartach (LuCI)"
+}

@@ -8,7 +8,7 @@ import {
   lastRunMessage,
   newestText,
   updateChoice,
-  upstreamRelease,
+  packageSource,
   versionLabel,
 } from '../src/lib/package-versions.ts';
 
@@ -17,9 +17,6 @@ test('versions: as apk gives them, MilkFlint’s build number included; in apk�
   assert.equal(versionLabel('1.0.0-r1001'), '1.0.0-r1001');
   assert.equal(versionLabel(null), 'unknown');
   assert.equal(versionLabel(''), 'unknown');
-  assert.equal(upstreamRelease('1.9.1-r1005'), 5);
-  assert.equal(upstreamRelease('0.107.80-r3'), 3);
-  assert.equal(upstreamRelease('nonsense'), undefined);
   assert.ok(compareVersions('1.0.0-r1', '0.107.80-r1') > 0);
   assert.ok(compareVersions('0.107.80-r1', '0.107.79-r3') > 0);
   assert.ok(compareVersions('0.107.79-r3', '0.107.79-r1') > 0);
@@ -100,4 +97,16 @@ test('the last run: plain reasons for each failure, and whether the version befo
     'The router couldn’t reach MilkFlint’s package feed.',
   );
   assert.equal(lastRunMessage({ ...install, busy: true }, 'banIP'), undefined);
+});
+
+test('only MilkFlint builds link to the packaged sources for the installed revision', () => {
+  for (const v of ['', 'unknown', '1.9.1-r5', '1.9.1-r999', '../1.9.1-r1005']) assert.equal(packageSource('banip', v), undefined);
+  assert.equal(
+    packageSource('banip', '1.9.2-r1007'),
+    'https://milkflint-packages.pages.dev/sources/banip/1.9.2-r1007/SOURCE.txt',
+  );
+  assert.equal(
+    packageSource('adguardhome', '1.0.0-r1001'),
+    'https://milkflint-packages.pages.dev/sources/adguardhome/1.0.0-r1001/SOURCE.txt',
+  );
 });

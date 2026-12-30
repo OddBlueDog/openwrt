@@ -7,6 +7,7 @@ import { type ReactElement, useState } from 'react';
 import { SaveBar } from '@/components/save-bar';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { useT } from '@/i18n';
 
 export interface SaveConfirm {
   title: string;
@@ -19,7 +20,7 @@ export function SaveArea({
   busy,
   invalid,
   warnings,
-  warningTitle = 'Saving disconnects devices',
+  warningTitle,
   confirm,
   onSave,
   onRevert,
@@ -29,7 +30,7 @@ export function SaveArea({
   invalid: boolean;
   /** What the save does, a sentence each; none: nothing to warn about */
   warnings: readonly string[];
-  /** The warning's heading */
+  /** The warning's heading; "Saving disconnects devices" when not given */
   warningTitle?: string;
   /** Asked before saving, when the save may cut this device off */
   confirm: SaveConfirm | undefined;
@@ -37,6 +38,7 @@ export function SaveArea({
   onRevert: () => void;
 }): ReactElement | null {
   const [asking, setAsking] = useState(false);
+  const t = useT('common');
   if (!visible && !busy) return null;
   return (
     // the bar keeps its own place at the bottom; the warning rides above it
@@ -48,7 +50,7 @@ export function SaveArea({
         >
           <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
           <div className="flex min-w-0 flex-col gap-1">
-            <p className="font-medium">{warningTitle}</p>
+            <p className="font-medium">{warningTitle ?? t('saveArea.warningTitle')}</p>
             {warnings.map((w) => (
               <p key={w}>{w}</p>
             ))}
@@ -78,7 +80,7 @@ export function SaveArea({
                 setAsking(false);
               }}
             >
-              Cancel
+              {t('cancel')}
             </Button>
             <Button
               variant="destructive"

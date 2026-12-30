@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Every widget Home can show, by id: what the catalogue says of it (title,
 // one line, icon, group), the sizes it offers (columns by rows; the first is
 // its default) and how it draws. WidgetId comes from this record's keys, so
@@ -8,6 +9,7 @@ import {
   ActivityIcon,
   ArrowDownUpIcon,
   ArrowLeftRightIcon,
+  BatteryChargingIcon,
   CableIcon,
   CalendarClockIcon,
   ChartAreaIcon,
@@ -40,6 +42,7 @@ import {
 import { memo, type ReactElement } from 'react';
 import type { Live as Polled } from '@/lib/query/use-live';
 import type { Live } from '../network-quality/live';
+import type { UpsStatus } from '../ups/api';
 import { BusiestCard } from './clients-card';
 import { ConnectionsCard } from './connections-card';
 import { DeviceControlCard } from './device-control-card';
@@ -60,6 +63,7 @@ import { TemperaturesCard } from './temperatures-card';
 import { BusiestTile, CpuTile, DevicesTile, InternetTile, ResponsivenessTile, SqmTile, TemperatureTile, WifiTile } from './tiles';
 import { TrafficCard } from './traffic-card';
 import { TrafficMapCard } from './traffic-map/card';
+import { UpsCard } from './ups-card';
 import { UsageCard } from './usage-card';
 import type { Dashboard } from './use-dashboard';
 import { RemoteAccessCard, VpnCard } from './vpn-cards';
@@ -88,6 +92,8 @@ export interface HomeData {
   live: Polled<Live>;
   /** Access point mode: the way out is the main router. */
   ap: boolean;
+  /** The UPS; null when there's none, left out until it's known. */
+  ups?: UpsStatus | null | undefined;
 }
 
 export interface WidgetProps extends HomeData {
@@ -97,6 +103,21 @@ export interface WidgetProps extends HomeData {
 
 /** The catalogue's groups, in its order. */
 export const GROUPS = ['Internet', 'Wi-Fi', 'Devices', 'Blocking', 'VPN', 'Router'] as const;
+export function groupTitle(group: Group): string {
+  switch (group) {
+    case 'Internet':
+      return tx('dashboard', 'glance.internet');
+    case 'Devices':
+      return tx('dashboard', 'glance.devices');
+    case 'Blocking':
+      return tx('dashboard', 'widgets.blocking');
+    case 'Router':
+      return tx('dashboard', 'path.router.name');
+    case 'VPN':
+    case 'Wi-Fi':
+      return group;
+  }
+}
 export type Group = (typeof GROUPS)[number];
 
 export interface WidgetDef {
@@ -117,56 +138,84 @@ const size = (w: Width, h: Height): Size => ({ w, h });
 
 export const widgets = {
   'traffic-map': {
-    title: 'Traffic map',
-    description: 'What’s flowing now, to and from each device: how full the line is, and how the router’s keeping up.',
+    get title(): string {
+      return tx('dashboard', 'widgets.trafficMap');
+    },
+    get description(): string {
+      return tx('dashboard', 'widgets.whatsFlowingNowToAndFromEach');
+    },
     icon: SplineIcon,
     group: 'Internet',
     sizes: [size(4, 2), size(3, 2), size(2, 2)],
     render: ({ d, live, ap }) => <TrafficMapCard d={d} live={live} ap={ap} />,
   },
   responsiveness: {
-    title: 'Responsiveness',
-    description: 'How quickly the internet answers, at rest and under load, with the hour’s pings.',
+    get title(): string {
+      return tx('dashboard', 'glance.responsiveness');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.responsiveness.description');
+    },
     icon: ActivityIcon,
     group: 'Internet',
     sizes: [size(2, 2), size(3, 2), size(4, 2), size(1, 1)],
     render: ({ live, size: s }) => (s.w === 1 ? <own.ResponsivenessTile live={live} /> : <own.ResponsivenessCard live={live} />),
   },
   internet: {
-    title: 'Internet',
-    description: 'Online or not, the speed now, and the addresses your provider gave.',
+    get title(): string {
+      return tx('dashboard', 'glance.internet');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.internet.description');
+    },
     icon: GlobeIcon,
     group: 'Internet',
     sizes: [size(1, 1), size(2, 1)],
     render: ({ d, ap }) => <InternetTile d={d} ap={ap} />,
   },
   throughput: {
-    title: 'Throughput',
-    description: 'Download and upload over the last two minutes, on the internet or the Wi-Fi.',
+    get title(): string {
+      return tx('dashboard', 'widget.throughput.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.throughput.description');
+    },
     icon: ArrowDownUpIcon,
     group: 'Internet',
     sizes: [size(4, 1), size(2, 1), size(3, 1), size(2, 2)],
     render: ({ d }) => <TrafficCard d={d} />,
   },
   'internet-details': {
-    title: 'Internet connection',
-    description: 'How the router connects: its protocol, addresses, gateway and DNS servers.',
+    get title(): string {
+      return tx('dashboard', 'widget.internet-details.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.internet-details.description');
+    },
     icon: EthernetPortIcon,
     group: 'Internet',
     sizes: [size(1, 2), size(2, 1)],
     render: ({ d, ap }) => <InternetDetailsCard d={d} ap={ap} />,
   },
   'smart-queue': {
-    title: 'Smart Queue',
-    description: 'CAKE’s own figures: the limits it shapes to, its delay and what it dropped or marked.',
+    get title(): string {
+      return tx('dashboard', 'path.sqm.name');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.smart-queue.description');
+    },
     icon: GaugeIcon,
     group: 'Internet',
     sizes: [size(2, 1), size(1, 2), size(1, 1), size(2, 2)],
     render: ({ d, ap, size: s }) => (s.w === 1 && s.h === 1 ? <SqmTile d={d} ap={ap} /> : <SqmCard d={d} ap={ap} />),
   },
   path: {
-    title: 'Path',
-    description: 'The way from the internet to your devices, and what the router measures at each step.',
+    get title(): string {
+      return tx('dashboard', 'widget.path.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.path.description');
+    },
     icon: WaypointsIcon,
     group: 'Internet',
     sizes: [size(4, 1), size(2, 2), size(4, 2)],
@@ -174,40 +223,57 @@ export const widgets = {
   },
   wifi: {
     title: 'Wi-Fi',
-    description: 'Whether each band is on, and how many devices use it.',
+    get description(): string {
+      return tx('dashboard', 'widget.wifi.description');
+    },
     icon: WifiIcon,
     group: 'Wi-Fi',
     sizes: [size(1, 1), size(2, 1)],
     render: ({ d }) => <WifiTile d={d} />,
   },
   radios: {
-    title: 'Radios',
-    description: 'Each band’s networks, channel, power and devices.',
+    get title(): string {
+      return tx('dashboard', 'widget.radios.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.radios.description');
+    },
     icon: RadioTowerIcon,
     group: 'Wi-Fi',
     sizes: [size(1, 1), size(2, 1)],
     render: ({ d }) => <RadiosCard d={d} />,
   },
   'busiest-devices': {
-    title: 'Busiest devices',
-    description: 'The devices moving the most data now, on the Wi-Fi (with their signal) and on Ethernet.',
+    get title(): string {
+      return tx('dashboard', 'tile.busiest.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widgets.theDevicesMovingTheMostDataNow');
+    },
     icon: ChartBarDecreasingIcon,
     group: 'Devices',
     sizes: [size(3, 2), size(2, 2), size(4, 1), size(4, 2), size(1, 1)],
     render: ({ d, size: s }) => (s.w === 1 ? <BusiestTile d={d} /> : <BusiestCard d={d} rows={s.h} />),
   },
   devices: {
-    title: 'Devices',
-    description: 'How many devices are online, on the Wi-Fi and wired.',
+    get title(): string {
+      return tx('dashboard', 'glance.devices');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.devices.description');
+    },
     icon: MonitorSmartphoneIcon,
     group: 'Devices',
     sizes: [size(1, 1), size(2, 1)],
     render: ({ d }) => <DevicesTile d={d} />,
   },
   'device-control': {
-    title: 'Device control',
-    description:
-      'The internet now for each group of devices and single device (off until 07:00, paused, on), with Pause beside them.',
+    get title(): string {
+      return tx('dashboard', 'widget.device-control.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.device-control.description');
+    },
     icon: ShieldUserIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(1, 1), size(1, 2), size(2, 2)],
@@ -215,16 +281,24 @@ export const widgets = {
     hidden: ({ ap }) => ap,
   },
   usage: {
-    title: 'Data usage',
-    description: 'What was downloaded and uploaded this period, and by which devices.',
+    get title(): string {
+      return tx('dashboard', 'widget.usage.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.usage.description');
+    },
     icon: ChartColumnIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(1, 1)],
     render: ({ ap }) => <own.UsageCard ap={ap} />,
   },
   'leases-v4': {
-    title: 'IPv4 leases',
-    description: 'The devices holding an IPv4 address from the router: their MAC, and how long each lease has left.',
+    get title(): string {
+      return tx('dashboard', 'leasesCard.iPv4Leases');
+    },
+    get description(): string {
+      return tx('dashboard', 'widgets.theDevicesHoldingAnIPv4AddressFrom');
+    },
     icon: NetworkIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(1, 1), size(2, 2), size(3, 2), size(4, 1), size(4, 2)],
@@ -232,8 +306,12 @@ export const widgets = {
     hidden: ({ ap }) => ap,
   },
   'leases-v6': {
-    title: 'IPv6 leases',
-    description: 'The devices holding an IPv6 address from the router’s DHCPv6 server: their MAC and DUID.',
+    get title(): string {
+      return tx('dashboard', 'leasesCard.iPv6Leases');
+    },
+    get description(): string {
+      return tx('dashboard', 'widgets.theDevicesHoldingAnIPv6AddressFrom');
+    },
     icon: ServerIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(1, 1), size(2, 2), size(3, 2), size(4, 1), size(4, 2)],
@@ -241,8 +319,12 @@ export const widgets = {
     hidden: ({ ap }) => ap,
   },
   connections: {
-    title: 'Connections',
-    description: 'How many connections the router is tracking, and which devices have the most.',
+    get title(): string {
+      return tx('dashboard', 'system.connections');
+    },
+    get description(): string {
+      return tx('dashboard', 'widgets.howManyConnectionsTheRouterIsTracking');
+    },
     icon: ArrowLeftRightIcon,
     group: 'Devices',
     sizes: [size(1, 1), size(2, 1), size(2, 2)],
@@ -250,8 +332,12 @@ export const widgets = {
     hidden: ({ ap }) => ap,
   },
   ports: {
-    title: 'Ethernet ports',
-    description: 'Which of the router’s ports have a cable in, at what speed, and their traffic now.',
+    get title(): string {
+      return tx('dashboard', 'widget.ports.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.ports.description');
+    },
     icon: CableIcon,
     group: 'Devices',
     sizes: [size(2, 1), size(4, 1), size(1, 1)],
@@ -259,31 +345,45 @@ export const widgets = {
   },
   cpu: {
     title: 'CPU',
-    description: 'The processor’s use now, each core, the load and the last two minutes.',
+    get description(): string {
+      return tx('dashboard', 'widget.cpu.description');
+    },
     icon: CpuIcon,
     group: 'Router',
     sizes: [size(2, 1), size(1, 2), size(4, 1), size(1, 1)],
     render: ({ d, size: s }) => (s.w === 1 && s.h === 1 ? <CpuTile d={d} /> : <CpuCard d={d} />),
   },
   memory: {
-    title: 'Memory',
-    description: 'Memory in use, with the buffers and cache Linux frees when they’re needed.',
+    get title(): string {
+      return tx('dashboard', 'widget.memory.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.memory.description');
+    },
     icon: MemoryStickIcon,
     group: 'Router',
     sizes: [size(1, 1), size(2, 1)],
     render: ({ d }) => <MemoryCard d={d} />,
   },
   system: {
-    title: 'System',
-    description: 'How long the router has been up, its firmware, storage and connections.',
+    get title(): string {
+      return tx('dashboard', 'widget.system.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.system.description');
+    },
     icon: RouterIcon,
     group: 'Router',
     sizes: [size(1, 1), size(2, 1)],
     render: ({ d }) => <SystemCard d={d} />,
   },
   temperatures: {
-    title: 'Temperatures',
-    description: 'Each sensor’s reading, with its low and high over the last minutes or hour.',
+    get title(): string {
+      return tx('dashboard', 'widget.temperatures.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.temperatures.description');
+    },
     icon: ThermometerIcon,
     group: 'Router',
     sizes: [size(4, 1), size(2, 1), size(1, 2), size(1, 1)],
@@ -291,17 +391,39 @@ export const widgets = {
     // a router (or VM) without sensors
     hidden: ({ d }) => d.stats.temperatures.length === 0,
   },
+  ups: {
+    get title(): string {
+      return tx('ups', 'title');
+    },
+    get description(): string {
+      return tx('ups', 'widget.description');
+    },
+    icon: BatteryChargingIcon,
+    group: 'Router',
+    sizes: [size(1, 1), size(2, 1)],
+    render: ({ ups }) => (ups === undefined || ups === null ? <></> : <UpsCard status={ups} />),
+    // a router without one
+    hidden: ({ ups }) => ups === undefined || ups === null,
+  },
   schedules: {
-    title: 'Scheduled tasks',
-    description: 'The next restart, Wi-Fi switch or other scheduled job, by the router’s clock.',
+    get title(): string {
+      return tx('dashboard', 'widget.schedules.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.schedules.description');
+    },
     icon: CalendarClockIcon,
     group: 'Router',
     sizes: [size(1, 1)],
     render: ({ d }) => <ScheduleCard d={d} />,
   },
   'guest-wifi': {
-    title: 'Guest Wi-Fi',
-    description: 'Your guest network, its devices, and its password and join code behind Show.',
+    get title(): string {
+      return tx('dashboard', 'widget.guest-wifi.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.guest-wifi.description');
+    },
     icon: UsersIcon,
     group: 'Wi-Fi',
     sizes: [size(2, 1), size(1, 1)],
@@ -311,7 +433,9 @@ export const widgets = {
   },
   banip: {
     title: 'banIP',
-    description: 'The addresses on its block lists, and what it blocked in the last hour.',
+    get description(): string {
+      return tx('dashboard', 'widget.banip.description');
+    },
     icon: ShieldXIcon,
     group: 'Blocking',
     sizes: [size(1, 1), size(2, 1)],
@@ -320,8 +444,12 @@ export const widgets = {
     hidden: ({ ap }) => ap,
   },
   dnsfilter: {
-    title: 'Filtered Milk',
-    description: 'The share of your devices’ lookups it blocked today.',
+    get title(): string {
+      return tx('dashboard', 'securityCards.filteredMilk');
+    },
+    get description(): string {
+      return tx('dashboard', 'widgets.theShareOfYourDevicesLookupsIt');
+    },
     icon: MilkIcon,
     group: 'Blocking',
     sizes: [size(1, 1)],
@@ -330,8 +458,12 @@ export const widgets = {
     hidden: ({ ap }) => ap,
   },
   'dnsfilter-insights': {
-    title: 'Filtered Milk lookups',
-    description: 'Lookups and blocks over the day, the names it blocked and let through most, and the devices asking most.',
+    get title(): string {
+      return tx('dashboard', 'widgets.filteredMilkLookups');
+    },
+    get description(): string {
+      return tx('dashboard', 'widgets.lookupsAndBlocksOverTheDayThe');
+    },
     icon: ChartAreaIcon,
     group: 'Blocking',
     sizes: [size(4, 2), size(3, 2), size(2, 1)],
@@ -340,7 +472,9 @@ export const widgets = {
   },
   adguardhome: {
     title: 'AdGuard Home',
-    description: 'The share of your devices’ lookups it blocked, and how quickly it answers.',
+    get description(): string {
+      return tx('dashboard', 'widget.adguardhome.description');
+    },
     icon: ShieldBanIcon,
     group: 'Blocking',
     sizes: [size(1, 1)],
@@ -349,8 +483,12 @@ export const widgets = {
     hidden: ({ ap }) => ap,
   },
   'adguardhome-insights': {
-    title: 'AdGuard Home lookups',
-    description: 'Lookups and blocks over the day, the names asked for and blocked most, and the devices asking most.',
+    get title(): string {
+      return tx('dashboard', 'widgets.adGuardHomeLookups');
+    },
+    get description(): string {
+      return tx('dashboard', 'widgets.lookupsAndBlocksOverTheDayThe2');
+    },
     icon: ScanSearchIcon,
     group: 'Blocking',
     sizes: [size(4, 2), size(3, 2)],
@@ -359,7 +497,9 @@ export const widgets = {
   },
   vpn: {
     title: 'VPN',
-    description: 'Whether your devices’ traffic goes through a VPN, and how much has.',
+    get description(): string {
+      return tx('dashboard', 'widget.vpn.description');
+    },
     icon: RouteIcon,
     group: 'VPN',
     sizes: [size(1, 1)],
@@ -368,8 +508,12 @@ export const widgets = {
     hidden: ({ ap }) => ap,
   },
   'remote-access': {
-    title: 'Remote access',
-    description: 'Which of your phones and laptops are connected from away.',
+    get title(): string {
+      return tx('dashboard', 'widget.remote-access.title');
+    },
+    get description(): string {
+      return tx('dashboard', 'widget.remote-access.description');
+    },
     icon: SmartphoneIcon,
     group: 'VPN',
     sizes: [size(1, 1)],

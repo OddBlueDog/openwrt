@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // What to do with the blocks that let the tailnet use the router itself:
 // ask it for DNS, open its pages, open a terminal.
 import type { ReactElement } from 'react';
@@ -12,19 +14,32 @@ export function DnsSettings(props: PartProps): ReactElement {
   const link = consoleLink(props.form, 'dns');
   return (
     <div className="flex flex-col gap-2 text-sm">
-      <p className="font-medium">Then, once, in your tailnet’s DNS settings</p>
+      <p className="font-medium">{tx('tailscale', 'access.thenOnceInYourTailnetsDNSSettings')}</p>
       <ol className="flex list-decimal flex-col gap-1.5 pl-5 text-muted-foreground marker:text-foreground">
         <li>
-          {link === undefined ? 'On your control server, add' : <OutLink href={link}>Open the DNS page</OutLink>}
-          {link === undefined ? ' ' : ' and add '}
-          {at === undefined ? 'this router’s tailnet address' : <Copyable value={at} label="the router’s tailnet address" />} as a
-          nameserver.
+          <T
+            ns="tailscale"
+            k="access.asANameserver"
+            values={{
+              value:
+                link === undefined ? (
+                  tx('tailscale', 'access.onYourControlServerAdd')
+                ) : (
+                  <OutLink href={link}>{tx('tailscale', 'access.openTheDNSPage')}</OutLink>
+                ),
+              value2: link === undefined ? ' ' : tx('tailscale', 'access.andAdd'),
+              value3:
+                at === undefined ? (
+                  tx('tailscale', 'access.thisRoutersTailnetAddress')
+                ) : (
+                  <Copyable value={at} label={tx('tailscale', 'access.theRoutersTailnetAddress')} />
+                ),
+            }}
+          />
         </li>
-        <li>Turn on “Override local DNS”, so every device uses it.</li>
+        <li>{tx('tailscale', 'access.turnOnOverrideLocalDNSSoEvery')}</li>
       </ol>
-      <p className="text-xs text-muted-foreground">
-        Your devices then need this router for every lookup: while home is offline, add a second nameserver or turn that off.
-      </p>
+      <p className="text-xs text-muted-foreground">{tx('tailscale', 'access.yourDevicesThenNeedThisRouterFor')}</p>
     </div>
   );
 }
@@ -36,7 +51,8 @@ export function AdminSettings(props: PartProps): ReactElement | null {
   const host = me.dns_name ?? at;
   return (
     <p className="text-sm text-muted-foreground">
-      From a device in your tailnet, open <Copyable value={`http://${host}`} label="the router’s address" />
+      {tx('tailscale', 'access.fromADeviceInYourTailnetOpen')}{' '}
+      <Copyable value={`http://${host}`} label={tx('tailscale', 'access.theRoutersAddress')} />
     </p>
   );
 }
@@ -49,12 +65,22 @@ export function SshSettings(props: PartProps): ReactElement {
     <div className="flex flex-col gap-1.5 text-sm text-muted-foreground">
       {at !== undefined && (
         <p>
-          <Copyable value={`ssh root@${me?.dns_name ?? at}`} label="the command" />
+          <Copyable value={`ssh root@${me?.dns_name ?? at}`} label={tx('tailscale', 'access.theCommand')} />
         </p>
       )}
       <p>
-        Your tailnet’s rules must let you in as root.{' '}
-        {link === undefined ? 'They’re on your control server.' : <OutLink href={link}>Access rules</OutLink>}
+        <T
+          ns="tailscale"
+          k="access.yourTailnetsRulesMustLetYouIn"
+          values={{
+            value:
+              link === undefined ? (
+                tx('tailscale', 'access.theyreOnYourControlServer')
+              ) : (
+                <OutLink href={link}>{tx('tailscale', 'access.accessRules')}</OutLink>
+              ),
+          }}
+        />
       </p>
     </div>
   );

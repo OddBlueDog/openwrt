@@ -1,3 +1,6 @@
+import { collator } from '@/i18n/intl';
+import { awgOptions, awgSchema, validAwg } from '@/lib/api/amneziawg';
+import { tx } from '@/i18n';
 // The VPN client as the page edits it, and the sections that make it. Each
 // tunnel is OpenWrt's own interface: WireGuard's (one peer, the provider's
 // server) or an OpenVPN one (OpenWrt's openvpn init runs the provider's
@@ -20,7 +23,7 @@
 // those addresses alone, so it goes out by the internet port. Everything is
 // read back from those sections, so a change made in LuCI shows here.
 import { z } from 'zod';
-import { type HostHint, hintName, inSubnet, intToIp, ipToInt, type Lease, overlaps } from '@/lib/api/network';
+import { type HostHint, hintName, inSubnet, intToIp, ipToInt, isIpv6, type Lease, overlaps } from '@/lib/api/network';
 import { formErrors } from '@/lib/form/errors';
 import { listText } from '@/lib/format';
 import { type Owned, reconcile, type Wanted } from '@/lib/api/owned';
@@ -88,6 +91,7 @@ const tunnelFields = z.object({
   label: z.string(),
   enabled: z.boolean(),
   // ---- WireGuard ----
+  awg: awgSchema.optional(),
   privateKey: z.string(),
   /** its addresses in the provider's network, e.g. 10.64.12.7/32 and an IPv6 one */
   addresses: z.array(z.string()),
@@ -169,18 +173,22 @@ export function homeDevices(
     const ip = h.ipaddrs?.find(atHome);
     if (!byMac.has(mac) && ip !== undefined) byMac.set(mac, { mac, name: hintName(h), ip });
   }
-  return [...byMac.values()].sort((a, b) => (a.name ?? a.ip ?? a.mac).localeCompare(b.name ?? b.ip ?? b.mac));
+  const order = collator();
+  return [...byMac.values()].sort((a, b) => order.compare(a.name ?? a.ip ?? a.mac, b.name ?? b.ip ?? b.mac));
 }
 
 /** A device in the picker: its name, with its address when another has the same name. */
 export function pickerLabel(d: Device, all: readonly Device[]): string {
   if (d.name === undefined) return d.ip ?? d.mac;
-  return all.some((x) => x !== d && x.name === d.name) ? `${d.name} (${d.ip ?? d.mac})` : d.name;
+  return all.some((x) => x !== d && x.name === d.name)
+    ? tx('vpn-client', 'picker.withAddress', { name: d.name, address: d.ip ?? d.mac })
+    : d.name;
 }
 
 export interface ClientData {
   /** WireGuard is in the image (and the VPN pages' plugin) */
   installed: boolean;
+  amneziawg?: boolean | undefined;
   /** OpenVPN is in the image (and its plugin) */
   openvpn: boolean;
   /** the tunnels as saved, first first */
@@ -277,16 +285,15 @@ export function labelOf(t: TunnelForm): string {
   if (set !== '') return set;
   const host = t.kind === 'openvpn' ? t.ovpnServer.split(/\s+/)[0] : t.endpointHost.trim();
   if (host !== undefined && host !== '') return host;
-  return t.kind === 'openvpn' ? 'OpenVPN tunnel' : 'WireGuard tunnel';
+  return t.kind === 'openvpn' ? tx('vpn-client', 'model.openVPNTunnel') : tx('vpn-client', 'model.wireGuardTunnel');
 }
 
-export const kindName = (k: TunnelKind): string => (k === 'openvpn' ? 'OpenVPN' : 'WireGuard');
-
-const isIpv6Address = (s: string): boolean => /^[0-9a-f:]+$/i.test(s) && s.includes(':') && s.split('::').length <= 2;
+export const kindName = (t: TunnelForm): string =>
+  t.kind === 'openvpn' ? 'OpenVPN' : t.awg === undefined ? 'WireGuard' : 'AmneziaWG';
 
 /** An address rather than a search domain, as a .conf's DNS line has both (one with leading zeros too, to be shown with its error). */
 export function isDnsAddress(s: string): boolean {
-  return ipToInt(s) !== undefined || isIpv6Address(s);
+  return ipToInt(s) !== undefined || isIpv6(s);
 }
 
 /** The VPN's DNS servers as typed (keeps a trailing comma while typing), without blanks. */
@@ -304,6 +311,7 @@ export function fromConf(t: TunnelForm, c: WgConf): TunnelForm {
   const dns = c.dns.filter(isDnsAddress);
   return {
     ...t,
+    awg: c.awg,
     privateKey: c.privateKey,
     addresses: c.addresses,
     mtu: c.mtu,
@@ -320,31 +328,26 @@ export function fromConf(t: TunnelForm, c: WgConf): TunnelForm {
 /** A provider's WireGuard .conf text into a tunnel, with what of it isn't used; or why it can't be read. */
 export function readConf(t: TunnelForm, text: string): { form: TunnelForm; notes: string[] } | { error: string } {
   const conf = parseConf(text);
-  if ('error' in conf) return { error: `That isn’t a WireGuard config this page can use: ${conf.error}` };
+  if ('error' in conf) return { error: tx('vpn-client', 'import.invalid', { error: conf.error }) };
   const next = fromConf(t, conf);
   const notes: string[] = [];
   const skippedDns = conf.dns.filter((x) => !next.dns.includes(x));
   if (skippedDns.length > 0)
-    notes.push(`Its search domain${skippedDns.length === 1 ? '' : 's'} (${skippedDns.join(', ')}) aren’t used.`);
-  if (next.dns.length === 0 && next.useVpnDns)
-    notes.push(
-      'It didn’t list a DNS server: enter one under “Use VPN’s DNS”, or turn that switch off to keep this router’s DNS.',
-    );
+    notes.push(tx('vpn-client', 'model.searchDomains', { count: skippedDns.length, list: skippedDns.join(', ') }));
+  if (next.dns.length === 0 && next.useVpnDns) notes.push(tx('vpn-client', 'model.itDidntListADNSServerEnter'));
   else if (next.dns.length > 0 && !next.useVpnDns)
-    notes.push(`Its DNS server (${next.dns.join(', ')}) was saved, ready if you turn “Use VPN’s DNS” back on.`);
+    notes.push(tx('vpn-client', 'model.itsDNSServerWasSavedReadyIf', { value: next.dns.join(', ') }));
   const all =
     conf.peer.allowedIps.length === 0 || (conf.peer.allowedIps.includes('0.0.0.0/0') && conf.peer.allowedIps.includes('::/0'));
   if (!all)
-    notes.push(
-      `Its AllowedIPs (${conf.peer.allowedIps.join(', ')}) are replaced: this page sends all of a device’s traffic through the VPN.`,
-    );
+    notes.push(tx('vpn-client', 'model.itsAllowedIPsAreReplacedThisPageSends', { value: conf.peer.allowedIps.join(', ') }));
   return { form: next, notes };
 }
 
 /** What an OpenVPN file read in means for the form, and what to tell about it. */
 export function fromImported(t: TunnelForm, i: Imported): { form: TunnelForm; notes: string[]; warn: string[] } {
   const remote = i.remotes[0];
-  const more = i.remotes.length > 1 ? ` (and ${String(i.remotes.length - 1)} more)` : '';
+  const more = i.remotes.length > 1 ? tx('vpn-client', 'model.andMore', { value: String(i.remotes.length - 1) }) : '';
   const form: TunnelForm = {
     ...t,
     ovpnConfig: i.path,
@@ -357,15 +360,8 @@ export function fromImported(t: TunnelForm, i: Imported): { form: TunnelForm; no
     keyPassword: i.keyPassword ? t.keyPassword : '',
   };
   const notes = [...i.notes];
-  if (i.dropped.length > 0)
-    notes.push(
-      `Left out, as they’d run programs or change the router: ${i.dropped.join(', ')}. The page sets these parts up itself.`,
-    );
-  const warn = i.compress
-    ? [
-        'It asks for compression, which is kept so the server agrees, but it’s slower and weaker: ask your provider for a config without it.',
-      ]
-    : [];
+  if (i.dropped.length > 0) notes.push(tx('vpn-client', 'model.leftOutAsTheydRunProgramsOr', { value: i.dropped.join(', ') }));
+  const warn = i.compress ? [tx('vpn-client', 'model.itAsksForCompressionWhichIsKept')] : [];
   return { form, notes, warn };
 }
 
@@ -398,6 +394,7 @@ function portOk(v: string, lo: number): boolean {
 
 /** Where each check's message goes in the form, by the key the sheet shows it under. */
 const FIELD_OF = {
+  awg: 'awg',
   private: 'privateKey',
   public: 'publicKey',
   psk: 'presharedKey',
@@ -440,17 +437,21 @@ export function tunnelErrors(t: TunnelForm, d: ClientData, others: readonly Tunn
 }
 
 function wireguardChecks(t: TunnelForm, d: ClientData, e: Errors): void {
-  if (!isKey(t.privateKey)) e['private'] = 'The private key from the provider’s config ([Interface] PrivateKey).';
-  if (!isKey(t.publicKey)) e['public'] = 'The server’s public key ([Peer] PublicKey).';
-  if (t.presharedKey !== '' && !isKey(t.presharedKey)) e['psk'] = 'A WireGuard key, or empty.';
+  if (t.awg !== undefined) {
+    if (d.amneziawg !== true) e['awg'] = tx('vpn', 'awg.missing');
+    else if (!validAwg(t.awg)) e['awg'] = tx('vpn', 'awg.invalid');
+  }
+  if (!isKey(t.privateKey)) e['private'] = tx('vpn-client', 'validate.private');
+  if (!isKey(t.publicKey)) e['public'] = tx('vpn-client', 'validate.public');
+  if (t.presharedKey !== '' && !isKey(t.presharedKey)) e['psk'] = tx('vpn-client', 'validate.psk');
   const host = t.endpointHost.trim();
-  if (host === '') e['host'] = 'The server’s address ([Peer] Endpoint).';
+  if (host === '') e['host'] = tx('vpn-client', 'validate.host.empty');
   // four numbers are an address, never a name: 203.0.113.010 would be read as octal or not at all
   else if (looksLikeIpv4(host)) {
-    const bad = ipv4Error(host, 'A hostname or an address.');
+    const bad = ipv4Error(host, tx('vpn-client', 'validate.host.invalid'));
     if (bad !== undefined) e['host'] = bad;
-  } else if (!host.includes(':') && !HOSTNAME.test(host)) e['host'] = 'A hostname or an address.';
-  if (!portOk(t.endpointPort, 1)) e['port'] = 'A port from 1 to 65535.';
+  } else if (!host.includes(':') && !HOSTNAME.test(host)) e['host'] = tx('vpn-client', 'validate.host.invalid');
+  if (!portOk(t.endpointPort, 1)) e['port'] = tx('vpn-client', 'validate.port');
   const v4 = addressesOf(t)
     .map(v4Of)
     .filter((a) => a !== undefined);
@@ -458,7 +459,7 @@ function wireguardChecks(t: TunnelForm, d: ClientData, e: Errors): void {
     .map(leadingZerosError)
     .find((z) => z !== undefined);
   if (zeros !== undefined) e['addresses'] = zeros;
-  else if (v4.length === 0) e['addresses'] = 'At least one IPv4 address ([Interface] Address), like 10.64.12.7/32.';
+  else if (v4.length === 0) e['addresses'] = tx('vpn-client', 'validate.addresses.empty');
   else {
     // a provider can give every config the same host address (a /32): two of its
     // tunnels then share it, each in its own table; a wider one would put a
@@ -470,29 +471,29 @@ function wireguardChecks(t: TunnelForm, d: ClientData, e: Errors): void {
         (d.lan !== undefined && overlaps(a.ip, a.prefix, d.lan.ip, d.lan.prefix)) ||
         d.taken.some((x) => x.name !== t.name && !shared(a, x) && overlaps(a.ip, a.prefix, x.ip, x.prefix)),
     );
-    if (clash !== undefined) e['addresses'] = `${intToIp(clash.ip)} is inside one of this router’s own networks.`;
+    if (clash !== undefined) e['addresses'] = tx('vpn-client', 'model.isInsideOneOfThisRoutersOwn', { value: intToIp(clash.ip) });
   }
-  const mtu = mtuError(t.mtu, 'or empty for 1420');
+  const mtu = mtuError(t.mtu, tx('vpn-client', 'model.orEmptyFor1420'));
   if (mtu !== undefined) e['mtu'] = mtu;
-  if (t.keepalive !== '' && !portOk(t.keepalive, 0)) e['keepalive'] = 'Seconds, or empty.';
+  if (t.keepalive !== '' && !portOk(t.keepalive, 0)) e['keepalive'] = tx('vpn-client', 'validate.keepalive');
 }
 
 /** A tunnel's MTU as entered: from 1280 (IPv6's least) to 1500, or empty. */
 function mtuError(mtu: string, empty: string): string | undefined {
   if (mtu === '' || (/^\d+$/.test(mtu) && Number(mtu) >= 1280 && Number(mtu) <= 1500)) return undefined;
-  return `From 1280 to 1500, ${empty}.`;
+  return tx('vpn-client', 'model.from1280To1500', { empty });
 }
 
 function openvpnChecks(t: TunnelForm, e: Errors): void {
-  if (t.ovpnConfig === '') e['config'] = 'Choose the provider’s OpenVPN file (.ovpn).';
-  const mtu = mtuError(t.mtu, 'or empty for what fits on the line');
+  if (t.ovpnConfig === '') e['config'] = tx('vpn-client', 'model.chooseTheProvidersOpenVPNFileOvpn');
+  const mtu = mtuError(t.mtu, tx('vpn-client', 'model.orEmptyForWhatFitsOnThe'));
   if (mtu !== undefined) e['mtu'] = mtu;
   if (t.ovpnAuth) {
-    if (t.username.trim() === '') e['username'] = 'The username the provider gave you.';
-    if (t.password === '') e['password'] = 'The password that goes with it.';
+    if (t.username.trim() === '') e['username'] = tx('vpn-client', 'model.theUsernameTheProviderGaveYou');
+    if (t.password === '') e['password'] = tx('vpn-client', 'model.thePasswordThatGoesWithIt');
   }
-  if (/[\n\r]/.test(t.username) || /[\n\r]/.test(t.password)) e['password'] = 'No line breaks in a username or password.';
-  if (t.ovpnKeyPassword && t.keyPassword === '') e['keyPassword'] = 'Its key is locked with a password: enter it.';
+  if (/[\n\r]/.test(t.username) || /[\n\r]/.test(t.password)) e['password'] = tx('vpn-client', 'model.noLineBreaksInAUsernameOr');
+  if (t.ovpnKeyPassword && t.keyPassword === '') e['keyPassword'] = tx('vpn-client', 'model.itsKeyIsLockedWithAPassword');
 }
 
 function checks(t: TunnelForm, d: ClientData, others: readonly TunnelForm[]): Errors {
@@ -500,28 +501,28 @@ function checks(t: TunnelForm, d: ClientData, others: readonly TunnelForm[]): Er
   if (t.kind === 'wireguard') wireguardChecks(t, d, e);
   else openvpnChecks(t, e);
   const label = t.label.trim();
-  if (label.length > MAX_LABEL) e['label'] = `At most ${String(MAX_LABEL)} characters.`;
+  if (label.length > MAX_LABEL) e['label'] = tx('vpn-client', 'model.atMostCharacters', { MAX_LABEL: String(MAX_LABEL) });
   else if (label !== '' && others.some((o) => o.name !== t.name && labelOf(o).toLowerCase() === label.toLowerCase()))
-    e['label'] = 'Another tunnel has this name.';
+    e['label'] = tx('vpn-client', 'model.anotherTunnelHasThisName');
   const dns = dnsOf(t);
   const dnsError = addressListError(
     dns,
-    (a) => isIpv4(a) || isIpv6Address(a),
-    'One or more IP addresses, separated by commas (like 10.64.0.1).',
+    (a) => isIpv4(a) || isIpv6(a),
+    tx('vpn-client', 'model.oneOrMoreIPAddressesSeparatedBy'),
   );
   if (dnsError !== undefined) {
     e['dns'] = dnsError;
   } else if (t.useVpnDns && t.kind === 'wireguard') {
-    if (dns.length === 0) e['dns'] = 'Enter the VPN’s DNS server ([Interface] DNS), or turn off “Use VPN’s DNS”.';
+    if (dns.length === 0) e['dns'] = tx('vpn-client', 'model.enterTheVPNsDNSServerInterfaceDNS');
     else if (!hasIpv6(t) && !dns.some((a) => ipToInt(a) !== undefined))
-      e['dns'] = 'Add an IPv4 DNS server: this tunnel has no IPv6 address.';
+      e['dns'] = tx('vpn-client', 'model.addAnIPv4DNSServerThisTunnel');
   }
-  if ((t.who === 'only' || t.who === 'except') && t.macs.length === 0) e['macs'] = 'Add at least one device.';
-  if (t.macs.some((m) => !isMac(m))) e['macs'] = 'One of these isn’t a MAC address.';
-  if (t.who === 'none' && t.guests.length === 0) e['who'] = 'Pick who uses it: home-network devices, a network, or both.';
+  if ((t.who === 'only' || t.who === 'except') && t.macs.length === 0) e['macs'] = tx('vpn-client', 'validate.macs.empty');
+  if (t.macs.some((m) => !isMac(m))) e['macs'] = tx('vpn-client', 'validate.macs.invalid');
+  if (t.who === 'none' && t.guests.length === 0) e['who'] = tx('vpn-client', 'model.pickWhoUsesItHomeNetworkDevices');
   if (t.shaper) {
     const rate = (v: string): boolean => /^\d+(\.\d+)?$/.test(v) && Number(v) > 0;
-    if (!rate(t.downMbit) || !rate(t.upMbit)) e['shaper'] = 'Both rates, in Mbit/s.';
+    if (!rate(t.downMbit) || !rate(t.upMbit)) e['shaper'] = tx('vpn-client', 'validate.shaper');
   }
   return e;
 }
@@ -533,9 +534,17 @@ export function directSchema(d: Pick<ClientData, 'nftset'>): z.ZodType<DirectFor
     if (d.nftset !== true) return;
     const bad = f.direct.filter((s) => !validHost(s));
     if (bad.length > 0)
-      ctx.addIssue({ code: 'custom', path: ['direct'], message: `Not a site’s name as this list takes it: ${bad.join(', ')}.` });
+      ctx.addIssue({
+        code: 'custom',
+        path: ['direct'],
+        message: tx('vpn-client', 'model.notASitesNameAsThisList', { value: bad.join(', ') }),
+      });
     else if (f.direct.length > MAX_DIRECT)
-      ctx.addIssue({ code: 'custom', path: ['direct'], message: `At most ${String(MAX_DIRECT)} sites.` });
+      ctx.addIssue({
+        code: 'custom',
+        path: ['direct'],
+        message: tx('vpn-client', 'model.atMostSites', { MAX_DIRECT: String(MAX_DIRECT) }),
+      });
   });
 }
 
@@ -743,7 +752,8 @@ function tunnelWanted(t: TunnelForm, share: ReadonlyMap<SourceZone, DeviceSet>, 
         type: 'interface',
         name,
         values: {
-          proto: 'wireguard',
+          proto: t.awg === undefined ? 'wireguard' : 'amneziawg',
+          ...awgOptions(t.awg),
           private_key: t.privateKey,
           addresses: addressesOf(t),
           mtu: t.mtu === '' ? undefined : t.mtu,
@@ -972,8 +982,8 @@ export function queueMemoryNote(tunnels: readonly TunnelForm[], d: Pick<ClientDa
   if (queueMemory(tunnels, d).length === 0) return undefined;
   const room = openvpnRoomMib(tunnels, d);
   return room === undefined
-    ? 'Smart Queue’s upload is back to its usual memory.'
-    : `Smart Queue’s upload gets ${String(room)} MiB of memory while an OpenVPN tunnel is on.`;
+    ? tx('vpn-client', 'model.smartQueuesUploadIsBackToIts')
+    : tx('vpn-client', 'model.smartQueuesUploadGetsMiBOfMemory', { room: String(room) });
 }
 
 /** The changes for the tunnels' own sections, and the profiles' pointer. */
@@ -1030,28 +1040,33 @@ export interface Line {
   text: string;
 }
 
-const count = (n: number, one: string): string => `${String(n)} ${one}${n === 1 ? '' : 's'}`;
-
 function whoText(t: TunnelForm, d: Pick<ClientData, 'guestZones'>): string {
-  const devices = count(t.macs.length, 'device');
+  const count = t.macs.length;
   const home = {
-    all: 'every device on your home network',
-    only: `${devices} on your home network`,
-    except: `every home-network device but ${devices}`,
+    all: tx('vpn-client', 'whoText.all'),
+    only: tx('vpn-client', 'whoText.only', { count }),
+    except: tx('vpn-client', 'whoText.except', { count }),
     none: '',
   }[t.who];
-  const guests = t.guests.map((g) => `everything on ${d.guestZones.find((z) => z.id === g)?.label ?? g}`);
+  const guests = t.guests.map((g) =>
+    tx('vpn-client', 'model.everythingOn', { value: d.guestZones.find((z) => z.id === g)?.label ?? g }),
+  );
   const parts = [home, ...guests].filter((x) => x !== '');
-  return parts.length === 0 ? 'nothing' : listText(parts);
+  return parts.length === 0 ? tx('vpn-client', 'whoText.nothing') : listText(parts);
 }
 
 /** Who uses it, in a few words for the list: "Every home device", "Only 2 devices and Guest Wi-Fi". */
 export function whoSummary(t: TunnelForm, d: Pick<ClientData, 'guestZones'>): string {
-  const devices = count(t.macs.length, 'device');
-  const home = { all: 'Every home device', only: `Only ${devices}`, except: `Every home device but ${devices}`, none: '' }[t.who];
+  const count = t.macs.length;
+  const home = {
+    all: tx('vpn-client', 'who.all.label'),
+    only: tx('vpn-client', 'whoSummary.only', { count }),
+    except: tx('vpn-client', 'whoSummary.except', { count }),
+    none: '',
+  }[t.who];
   const guests = t.guests.map((g) => d.guestZones.find((z) => z.id === g)?.label ?? g);
   const parts = [home, ...guests].filter((x) => x !== '');
-  if (parts.length === 0) return 'No one';
+  if (parts.length === 0) return tx('vpn-client', 'whoSummary.none');
   const text = listText(parts);
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
@@ -1072,17 +1087,21 @@ export function lostText(tunnels: readonly TunnelForm[], t: TunnelForm, d: Pick<
   if (lost.length === 0) return [];
   if (takenWhole(tunnels, t)) {
     const names = lost.map((l) => labelOf(l.tunnel));
-    return [
-      `${listText(names)}, higher in the list, ${names.length === 1 ? 'takes' : 'take'} everything this one names, so it carries no one until it’s moved above.`,
-    ];
+    return [tx('vpn-client', 'model.taken', { tunnels: listText(names), count: names.length })];
   }
   return lost.map((l) => {
     const where = l.zones.map((z) =>
-      z === 'lan' ? 'devices that both name' : `everything on ${d.guestZones.find((g) => g.id === z)?.label ?? z}`,
+      z === 'lan'
+        ? tx('vpn-client', 'model.devicesThatBothName')
+        : tx('vpn-client', 'model.everythingOn', { value: d.guestZones.find((g) => g.id === z)?.label ?? z }),
     );
     const what = listText(where);
     const one = where.length === 1 && !l.zones.includes('lan');
-    return `${what.charAt(0).toUpperCase()}${what.slice(1)} ${one ? 'goes' : 'go'} through ${labelOf(l.tunnel)}, which is higher in the list.`;
+    return tx('vpn-client', 'model.throughWhichIsHigherInTheList', {
+      devices: what.charAt(0).toUpperCase() + what.slice(1),
+      subject: one ? 'one' : 'many',
+      tunnel: labelOf(l.tunnel),
+    });
   });
 }
 
@@ -1096,19 +1115,21 @@ export function takenText(tunnels: readonly TunnelForm[], t: TunnelForm): string
   const lost = lostTo(tunnels, t);
   if (lost.length === 0) return undefined;
   const names = lost.map((l) => labelOf(l.tunnel));
-  const who = `${listText(names)}, higher up, ${names.length === 1 ? 'takes' : 'take'}`;
-  return takenWhole(tunnels, t) ? `${who} all of them` : `${who} some of them`;
+  const who = tx('vpn-client', 'model.takenBy', { tunnels: listText(names), count: names.length });
+  return takenWhole(tunnels, t) ? tx('vpn-client', 'model.allOfThem', { who }) : tx('vpn-client', 'model.someOfThem', { who });
 }
 
 /** "bbc.co.uk, itv.com", or the first three and how many more. */
 export function directText(sites: readonly string[]): string {
-  return sites.length <= 3 ? sites.join(', ') : `${sites.slice(0, 3).join(', ')} and ${String(sites.length - 3)} more`;
+  return sites.length <= 3
+    ? sites.join(', ')
+    : tx('vpn-client', 'model.andMore2', { value: sites.slice(0, 3).join(', '), value2: String(sites.length - 3) });
 }
 
 /** Where it connects: "nl1.example.com:51820", "nl1.example.com 1194 (UDP)". */
 export function serverText(t: TunnelForm): string {
-  if (t.kind === 'openvpn') return t.ovpnServer === '' ? 'the VPN server' : t.ovpnServer;
-  return t.endpointHost.trim() === '' ? 'the VPN server' : joinEndpoint(t.endpointHost.trim(), t.endpointPort);
+  if (t.kind === 'openvpn') return t.ovpnServer === '' ? tx('vpn-client', 'serverText.none') : t.ovpnServer;
+  return t.endpointHost.trim() === '' ? tx('vpn-client', 'serverText.none') : joinEndpoint(t.endpointHost.trim(), t.endpointPort);
 }
 
 function dnsLine(t: TunnelForm, d: ClientData, first: boolean): Line {
@@ -1116,36 +1137,41 @@ function dnsLine(t: TunnelForm, d: ClientData, first: boolean): Line {
     const servers = activeDnsOf(t);
     // OpenVPN with none entered: its server's, which the router only has once it connects, and not every server sends any
     const pushed = servers.length === 0 && t.kind === 'openvpn';
-    const what = pushed ? 'the DNS its server gives' : servers.length > 0 ? `the VPN’s DNS (${servers.join(', ')})` : '';
-    if (what === '')
-      return { ok: false, text: 'Their DNS lookups: “Use VPN’s DNS” is on, but no usable VPN DNS server is entered yet.' };
+    const what = pushed
+      ? tx('vpn-client', 'model.theDNSItsServerGives')
+      : servers.length > 0
+        ? tx('vpn-client', 'model.theVPNsDNS', { value: servers.join(', ') })
+        : '';
+    if (what === '') return { ok: false, text: tx('vpn-client', 'model.theirDNSLookupsUseVPNsDNSIs') };
     const down = pushed
-      ? ', or to this router’s DNS if it gives none'
+      ? tx('vpn-client', 'model.orToThisRoutersDNSIfIt')
       : t.killSwitch
-        ? ', and nowhere else'
-        : ' (this router’s DNS while the tunnel is down)';
+        ? tx('vpn-client', 'model.andNowhereElse')
+        : tx('vpn-client', 'model.thisRoutersDNSWhileTheTunnelIs');
     if (d.adguard !== undefined)
-      return { ok: true, text: `Their DNS lookups go through AdGuard Home, then through the tunnel to ${what}${down}.` };
+      return { ok: true, text: tx('vpn-client', 'model.theirDNSLookupsGoThroughAdGuardHome', { what, down }) };
     return {
       ok: true,
-      text: `Their DNS lookups go through the tunnel to ${what}${down}. Names on your network still work, and other devices keep this router’s DNS.`,
+      text: tx('vpn-client', 'model.theirDNSLookupsGoThroughTheTunnel', { what, down }),
     };
   }
   if (d.adguard === 'tunnel' && first) {
     return {
       ok: true,
-      text: `Their DNS lookups go through AdGuard Home, then through the tunnel to the DNS page’s servers${t.killSwitch ? ', and nowhere else' : ' (this router’s DNS while the tunnel is down)'}.`,
+      text: tx('vpn-client', 'model.theirDNSLookupsGoThroughAdGuardHome2', {
+        value: t.killSwitch ? tx('vpn-client', 'model.andNowhereElse') : tx('vpn-client', 'model.thisRoutersDNSWhileTheTunnelIs'),
+      }),
     };
   }
   if (d.adguard !== undefined) {
     return {
       ok: false,
-      text: 'Their DNS lookups don’t go through the VPN: AdGuard Home answers them with the DNS page’s servers. Turn on “Use VPN’s DNS” to keep them in the tunnel.',
+      text: tx('vpn-client', 'model.theirDNSLookupsDontGoThroughThe'),
     };
   }
   return {
     ok: false,
-    text: 'Their DNS lookups don’t go through the VPN: the router answers them with the DNS page’s servers, which see your home address (your provider doesn’t, with encrypted DNS).',
+    text: tx('vpn-client', 'describe.dns.router'),
   };
 }
 
@@ -1153,12 +1179,12 @@ function dnsLine(t: TunnelForm, d: ClientData, first: boolean): Line {
 export function tunnelLine(t: Tunnel | null, killSwitch: boolean, clock: (epoch: number) => string): string | undefined {
   if (t === null) return undefined;
   if (!t.up) {
-    const stopped = `The server stopped answering at ${clock(t.since)}.`;
+    const stopped = tx('vpn-client', 'model.theServerStoppedAnsweringAt', { value: clock(t.since) });
     return killSwitch
-      ? `${stopped} With the kill switch on, its devices have no internet until it’s back.`
-      : `${stopped} Its devices are going out directly, with this router’s DNS, until it’s back.`;
+      ? tx('vpn-client', 'model.withTheKillSwitchOnItsDevices', { stopped })
+      : tx('vpn-client', 'model.itsDevicesAreGoingOutDirectlyWith', { stopped });
   }
-  return t.dns_ok === false ? 'The VPN’s DNS isn’t answering.' : undefined;
+  return t.dns_ok === false ? tx('vpn-client', 'model.theVPNsDNSIsntAnswering') : undefined;
 }
 
 /** The device-DNS servers inside the home network: the VPN's devices ask them directly, not through the tunnel. */
@@ -1180,26 +1206,28 @@ function aghTunnel(tunnels: readonly TunnelForm[]): string | undefined {
 
 /** What one tunnel sets up, one line per part, for its sheet. */
 export function describeTunnel(t: TunnelForm, tunnels: readonly TunnelForm[], direct: readonly string[], d: ClientData): Line[] {
-  if (!t.enabled) return [{ ok: false, text: 'Off: its devices go out directly, or through the next tunnel that names them.' }];
+  if (!t.enabled) return [{ ok: false, text: tx('vpn-client', 'model.offItsDevicesGoOutDirectlyOr') }];
   const some = directIn(direct, tunnels, d).length > 0;
-  const lines: Line[] = [{ ok: true, text: `Connects to ${serverText(t)} and sends ${whoText(t, d)} through it.` }];
+  const lines: Line[] = [
+    { ok: true, text: tx('vpn-client', 'model.connectsToAndSendsThroughIt', { value: serverText(t), value2: whoText(t, d) }) },
+  ];
   for (const text of lostText(tunnels, t, d)) lines.push({ ok: false, text });
   lines.push(
     t.killSwitch
       ? {
           ok: true,
           text: some
-            ? 'Kill switch: if the tunnel drops, its devices get no internet but the sites that go direct, rather than going out unprotected.'
-            : 'Kill switch: if the tunnel drops, its devices get no internet rather than going out unprotected.',
+            ? tx('vpn-client', 'model.killSwitchIfTheTunnelDropsIts')
+            : tx('vpn-client', 'model.killSwitchIfTheTunnelDropsIts2'),
         }
-      : { ok: false, text: 'No kill switch: if the tunnel drops, its devices go out directly until it’s back.' },
+      : { ok: false, text: tx('vpn-client', 'model.noKillSwitchIfTheTunnelDrops') },
     t.kind === 'openvpn'
-      ? { ok: true, text: 'Their IPv6 goes through the tunnel when its server gives it, and is blocked when it doesn’t.' }
+      ? { ok: true, text: tx('vpn-client', 'model.theirIPv6GoesThroughTheTunnelWhen') }
       : hasIpv6(t)
-        ? { ok: true, text: 'Their IPv6 goes through the tunnel too.' }
+        ? { ok: true, text: tx('vpn-client', 'describe.ipv6') }
         : {
             ok: true,
-            text: 'The VPN has no IPv6, so their IPv6 is blocked rather than going out directly: their apps use IPv4.',
+            text: tx('vpn-client', 'describe.noIpv6'),
           },
     dnsLine(t, d, aghTunnel(tunnels) === t.name),
   );
@@ -1212,18 +1240,18 @@ export function describeTunnel(t: TunnelForm, tunnels: readonly TunnelForm[], di
   )
     lines.push({
       ok: false,
-      text: 'Smart Queue’s upload memory is set to Low: OpenVPN’s bursts can fill it and slow the tunnel’s uploads to a crawl. Its automatic setting gives OpenVPN room.',
+      text: tx('vpn-client', 'model.smartQueuesUploadMemoryIsSetTo'),
     });
   if (d.sqm) {
     lines.push(
       t.shaper
         ? {
             ok: true,
-            text: `A Smart Queue inside the tunnel (${t.downMbit} down, ${t.upMbit} up, Mbit/s) keeps latency low when one of them downloads.`,
+            text: tx('vpn-client', 'model.aSmartQueueInsideTheTunnelDown', { downMbit: t.downMbit, upMbit: t.upMbit }),
           }
         : {
             ok: false,
-            text: 'No Smart Queue inside the tunnel: the internet port’s queue sees it as one connection, so one big download slows everything in it.',
+            text: tx('vpn-client', 'describe.noShaper'),
           },
     );
   }
@@ -1239,84 +1267,102 @@ export function describe(tunnels: readonly TunnelForm[], direct: readonly string
         ok: false,
         text:
           tunnels.length === 0
-            ? 'No tunnel: every device goes out directly.'
-            : 'Every tunnel is off: every device goes out directly.',
+            ? tx('vpn-client', 'model.noTunnelEveryDeviceGoesOutDirectly')
+            : tx('vpn-client', 'model.everyTunnelIsOffEveryDeviceGoes'),
       },
     ];
   const lines: Line[] = on.map((t) => {
     const taken = takenText(tunnels, t);
-    if (taken === undefined) return { ok: true, text: `${labelOf(t)} carries ${whoText(t, d)}.` };
-    if (!takenWhole(tunnels, t)) return { ok: true, text: `${labelOf(t)} carries ${whoText(t, d)}. ${taken}.` };
+    if (taken === undefined)
+      return { ok: true, text: tx('vpn-client', 'model.carries', { value: labelOf(t), value2: whoText(t, d) }) };
+    if (!takenWhole(tunnels, t))
+      return { ok: true, text: tx('vpn-client', 'model.carries2', { value: labelOf(t), value2: whoText(t, d), taken }) };
     const names = lostTo(tunnels, t).map((l) => labelOf(l.tunnel));
     return {
       ok: false,
-      text: `${labelOf(t)} carries no one: ${listText(names)}, higher up, ${names.length === 1 ? 'takes' : 'take'} everything it names.`,
+      text: tx('vpn-client', 'model.unused', { tunnel: labelOf(t), tunnels: listText(names), count: names.length }),
     };
   });
-  if (on.length > 1) lines.push({ ok: true, text: 'A device two tunnels name goes through the one higher in the list.' });
+  if (on.length > 1) lines.push({ ok: true, text: tx('vpn-client', 'model.aDeviceTwoTunnelsNameGoesThrough') });
   lines.push({
     ok: true,
-    text: 'Other devices, and the router’s own traffic (updates, the time, remote access), go out directly as before.',
+    text: tx('vpn-client', 'describe.others'),
   });
   const unprotected = on.filter((t) => !t.killSwitch);
   if (unprotected.length > 0)
     lines.push({
       ok: false,
-      text: `Without a kill switch: ${unprotected.map(labelOf).join(', ')}. If ${unprotected.length === 1 ? 'it drops, its' : 'one drops, its'} devices go out directly until it’s back.`,
+      text: tx('vpn-client', 'model.withoutAKillSwitchIfDevicesGo', {
+        value: unprotected.map(labelOf).join(', '),
+        value2: unprotected.length === 1 ? tx('vpn-client', 'model.itDropsIts') : tx('vpn-client', 'model.oneDropsIts'),
+      }),
     });
   const sites = directIn(direct, tunnels, d);
   if (sites.length > 0)
     lines.push({
       ok: true,
-      text: `Sites that go direct (${directText(sites)}), and everything under them, skip every tunnel: those devices reach them over your normal line, with this router’s DNS.`,
+      text: tx('vpn-client', 'model.sitesThatGoDirectAndEverythingUnder', { value: directText(sites) }),
     });
   const sameLan = sameLanDns(d);
   if (sameLan.length > 0)
     lines.push({
       ok: false,
-      text: `Devices told to use ${sameLan.join(', ')} look names up there directly, not through a VPN, and a kill switch can’t stop that on your own network.`,
+      text: tx('vpn-client', 'model.devicesToldToUseLookNamesUp', { value: sameLan.join(', ') }),
     });
   return lines;
 }
 
 /** What a save did to one tunnel, compared with before, in the past tense. */
 export function tunnelSummary(before: TunnelForm | undefined, after: TunnelForm | undefined, d: ClientData): string[] {
-  if (after === undefined) return before === undefined ? [] : [`Removed ${labelOf(before)}: its devices go out directly.`];
+  if (after === undefined)
+    return before === undefined ? [] : [tx('vpn-client', 'model.removedItsDevicesGoOutDirectly', { value: labelOf(before) })];
   const name = labelOf(after);
   const out: string[] = [];
   if (before === undefined) {
     out.push(
-      after.enabled ? `Added ${name}: ${serverText(after)} now carries ${whoText(after, d)}.` : `Added ${name}, off for now.`,
+      after.enabled
+        ? tx('vpn-client', 'model.addedNowCarries', { name, value: serverText(after), value2: whoText(after, d) })
+        : tx('vpn-client', 'model.addedOffForNow', { name }),
     );
     return out;
   }
-  if (after.enabled && !before.enabled) out.push(`Turned ${name} on: ${serverText(after)} carries ${whoText(after, d)}.`);
-  else if (!after.enabled && before.enabled)
-    out.push(`Turned ${name} off: its devices go out directly, or through the next tunnel that names them.`);
+  if (after.enabled && !before.enabled)
+    out.push(tx('vpn-client', 'model.turnedOnCarries', { name, value: serverText(after), value2: whoText(after, d) }));
+  else if (!after.enabled && before.enabled) out.push(tx('vpn-client', 'model.turnedOffItsDevicesGoOutDirectly', { name }));
   else if (after.enabled) {
     if (whoText(before, d) !== whoText(after, d) || JSON.stringify(before.macs) !== JSON.stringify(after.macs))
-      out.push(`${name} now carries ${whoText(after, d)}.`);
+      out.push(tx('vpn-client', 'model.nowCarries', { name, value: whoText(after, d) }));
     if (
       serverText(before) !== serverText(after) ||
       before.publicKey !== after.publicKey ||
       before.privateKey !== after.privateKey ||
+      JSON.stringify(before.awg) !== JSON.stringify(after.awg) ||
       before.ovpnConfig !== after.ovpnConfig ||
       before.username !== after.username ||
       before.password !== after.password
     )
-      out.push(`${name} connects to ${serverText(after)} with the new settings.`);
+      out.push(tx('vpn-client', 'model.connectsToWithTheNewSettings', { name, value: serverText(after) }));
   }
   if (before.killSwitch !== after.killSwitch)
-    out.push(after.killSwitch ? `Turned ${name}’s kill switch on.` : `Turned ${name}’s kill switch off.`);
+    out.push(
+      after.killSwitch
+        ? tx('vpn-client', 'model.turnedSKillSwitchOn', { name })
+        : tx('vpn-client', 'model.turnedSKillSwitchOff', { name }),
+    );
   if (before.useVpnDns !== after.useVpnDns || JSON.stringify(dnsOf(before)) !== JSON.stringify(dnsOf(after)))
-    out.push(after.useVpnDns ? `${name}’s devices use the VPN’s DNS.` : `${name}’s devices use this router’s DNS.`);
+    out.push(
+      after.useVpnDns
+        ? tx('vpn-client', 'model.sDevicesUseTheVPNsDNS', { name })
+        : tx('vpn-client', 'model.sDevicesUseThisRoutersDNS', { name }),
+    );
   if (before.shaper !== after.shaper || before.downMbit !== after.downMbit || before.upMbit !== after.upMbit)
     out.push(
       after.shaper
-        ? `Set the Smart Queue in ${name} to ${after.downMbit} down, ${after.upMbit} up (Mbit/s).`
-        : `Took the Smart Queue out of ${name}.`,
+        ? tx('vpn-client', 'model.setTheSmartQueueInToDown', { name, downMbit: after.downMbit, upMbit: after.upMbit })
+        : tx('vpn-client', 'model.tookTheSmartQueueOutOf', { name }),
     );
-  if (before.label !== after.label && before.label.trim() !== '') out.push(`Renamed ${labelOf(before)} to ${name}.`);
+  if (before.label !== after.label && before.label.trim() !== '')
+    out.push(tx('vpn-client', 'model.renamedTo', { value: labelOf(before), name }));
   return out;
 }
 
@@ -1343,17 +1389,28 @@ export function summary(
       .filter((t) => before.some((b) => b.name === t.name) && after.some((a) => a.name === t.name))
       .map((t) => t.name)
       .join();
-  if (order(before) !== order(after)) out.push(`New order: ${after.map(labelOf).join(', then ')}.`);
+  if (order(before) !== order(after))
+    out.push(
+      tx('vpn-client', 'model.newOrder', {
+        value: after
+          .map(labelOf)
+          .reduce((first, next) => (first === '' ? next : tx('vpn-client', 'model.newSequence', { first, next })), ''),
+      }),
+    );
   const sites = directIn(directAfter, after, d);
   if (d.nftset === true && JSON.stringify(directIn(directBefore, before, d)) !== JSON.stringify(sites))
-    out.push(sites.length === 0 ? 'No sites go direct any more.' : `Sites that go direct: ${directText(sites)}.`);
+    out.push(
+      sites.length === 0
+        ? tx('vpn-client', 'model.noSitesGoDirectAnyMore')
+        : tx('vpn-client', 'model.sitesThatGoDirect', { value: directText(sites) }),
+    );
   const memory = queueMemoryNote(after, d);
   if (memory !== undefined) out.push(memory);
-  if (out.length === 0) out.push('Saved.');
+  if (out.length === 0) out.push(tx('vpn-client', 'summary.saved'));
   return out;
 }
 
-const SERVER_ERRORS = ['host', 'port', 'public', 'private', 'psk', 'addresses', 'mtu', 'config'];
+const SERVER_ERRORS = ['host', 'port', 'public', 'private', 'psk', 'addresses', 'mtu', 'config', 'awg'];
 
 /** True when something in the server's fields needs fixing. */
 export const serverNeedsFixing = (errors: Errors): boolean => SERVER_ERRORS.some((k) => errors[k] !== undefined);

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Performance tuning's essentials: how what the ports receive is spread over
 // the CPUs (packet steering), and the shortcut for established connections
 // (flow offloading, in software or in the chip with WED).
@@ -13,12 +14,17 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import type { NetworkLive } from '@/hooks/use-network-live';
+import { formatBitrate } from '@/lib/format';
 import { splitHint } from '@/lib/hint';
+import { priorities, priorityOf } from '@/lib/steering-priority';
 import { RotateCwIcon } from 'lucide-react';
 import { explain } from '@/components/explain';
+import { NO_SPLIT_GSO_KBIT } from '../sqm/gso';
+import { MULTI_QUEUE_PPPOE_KBIT, multiQueueThresholdKbit } from '../sqm/multi-queue';
 import type { TuningStatus } from './api';
 import {
   defaults,
+  priorityLabel,
   queueSwitch,
   type Steering,
   steeringIds,
@@ -33,17 +39,13 @@ import { wedNeedsRestart, wedNow } from './wed';
 
 export type SetForm = <K extends keyof TuningForm>(key: K, value: TuningForm[K]) => void;
 
-const RSS_MISSING =
-  'Needs an image whose Ethernet has its four receive rings (MilkFlint’s RSS patches). This one doesn’t, so the RPS layout is used.';
-const PPPOE_RSS =
-  'Your internet connection is PPPoE, which RSS can’t spread: its downloads all arrive on ring 0, and only that ring is spread, in software. Automatic uses the RPS layout for it.';
+const rssMissingText = (): string => tx('tuning', 'steering.rssMissing');
+const pppoeRssText = (): string => tx('tuning', 'steering.pppoeRss');
 
 /** What Automatic runs, and why when it isn't RSS */
 function autoText(inUse: SteeringInUse, line: { pppoe: boolean; rssMissing: boolean }): string {
   if (inUse === 'rss') return 'RSS';
-  return line.pppoe
-    ? 'RPS, as your internet connection is PPPoE, which the hardware’s RSS can’t spread: CPU 0 receives every download and packet steering spreads the connections over CPUs 1–3, each with its own Smart Queue queue when multi-queue is on'
-    : 'RPS, as this image has no RSS rings';
+  return line.pppoe ? tx('tuning', 'essentials.rPSAsYourInternetConnectionIsPPPoE') : tx('tuning', 'steering.auto.noRings');
 }
 
 function isSteering(v: string): v is Steering {
@@ -68,14 +70,14 @@ export function SteeringCard({
   const queue = queueSwitch(form, data);
   const chosen = steeringOptions[form.steering].description;
   // RSS chosen where it can't be, or can't spread the internet connection
-  const status = form.steering !== 'rss' ? undefined : rssMissing ? RSS_MISSING : data.pppoe ? PPPOE_RSS : undefined;
+  const status = form.steering !== 'rss' ? undefined : rssMissing ? rssMissingText() : data.pppoe ? pppoeRssText() : undefined;
   return (
     <Card>
-      <CardHeading title="Packet steering" description="How what the ports receive is spread over the CPUs." />
+      <CardHeading title={tx('tuning', 'now.steering')} description={tx('tuning', 'steering.description')} />
       <CardContent className="divide-y">
         <Field
           id="steering"
-          label="Layout"
+          label={tx('tuning', 'steering.layout')}
           hint={splitHint(chosen).lead}
           // the choice isn't in effect, or does little here: say so in every theme
           status={status}
@@ -85,7 +87,7 @@ export function SteeringCard({
                 {steeringIds.map((id) => (
                   <li key={id}>
                     <span className="font-medium">{steeringOptions[id].label}.</span>{' '}
-                    {id === 'rss' && rssMissing ? RSS_MISSING : steeringOptions[id].description}
+                    {id === 'rss' && rssMissing ? rssMissingText() : steeringOptions[id].description}
                   </li>
                 ))}
               </ul>
@@ -113,23 +115,66 @@ export function SteeringCard({
               {steeringIds.map((id) => (
                 <SelectItem key={id} value={id} disabled={id === 'rss' && rssMissing && form.steering !== 'rss'}>
                   {steeringOptions[id].label}
-                  {id === defaults.steering ? ' (default)' : ''}
+                  {id === defaults.steering ? tx('tuning', 'essentials.default') : ''}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </Field>
-        {form.steering === 'auto' && <NowRow label="Automatic uses">{autoText(steeringInUse('auto', line), line)}</NowRow>}
+        {form.steering === 'auto' && (
+          <NowRow label={tx('tuning', 'steering.autoUses')}>{autoText(steeringInUse('auto', line), line)}</NowRow>
+        )}
+        <Field
+          id="priority"
+          label={tx('tuning', 'steering.priority.label')}
+          {...explain(
+            form.priority === 'wifi'
+              ? tx('tuning', 'steering.priority.wifiHint')
+              : tx('tuning', 'steering.priority.ethernetHint'),
+            [
+              'milkflint.steering.priority',
+              ...(data.sqm === undefined
+                ? []
+                : [`sqm.${data.sqm.section}.use_mq`, `sqm.${data.sqm.section}.iqdisc_opts (no-split-gso)`]),
+            ],
+            <p>
+              {tx('tuning', 'steering.priority.why', {
+                ethernetQueue: formatBitrate(multiQueueThresholdKbit(false, 'ethernet') * 1000),
+                ethernetWhole: formatBitrate(NO_SPLIT_GSO_KBIT.ethernet * 1000),
+                wifiQueue: formatBitrate(multiQueueThresholdKbit(false, 'wifi') * 1000),
+                wifiWhole: formatBitrate(NO_SPLIT_GSO_KBIT.wifi * 1000),
+                pppoeQueue: formatBitrate(MULTI_QUEUE_PPPOE_KBIT * 1000),
+              })}
+            </p>,
+          )}
+        >
+          <Select
+            value={form.priority}
+            onValueChange={(v) => {
+              set('priority', priorityOf(v));
+            }}
+          >
+            <SelectTrigger id="priority">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {priorities.map((p) => (
+                <SelectItem key={p} value={p}>
+                  {priorityLabel(p)}
+                  {p === defaults.priority ? tx('tuning', 'essentials.default') : ''}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
         {queue !== undefined && (
           <Field
             id="followQueue"
-            label={queue ? 'Also turn on multi-queue CAKE' : 'Also switch Smart Queue to single-queue CAKE'}
-            {...explain(
-              queue
-                ? 'Smart Queue then runs one CAKE queue per CPU that receives downloads, each on its own CPU, sharing your speed (cake_mq). It restarts for a moment.'
-                : 'This layout sends every download through one queue, so multi-queue CAKE would run as one queue anyway. Smart Queue restarts for a moment.',
-              [`sqm.${data.sqm?.section ?? '<queue>'}.use_mq`, 'milkflint.cake.multi_queue'],
-            )}
+            label={queue ? tx('tuning', 'steering.queue.on.label') : tx('tuning', 'steering.queue.off.label')}
+            {...explain(queue ? tx('tuning', 'steering.queue.on.text') : tx('tuning', 'steering.queue.off.text'), [
+              `sqm.${data.sqm?.section ?? '<queue>'}.use_mq`,
+              'milkflint.cake.multi_queue',
+            ])}
           >
             <Switch
               id="followQueue"
@@ -169,16 +214,13 @@ export function OffloadCard({
     !data.form.wed && wed?.active !== true && typeof loadedTokens === 'boolean' && loadedTokens !== data.form.indexedTokens;
   return (
     <Card>
-      <CardHeading
-        title="Flow offloading"
-        description="A shortcut through the router for connections the firewall has already let through."
-      />
+      <CardHeading title={tx('tuning', 'now.offload')} description={tx('tuning', 'offload.description')} />
       <CardContent>
         {data.firewall === undefined ? (
           <p className="py-3.5 text-sm text-muted-foreground">
-            The firewall has no defaults section to set it in.{' '}
+            {tx('tuning', 'essentials.theFirewallHasNoDefaultsSectionTo')}{' '}
             <a href="/cgi-bin/luci/admin/network/firewall" className="font-medium link">
-              Look at it in LuCI
+              {tx('tuning', 'essentials.lookAtItInLuCI')}
             </a>
             .
           </p>
@@ -186,13 +228,14 @@ export function OffloadCard({
           <div className="divide-y">
             <Field
               id="offload"
-              label="Software flow offloading"
+              label={tx('tuning', 'offload.software.label')}
               {...explain(
-                `Once a connection is established, its packets skip most of the firewall and routing work: much less CPU at high speeds. Smart Queue still shapes them. Off sends every packet the long way, for troubleshooting.${
-                  !form.offload && (data.form.wed || data.firewall.hardware)
-                    ? ' Hardware offloading, which needs it, is turned off too.'
-                    : ''
-                }`,
+                tx('tuning', 'essentials.onceAConnectionIsEstablishedItsPackets', {
+                  value:
+                    !form.offload && (data.form.wed || data.firewall.hardware)
+                      ? tx('tuning', 'essentials.hardwareOffloadingWhichNeedsItIsTurned')
+                      : '',
+                }),
                 ['firewall.@defaults[0].flow_offloading', 'firewall.@defaults[0].flow_offloading_hw'],
               )}
             >
@@ -207,37 +250,37 @@ export function OffloadCard({
             </Field>
             <Field
               id="wed"
-              label="Hardware offloading (WED)"
+              label={tx('tuning', 'offload.wed.label')}
               {...(data.accessPoint
-                ? { status: 'Not as an access point: nothing is routed there that the hardware could take over.' }
-                : explain(
-                    'The router’s chip forwards established connections by itself, Wi-Fi included, and no CPU sees their packets: the least CPU and the highest speeds. Those packets also pass by everything the router does in software to keep latency low, so Smart Queue is turned off and the Wi-Fi’s own queue limits, fairness and pacing no longer reach them: expect more delay when the line or the Wi-Fi is busy. You’re shown what changes before it’s saved, and it takes a restart of the router.',
-                    ['milkflint.wifi.wed'],
-                  ))}
+                ? { status: tx('tuning', 'offload.wed.accessPoint') }
+                : {
+                    ...explain(tx('tuning', 'offload.wed.text'), ['milkflint.wifi.wed']),
+                    ...(data.extraPasswords ? { status: tx('tuning', 'offload.wed.extraPasswords') } : {}),
+                  })}
             >
               <div className="flex flex-wrap items-center gap-3">
                 <Switch
                   id="wed"
                   checked={form.wed}
-                  disabled={data.accessPoint || (wed === undefined && !form.wed)}
+                  disabled={data.accessPoint || ((wed === undefined || data.extraPasswords) && !form.wed)}
                   onCheckedChange={(v) => {
                     set('wed', v);
                     if (v) set('offload', true);
                   }}
                 />
-                <Badge variant="outline">Off by default</Badge>
+                <Badge variant="outline">{tx('tuning', 'offload.wed.offByDefault')}</Badge>
               </div>
             </Field>
             {wed !== undefined && (data.form.wed || wed.loaded === true) && (
-              <NowRow label="WED in use now">{wedNow(data.form.wed, wed)}</NowRow>
+              <NowRow label={tx('tuning', 'offload.wed.inUse')}>{wedNow(data.form.wed, wed)}</NowRow>
             )}
             {!data.form.wed && data.firewall.hardware && (
               <p className="py-3.5 text-sm text-muted-foreground">
-                Hardware offloading without WED is on in the{' '}
+                {tx('tuning', 'essentials.hardwareOffloadingWithoutWEDIsOnIn')}{' '}
                 <Link {...pageLink('firewall')} className="font-medium link">
-                  Firewall
+                  {tx('tuning', 'essentials.firewall')}
                 </Link>
-                : wired connections are forwarded in hardware, past Smart Queue and Traffic priorities.
+                {tx('tuning', 'essentials.wiredConnectionsAreForwardedInHardwarePast')}
               </p>
             )}
           </div>
@@ -245,14 +288,11 @@ export function OffloadCard({
         {(pending || tokensPending) && (
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3.5">
             <Note tone="warning" icon={<RotateCwIcon />} className="min-w-0 flex-1">
-              {pending &&
-                (data.form.wed
-                  ? 'The Wi-Fi driver takes WED when the router restarts. Until then only wired connections are forwarded in hardware. '
-                  : 'The Wi-Fi driver lets go of WED when the router restarts. Until then the Wi-Fi’s fairness and the hold of a silent phone work only in part. ')}
-              {tokensPending && 'The Wi-Fi driver applies the indexed TX token setting when the router restarts.'}
+              {pending && (data.form.wed ? tx('tuning', 'offload.wed.pendingOn') : tx('tuning', 'offload.wed.pendingOff'))}
+              {tokensPending && tx('tuning', 'essentials.theWiFiDriverAppliesTheIndexed')}
             </Note>
             <Button size="sm" variant="outline" onClick={onRestart}>
-              Restart the router
+              {tx('tuning', 'offload.wed.restart')}
             </Button>
           </div>
         )}

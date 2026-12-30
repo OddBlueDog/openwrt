@@ -1,3 +1,6 @@
+import { formatLocale } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The top of the banIP page, the answer: its state in words (Off, Updating
 // lists with banIP's own progress, Protecting, Error with what to do), how
 // many connections it blocked, the numbers behind that, the switch and
@@ -30,12 +33,12 @@ function when(t: number | null | undefined, now: number): string {
   const d = new Date(t * 1000);
   const today = new Date(now * 1000).toDateString() === d.toDateString();
   const tomorrow = new Date((now + 86400) * 1000).toDateString() === d.toDateString();
-  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const hm = d.toLocaleTimeString(formatLocale(), { hour: '2-digit', minute: '2-digit' });
   return today
-    ? `today ${hm}`
+    ? tx('banip', 'status.when.today', { time: hm })
     : tomorrow
-      ? `tomorrow ${hm}`
-      : d.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+      ? tx('banip', 'status.when.tomorrow', { time: hm })
+      : d.toLocaleString(formatLocale(), { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
 function lastUpdate(s: BanipStatus): string {
@@ -43,7 +46,13 @@ function lastUpdate(s: BanipStatus): string {
   if (l?.finished !== null && l?.finished !== undefined) {
     const took = l.started !== null && l.started !== undefined ? Math.max(0, l.finished - l.started) : null;
     const t =
-      took === null ? '' : took < 1 ? ' (<1 s)' : took < 60 ? ` (${String(took)} s)` : ` (${String(Math.round(took / 60))} min)`;
+      took === null
+        ? ''
+        : took < 1
+          ? ' (<1 s)'
+          : took < 60
+            ? ` (${String(took)} s)`
+            : tx('banip', 'statusCard.min', { value: String(Math.round(took / 60)) });
     return `${when(l.finished, s.now ?? l.finished)}${t}`;
   }
   return s.last_run?.at ?? '–';
@@ -84,6 +93,7 @@ export function StatusCard({
   const on = s.enabled === true;
   const ap = state === 'ap';
   const run = s.run;
+  const duration = s.last_run?.duration;
   const drops = s.drops;
   const series = daySeries(drops === undefined ? [] : drops.source === 'counters' ? drops.counted : drops.logged);
   const failed = Object.entries(s.last?.results ?? {});
@@ -93,7 +103,10 @@ export function StatusCard({
     run?.expected !== null && run?.expected !== undefined && run.expected > 0
       ? Math.round(((run.done ?? 0) / run.expected) * 100)
       : null;
-  const summary = `Drops over the last 24 hours: ${formatNumber(drops?.day ?? 0)}, ${formatNumber(drops?.hour ?? 0)} in the last hour.`;
+  const summary = tx('banip', 'statusCard.dropsOverTheLast24HoursIn', {
+    value: formatNumber(drops?.day ?? 0),
+    value2: formatNumber(drops?.hour ?? 0),
+  });
   return (
     <Card className="gap-0 overflow-hidden py-0">
       <div className="flex flex-col gap-5 p-5 sm:px-6">
@@ -113,20 +126,28 @@ export function StatusCard({
             <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{words.text}</p>
             {state === 'error' && (
               <Button size="sm" variant="outline" className="mt-3" disabled={busy !== undefined} onClick={onRestart}>
-                {busy === 'restart' ? <LoaderCircleIcon className="animate-spin" /> : <RotateCcwIcon />} Start it again
+                <T
+                  ns="banip"
+                  k="statusCard.startItAgain"
+                  values={{ value: busy === 'restart' ? <LoaderCircleIcon className="animate-spin" /> : <RotateCcwIcon /> }}
+                />
               </Button>
             )}
           </div>
           <div className="flex items-center gap-4">
             {on && !ap && (
               <Button size="sm" variant="outline" disabled={busy !== undefined || state === 'updating'} onClick={onUpdate}>
-                {busy === 'update' ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon />} Update lists now
+                <T
+                  ns="banip"
+                  k="statusCard.updateListsNow"
+                  values={{ value: busy === 'update' ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon /> }}
+                />
               </Button>
             )}
             {!ap && (
               <span className="flex items-center gap-2">
                 <Switch
-                  aria-label={on ? 'Turn banIP off' : 'Turn banIP on'}
+                  aria-label={on ? tx('banip', 'status.turnOff') : tx('banip', 'status.turnOn')}
                   checked={on}
                   disabled={busy !== undefined}
                   onCheckedChange={(v) => {
@@ -134,7 +155,7 @@ export function StatusCard({
                   }}
                 />
                 <span className="w-6 text-sm font-medium" aria-hidden="true">
-                  {on ? 'On' : 'Off'}
+                  {on ? tx('banip', 'status.on') : tx('banip', 'state.off.label')}
                 </span>
               </span>
             )}
@@ -143,30 +164,41 @@ export function StatusCard({
 
         {/* always laid out, so the card doesn't jump as a run starts and ends */}
         <div className={cn('flex flex-col gap-1.5', state !== 'updating' && 'hidden')} aria-live="polite">
-          <Progress value={pct ?? 8} className={cn(pct === null && 'opacity-60')} aria-label="Updating the lists" />
+          <Progress value={pct ?? 8} className={cn(pct === null && 'opacity-60')} aria-label={tx('banip', 'status.progress')} />
           <p className="text-xs text-muted-foreground tabular">
-            {run?.stage === 'lists' && pct !== null ? `${String(run.done ?? 0)} of ${String(run.expected)} lists` : 'Preparing'}
-            {s.last_run?.duration !== null && s.last_run?.duration !== undefined
-              ? `. The last update took ${String(s.last_run.duration)} s.`
-              : ''}
+            {run?.stage === 'lists' && pct !== null
+              ? duration === null || duration === undefined
+                ? tx('banip', 'status.progress.lists', { done: run.done ?? 0, expected: run.expected ?? 0 })
+                : tx('banip', 'status.progress.listsTook', {
+                    done: run.done ?? 0,
+                    expected: run.expected ?? 0,
+                    seconds: duration,
+                  })
+              : duration === null || duration === undefined
+                ? tx('banip', 'status.progress.preparing')
+                : tx('banip', 'status.progress.preparingTook', { seconds: duration })}
           </p>
         </div>
 
         {on && !ap && (
           <dl className="grid grid-cols-2 gap-x-6 gap-y-4 border-t pt-4 sm:grid-cols-3 lg:grid-cols-5">
-            <Stat label="Blocked, last 24 hours" sub={`${formatNumber(drops?.hour ?? 0)} in the last hour`}>
+            <Stat
+              label={tx('banip', 'status.blocked.label')}
+              sub={tx('banip', 'status.blocked.hour', { count: formatNumber(drops?.hour ?? 0) })}
+            >
               {formatNumber(drops?.day ?? 0)}
             </Stat>
-            <Stat label="Addresses on the lists">
+            <Stat label={tx('banip', 'status.entries.label')}>
               {s.elements !== null && s.elements !== undefined ? formatNumber(s.elements) : '–'}
             </Stat>
-            <Stat label="Lists">
-              {String(lists)}
-              {countries > 0 ? `, ${String(countries)} ${countries === 1 ? 'country' : 'countries'}` : ''}
+            <Stat label={tx('banip', 'status.lists.label')}>
+              {countries > 0 ? tx('banip', 'status.lists.countries', { lists, countries }) : String(lists)}
             </Stat>
-            <Stat label="Last update">{lastUpdate(s)}</Stat>
-            <Stat label="Next update">
-              {s.schedule?.next !== null && s.schedule?.next !== undefined ? when(s.schedule.next, s.now ?? 0) : 'not scheduled'}
+            <Stat label={tx('banip', 'status.last.label')}>{lastUpdate(s)}</Stat>
+            <Stat label={tx('banip', 'status.next.label')}>
+              {s.schedule?.next !== null && s.schedule?.next !== undefined
+                ? when(s.schedule.next, s.now ?? 0)
+                : tx('banip', 'status.next.none')}
             </Stat>
           </dl>
         )}
@@ -178,12 +210,17 @@ export function StatusCard({
 
         {failed.length > 0 && state !== 'updating' && (
           <Note tone="warning" icon={<TriangleAlertIcon />}>
-            In the last update,{' '}
-            {failed
-              .slice(0, 4)
-              .map(([set, what]) => `${set} ${RESULTS[what] ?? what}`)
-              .join('; ')}
-            {failed.length > 4 ? `; and ${String(failed.length - 4)} more` : ''}. The other lists are working.
+            <T
+              ns="banip"
+              k="statusCard.inTheLastUpdateTheOtherLists"
+              values={{
+                value: failed
+                  .slice(0, 4)
+                  .map(([set, what]) => `${set} ${RESULTS[what] ?? what}`)
+                  .join('; '),
+                value2: failed.length > 4 ? tx('banip', 'statusCard.andMore', { value: String(failed.length - 4) }) : '',
+              }}
+            />
           </Note>
         )}
 
@@ -199,8 +236,10 @@ export function StatusCard({
       >
         <span>
           {on && !ap
-            ? `Blocked connections per five minutes, over the last day${drops?.source === 'log' ? ': the ones logged (turn on counting for all of them, in Advanced)' : ''}.`
-            : 'Blocked connections, per five minutes, show here while banIP is on.'}
+            ? tx('banip', 'statusCard.blockedConnectionsPerFiveMinutesOverThe', {
+                value: drops?.source === 'log' ? tx('banip', 'statusCard.theOnesLoggedTurnOnCountingFor') : '',
+              })
+            : tx('banip', 'status.ribbon.off')}
         </span>
         {/* as apk, LuCI's Software page and banIP's own status give it: the -rN is banIP's update number */}
         {s.version !== null && s.version !== undefined && <span>banIP {s.version}</span>}

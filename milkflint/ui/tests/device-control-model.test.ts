@@ -67,6 +67,9 @@ const form = (over: Partial<PersonForm> = {}): PersonForm => ({
   windows: [schoolNights],
   always: false,
   safeSearch: false,
+  filtering: 'everyone',
+  lists: [],
+  youtube: 'off',
   guest: false,
   ...over,
 });

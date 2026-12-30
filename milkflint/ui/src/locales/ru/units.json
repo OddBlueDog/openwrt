@@ -1,0 +1,17 @@
+{
+  "byte": "{value} Б",
+  "kilobyte": "{value} КБ",
+  "megabyte": "{value} МБ",
+  "gigabyte": "{value} ГБ",
+  "terabyte": "{value} ТБ",
+  "rate.bit": "{value} бит/с",
+  "rate.kbit": "{value} кбит/с",
+  "rate.mbit": "{value} Мбит/с",
+  "rate.gbit": "{value} Гбит/с",
+  "rateOf.bit": "{value} из {limit} бит/с",
+  "rateOf.kbit": "{value} из {limit} кбит/с",
+  "rateOf.mbit": "{value} из {limit} Мбит/с",
+  "rateOf.gbit": "{value} из {limit} Гбит/с",
+  "label.mbit": "Мбит/с",
+  "second": "{value} с"
+}

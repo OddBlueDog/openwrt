@@ -217,6 +217,8 @@ export const plainMilk = {
       { id: 'smart-queue', size: { w: 2, h: 1 } },
       // the way from the internet to each device, at the foot: the detail behind the figures above
       { id: 'path', size: { w: 4, h: 1 } },
+      // last, as only a router with a UPS shows it
+      { id: 'ups', size: { w: 2, h: 1 } },
     ],
   },
 } as const satisfies Theme;

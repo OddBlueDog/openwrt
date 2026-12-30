@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the Logs page's settings decide: what each log records, and what's
 // kept after a restart on the router's storage (its flash memory): the logs,
 // Network Quality's history, data usage and when devices were first seen,
@@ -30,26 +31,42 @@ const wifiParts: { key: 'channel' | 'mu' | 'rrm' | 'net'; option: string; title:
   {
     key: 'channel',
     option: 'wifi_channel',
-    title: 'Channel use',
-    hint: 'How busy each channel was, and with what: our traffic, our devices, other networks, interference. Asks the Wi-Fi chip each sample.',
+    get title(): string {
+      return tx('logs', 'settings.part.channel.title');
+    },
+    get hint(): string {
+      return tx('logs', 'settings.part.channel.hint');
+    },
   },
   {
     key: 'mu',
     option: 'wifi_mu',
-    title: 'MU/OFDMA counters',
-    hint: 'Once a minute, how much went out to several devices at once (OFDMA, MU-MIMO) and beamformed. Turns on the driver’s statistics for it, which ask the Wi-Fi chip twice a second.',
+    get title(): string {
+      return tx('logs', 'settings.part.mu.title');
+    },
+    get hint(): string {
+      return tx('logs', 'settings.part.mu.hint');
+    },
   },
   {
     key: 'rrm',
     option: 'wifi_rrm',
-    title: 'Ask devices how they hear the router',
-    hint: 'A device having a hard time is asked how it hears the router (802.11k), at most once a minute, others every 10 minutes: one small frame each.',
+    get title(): string {
+      return tx('logs', 'settings.part.rrm.title');
+    },
+    get hint(): string {
+      return tx('logs', 'settings.part.rrm.hint');
+    },
   },
   {
     key: 'net',
     option: 'wifi_net',
-    title: 'Network Quality',
-    hint: 'The Network Quality probe’s response times (gateway, internet, DNS) each sample, beside the Wi-Fi lines of the same moment.',
+    get title(): string {
+      return tx('logs', 'settings.part.net.title');
+    },
+    get hint(): string {
+      return tx('logs', 'settings.part.net.hint');
+    },
   },
 ];
 
@@ -73,19 +90,19 @@ export function LogSettingsCard(): ReactElement {
   }));
   const intervalOptions = [...intervals, ...(intervals.includes(values.interval) ? [] : [values.interval])].map((v) => ({
     value: v,
-    label: `${v} seconds`,
+    label: tx('logs', 'settings.seconds', { v }),
   }));
   return (
     <>
       <ApplyStatus state={state} />
       <Card>
-        <CardHeading title="What gets logged" description="What each log records, and what’s kept after a restart." />
+        <CardHeading title={tx('logs', 'settings.title')} description={tx('logs', 'settings.whatEachLogRecordsAndWhatsKept')} />
         <CardContent>
           <div className="grid gap-x-10 xl:grid-cols-2">
             <div className="flex min-w-0 flex-col">
               <section aria-labelledby="logs-which" className="flex min-w-0 flex-col">
                 <h3 id="logs-which" className="border-b pb-2 text-sm font-semibold">
-                  Which logs
+                  {tx('logs', 'settings.which')}
                 </h3>
                 <div className="divide-y">
                   <form.Field name="wifi">
@@ -93,11 +110,8 @@ export function LogSettingsCard(): ReactElement {
                       <SwitchField
                         field={field}
                         id="logs-wifi"
-                        label="Wi-Fi log"
-                        {...explain(
-                          'Wi-Fi events from the system log, and a line for each connected device: signal, packets, retries, failures, speeds and queued airtime. NO TX marks a device that sent to the router but got nothing back.',
-                          [uci('wifi')],
-                        )}
+                        label={tx('logs', 'kind.wifi.title')}
+                        {...explain(tx('logs', 'settings.wifi.hint'), [uci('wifi')])}
                       />
                     )}
                   </form.Field>
@@ -106,11 +120,8 @@ export function LogSettingsCard(): ReactElement {
                       <SwitchField
                         field={field}
                         id="logs-radar"
-                        label="Radar log"
-                        {...explain(
-                          'The 5 GHz radar checks, radar heard and the moves after it, up to 64 KB, kept with the other logs. Networks & radios shows them too.',
-                          [uci('radar')],
-                        )}
+                        label={tx('logs', 'kind.radar.title')}
+                        {...explain(tx('logs', 'settings.the5GHzRadarChecksRadarHeard'), [uci('radar')])}
                       />
                     )}
                   </form.Field>
@@ -119,11 +130,8 @@ export function LogSettingsCard(): ReactElement {
                       <SwitchField
                         field={field}
                         id="logs-dns"
-                        label="DNS log"
-                        {...explain(
-                          'For chasing slow pages or apps: each lookup that takes over 500 ms, fails or gets no answer, with the site and the device, a summary every minute, and the DNS services’ errors. To time them, the router notes every lookup in memory for a moment and keeps only the slow ones. Turning it on or off restarts the DNS service: a second without lookups.',
-                          [uci('dns'), 'dhcp.@dnsmasq[0].logqueries'],
-                        )}
+                        label={tx('logs', 'kind.dns.title')}
+                        {...explain(tx('logs', 'settings.dns.hint'), [uci('dns'), 'dhcp.@dnsmasq[0].logqueries'])}
                       />
                     )}
                   </form.Field>
@@ -131,7 +139,7 @@ export function LogSettingsCard(): ReactElement {
               </section>
               <section aria-labelledby="logs-size" className="mt-4 flex min-w-0 flex-col">
                 <h3 id="logs-size" className="border-b pb-2 text-sm font-semibold">
-                  How big, and how often
+                  {tx('logs', 'settings.howBigAndHowOften')}
                 </h3>
                 <div className="divide-y">
                   <form.Field name="size">
@@ -139,8 +147,8 @@ export function LogSettingsCard(): ReactElement {
                       <SelectField
                         field={field}
                         id="logs-size"
-                        label="Size per log"
-                        {...explain('When a log reaches this, its older half is deleted.', [uci('size')])}
+                        label={tx('logs', 'settings.size.label')}
+                        {...explain(tx('logs', 'settings.size.hint'), [uci('size')])}
                         options={sizeOptions}
                         triggerClassName="w-40"
                       />
@@ -151,10 +159,8 @@ export function LogSettingsCard(): ReactElement {
                       <SelectField
                         field={field}
                         id="logs-interval"
-                        label="Sample every"
-                        {...explain('The Wi-Fi log’s devices (idle ones once a minute) and the debug counters.', [
-                          uci('wifi_interval'),
-                        ])}
+                        label={tx('logs', 'settings.interval.label')}
+                        {...explain(tx('logs', 'settings.interval.hint'), [uci('wifi_interval')])}
                         options={intervalOptions}
                         disabled={!values.wifi && !values.counters && !values.snapshot}
                         triggerClassName="w-40"
@@ -166,27 +172,18 @@ export function LogSettingsCard(): ReactElement {
             </div>
             <section aria-labelledby="logs-kept" className="flex min-w-0 flex-col max-xl:mt-4">
               <h3 id="logs-kept" className="border-b pb-2 text-sm font-semibold">
-                Kept after a restart
+                {tx('logs', 'settings.keptAfterARestart')}
               </h3>
-              <p className="pt-3 text-sm text-muted-foreground">
-                Off, each is only in memory: a restart clears it, and nothing is written to the router’s flash memory.
-              </p>
+              <p className="pt-3 text-sm text-muted-foreground">{tx('logs', 'settings.offEachIsOnlyInMemoryA')}</p>
               <div className="divide-y">
                 <form.Field name="persist">
                   {(field) => (
                     <SwitchField
                       field={field}
                       id="logs-persist"
-                      label="Logs"
-                      status={
-                        <span className="text-xs text-warning">
-                          Writes to the flash memory all the time, which can wear it out sooner.
-                        </span>
-                      }
-                      {...explain(
-                        'The system log, the kernel’s lines included, and the Wi-Fi, radar, debug and DNS logs, on the router’s storage (/root/milkflint-logs and /root/milkflint-wifi). Off, they’re only in memory, and a restart or crash clears them.',
-                        [uci('persist')],
-                      )}
+                      label={tx('logs', 'page.logs')}
+                      status={<span className="text-xs text-warning">{tx('logs', 'settings.writesToTheFlashMemoryAllThe')}</span>}
+                      {...explain(tx('logs', 'settings.theSystemLogTheKernelsLinesIncluded'), [uci('persist')])}
                     />
                   )}
                 </form.Field>
@@ -195,11 +192,8 @@ export function LogSettingsCard(): ReactElement {
                     <SwitchField
                       field={field}
                       id="logs-keep-netquality"
-                      label="Network Quality history"
-                      {...explain(
-                        'The minute and quarter-hour figures behind Network Quality’s 24-hour and 7-day charts (/root/milkflint-netquality), a line a minute. Off, the charts start again after a restart.',
-                        [uci('persist_netquality')],
-                      )}
+                      label={tx('logs', 'settings.networkQualityHistory')}
+                      {...explain(tx('logs', 'settings.theMinuteAndQuarterHourFiguresBehind'), [uci('persist_netquality')])}
                     />
                   )}
                 </form.Field>
@@ -209,11 +203,10 @@ export function LogSettingsCard(): ReactElement {
                       <SwitchField
                         field={field}
                         id="logs-keep-usage"
-                        label="Data usage"
-                        {...explain(
-                          'Each device’s counts for this period (/etc/nlbwmon, written once a day and as the router shuts down), and the 24-hour history if it’s on (every 5 minutes). Off, a restart or a power cut starts the counts again.',
-                          [`nlbwmon.${data.nlbwmon}.database_directory`],
-                        )}
+                        label={tx('logs', 'settings.dataUsage')}
+                        {...explain(tx('logs', 'settings.eachDevicesCountsForThisPeriodEtc'), [
+                          `nlbwmon.${data.nlbwmon ?? ''}.database_directory`,
+                        ])}
                       />
                     )}
                   </form.Field>
@@ -223,11 +216,8 @@ export function LogSettingsCard(): ReactElement {
                     <SwitchField
                       field={field}
                       id="logs-keep-seen"
-                      label="When devices were first seen"
-                      {...explain(
-                        'The first-seen dates on the device pages (/etc/milkflint/devices-seen.json), written about once a day for each device. Off, the dates start again after a restart.',
-                        [uci('persist_seen')],
-                      )}
+                      label={tx('logs', 'settings.whenDevicesWereFirstSeen')}
+                      {...explain(tx('logs', 'settings.theFirstSeenDatesOnTheDevice'), [uci('persist_seen')])}
                     />
                   )}
                 </form.Field>
@@ -235,12 +225,16 @@ export function LogSettingsCard(): ReactElement {
             </section>
           </div>
           <MoreSettings
-            summary={!values.wifi ? 'Wi-Fi log off' : partsOff.length === 0 ? undefined : `Off: ${partsOff.join(', ')}`}
+            summary={
+              !values.wifi
+                ? tx('logs', 'settings.more.wifiOff')
+                : partsOff.length === 0
+                  ? undefined
+                  : tx('logs', 'settings.off', { value: partsOff.join(', ') })
+            }
           >
             <p className="py-3 text-sm text-muted-foreground">
-              {values.wifi
-                ? 'What the Wi-Fi log adds to each device’s line.'
-                : 'What the Wi-Fi log adds to each device’s line, once the Wi-Fi log is on.'}
+              {values.wifi ? tx('logs', 'settings.more.adds') : tx('logs', 'settings.more.addsOff')}
             </p>
             <div className="grid gap-x-10 divide-y xl:grid-cols-2 xl:divide-y-0">
               {wifiParts.map((p) => (
@@ -259,9 +253,9 @@ export function LogSettingsCard(): ReactElement {
             </div>
           </MoreSettings>
           <p className="border-t pt-4 text-sm text-muted-foreground">
-            The debug log’s counters and snapshot, and the memory error checker, change how the router runs, so they’re on{' '}
+            {tx('logs', 'settings.theDebugLogsCountersAndSnapshotAnd')}{' '}
             <Link {...pageLink('tuning', 'diagnostics')} className="font-medium link">
-              Performance tuning, under Diagnostics
+              {tx('logs', 'page.performanceTuningUnderDiagnostics')}
             </Link>
             .
           </p>

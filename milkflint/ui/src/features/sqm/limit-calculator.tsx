@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { CalculatorIcon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -29,7 +30,7 @@ function Measurement({
   const invalid = value !== '' && limit === undefined;
   return (
     <div className="grid gap-1.5">
-      <Label htmlFor={id}>Measured {direction}</Label>
+      <Label htmlFor={id}>{tx('sqm', 'limitCalculator.measuredSpeed', { direction })}</Label>
       <div className="flex items-center gap-2">
         <Input
           id={id}
@@ -52,8 +53,8 @@ function Measurement({
         className={invalid ? 'text-xs text-destructive' : 'text-xs text-muted-foreground tabular'}
       >
         {invalid
-          ? 'Enter a speed from 0.001 to 10,000 Mbit/s.'
-          : 'Suggested limit · ' + (limit === undefined ? '—' : limit + ' Mbit/s')}
+          ? tx('sqm', 'limitCalculator.enterASpeedFrom0001To')
+          : tx('sqm', 'limitCalculator.suggestedLimit') + (limit === undefined ? '—' : limit + ' Mbit/s')}
       </p>
     </div>
   );
@@ -70,16 +71,13 @@ export function LimitCalculator({ onUse }: { onUse: (download: string, upload: s
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button type="button" size="sm" variant="outline">
-          <CalculatorIcon /> Calculate limits
+          <CalculatorIcon /> {tx('sqm', 'answer.calculateLimits')}
         </Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Calculate limits</DialogTitle>
-          <DialogDescription>
-            Enter the results of a wired speed test with Smart Queue off. Start with 90% of each speed. You can adjust the limits
-            before saving.
-          </DialogDescription>
+          <DialogTitle>{tx('sqm', 'answer.calculateLimits')}</DialogTitle>
+          <DialogDescription>{tx('sqm', 'limitCalculator.enterTheResultsOfAWiredSpeed')}</DialogDescription>
         </DialogHeader>
         <form
           className="grid gap-4"
@@ -95,11 +93,11 @@ export function LimitCalculator({ onUse }: { onUse: (download: string, upload: s
           <DialogFooter>
             <DialogClose asChild>
               <Button type="button" variant="outline">
-                Cancel
+                {tx('common', 'cancel')}
               </Button>
             </DialogClose>
             <Button type="submit" disabled={download === undefined || upload === undefined}>
-              Use these limits
+              {tx('sqm', 'limitCalculator.useTheseLimits')}
             </Button>
           </DialogFooter>
         </form>

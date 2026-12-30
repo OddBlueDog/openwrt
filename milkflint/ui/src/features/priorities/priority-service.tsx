@@ -1,3 +1,8 @@
+import { Link } from '@tanstack/react-router';
+import { pageLink } from '@/lib/router';
+import type { PolicyPage } from './priority-context';
+import { priorityLabel, queueName } from './priority-labels';
+import { tx } from '@/i18n/core';
 import { type ReactElement, useId, useState } from 'react';
 import { use } from 'react';
 import { Input } from '@/components/ui/input';
@@ -8,18 +13,27 @@ import { MarkLookup } from './priority-overview';
 import { MapContext } from './priority-map-context';
 import { priorities, protocols, type Service } from './priority-presets';
 
-const title = (s: string): string => s.slice(0, 1).toUpperCase() + s.slice(1);
+export function PolicyLink({ page }: { page: PolicyPage }): ReactElement {
+  return (
+    <Link className="link" {...pageLink(page)}>
+      {page === 'tailscale' ? tx('menu', 'page.tailscale.title') : tx('priorities', 'priorityOverview.sendThroughAVPN')}
+    </Link>
+  );
+}
+
 function Choice<T extends string>({
   label,
   help,
   value,
   items,
+  display,
   change,
 }: {
   label: string;
   help?: ReactElement;
   value: T;
   items: readonly T[];
+  display: (item: T) => string;
   change: (v: T) => void;
 }): ReactElement {
   return (
@@ -41,7 +55,7 @@ function Choice<T extends string>({
         <SelectContent>
           {items.map((x) => (
             <SelectItem key={x} value={x}>
-              {x === 'tcp' || x === 'udp' ? x.toUpperCase() : title(x)}
+              {display(x)}
             </SelectItem>
           ))}
         </SelectContent>
@@ -59,14 +73,17 @@ export function SourceChoice({
   change: (any: boolean) => void;
   multiple?: boolean;
 }): ReactElement {
-  const specific = multiple ? 'devices or subnets' : 'device or subnet';
+  const specific = multiple
+    ? tx('priorities', 'priorityService.sourceMultiple')
+    : tx('priorities', 'priorityService.sourceSingle');
   return (
     <Choice
-      label="Source"
-      items={[specific, 'any device']}
-      value={any ? 'any device' : specific}
+      label={tx('priorities', 'priorityCheck.source')}
+      items={['any', 'specific']}
+      display={(key) => (key === 'any' ? tx('priorities', 'priorityMatch.anyDevice') : specific)}
+      value={any ? 'any' : 'specific'}
       change={(v) => {
-        change(v === 'any device');
+        change(v === 'any');
       }}
     />
   );
@@ -85,13 +102,17 @@ export function ExistingMark({
   explicit?: boolean;
 }): ReactElement {
   const [open, setOpen] = useState(false);
-  const main = 'Unmarked · main LAN only';
+  const main = tx('priorities', 'priorityService.unmarkedMainLANOnly');
   const value = service.preset === true ? 'main' : String(service.matchDscp ?? 'any');
   const label =
-    service.preset === true ? main : service.matchDscp === undefined ? 'Any marking' : markingLabel(service.matchDscp);
+    service.preset === true
+      ? main
+      : service.matchDscp === undefined
+        ? tx('priorities', 'priorityMatch.anyMarking')
+        : markingLabel(service.matchDscp);
   return (
     <div className="grid min-w-0 gap-1">
-      <span>Existing DSCP</span>
+      <span>{tx('priorities', 'priorityService.existingDSCP')}</span>
       <Select
         open={open}
         onOpenChange={setOpen}
@@ -100,12 +121,12 @@ export function ExistingMark({
           change({ preset: v === 'main', matchDscp: v === 'any' || v === 'main' ? undefined : Number(v) });
         }}
       >
-        <SelectTrigger aria-label="Existing DSCP">
+        <SelectTrigger aria-label={tx('priorities', 'priorityService.existingDSCP')}>
           <SelectValue>{label}</SelectValue>
         </SelectTrigger>
         {open && (
           <SelectContent className="max-h-72">
-            <SelectItem value="any">Any marking</SelectItem>
+            <SelectItem value="any">{tx('priorities', 'priorityMatch.anyMarking')}</SelectItem>
             {!explicit && service.priority === 'gaming' && <SelectItem value="main">{main}</SelectItem>}
             {allMarks.map((n) => (
               <SelectItem key={n} value={String(n)}>
@@ -125,7 +146,7 @@ export function PriorityPreview({ priority }: { priority: Service['priority'] })
   const wifi = wifiPriority(priority, maps);
   return (
     <dl
-      aria-label="Priority preview"
+      aria-label={tx('priorities', 'priorityService.priorityPreview')}
       className="grid min-w-0 grid-cols-3 gap-2 rounded-lg bg-muted px-3 py-2 text-xs sm:col-span-2 @min-[45rem]/rules:grid-cols-1 @min-[45rem]/rules:gap-0 @min-[45rem]/rules:divide-y @min-[45rem]/rules:border @min-[45rem]/rules:bg-card @min-[45rem]/rules:py-0 @min-[45rem]/rules:[&_dd]:text-right @min-[45rem]/rules:[&>div]:flex @min-[45rem]/rules:[&>div]:items-center @min-[45rem]/rules:[&>div]:justify-between @min-[45rem]/rules:[&>div]:gap-2 @min-[45rem]/rules:[&>div]:py-2"
     >
       <div>
@@ -136,11 +157,17 @@ export function PriorityPreview({ priority }: { priority: Service['priority'] })
       </div>
       <div>
         <dt className="text-muted-foreground">CAKE</dt>
-        <dd className="font-medium">{shaping ? output.cake : 'Smart Queue off'}</dd>
+        <dd className="font-medium">{shaping ? queueName(output.cake) : tx('priorities', 'priorityService.smartQueueOff')}</dd>
       </div>
       <div>
-        <dt className="text-muted-foreground">{ethernet ? 'Ethernet' : (maps?.length ?? 0) > 0 ? 'Wi-Fi' : 'Wi-Fi default'}</dt>
-        <dd className="font-medium wrap-anywhere">{ethernet ? 'No Wi-Fi queue' : wifi}</dd>
+        <dt className="text-muted-foreground">
+          {ethernet
+            ? tx('priorities', 'priorityCheck.ethernet')
+            : (maps?.length ?? 0) > 0
+              ? 'Wi-Fi'
+              : tx('priorities', 'priorityOrder.wiFiDefault')}
+        </dt>
+        <dd className="font-medium wrap-anywhere">{ethernet ? tx('priorities', 'priorityOrder.noWiFiQueue') : wifi}</dd>
       </div>
     </dl>
   );
@@ -158,10 +185,10 @@ export function TrafficFields({ service: r, change, idPrefix }: ServiceProps): R
   return (
     <>
       <label htmlFor={`${id}-subnet`} className={'device' in r ? 'grid min-w-0 gap-1' : 'grid min-w-0 gap-1 sm:col-span-2'}>
-        Destination subnet
+        {tx('priorities', 'priorityService.destinationSubnet')}
         <Input
           id={`${id}-subnet`}
-          placeholder="Any"
+          placeholder={tx('priorities', 'priorityService.any')}
           value={r.subnet}
           onChange={(e) => {
             change({ subnet: e.target.value.trim() });
@@ -169,7 +196,8 @@ export function TrafficFields({ service: r, change, idPrefix }: ServiceProps): R
         />
       </label>
       <Choice
-        label="Protocol"
+        label={tx('priorities', 'priorityService.protocol')}
+        display={(p) => (p === 'any' ? tx('priorities', 'priorityService.any') : p.toUpperCase())}
         items={r.priority === 'gaming' ? ['udp'] : protocols}
         value={r.protocol}
         change={(protocol) => {
@@ -177,10 +205,10 @@ export function TrafficFields({ service: r, change, idPrefix }: ServiceProps): R
         }}
       />
       <label htmlFor={`${id}-source-ports`} className="grid min-w-0 gap-1">
-        Source port or range
+        {tx('priorities', 'priorityService.sourcePortOrRange')}
         <Input
           id={`${id}-source-ports`}
-          placeholder="Any"
+          placeholder={tx('priorities', 'priorityService.any')}
           value={r.sourcePorts ?? ''}
           onChange={(e) => {
             change({ sourcePorts: e.target.value.trim() });
@@ -188,10 +216,12 @@ export function TrafficFields({ service: r, change, idPrefix }: ServiceProps): R
         />
       </label>
       <label htmlFor={`${id}-ports`} className="grid min-w-0 gap-1">
-        {r.preset === true || (r.ports6 ?? '') !== '' ? 'IPv4 destination port' : 'Destination port or range'}
+        {r.preset === true || (r.ports6 ?? '') !== ''
+          ? tx('priorities', 'priorityService.iPv4DestinationPort')
+          : tx('priorities', 'priorityService.destinationPortOrRange')}
         <Input
           id={`${id}-ports`}
-          placeholder="Any"
+          placeholder={tx('priorities', 'priorityService.any')}
           value={r.ports}
           onChange={(e) => {
             change({ ports: e.target.value.trim() });
@@ -200,11 +230,11 @@ export function TrafficFields({ service: r, change, idPrefix }: ServiceProps): R
       </label>
       {(r.preset === true || (r.ports6 ?? '') !== '') && (
         <label htmlFor={`${id}-ports6`} className="grid min-w-0 gap-1 sm:col-start-2">
-          IPv6 destination port
+          {tx('priorities', 'priorityService.iPv6DestinationPort')}
           <Input
             id={`${id}-ports6`}
             value={r.ports6 ?? ''}
-            placeholder="Same as IPv4"
+            placeholder={tx('priorities', 'priorityService.sameAsIPv4')}
             onChange={(e) => {
               change({ ports6: e.target.value.trim() });
             }}
@@ -220,9 +250,10 @@ export function MarkFields({ service: r, change }: ServiceProps): ReactElement {
   return (
     <>
       <Choice
-        label="Priority"
+        label={tx('priorities', 'priorityOrder.priority2')}
         help={<PriorityOrder priority={r.priority} ethernet={ethernet} maps={maps} />}
         items={priorities}
+        display={priorityLabel}
         value={r.priority}
         change={(priority) => {
           change({
@@ -234,12 +265,12 @@ export function MarkFields({ service: r, change }: ServiceProps): ReactElement {
       <ExistingMark service={r} change={change} />
       <p className="text-xs text-muted-foreground sm:col-span-2">
         {r.preset === true
-          ? 'After overrides and device trust, only unmarked packets on the main LAN qualify.'
+          ? tx('priorities', 'priorityService.afterOverridesAndDeviceTrustOnlyUnmarked')
           : r.matchDscp === undefined
-            ? 'Replaces any existing marking on matching packets, including guest traffic.'
-            : 'Only packets arriving with ' +
-              (r.matchDscp === 0 ? 'DSCP 0' : markingLabel(r.matchDscp)) +
-              ' qualify, including guest traffic.'}
+            ? tx('priorities', 'priorityService.replacesAnyExistingMarkingOnMatchingPackets')
+            : tx('priorities', 'priorityService.onlyPacketsArrivingWith') +
+              (r.matchDscp === 0 ? tx('priorities', 'priorityService.dSCP0') : markingLabel(r.matchDscp)) +
+              tx('priorities', 'priorityService.qualifyIncludingGuestTraffic')}
       </p>
       <PriorityPreview priority={r.priority} />
       <MarkLookup

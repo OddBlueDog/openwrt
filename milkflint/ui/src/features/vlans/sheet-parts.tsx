@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What every Subnets & VLANs sheet has: the footer's status (why a save
 // failed, or what's left to fix), its Cancel and Save, and what saving does
 // to devices. A save that could lose this page (the main network off every
@@ -48,11 +49,8 @@ export function LockoutDialog({
     >
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>You may lose this page</DialogTitle>
-          <DialogDescription>
-            This is allowed, and sometimes what you want, but check it first. To undo it, join the router’s Wi-Fi or plug into a
-            port still on your main network.
-          </DialogDescription>
+          <DialogTitle>{tx('vlans', 'sheetParts.youMayLoseThisPage')}</DialogTitle>
+          <DialogDescription>{tx('vlans', 'sheetParts.thisIsAllowedAndSometimesWhatYou')}</DialogDescription>
         </DialogHeader>
         <ul className="flex list-disc flex-col gap-1.5 pl-5 text-sm">
           {lockouts.map((l) => (
@@ -61,10 +59,10 @@ export function LockoutDialog({
         </ul>
         <DialogFooter>
           <Button variant="ghost" onClick={onCancel}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button variant="destructive" onClick={onConfirm}>
-            Save anyway
+            {tx('vlans', 'sheetParts.saveAnyway')}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -77,7 +75,7 @@ export function SheetActions({ sheet, save, onClose }: { sheet: VlanSheet; save:
   return (
     <>
       <Button variant="ghost" onClick={onClose}>
-        Cancel
+        {tx('common', 'cancel')}
       </Button>
       <Button
         disabled={sheet.firstError !== undefined || sheet.submitting || sheet.changes.length === 0}
@@ -107,7 +105,7 @@ export function SheetActions({ sheet, save, onClose }: { sheet: VlanSheet; save:
 export function SaveNote({
   warnings,
   lockouts = [],
-  title = 'When you save',
+  title = tx('vlans', 'sheetParts.whenYouSave'),
 }: {
   warnings: readonly string[];
   lockouts?: readonly string[];
@@ -118,7 +116,7 @@ export function SaveNote({
   return (
     <div className="flex flex-col gap-4">
       {lockouts.length > 0 && (
-        <Note tone="destructive" icon={<CircleAlertIcon />} title="You may lose this page">
+        <Note tone="destructive" icon={<CircleAlertIcon />} title={tx('vlans', 'sheetParts.youMayLoseThisPage')}>
           <ul className="flex list-disc flex-col gap-1 pl-4">
             {lockouts.map((l) => (
               <li key={l}>{l}</li>

@@ -23,6 +23,12 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
       sent.push({ object, params });
       const { answer } = await import('./router');
       let raw = answer('busy', object, method, params);
+      if (method === 'getDHCPLeases') {
+        const leases = raw as { dhcp_leases: unknown[]; dhcp6_leases: unknown[] };
+        const tv = { hostname: 'lounge-apple-tv-4k', macaddr: '5c:e9:1e:00:00:a0', expires: 600 };
+        leases.dhcp_leases.push({ ...tv, ipaddr: '192.168.1.100' });
+        leases.dhcp6_leases.push({ ...tv, duid: '000300015ce91e0000a0', ip6addrs: ['fd00:1::100/128'] });
+      }
       if (drained.on && object === 'milkflint.connections' && raw !== undefined) {
         // the Mac's connections have ended: no device or row of its is left
         const r = raw as { devices: { addr: string }[]; rows: { owner: string }[] };
@@ -71,6 +77,15 @@ test('Addresses opens from its path with three tabs and both lease tables', asyn
   expect(document.body.textContent).not.toContain('All devices shows');
   // a lease with no name at all, drawn as on every device list
   await expect.element(screen.getByRole('table', { name: 'IPv6 addresses' }).getByText('Unnamed device')).toBeVisible();
+  const tv = screen.getByRole('table', { name: 'Reservations' }).getByRole('row').filter({ hasText: 'lounge-apple-tv-4k' });
+  await expect.element(tv.getByText('Apple, Inc.')).toBeVisible();
+  await screen.getByRole('searchbox', { name: 'Search reservations and leases' }).fill('APPLE, INC.');
+  await expect.element(tv.getByText('5c:e9:1e:00:00:a0')).toBeVisible();
+  for (const name of ['IPv4 leases', 'IPv6 addresses']) {
+    const lease = screen.getByRole('table', { name }).getByRole('row').filter({ hasText: 'lounge-apple-tv-4k' });
+    await expect.element(lease.getByText('Apple, Inc.')).toBeVisible();
+  }
+  await expect.element(screen.getByText('192.168.1.20')).not.toBeInTheDocument();
 });
 
 test('DHCPv6 unset is off: the note names IPv6 and links to it', async () => {

@@ -2,8 +2,18 @@
 // real against a pretend /sys and uci: what they write for each setting, and
 // that the page reads each setting the same way.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -37,14 +47,18 @@ mkdirSync(radio, { recursive: true });
 mkdirSync(join(root, 'bin'));
 // uci -q get <option>: from the environment (UCI_ and the option, with . @ [ ]
 // as _), failing if unset, as uci does;
-// uci -q show <config>.<section>: every option of it that's set
+// uci -q show <config>.<section>: every option of it that's set; of a whole
+// config, each section's (the section is what's before the first _)
 writeFileSync(
   join(root, 'bin', 'uci'),
   `#!/bin/sh
 if [ "$2" = show ]; then
 	p="UCI_$(echo "$3" | tr . _)_"
 	env | while IFS='=' read -r k v; do
-		case "$k" in "$p"*) printf "%s.%s='%s'\\n" "$3" "\${k#"$p"}" "$v" ;; esac
+		case "$k" in "$p"*) ;; *) continue ;; esac
+		o=\${k#"$p"}
+		case "$3" in *.*) ;; *) o="\${o%%_*}.\${o#*_}" ;; esac
+		printf "%s.%s='%s'\\n" "$3" "$o" "$v"
 	done
 	exit 0
 fi
@@ -267,33 +281,21 @@ test('eth-dim: an image without a parameter: the other is still set, and nothing
   assert.equal(existsSync(join(ethParams, 'qdma_tx_dim')), false);
 });
 
-function shaper(settings: Record<string, string>): { drop: string; ahead: number } {
-  writeFileSync(join(cakeParams, 'drop_one_segment'), '');
-  writeFileSync(join(cakeParams, 'sparse_ahead_us'), '');
+function shaper(settings: Record<string, string>, param = 'sparse_ahead_us'): number {
+  writeFileSync(join(cakeParams, param), '');
   run('cake-shaper', settings);
-  return {
-    drop: readFileSync(join(cakeParams, 'drop_one_segment'), 'utf8').trim(),
-    ahead: Number(readFileSync(join(cakeParams, 'sparse_ahead_us'), 'utf8')),
-  };
+  return Number(readFileSync(join(cakeParams, param), 'utf8'));
 }
 
-test('cake-shaper: nothing set is off for both, so clearing a setting takes', () => {
-  assert.deepEqual(shaper({}), { drop: 'N', ahead: 0 });
-  assert.deepEqual(shaper({ 'milkflint.cake.drop_one_segment': '1', 'milkflint.cake.sparse_ahead': '250' }), {
-    drop: 'Y',
-    ahead: 250,
-  });
+test('cake-shaper: nothing set is off, so clearing a setting takes', () => {
+  assert.equal(shaper({}), 0);
+  assert.equal(shaper({ 'milkflint.cake.sparse_ahead': '250' }), 250);
+  assert.equal(shaper({}), 0);
+  assert.equal(shaper({ 'milkflint.cake.wake_slack': '300' }, 'wake_slack_us'), 300);
+  assert.equal(shaper({}, 'wake_slack_us'), 0);
 });
 
-test('cake-shaper: one packet of a group only with "1", as the page reads it', () => {
-  for (const v of ['0', 'Y', 'on', '1 ', '']) {
-    assert.equal(shaper({ 'milkflint.cake.drop_one_segment': v }).drop, 'N', v);
-    assert.equal(cakeExtrasOf(v, undefined).dropOneSegment, false, `page, ${v}`);
-  }
-  assert.equal(cakeExtrasOf('1', undefined).dropOneSegment, true);
-});
-
-test('cake-shaper: how far ahead, 1 to 1000 µs, as the page reads it; anything else off', () => {
+test('cake-shaper: how far ahead and how late, 1 to 1000 µs, as the page reads it; anything else off', () => {
   for (const [v, want] of [
     ['100', 100],
     ['250', 250],
@@ -311,31 +313,62 @@ test('cake-shaper: how far ahead, 1 to 1000 µs, as the page reads it; anything 
     ['250us', 0],
     ['1; reboot', 0],
   ] as const) {
-    assert.equal(shaper({ 'milkflint.cake.sparse_ahead': v }).ahead, want, v);
-    const page = cakeExtrasOf(undefined, v).sparseAhead;
+    assert.equal(shaper({ 'milkflint.cake.sparse_ahead': v }), want, v);
+    const page = cakeExtrasOf(v).sparseAhead;
     assert.equal(page === '' ? 0 : Number(page), want, `page, ${v}`);
+    assert.equal(shaper({ 'milkflint.cake.wake_slack': v }, 'wake_slack_us'), want, `late, ${v}`);
   }
 });
 
-test('cake-shaper: a sch_cake without a parameter: the other is still set, and nothing is made', () => {
-  rmSync(join(cakeParams, 'drop_one_segment'), { force: true });
-  writeFileSync(join(cakeParams, 'sparse_ahead_us'), '');
-  run('cake-shaper', { 'milkflint.cake.drop_one_segment': '1', 'milkflint.cake.sparse_ahead': '100' });
-  assert.equal(existsSync(join(cakeParams, 'drop_one_segment')), false);
-  assert.equal(readFileSync(join(cakeParams, 'sparse_ahead_us'), 'utf8').trim(), '100');
+test('cake-shaper: a sch_cake without the parameter: nothing is made', () => {
+  for (const p of ['sparse_ahead_us', 'wake_slack_us']) rmSync(join(cakeParams, p), { force: true });
+  run('cake-shaper', { 'milkflint.cake.sparse_ahead': '100', 'milkflint.cake.wake_slack': '300' });
+  for (const p of ['sparse_ahead_us', 'wake_slack_us']) assert.equal(existsSync(join(cakeParams, p)), false, p);
+});
+
+test('a first boot drops the saved CAKE settings no sch_cake here has, whichever are there, and no others', () => {
+  const defaults = readFileSync(
+    new URL('../../../package/milkflint/milkflint-ui/files/uci-defaults.sh', import.meta.url),
+    'utf8',
+  );
+  const gone = defaults.split('\n').filter((l) => l.startsWith('uci -q delete milkflint.cake.'));
+  assert.equal(gone.length, 2);
+  const dir = mkdtempSync(join(root, 'first-boot-'));
+  // uci delete: fails for an option that isn't saved, as uci's does; commit: what's saved from then on
+  writeFileSync(
+    join(dir, 'uci'),
+    `#!/bin/sh
+cd '${dir}'
+[ "$1" = -q ] && shift
+case "$1" in
+delete) grep -qx "$2" pending || exit 1; grep -vx "$2" pending > next; mv next pending ;;
+commit) cp pending saved ;;
+esac
+`,
+  );
+  chmodSync(join(dir, 'uci'), 0o755);
+  const DROP = 'milkflint.cake.drop_one_segment';
+  const INTERVAL = 'milkflint.cake.rtt_interval';
+  const kept = ['milkflint.cake.sparse_ahead', RTT];
+  for (const old of [[], [DROP], [INTERVAL], [INTERVAL, DROP]]) {
+    for (const f of ['pending', 'saved']) writeFileSync(join(dir, f), `${[...old, ...kept].join('\n')}\n`);
+    execFileSync('sh', ['-c', `${gone.join('\n')}\ntrue`], { env: { PATH: `${dir}:/usr/bin:/bin` } });
+    assert.deepEqual(readFileSync(join(dir, 'saved'), 'utf8').trim().split('\n'), kept, old.join(' '));
+  }
 });
 
 // The round trips (More settings): sch_cake's rtt_track and the one that
 // uses it, rwnd_clamp, with the devices cake-shaper names in rtt_wan.
-// rtt_interval, which the page used to set, is always written off.
 
 const RTT = 'milkflint.cake.rtt_track';
 const RWND = 'milkflint.cake.rwnd_clamp';
-const INTERVAL = 'milkflint.cake.rtt_interval';
-const RTT_PARAMS = ['rtt_track', 'rtt_wan', 'rwnd_clamp', 'rtt_interval'] as const;
+const RTT_PARAMS = ['rtt_track', 'rtt_wan', 'rwnd_clamp'] as const;
 type RttParam = (typeof RTT_PARAMS)[number];
 
 interface Zone {
+  enabled?: string;
+  masq?: string;
+  masq6?: string;
   /** its networks, space-separated */
   network?: string;
   /** devices of its own, space-separated */
@@ -398,6 +431,23 @@ test('cake-shaper wan: a plain WAN, by DHCP: the device Smart Queue shapes there
   assert.equal(wanNames(ZONES, {}, DHCP), '');
 });
 
+test('the page and cake-shaper skip WAN zones fw4 disables or rejects', () => {
+  for (const [options, active] of [
+    [{ enabled: 'yes', masq: 'off', masq6: 'on' }, true],
+    [{ enabled: 'false' }, false],
+    [{ enabled: '0' }, false],
+    [{ enabled: 'enabled' }, false],
+    [{ masq: 'maybe' }, false],
+    [{ masq6: '2' }, false],
+  ] as const) {
+    const zone = { name: 'wan', device: 'eth1', ...options };
+    const page = rttWan([{ '.name': 'outside', '.type': 'zone', ...zone }], { config: [], interfaces: [] });
+    const named = wanNames({ wan: zone }, { q: queueOn('eth1') }, DHCP);
+    assert.equal(named, active ? 'eth1' : '', JSON.stringify(options));
+    assert.deepEqual(page.devices, active ? ['eth1'] : [], JSON.stringify(options));
+  }
+});
+
 test('cake-shaper wan: PPPoE: the session’s device, connected or not; never the port under it', () => {
   const pppoe = { ...DHCP, 'network.wan.proto': 'pppoe' };
   const queue = { wan: queueOn('pppoe-wan') };
@@ -410,6 +460,25 @@ test('cake-shaper wan: PPPoE: the session’s device, connected or not; never th
     wanNames(ZONES, { wan: queueOn('eth1') }, pppoe, { NET_L3_wan: 'pppoe-wan', NET_DEV_wan: 'eth1', NET_DEV_wan6: 'eth1' }),
     '',
   );
+});
+
+test('cake-shaper wan: named PPPoE on a VLAN beside USB, IPv6, subnet and tunnel queues', () => {
+  const zones = { wan: { network: 'mfwan_lan4 wan6 mobile' } };
+  const uci = {
+    'network.mfwan_lan4.proto': 'pppoe',
+    'network.mfwan_lan4.device': 'lan4.40',
+    'network.mfwan_lan4.pppname': 'pppoe-mf4',
+    'network.wan6.device': '@mfwan_lan4',
+    'network.mobile.proto': 'qmi',
+  };
+  for (const usb of ['usb0', 'wwan0']) {
+    const queues = Object.fromEntries(
+      ['br-net3', 'wg_out', 'lan4.40', 'pppoe-mf4', 'ovpn_out', usb].map((dev, i) => ['q' + String(i), queueOn(dev)]),
+    );
+    const netifd = { NET_L3_mobile: usb, NET_DEV_wan6: 'lan4.40', NET_L3_wan6: 'pppoe-mf4' };
+    assert.equal(wanNames(zones, queues, uci, netifd), 'pppoe-mf4,' + usb);
+    assert.equal(wanNames(zones, queues, uci), 'pppoe-mf4');
+  }
 });
 
 test('cake-shaper wan: the internet on a network that isn’t called wan: whichever of the wan zone’s Smart Queue is on', () => {
@@ -491,6 +560,7 @@ test('cake-shaper wan and the Smart Queue page agree on which devices the measur
     [ZONES, DHCP, { NET_L3_wan: 'eth1', NET_DEV_wan: 'eth1' }],
     [ZONES, DHCP, {}],
     [ZONES, pppoe, { NET_L3_wan: 'pppoe-wan', NET_DEV_wan: 'eth1', NET_DEV_wan6: 'eth1' }],
+    [ZONES, { ...pppoe, 'network.wan.pppname': 'pppoe-next' }, { NET_L3_wan: 'pppoe-wan', NET_DEV_wan: 'eth1' }],
     [ZONES, pppoe, {}],
     [ZONES, { ...DHCP, 'network.wan.device': 'eth1.7' }, { NET_L3_wan: 'eth1.7', NET_DEV_wan: 'eth1.7' }],
     [
@@ -532,8 +602,9 @@ test('cake-shaper wan and the Smart Queue page agree on which devices the measur
 });
 
 test('cake-shaper wan: a name sch_cake would refuse isn’t written', () => {
-  const zones = { ...ZONES, wan: { network: 'wan wan6', device: 'a:b toolongtobeadevice0' } };
-  assert.equal(wanNames(zones, { a: queueOn('a:b'), b: queueOn('toolongtobeadevice0'), wan: queueOn('eth1') }, DHCP), 'eth1');
+  const zones = { ...ZONES, wan: { network: 'wan wan6', device: 'a:b toolongtobeadevice0 @wan' } };
+  const invalid = { a: queueOn('a:b'), b: queueOn('toolongtobeadevice0'), c: queueOn('@wan') };
+  assert.equal(wanNames(zones, { ...invalid, wan: queueOn('eth1') }, DHCP), 'eth1');
 });
 
 /** param()'s write in cake-shaper: the tests log each through it */
@@ -560,10 +631,9 @@ function rtt(
     queue?: Record<string, string>;
   } = {},
 ): { writes: string[]; now: Partial<Record<RttParam, string>> } {
-  const defaults: Record<RttParam, string> = { rtt_track: 'N', rtt_wan: '', rwnd_clamp: '0', rtt_interval: '0' };
+  const defaults: Record<RttParam, string> = { rtt_track: 'N', rtt_wan: '', rwnd_clamp: '0' };
   for (const p of RTT_PARAMS) {
     if (!missing.includes(p)) writeFileSync(join(cakeParams, p), `${before[p] ?? defaults[p]}\n`);
-    if (refused.includes(p)) chmodSync(join(cakeParams, p), 0o444);
   }
   const log = join(root, 'rtt-writes');
   rmSync(log, { force: true });
@@ -571,9 +641,13 @@ function rtt(
   const path = stage('cake-shaper');
   const text = readFileSync(path, 'utf8');
   assert.ok(text.includes(PARAM_WRITE), 'cake-shaper writes each parameter through param()');
-  writeFileSync(path, text.replace(PARAM_WRITE, `${PARAM_WRITE} && echo "$1=$2" >> '${log}'`));
+  // Simulate the driver's refusal at the write itself. chmod 0444 still
+  // allows a process running as root to overwrite a regular file.
+  const allowed = refused.map((p) => `[ "$1" != "${p}" ] && `).join('');
+  writeFileSync(path, text.replace(PARAM_WRITE, `${allowed}${PARAM_WRITE} && echo "$1=$2" >> '${log}'`));
   try {
-    execFileSync('sh', [path], { env: envOf({ ...DHCP, ...settings }), stdio: 'pipe' });
+    const result = spawnSync('sh', [path], { env: envOf({ ...DHCP, ...settings }), encoding: 'utf8' });
+    assert.equal(result.status, refused.length > 0 ? 1 : 0, result.stderr);
     const now: Partial<Record<RttParam, string>> = {};
     for (const p of RTT_PARAMS) if (existsSync(join(cakeParams, p))) now[p] = readFileSync(join(cakeParams, p), 'utf8').trim();
     return { writes: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [], now };
@@ -595,41 +669,31 @@ function rwndMs(settings: Record<string, string>, iqdiscOpts?: string): string {
 
 test('cake-shaper: the round trips on: the devices, then the measurement, then what uses it', () => {
   const r = rtt({ [RTT]: '1', [RWND]: '2' });
-  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2', rtt_interval: '0' });
-  assert.deepEqual(r.writes, ['rtt_interval=0', 'rtt_wan=eth1', 'rtt_track=Y', 'rwnd_clamp=2']);
+  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2' });
+  assert.deepEqual(r.writes, ['rtt_wan=eth1', 'rtt_track=Y', 'rwnd_clamp=2']);
 });
 
 test('cake-shaper: the round trips off: what uses the measurement goes off before it, whatever it says', () => {
-  const on = { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '4', rtt_interval: '100' } as const;
+  const on = { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '4' } as const;
   for (const settings of [{}, { [RTT]: '0', [RWND]: '2' }, { [RWND]: '2' }, { [RWND]: 'auto' }]) {
     const r = rtt(settings, { before: on });
-    assert.deepEqual(r.now, { rtt_track: 'N', rtt_wan: 'eth1', rwnd_clamp: '0', rtt_interval: '0' }, JSON.stringify(settings));
+    assert.deepEqual(r.now, { rtt_track: 'N', rtt_wan: 'eth1', rwnd_clamp: '0' }, JSON.stringify(settings));
     const at = (w: string): number => r.writes.indexOf(w);
     assert.ok(at('rwnd_clamp=0') >= 0 && at('rwnd_clamp=0') < at('rtt_track=N'), r.writes.join(' '));
-    assert.ok(at('rtt_interval=0') >= 0 && at('rtt_interval=0') < at('rtt_track=N'), r.writes.join(' '));
   }
 });
 
 test('cake-shaper: the allowance turned off with the measurement on goes off before anything else', () => {
-  const r = rtt({ [RTT]: '1' }, { before: { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2', rtt_interval: '0' } });
-  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '0', rtt_interval: '0' });
-  assert.deepEqual(r.writes, ['rwnd_clamp=0', 'rtt_interval=0', 'rtt_wan=eth1', 'rtt_track=Y']);
-});
-
-test('cake-shaper: the pace setting the page used to have is never applied, and one left on goes off', () => {
-  const r = rtt(
-    { [RTT]: '1', [RWND]: '2', [INTERVAL]: '200' },
-    { before: { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2', rtt_interval: '200' } },
-  );
-  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2', rtt_interval: '0' });
-  assert.ok(!r.writes.includes('rtt_interval=200'), r.writes.join(' '));
+  const r = rtt({ [RTT]: '1' }, { before: { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2' } });
+  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '0' });
+  assert.deepEqual(r.writes, ['rwnd_clamp=0', 'rtt_wan=eth1', 'rtt_track=Y']);
 });
 
 test('cake-shaper: a measurement sch_cake doesn’t turn on leaves the allowance off', () => {
   const r = rtt({ [RTT]: '1', [RWND]: '2' }, { refused: ['rtt_track'] });
-  assert.deepEqual(r.now, { rtt_track: 'N', rtt_wan: 'eth1', rwnd_clamp: '0', rtt_interval: '0' });
+  assert.deepEqual(r.now, { rtt_track: 'N', rtt_wan: 'eth1', rwnd_clamp: '0' });
   assert.ok(!r.writes.includes('rwnd_clamp=2'), r.writes.join(' '));
-  // names sch_cake refuses: none named rather than the ones before
+  // If both the names and the attempt to clear them are refused, the old value remains.
   const names = rtt({ [RTT]: '1' }, { before: { rtt_wan: 'old0' }, refused: ['rtt_wan'] });
   assert.equal(names.now.rtt_wan, 'old0');
 });
@@ -717,13 +781,10 @@ test('cake-shaper: an automatic allowance follows the download’s latency targe
 });
 
 test('cake-shaper: a sch_cake without some of the round trips’ parameters: the rest set, nothing made', () => {
-  const r = rtt({ [RTT]: '1', [RWND]: '2' }, { missing: ['rtt_interval'] });
-  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1', rwnd_clamp: '2' });
+  const r = rtt({ [RTT]: '1', [RWND]: '2' }, { missing: ['rwnd_clamp'] });
+  assert.deepEqual(r.now, { rtt_track: 'Y', rtt_wan: 'eth1' });
   // without the measurement: none of them touched (rtt_wan stays as it was), nothing made
-  const none = rtt(
-    { [RTT]: '1', [RWND]: '2' },
-    { missing: ['rtt_track', 'rwnd_clamp', 'rtt_interval'], before: { rtt_wan: 'untouched' } },
-  );
+  const none = rtt({ [RTT]: '1', [RWND]: '2' }, { missing: ['rtt_track', 'rwnd_clamp'], before: { rtt_wan: 'untouched' } });
   assert.deepEqual(none.now, { rtt_wan: 'untouched' });
   assert.deepEqual(none.writes, []);
 });
@@ -746,13 +807,13 @@ function ifbDirect(settings: Record<string, string>): string {
   return readFileSync(join(ifbParams, 'direct_xmit'), 'utf8').trim();
 }
 
-test('ifb-direct: on only with "1", as the page reads it; off otherwise, so clearing it takes', () => {
-  assert.equal(ifbDirect({}), 'N');
-  assert.equal(ifbDirect({ 'milkflint.cake.ifb_direct': '1' }), 'Y');
-  assert.equal(cakeExtrasOf(undefined, undefined, '1').ifbDirect, true);
-  for (const v of ['0', 'Y', 'yes', 'on', '1 ', '1; reboot', '']) {
-    assert.equal(ifbDirect({ 'milkflint.cake.ifb_direct': v }), 'N', v);
-    assert.equal(cakeExtrasOf(undefined, undefined, v).ifbDirect, false, `page, ${v}`);
+test('ifb-direct: off only with "0", as the page reads it; on otherwise, so clearing it takes', () => {
+  assert.equal(ifbDirect({}), 'Y');
+  assert.equal(ifbDirect({ 'milkflint.cake.ifb_direct': '0' }), 'N');
+  assert.equal(cakeExtrasOf(undefined, undefined, '0').ifbDirect, false);
+  for (const v of ['1', 'N', 'no', 'off', '0 ', '0; reboot', '']) {
+    assert.equal(ifbDirect({ 'milkflint.cake.ifb_direct': v }), 'Y', v);
+    assert.equal(cakeExtrasOf(undefined, undefined, v).ifbDirect, true, `page, ${v}`);
   }
 });
 
@@ -760,13 +821,13 @@ test('ifb-direct: ifb not loaded, nothing set (exit 1); loaded without the param
   const away = `${ifbModule}.away`;
   renameSync(ifbModule, away);
   try {
-    assert.equal(status('ifb-direct', { 'milkflint.cake.ifb_direct': '1' }), 1);
+    assert.equal(status('ifb-direct', { 'milkflint.cake.ifb_direct': '0' }), 1);
     assert.equal(existsSync(ifbModule), false);
   } finally {
     renameSync(away, ifbModule);
   }
   rmSync(join(ifbParams, 'direct_xmit'), { force: true });
-  assert.equal(status('ifb-direct', { 'milkflint.cake.ifb_direct': '1' }), 0);
+  assert.equal(status('ifb-direct', { 'milkflint.cake.ifb_direct': '0' }), 0);
   assert.equal(existsSync(join(ifbParams, 'direct_xmit')), false);
 });
 
@@ -892,7 +953,7 @@ const tuningInit = fileURLToPath(new URL('../../../package/milkflint/milkflint-u
  * real cake-ecn, cake-dscp, cake-shaper and eth-dim against the pretend /sys, every other command
  * it runs a stand-in that does nothing
  */
-function tuningApply(settings: Record<string, string>, force = false, groScript?: string): void {
+function tuningApply(settings: Record<string, string>, force = false, groScript?: string, steeringLog?: string): void {
   const libexec = join(root, 'libexec');
   const initd = join(root, 'init.d');
   mkdirSync(libexec, { recursive: true });
@@ -916,8 +977,11 @@ function tuningApply(settings: Record<string, string>, force = false, groScript?
     writeFileSync(join(libexec, name), name === 'gro' && groScript !== undefined ? groScript : '#!/bin/sh\nexit 0\n');
     chmodSync(join(libexec, name), 0o755);
   }
-  // packet_steering disabled: nothing reloaded
-  writeFileSync(join(initd, 'packet_steering'), '#!/bin/sh\nexit 1\n');
+  // packet_steering disabled: nothing reloaded, unless its reloads are asked for
+  writeFileSync(
+    join(initd, 'packet_steering'),
+    steeringLog === undefined ? '#!/bin/sh\nexit 1\n' : `#!/bin/sh\n[ "$1" = enabled ] || echo "$1" >> "${steeringLog}"\n`,
+  );
   chmodSync(join(initd, 'packet_steering'), 0o755);
   const text = readFileSync(tuningInit, 'utf8')
     .replaceAll('/var/run/milkflint-tuning', join(root, 'tuning-run'))
@@ -930,9 +994,9 @@ function tuningApply(settings: Record<string, string>, force = false, groScript?
   });
 }
 
-/** sch_cake's five parameters, as the module has them */
+/** sch_cake's parameters, as the module has them */
 function cakeNow(): string[] {
-  return ['ecn_fail_count', 'l4s_ramp', 'dscp_restore', 'drop_one_segment', 'sparse_ahead_us'].map((p) =>
+  return ['ecn_fail_count', 'l4s_ramp', 'dscp_restore', 'sparse_ahead_us', 'wake_slack_us'].map((p) =>
     readFileSync(join(cakeParams, p), 'utf8').trim(),
   );
 }
@@ -944,8 +1008,8 @@ test('milkflint-tuning: CAKE’s settings from a run without sch_cake aren’t k
     'milkflint.cake.ecn_drop': '16',
     'milkflint.cake.l4s': '60',
     'milkflint.cake.dscp_restore': '1',
-    'milkflint.cake.drop_one_segment': '1',
     'milkflint.cake.sparse_ahead': '250',
+    'milkflint.cake.wake_slack': '300',
   };
   rmSync(join(root, 'tuning-run'), { recursive: true, force: true });
   withoutCake(() => {
@@ -961,14 +1025,14 @@ test('milkflint-tuning: CAKE’s settings from a run without sch_cake aren’t k
   writeFileSync(join(cakeParams, 'ecn_fail_count'), '8');
   writeFileSync(join(cakeParams, 'l4s_ramp'), '100');
   writeFileSync(join(cakeParams, 'dscp_restore'), '0');
-  writeFileSync(join(cakeParams, 'drop_one_segment'), 'N');
   writeFileSync(join(cakeParams, 'sparse_ahead_us'), '0');
+  writeFileSync(join(cakeParams, 'wake_slack_us'), '0');
   tuningApply(settings);
-  assert.deepEqual(cakeNow(), ['16', '60', '1', 'Y', '250']);
+  assert.deepEqual(cakeNow(), ['16', '60', '1', '250', '300']);
   assert.equal(readFileSync(join(root, 'tuning-run', 'cake_ecn'), 'utf8').trim(), '16 60');
   assert.equal(readFileSync(join(root, 'tuning-run', 'cake_dscp'), 'utf8').trim(), '1');
-  // drop one, how far ahead, the measurement and the allowance (neither set), what the allowance comes to, no device to name
-  assert.equal(readFileSync(join(root, 'tuning-run', 'cake_shaper'), 'utf8').trim(), '1 250   0');
+  // how far ahead, how late, the measurement and the allowance (neither set), what the allowance comes to, no device to name
+  assert.equal(readFileSync(join(root, 'tuning-run', 'cake_shaper'), 'utf8').trim(), '250 300   0');
 
   // done: a reload with nothing changed leaves sch_cake alone
   writeFileSync(join(cakeParams, 'ecn_fail_count'), 'untouched');
@@ -980,7 +1044,7 @@ test('milkflint-tuning: CAKE’s settings from a run without sch_cake aren’t k
   // and one cleared is off again, the others left alone
   writeFileSync(join(cakeParams, 'ecn_fail_count'), 'untouched');
   tuningApply({ ...settings, 'milkflint.cake.ecn_drop': '32', 'milkflint.cake.sparse_ahead': '' });
-  assert.deepEqual(cakeNow().slice(3), ['Y', '0']);
+  assert.deepEqual(cakeNow().slice(3), ['0', '300']);
   assert.equal(cakeNow()[0], 'untouched');
 });
 
@@ -998,41 +1062,145 @@ test('milkflint-tuning: the Ethernet’s moderation switches go in when they cha
   assert.deepEqual(eth(), ['Y', 'N']);
 });
 
-// ifb autoloads at boot (/etc/modules.d/34-ifb), before milkflint-tuning;
-// were it loaded later, a run before then must not count as done
-test('milkflint-tuning: the ifb hand-back from a run without ifb isn’t kept as done; the next reload puts it in', () => {
+/** how often packet steering was reloaded by an apply() with these settings, after one with the ones before */
+function steeringReloads(before: Record<string, string>, after: Record<string, string>): number {
+  const log = join(root, 'steering-reloads');
   rmSync(join(root, 'tuning-run'), { recursive: true, force: true });
-  const away = `${ifbModule}.away`;
-  renameSync(ifbModule, away);
-  try {
-    tuningApply({ 'milkflint.cake.ifb_direct': '1' }, true);
-  } finally {
-    renameSync(away, ifbModule);
-  }
-  assert.equal(existsSync(join(root, 'tuning-run', 'ifb_direct')), false);
-  writeFileSync(join(ifbParams, 'direct_xmit'), 'N');
-  tuningApply({ 'milkflint.cake.ifb_direct': '1' });
-  assert.equal(readFileSync(join(ifbParams, 'direct_xmit'), 'utf8').trim(), 'Y');
-  assert.equal(readFileSync(join(root, 'tuning-run', 'ifb_direct'), 'utf8').trim(), '1');
-  // kept as done: unchanged, not written again; cleared, off
-  writeFileSync(join(ifbParams, 'direct_xmit'), 'untouched');
-  tuningApply({ 'milkflint.cake.ifb_direct': '1' });
-  assert.equal(readFileSync(join(ifbParams, 'direct_xmit'), 'utf8').trim(), 'untouched');
+  tuningApply(before, true, undefined, log);
+  writeFileSync(log, '');
+  tuningApply(after, false, undefined, log);
+  return readFileSync(log, 'utf8')
+    .split('\n')
+    .filter((l) => l === 'reload').length;
+}
+
+const WAN_QUEUE = {
+  'sqm.eth1.enabled': '1',
+  'sqm.eth1.interface': 'eth1',
+  'sqm.eth1.download': '500000',
+  'sqm.eth1.upload': '50000',
+  'sqm.eth1.use_mq': '0',
+};
+
+test('milkflint-tuning: packet steering runs again when who comes first, its layout or its switches change', () => {
+  assert.equal(steeringReloads({}, {}), 0);
+  assert.equal(steeringReloads({}, { 'milkflint.steering.priority': 'ethernet' }), 1);
+  assert.equal(steeringReloads({ 'milkflint.steering.priority': 'ethernet' }, {}), 1);
+  assert.equal(steeringReloads({}, { 'milkflint.steering.layout': 'openwrt' }), 1);
+  assert.equal(steeringReloads({}, { 'milkflint.steering.rss': '0' }), 1);
+  assert.equal(steeringReloads({}, { 'milkflint.steering.pdma_stag': '1' }), 1);
+  // two settings' values don't run into each other
+  assert.equal(steeringReloads({ 'milkflint.steering.rss': '1' }, { 'milkflint.steering.pdma_stag': '1' }), 1);
+});
+
+test('milkflint-tuning: packet steering runs again when Smart Queue goes on or off, moves, or changes its number of CAKEs', () => {
+  assert.equal(steeringReloads(WAN_QUEUE, WAN_QUEUE), 0);
+  assert.equal(steeringReloads(WAN_QUEUE, { ...WAN_QUEUE, 'sqm.eth1.use_mq': '1' }), 1, 'multi-queue on');
+  assert.equal(steeringReloads({ ...WAN_QUEUE, 'sqm.eth1.use_mq': '1' }, WAN_QUEUE), 1, 'multi-queue off');
+  assert.equal(steeringReloads(WAN_QUEUE, { ...WAN_QUEUE, 'sqm.eth1.enabled': '0' }), 1, 'off');
+  assert.equal(steeringReloads(WAN_QUEUE, { ...WAN_QUEUE, 'sqm.eth1.interface': 'eth1.10' }), 1, 'on a VLAN');
+  assert.equal(steeringReloads(WAN_QUEUE, { ...WAN_QUEUE, 'sqm.eth1.download': '0' }), 1, 'upload only');
+  assert.equal(steeringReloads({ ...WAN_QUEUE, 'sqm.eth1.download': '0' }, WAN_QUEUE), 1, 'the download too');
+  assert.equal(steeringReloads(WAN_QUEUE, {}), 1, 'the queue gone');
+});
+
+test('milkflint-tuning: another rate, or CAKE’s other options, leave packet steering alone', () => {
+  for (const [option, value] of [
+    ['download', '600000'],
+    ['download', '1000000'],
+    ['upload', '100000'],
+    ['iqdisc_opts', 'nat dual-dsthost'],
+    ['qdisc_advanced', '1'],
+    ['overhead', '44'],
+  ] as const)
+    assert.equal(steeringReloads(WAN_QUEUE, { ...WAN_QUEUE, [`sqm.eth1.${option}`]: value }), 0, `${option} ${value}`);
+});
+
+test('milkflint-tuning: the switches earlier versions had change nothing', () => {
+  for (const option of ['steering.wifi_all', 'steering.rings_rt', 'steering.lan_rps', 'steering.dsa_gro'])
+    for (const v of ['0', '1']) assert.equal(steeringReloads({}, { [`milkflint.${option}`]: v }), 0, `${option}=${v}`);
+});
+
+test('milkflint-tuning: ifb’s hand-back goes off and on when it changes, and only then', () => {
+  const param = join(ifbParams, 'direct_xmit');
+  const now = (): string => readFileSync(param, 'utf8').trim();
+  rmSync(join(root, 'tuning-run'), { recursive: true, force: true });
+  writeFileSync(param, 'Y');
+  tuningApply({ 'milkflint.cake.ifb_direct': '0' }, true);
+  assert.equal(now(), 'N');
+  writeFileSync(param, 'untouched');
+  tuningApply({ 'milkflint.cake.ifb_direct': '0' });
+  assert.equal(now(), 'untouched');
   tuningApply({});
-  assert.equal(readFileSync(join(ifbParams, 'direct_xmit'), 'utf8').trim(), 'N');
+  assert.equal(now(), 'Y');
+});
+
+test('milkflint-tuning retries a refused module write even when the chosen value has not changed', () => {
+  const settings = {
+    'milkflint.cake.ifb_direct': '0',
+    'milkflint.cake.wake_slack': '300',
+    'milkflint.cake.l4s': '60',
+    'milkflint.cake.dscp_restore': '1',
+  };
+  const params = [
+    [join(ifbParams, 'direct_xmit'), 'ifb_direct', 'N'],
+    [join(cakeParams, 'wake_slack_us'), 'cake_shaper', '300'],
+    [join(cakeParams, 'l4s_ramp'), 'cake_ecn', '60'],
+    [join(cakeParams, 'dscp_restore'), 'cake_dscp', '1'],
+  ] as const;
+  // A path which exists but refuses a write, even for root.
+  for (const [path] of params) {
+    rmSync(path, { force: true });
+    mkdirSync(path);
+  }
+  try {
+    tuningApply(settings, true);
+    for (const [, marker] of params) assert.equal(existsSync(join(root, 'tuning-run', marker)), false, marker);
+  } finally {
+    for (const [path] of params) {
+      rmSync(path, { recursive: true });
+      writeFileSync(path, '');
+    }
+  }
+  tuningApply(settings);
+  for (const [path, , want] of params) assert.equal(readFileSync(path, 'utf8').trim(), want, path);
+});
+
+const features = fileURLToPath(new URL('../../../package/milkflint/milkflint-ui/files/features/', import.meta.url));
+
+test('the scripts the tuning service and CAKE’s hotplug script run are all in the package', () => {
+  // wed, ports and the rest live beside these; packet-steering.sh is the platform's
+  const here = [scripts, join(features, 'startup/bin')].flatMap((dir) => readdirSync(dir));
+  const hotplug = readFileSync(join(features, '../cake-ecn.hotplug'), 'utf8');
+  const called = [
+    ...`${readFileSync(tuningInit, 'utf8')}\n${hotplug}`.matchAll(/^[^#\n]*?\/usr\/libexec\/milkflint\/([a-z-]+)/gm),
+  ];
+  assert.ok(called.length > 10);
+  // the Wi-Fi driver's scripts milkflintd has as programs of its own
+  const daemon = new Set(['wifi-spr', 'wifi-twt', 'wifi-muru']);
+  for (const [, name] of called) assert.ok(here.includes(name ?? '') || daemon.has(name ?? ''), name);
+});
+
+test('what only collects or watches runs below what forwards packets (nice 10)', () => {
+  for (const id of ['data-statistics', 'device-control', 'network-quality', 'wifi', 'upgrade']) {
+    const init = readFileSync(join(features, id, 'init'), 'utf8');
+    // one instance each, with its nice inside it
+    const instances = init.split('procd_open_instance').slice(1);
+    assert.equal(instances.length, 1, id);
+    assert.match(instances[0]?.split('procd_close_instance')[0] ?? '', /^\s*procd_set_param nice 10$/m, id);
+  }
 });
 
 test('milkflint-tuning: the round trips go in at boot, when a setting changes, and when the devices to name do', () => {
   rmSync(join(root, 'tuning-run'), { recursive: true, force: true });
   const params = (): string[] => RTT_PARAMS.map((p) => readFileSync(join(cakeParams, p), 'utf8').trim());
-  const defaults: Record<RttParam, string> = { rtt_track: 'N', rtt_wan: '', rwnd_clamp: '0', rtt_interval: '0' };
+  const defaults: Record<RttParam, string> = { rtt_track: 'N', rtt_wan: '', rwnd_clamp: '0' };
   for (const p of RTT_PARAMS) writeFileSync(join(cakeParams, p), `${defaults[p]}\n`);
   rttConfigs(ZONES, { eth1: queueOn('eth1') });
   try {
-    // the pace setting the page used to have, still saved: not applied
-    const on = { ...DHCP, [RTT]: '1', [RWND]: '2', [INTERVAL]: '200' };
+    const on = { ...DHCP, [RTT]: '1', [RWND]: '2' };
     tuningApply(on, true);
-    assert.deepEqual(params(), ['Y', 'eth1', '2', '0']);
+    assert.deepEqual(params(), ['Y', 'eth1', '2']);
     // done: a reload with nothing changed leaves them alone
     writeFileSync(join(cakeParams, 'rtt_wan'), 'untouched\n');
     tuningApply(on);
@@ -1050,10 +1218,10 @@ test('milkflint-tuning: the round trips go in at boot, when a setting changes, a
     assert.equal(params()[1], 'untouched');
     rttConfigs(ZONES, { eth1: queueOn('eth1.7', { iqdisc_opts: 'nat rtt 50ms', eqdisc_opts: 'nat rtt 50ms' }) });
     tuningApply(auto);
-    assert.deepEqual(params(), ['Y', 'eth1.7', '1', '0']);
+    assert.deepEqual(params(), ['Y', 'eth1.7', '1']);
     // the measurement turned off: the allowance with it
     tuningApply({ ...DHCP, 'network.wan.device': 'eth1.7', [RWND]: 'auto' });
-    assert.deepEqual(params(), ['N', 'eth1.7', '0', '0']);
+    assert.deepEqual(params(), ['N', 'eth1.7', '0']);
   } finally {
     rttConfigsGone();
     for (const p of RTT_PARAMS) rmSync(join(cakeParams, p), { force: true });

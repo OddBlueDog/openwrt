@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The banIP page's Lists tab: your allowlist (always let through, ahead of
 // every list) and your blocklist (always blocked, both ways), edited as
 // banIP's files are: one address, network, MAC address or domain name a
@@ -35,6 +37,8 @@ import { banipQueries, useBanipWrite } from './queries';
 import { ENTRY_PROBLEMS, formatEntry, insideConflicts, lineOwner, parseEntry, summarize } from './model';
 import { effective, ITEMS, type Options, optionChanges } from './options';
 
+const URL_PREFIX = 'https://';
+
 function download(name: string, text: string): void {
   const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
   const a = document.createElement('a');
@@ -48,16 +52,27 @@ function download(name: string, text: string): void {
 
 const TEXT: Record<ListName, { title: string; description: string; empty: string; icon: typeof ShieldCheckIcon }> = {
   allowlist: {
-    title: 'Allowlist',
-    description: 'Always let through, ahead of every list: addresses, networks, devices (MAC addresses) and domain names.',
-    empty:
-      'Nothing allowed yet. Add an address that a list blocks by mistake, or use Always allow from a lookup or the Activity tab.',
+    get title(): string {
+      return tx('banip', 'lists.allowlist.title');
+    },
+    get description(): string {
+      return tx('banip', 'lists.allowlist.description');
+    },
+    get empty(): string {
+      return tx('banip', 'lists.allowlist.empty');
+    },
     icon: ShieldCheckIcon,
   },
   blocklist: {
-    title: 'Blocklist',
-    description: 'Always blocked, both ways. A device’s MAC address here loses its internet access (not the router’s pages).',
-    empty: 'Nothing blocked by hand yet. banIP’s log monitor adds addresses here too, when they fail to sign in.',
+    get title(): string {
+      return tx('banip', 'lists.blocklist.title');
+    },
+    get description(): string {
+      return tx('banip', 'lists.blocklist.description');
+    },
+    get empty(): string {
+      return tx('banip', 'lists.blocklist.empty');
+    },
     icon: ShieldXIcon,
   },
 };
@@ -84,6 +99,15 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
   const lines = useMemo(() => text.replace(/\n$/, '').split('\n'), [text]);
   const entries = useMemo(() => lines.map(parseEntry), [lines]);
   const summary = summarize(entries);
+  const counts = [
+    summary.addresses > 0 && tx('banip', 'lists.summary.addresses', { count: summary.addresses }),
+    summary.networks > 0 && tx('banip', 'lists.summary.networks', { count: summary.networks }),
+    summary.devices > 0 && tx('banip', 'lists.summary.devices', { count: summary.devices }),
+    summary.names > 0 && tx('banip', 'lists.summary.names', { count: summary.names }),
+  ]
+    .filter((x) => x !== false)
+    .join(', ')
+    .replace(/^$/, tx('banip', 'lists.summary.empty'));
   const problems = entries.map((e, i) => ({ e, line: i + 1 })).filter((x) => x.e.kind === 'invalid');
   const conflicts = list === 'blocklist' ? insideConflicts(entries, c.inside ?? []) : [];
   const dirty = saved !== undefined && text !== saved;
@@ -105,10 +129,16 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
             nothingChanged: false,
             note:
               r.pending === true
-                ? `Saved. With big lists loaded, the change takes a few seconds to reach them (${String(r.added ?? 0)} to add, ${String(r.removed ?? 0)} to take out).`
+                ? tx('banip', 'lists.savedWithBigListsLoadedTheChange', {
+                    value: String(r.added ?? 0),
+                    value2: String(r.removed ?? 0),
+                  })
                 : r.applied === true
-                  ? `In effect now: ${String(r.added ?? 0)} added, ${String(r.removed ?? 0)} taken out of the loaded lists.`
-                  : 'Saved: banIP reads it when it next starts.',
+                  ? tx('banip', 'lists.inEffectNowAddedTakenOutOf', {
+                      value: String(r.added ?? 0),
+                      value2: String(r.removed ?? 0),
+                    })
+                  : tx('banip', 'lists.saved.later'),
           });
           // what was saved is the list now (banIP's reads were asked again)
           setText(next);
@@ -136,7 +166,7 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
                 download(`banip.${list}.txt`, text);
               }}
             >
-              <DownloadIcon /> Export
+              <DownloadIcon /> {tx('banip', 'lists.export')}
             </Button>
             {!tooBig && (
               <Button
@@ -146,7 +176,7 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
                   file.current?.click();
                 }}
               >
-                <UploadIcon /> Import
+                <UploadIcon /> {tx('banip', 'lists.import')}
               </Button>
             )}
             <input
@@ -179,7 +209,7 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
                 .mutateAsync(() => listEntry(list, 'add', quick.trim()))
                 .then(
                   () => {
-                    setState({ phase: 'done', nothingChanged: false, note: 'Added, and in effect now.' });
+                    setState({ phase: 'done', nothingChanged: false, note: tx('banip', 'lists.added') });
                     setQuick('');
                   },
                   (err: unknown) => {
@@ -193,9 +223,9 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
           }}
         >
           <Input
-            aria-label={`Add to the ${list}`}
+            aria-label={tx('banip', 'lists.addToList', { list })}
             value={quick}
-            placeholder="Add an address, network, MAC address or domain name"
+            placeholder={tx('banip', 'lists.add.placeholder')}
             spellCheck={false}
             className="min-w-0 flex-1 font-mono placeholder:font-sans"
             aria-invalid={quick.trim() !== '' && !quickOk}
@@ -204,7 +234,7 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
             }}
           />
           <Button type="submit" variant="outline" disabled={!quickOk}>
-            <PlusIcon /> Add
+            <PlusIcon /> {tx('banip', 'protection.asns.add')}
           </Button>
         </form>
         {quick.trim() !== '' && !quickOk && (
@@ -212,8 +242,7 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
         )}
         {tooBig ? (
           <p className="text-sm text-muted-foreground">
-            This list is too big to edit here ({formatNumber(Math.round(saved.length / 1024))} KB). Export it to look through it;
-            adding one entry above still works.
+            <T ns="banip" k="lists.thisListIsTooBigToEdit" values={{ value: formatNumber(Math.round(saved.length / 1024)) }} />
           </p>
         ) : (
           <div className="flex h-80 overflow-hidden rounded-md border bg-card focus-within:ring-2 focus-within:ring-ring">
@@ -243,7 +272,7 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
               })}
             </div>
             <textarea
-              aria-label={`The ${list}, one entry a line`}
+              aria-label={tx('banip', 'lists.listOneEntryALine', { list })}
               value={text}
               spellCheck={false}
               wrap="off"
@@ -259,27 +288,19 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
           </div>
         )}
         <p className="text-xs text-muted-foreground tabular">
-          {[
-            summary.addresses > 0 && `${formatNumber(summary.addresses)} addresses`,
-            summary.networks > 0 && `${formatNumber(summary.networks)} networks`,
-            summary.devices > 0 && `${formatNumber(summary.devices)} devices`,
-            summary.names > 0 && `${formatNumber(summary.names)} domain names`,
-          ]
-            .filter((x) => x !== false)
-            .join(', ')
-            .replace(/^$/, 'Empty')}
-          {summary.managed > 0 &&
-            `. ${String(summary.managed)} kept up by MilkFlint and banIP (your networks, the internet connection): changes to those come back`}
-          .
+          {summary.managed > 0
+            ? tx('banip', 'lists.summary.managed', { counts, managed: summary.managed })
+            : tx('banip', 'lists.summary', { counts })}
         </p>
         {problems.length > 0 && (
           <ul className="flex flex-col gap-1 text-xs text-destructive">
             {problems.slice(0, 5).map((p) => (
               <li key={p.line}>
-                Line {p.line}: {ENTRY_PROBLEMS[p.e.reason ?? 'unknown'] ?? 'Not an entry banIP takes.'}
+                {tx('banip', 'lists.line')} {p.line}:{' '}
+                {ENTRY_PROBLEMS[p.e.reason ?? 'unknown'] ?? tx('banip', 'lists.problem.unknown')}
               </li>
             ))}
-            {problems.length > 5 && <li>And {problems.length - 5} more.</li>}
+            {problems.length > 5 && <li>{tx('banip', 'lists.problem.more', { count: problems.length - 5 })}</li>}
           </ul>
         )}
         {conflicts.length > 0 && (
@@ -287,15 +308,15 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
             <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
             {conflicts
               .slice(0, 3)
-              .map((x) => `${x.value} is on your own network (${x.iface})`)
+              .map((x) => tx('banip', 'lists.conflict.item', { value: x.value, iface: x.iface }))
               .join('; ')}
-            : the router won’t save that.
+            {tx('banip', 'lists.theRouterWontSaveThat')}
           </p>
         )}
         {dirty && (
           <div className="flex items-center justify-end gap-2 border-t pt-3">
             <p className="mr-auto text-xs text-muted-foreground">
-              {problems.length > 0 || conflicts.length > 0 ? 'Fix the marked lines to save.' : 'Not saved yet.'}
+              {problems.length > 0 || conflicts.length > 0 ? tx('banip', 'lists.unsaved.invalid') : tx('banip', 'lists.unsaved')}
             </p>
             <Button
               variant="ghost"
@@ -306,11 +327,11 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
                 setState({ phase: 'idle' });
               }}
             >
-              Discard
+              {tx('common', 'discard')}
             </Button>
             <Button size="sm" disabled={state.phase === 'applying' || problems.length > 0 || conflicts.length > 0} onClick={save}>
               {state.phase === 'applying' && <LoaderCircleIcon className="animate-spin" />}
-              Save &amp; apply
+              {tx('common', 'saveApply')}
             </Button>
           </div>
         )}
@@ -323,10 +344,15 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Import into the {list}</DialogTitle>
+            <DialogTitle>
+              <T ns="banip" k="lists.importIntoList" values={{ list }} />
+            </DialogTitle>
             <DialogDescription>
-              {formatNumber((importing ?? '').split('\n').filter((l) => l.trim() !== '').length)} lines. Add them to what’s there,
-              or replace it? Nothing is saved until you save.
+              <T
+                ns="banip"
+                k="lists.linesAddThemToWhatsThereOr"
+                values={{ value: formatNumber((importing ?? '').split('\n').filter((l) => l.trim() !== '').length) }}
+              />
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -337,7 +363,7 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
                 setImporting(undefined);
               }}
             >
-              Replace
+              {tx('banip', 'lists.import.replace')}
             </Button>
             <Button
               onClick={() => {
@@ -348,7 +374,7 @@ function ListEditor({ list, c }: { list: ListName; c: BanipConfig }): ReactEleme
                 setImporting(undefined);
               }}
             >
-              Add them
+              {tx('banip', 'lists.import.add')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -384,7 +410,7 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
           setState({
             phase: 'done',
             nothingChanged: false,
-            note: c.enabled === true ? 'banIP is loading its lists again with these.' : undefined,
+            note: c.enabled === true ? tx('banip', 'allow.applied') : undefined,
           });
         },
         (err: unknown) => {
@@ -394,15 +420,11 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
   };
   return (
     <Card>
-      <CardHeading icon={ListChecksIcon} title="What the allowlist does" />
+      <CardHeading icon={ListChecksIcon} title={tx('banip', 'allow.title')} />
       <CardContent className="flex flex-col gap-2">
         <ApplyStatus state={state} />
         <div className="divide-y">
-          <Field
-            id="banip-autoallow"
-            label="Keep it up to date"
-            hint="Adds your internet connection’s own addresses, and the addresses of the domain names in it, at each update."
-          >
+          <Field id="banip-autoallow" label={tx('banip', 'allow.auto.label')} hint={tx('banip', 'allow.auto.hint')}>
             <Switch
               id="banip-autoallow"
               checked={effective(o, 'ban_autoallowlist') === '1'}
@@ -411,11 +433,7 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
               }}
             />
           </Field>
-          <Field
-            id="banip-uplink"
-            label="Your internet connection"
-            hint="So nothing on your provider’s side of the line is blocked. The whole subnet is banIP’s default."
-          >
+          <Field id="banip-uplink" label={tx('banip', 'allow.uplink.label')} hint={tx('banip', 'allow.uplink.hint')}>
             <Select
               value={effective(o, 'ban_autoallowuplink') as string}
               disabled={effective(o, 'ban_autoallowlist') !== '1'}
@@ -427,17 +445,13 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="subnet">Its whole subnet</SelectItem>
-                <SelectItem value="ip">Its address only</SelectItem>
-                <SelectItem value="disable">Not added</SelectItem>
+                <SelectItem value="subnet">{tx('banip', 'allow.uplink.subnet')}</SelectItem>
+                <SelectItem value="ip">{tx('banip', 'allow.uplink.ip')}</SelectItem>
+                <SelectItem value="disable">{tx('banip', 'allow.uplink.disable')}</SelectItem>
               </SelectContent>
             </Select>
           </Field>
-          <Field
-            id="banip-allowurl"
-            label="Allowlists from the internet"
-            hint="Web addresses of lists to allow as well, e.g. a country’s networks in allowlist-only mode."
-          >
+          <Field id="banip-allowurl" label={tx('banip', 'allow.urls.label')} hint={tx('banip', 'allow.urls.hint')}>
             <div className="flex flex-col gap-2">
               {urls.map((u) => (
                 <div key={u} className="flex items-center gap-2">
@@ -449,7 +463,7 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
                       setO({ ...o, ban_allowurl: urls.filter((x) => x !== u) });
                     }}
                   >
-                    Remove
+                    {tx('banip', 'feedSheet.remove')}
                   </Button>
                 </div>
               ))}
@@ -464,7 +478,7 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
                 <Input
                   id="banip-allowurl"
                   value={url}
-                  placeholder="https://"
+                  placeholder={URL_PREFIX}
                   className="font-mono text-xs"
                   aria-invalid={url !== '' && !URL_RE.test(url)}
                   onChange={(e) => {
@@ -472,16 +486,12 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
                   }}
                 />
                 <Button type="submit" variant="outline" disabled={!URL_RE.test(url)}>
-                  Add
+                  {tx('banip', 'protection.asns.add')}
                 </Button>
               </form>
             </div>
           </Field>
-          <Field
-            id="banip-only"
-            label="Allowlist only"
-            hint="Blocks the whole internet except what the allowlist holds, both ways. For a device or network that should reach a few places only."
-          >
+          <Field id="banip-only" label={tx('banip', 'allow.only.label')} hint={tx('banip', 'allow.only.hint')}>
             <Switch
               id="banip-only"
               checked={only}
@@ -492,11 +502,7 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
             />
           </Field>
           {only && (
-            <Field
-              id="banip-monitorallowed"
-              label="Watch allowed addresses too"
-              hint="The log monitor may block an attacker inside an allowed range; your own allowlist entries stay exempt."
-            >
+            <Field id="banip-monitorallowed" label={tx('banip', 'allow.monitor.label')} hint={tx('banip', 'allow.monitor.hint')}>
               <Switch
                 id="banip-monitorallowed"
                 checked={effective(o, 'ban_monitorallowed') === '1'}
@@ -515,11 +521,11 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
                 setO(saved);
               }}
             >
-              Discard
+              {tx('common', 'discard')}
             </Button>
             <Button disabled={state.phase === 'applying'} onClick={save}>
               {state.phase === 'applying' && <LoaderCircleIcon className="animate-spin" />}
-              Save &amp; apply
+              {tx('common', 'saveApply')}
             </Button>
           </div>
         )}
@@ -527,11 +533,8 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
       <Dialog open={confirmOnly} onOpenChange={setConfirmOnly}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Block everything but the allowlist?</DialogTitle>
-            <DialogDescription>
-              Every device loses the internet except the addresses in your allowlist (and its lists from the internet), both ways.
-              The router itself, its pages and Remote access keep working.
-            </DialogDescription>
+            <DialogTitle>{tx('banip', 'allow.only.confirm.title')}</DialogTitle>
+            <DialogDescription>{tx('banip', 'allow.only.confirm.description')}</DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button
@@ -540,7 +543,7 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
                 setConfirmOnly(false);
               }}
             >
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
             <Button
               variant="destructive"
@@ -549,7 +552,7 @@ function AllowOptions({ c }: { c: BanipConfig }): ReactElement {
                 setConfirmOnly(false);
               }}
             >
-              Allowlist only
+              {tx('banip', 'allow.only.label')}
             </Button>
           </DialogFooter>
         </DialogContent>

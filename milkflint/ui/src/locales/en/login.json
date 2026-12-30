@@ -1,0 +1,17 @@
+{
+  "tagline": "Smooth under load.",
+  "title": "Sign in",
+  "expired": "Your session ended. Sign in again to carry on.",
+  "loggedOut": "You’ve signed out.",
+  "password": "Admin password",
+  "passwordHint": "The router’s root password, the same one LuCI asks for.",
+  "error.service": "The router’s login service isn’t answering. Restart the router, then try again.",
+  "error.wrongPassword": "Wrong password.",
+  "error.unreachable": "The router is not responding. Check the connection.",
+  "submit": "Sign in",
+  "new.title": "New or just reset?",
+  "new.body": "It has no password yet: leave the box empty and sign in. Until you set one, anyone with a cable to the router can do the same, so set one first, on Router access under Security.",
+  "joinBench": "Join a test bench",
+  "luci": "Advanced (LuCI)",
+  "login.thisIsTheDemoAnyPasswordWorks": "This is the demo: any password works."
+}

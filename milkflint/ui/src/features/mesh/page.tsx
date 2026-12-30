@@ -1,3 +1,5 @@
+import { carryOn } from '@/i18n/intl';
+import { T, tx } from '@/i18n';
 // 802.11s wireless mesh via mesh11sd: role, shared Mesh ID/key, backhaul band,
 // gate AP settings, live peer paths, and a first-boot script for peer APs.
 // Off by default so nothing runs in the background or touches wireless/network
@@ -43,6 +45,7 @@ import {
   GATE_ENCRYPTIONS,
   gateNeedsKey,
   gateSummary,
+  MESH_BANDS,
   type MeshForm,
   type MeshPeer,
   type MeshRole,
@@ -52,6 +55,21 @@ import {
   toChanges,
 } from './model';
 import { meshQueries, useSyncMesh } from './queries';
+
+const meshSyntax = {
+  daemon: 'mesh11sd',
+  fullWpad: 'wpad-mbedtls',
+  ipFull: 'ip-full',
+  vxlan: 'vxlan',
+  nftBridge: 'kmod-nft-bridge',
+  basicWpad: 'wpad-basic',
+  nodePrefix: 'meshnode-',
+  portalDetect: 'portal_detect=1',
+  meshId: 'MilkFlintMesh',
+  packages: '-wpad-basic-mbedtls wpad-mbedtls mesh11sd ip-full vxlan kmod-nft-bridge',
+  statusCommand: 'mesh11sd status',
+  autoConfig: 'auto_config',
+} as const;
 
 function copyText(text: string): void {
   if (window.isSecureContext && 'clipboard' in navigator) {
@@ -117,7 +135,7 @@ function SecretInput({
       />
       <button
         type="button"
-        aria-label={shown ? 'Hide password' : 'Show password'}
+        aria-label={shown ? tx('mesh', 'page.hidePassword') : tx('mesh', 'page.showPassword')}
         onClick={() => {
           setShown((s) => !s);
         }}
@@ -132,53 +150,79 @@ function SecretInput({
 const ROLE_OPTIONS: readonly ChoiceOption<MeshRole>[] = [
   {
     value: 'main-auto',
-    label: 'Main · auto',
-    hint: 'Connected to your modem on WAN; auto-detects portal vs peer.',
+    get label(): string {
+      return tx('mesh', 'page.mainAuto');
+    },
+    get hint(): string {
+      return tx('mesh', 'page.connectedToYourModemOnWANAuto');
+    },
     icon: RouterIcon,
-    badge: <Badge>Recommended</Badge>,
+    get badge() {
+      return <Badge>{tx('mesh', 'page.recommended')}</Badge>;
+    },
   },
   {
     value: 'main-fixed',
-    label: 'Main · fixed',
-    hint: 'Always stays the main router, even without a WAN link.',
+    get label(): string {
+      return tx('mesh', 'page.mainFixed');
+    },
+    get hint(): string {
+      return tx('mesh', 'page.alwaysStaysTheMainRouterEvenWithout');
+    },
     icon: RouterIcon,
   },
   {
     value: 'peer',
-    label: 'Access point',
-    hint: 'Extends coverage wirelessly. Leave WAN unplugged.',
+    get label(): string {
+      return tx('mesh', 'page.accessPoint');
+    },
+    get hint(): string {
+      return tx('mesh', 'page.extendsCoverageWirelesslyLeaveWANUnplugged');
+    },
     icon: WaypointsIcon,
   },
 ];
 
 const peerColumns: readonly Column<MeshPeer>[] = [
   {
-    label: 'Peer MAC',
+    get label(): string {
+      return tx('mesh', 'page.peerMAC');
+    },
     cell: (p) => <span className="font-mono text-xs font-medium text-foreground">{p.mac}</span>,
     sort: (p) => p.mac,
   },
   {
-    label: 'Interface',
+    get label(): string {
+      return tx('mesh', 'page.interface');
+    },
     cell: (p) => <span className="font-mono text-xs text-muted-foreground">{p.iface}</span>,
   },
   {
-    label: 'Hops',
+    get label(): string {
+      return tx('mesh', 'page.hops');
+    },
     cell: (p) => <span className="tabular">{p.hop_count === null ? '—' : String(p.hop_count)}</span>,
     sort: (p) => p.hop_count ?? 99,
   },
   {
-    label: 'Signal',
+    get label(): string {
+      return tx('mesh', 'page.signal');
+    },
     cell: (p) => <span className="tabular">{p.signal === null ? '—' : `${String(p.signal)} dBm`}</span>,
     sort: (p) => p.signal ?? -999,
     sortDescFirst: true,
   },
   {
-    label: 'Metric',
+    get label(): string {
+      return tx('mesh', 'page.metric');
+    },
     cell: (p) => <span className="text-muted-foreground tabular">{p.metric === null ? '—' : String(p.metric)}</span>,
     sort: (p) => p.metric ?? 999999,
   },
   {
-    label: 'Next hop',
+    get label(): string {
+      return tx('mesh', 'page.nextHop');
+    },
     cell: (p) => <span className="font-mono text-xs text-muted-foreground">{p.next_hop ?? '—'}</span>,
   },
 ];
@@ -187,13 +231,20 @@ function NotInFirmware(): ReactElement {
   return (
     <Alert variant="warning">
       <ShieldAlertIcon />
-      <AlertTitle>Not in this firmware</AlertTitle>
+      <AlertTitle>{tx('mesh', 'page.notInThisFirmware')}</AlertTitle>
       <AlertDescription>
         <p>
-          The <span className="font-mono">mesh11sd</span> package isn’t installed on this router. Install{' '}
-          <span className="font-mono">wpad-mbedtls</span>, <span className="font-mono">mesh11sd</span>,{' '}
-          <span className="font-mono">ip-full</span>, <span className="font-mono">vxlan</span> and{' '}
-          <span className="font-mono">kmod-nft-bridge</span> to use 802.11s mesh.
+          <T
+            ns="mesh"
+            k="page.missingPackages"
+            values={{
+              daemon: <code className="font-mono">{meshSyntax.daemon}</code>,
+              wpad: <code className="font-mono">{meshSyntax.fullWpad}</code>,
+              ip: <code className="font-mono">{meshSyntax.ipFull}</code>,
+              vxlan: <code className="font-mono">{meshSyntax.vxlan}</code>,
+              bridge: <code className="font-mono">{meshSyntax.nftBridge}</code>,
+            }}
+          />
         </p>
       </AlertDescription>
     </Alert>
@@ -203,38 +254,50 @@ function NotInFirmware(): ReactElement {
 function Summary({ saved, status }: { saved: MeshForm; status: MeshStatus | undefined }): ReactElement {
   const peers = status?.peers ?? [];
   const stateBadge =
-    status?.running === true ? (
-      <Badge variant="success">Running</Badge>
+    status === undefined ? (
+      <Badge variant="secondary">–</Badge>
+    ) : status.running ? (
+      <Badge variant="success">{tx('mesh', 'page.running')}</Badge>
     ) : saved.enabled ? (
-      <Badge variant="warning">Stopped</Badge>
+      <Badge variant="warning">{tx('mesh', 'page.stopped')}</Badge>
     ) : (
-      <Badge variant="secondary">Off</Badge>
+      <Badge variant="secondary">{tx('mesh', 'page.off')}</Badge>
     );
 
-  const roleText = saved.role === 'peer' ? 'Access point' : saved.role === 'main-fixed' ? 'Main · fixed' : 'Main · auto';
+  const roleText =
+    saved.role === 'peer'
+      ? tx('mesh', 'page.accessPoint')
+      : saved.role === 'main-fixed'
+        ? tx('mesh', 'page.mainFixed')
+        : tx('mesh', 'page.mainAuto');
   const liveType = nodeTypeLabel(status?.local.node_type);
   const channel = status?.local.channel;
+  const band = MESH_BANDS.find((b) => b === status?.local.band) ?? saved.band;
 
   return (
-    <Answer columns={3} label="Mesh summary">
+    <Answer columns={3} label={tx('mesh', 'page.meshSummary')}>
       <AnswerCell
-        title="802.11s mesh"
+        title={tx('mesh', 'page.80211sMesh')}
         value={
           <>
             {stateBadge}
-            {saved.enabled && <Badge variant="outline">{saved.autoConfig ? 'Auto-config' : 'Test mode'}</Badge>}
+            {saved.enabled && (
+              <Badge variant="outline">{saved.autoConfig ? tx('mesh', 'page.autoConfig') : tx('mesh', 'page.testMode')}</Badge>
+            )}
           </>
         }
-        action={<GoLink to={pageLink('wifi-roaming')}>Configure Wi-Fi roaming</GoLink>}
+        action={<GoLink to={pageLink('wifi-roaming')}>{tx('mesh', 'page.configureWiFiRoaming')}</GoLink>}
       >
-        {saved.enabled
-          ? saved.autoConfig
-            ? 'mesh11sd manages the 802.11s backhaul and gate APs.'
-            : 'Daemon on in test mode (auto-config off).'
-          : 'Off — nothing runs in the background.'}
+        {status?.running !== saved.enabled
+          ? null
+          : saved.enabled
+            ? saved.autoConfig
+              ? tx('mesh', 'page.mesh11sdManagesThe80211sBackhaulAnd')
+              : tx('mesh', 'page.daemonOnInTestModeAutoConfig')
+            : tx('mesh', 'page.offNothingRunsInTheBackground')}
       </AnswerCell>
       <AnswerCell
-        title="This node"
+        title={tx('mesh', 'page.thisNode')}
         value={
           <>
             <span className="text-base font-semibold text-foreground">{roleText}</span>
@@ -243,15 +306,20 @@ function Summary({ saved, status }: { saved: MeshForm; status: MeshStatus | unde
         }
       >
         {channel !== null && channel !== undefined
-          ? `${bandLabel(saved.band)} backhaul · channel ${channel}`
-          : `${bandLabel(saved.band)} backhaul · Mesh ID ${saved.autoMeshId}`}
+          ? tx('mesh', 'page.backhaulChannel', { value: bandLabel(band), channel })
+          : tx('mesh', 'page.backhaulMeshID', { value: bandLabel(band), autoMeshId: status?.local.mesh_id ?? saved.autoMeshId })}
       </AnswerCell>
-      <AnswerCell title="Mesh peers" value={<Figure>{status === undefined ? '–' : String(peers.length)}</Figure>}>
-        {peers.length > 0
-          ? 'Connected over 802.11s backhaul.'
-          : saved.enabled
-            ? 'No peers joined yet. Match Mesh ID, key and band on each AP.'
-            : 'Turn mesh on to connect with other OpenWrt 25.12+ APs.'}
+      <AnswerCell
+        title={tx('mesh', 'page.meshPeers')}
+        value={<Figure>{status === undefined ? '–' : String(peers.length)}</Figure>}
+      >
+        {status?.running !== saved.enabled
+          ? null
+          : peers.length > 0
+            ? tx('mesh', 'page.connectedOver80211sBackhaul')
+            : saved.enabled
+              ? tx('mesh', 'page.noPeersJoinedYetMatchMeshID')
+              : tx('mesh', 'page.turnMeshOnToConnectWithOther')}
       </AnswerCell>
     </Answer>
   );
@@ -260,7 +328,7 @@ function Summary({ saved, status }: { saved: MeshForm; status: MeshStatus | unde
 export function MeshPage(): ReactElement {
   return (
     <>
-      <PageHeader title="Mesh" description="Wireless 802.11s backhaul between OpenWrt access points." />
+      <PageHeader title={tx('mesh', 'page.mesh')} description={tx('mesh', 'page.wireless80211sBackhaulBetweenOpenWrtAccess')} />
       <PageBoundary>
         <MeshBody />
       </PageBoundary>
@@ -287,14 +355,11 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
     saved: data.form,
     onSave: async (values) => {
       const end = await apply(toChanges(values, data.mesh, data.milkflint), {
-        note: values.enabled ? 'Mesh settings saved.' : 'Mesh turned off and stopped.',
+        note: tx('mesh', 'page.meshSettingsSaved'),
       });
       if (end.phase === 'done' && !end.nothingChanged) {
-        try {
-          await sync.mutateAsync();
-        } catch {
-          // UCI is already saved; live status refreshes the daemon state.
-        }
+        // The settings are already committed. A retry only needs to sync the service.
+        sync.mutate();
       }
       return end;
     },
@@ -312,14 +377,35 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
       <div className="flex flex-col gap-4">
         <ApplyStatus state={state} />
 
+        {!busy &&
+          (sync.isError || sync.data?.synced === false || (status !== undefined && status.running !== data.form.enabled)) && (
+            <Alert variant="warning" role="alert">
+              <TriangleAlertIcon />
+              <AlertTitle>{tx('mesh', 'page.syncFailed')}</AlertTitle>
+              <AlertDescription>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    sync.mutate();
+                  }}
+                >
+                  {tx('common', 'tryAgain')}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+
         {status?.wpad_mesh === false && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Full wpad required for 802.11s mesh</AlertTitle>
+            <AlertTitle>{tx('mesh', 'page.fullWpadRequiredFor80211sMesh')}</AlertTitle>
             <AlertDescription>
               <p>
-                This router appears to be running <span className="font-mono">wpad-basic</span>. Install{' '}
-                <span className="font-mono">wpad-mbedtls</span> for encrypted 802.11s mesh links.
+                {tx('mesh', 'page.thisRouterAppearsToBeRunning')} <span className="font-mono">{meshSyntax.basicWpad}</span>
+                {tx('mesh', 'page.install')} <span className="font-mono">{meshSyntax.fullWpad}</span>{' '}
+                {tx('mesh', 'page.forEncrypted80211sMeshLinks')}
               </p>
             </AlertDescription>
           </Alert>
@@ -328,13 +414,11 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
         {values.enabled && values.autoConfig && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Auto-config takes over this router’s Wi-Fi</AlertTitle>
+            <AlertTitle>{tx('mesh', 'page.autoConfigTakesOverThisRoutersWi')}</AlertTitle>
             <AlertDescription>
               <p>
-                mesh11sd gives every Wi-Fi network on this router, guest networks too, the gate’s name, encryption and password
-                below, and renames the router <span className="font-mono">meshnode-</span> and four letters of its MAC. Devices
-                reconnect with the gate’s password. The gate settings start from your home network; check them before you save,
-                and change mesh identity here rather than editing mesh interfaces by hand.
+                {tx('mesh', 'page.mesh11sdGivesEveryWiFiNetworkOn')} <span className="font-mono">{meshSyntax.nodePrefix}</span>{' '}
+                {tx('mesh', 'page.andFourLettersOfItsMACDevices')}
               </p>
             </AlertDescription>
           </Alert>
@@ -343,7 +427,7 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
         <Summary saved={data.form} status={status} />
 
         <Card>
-          <CardHeading title="Settings" description="Every OpenWrt node in the mesh must use the same Mesh ID, key and band." />
+          <CardHeading title={tx('mesh', 'page.settings')} description={tx('mesh', 'page.everyOpenWrtNodeInTheMeshMust')} />
           <CardContent className="flex flex-col gap-4">
             <div className="divide-y border-t">
               <form.Field name="enabled">
@@ -351,10 +435,8 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                   <SwitchField
                     field={field}
                     id={`${id}-enabled`}
-                    label="Enable 802.11s mesh"
-                    {...explain('Runs OpenWrt’s mesh11sd daemon. Off by default so nothing runs in the background.', [
-                      'mesh11sd.setup.enabled',
-                    ])}
+                    label={tx('mesh', 'page.enable80211sMesh')}
+                    {...explain(tx('mesh', 'page.runsOpenWrtsMesh11sdDaemonOffByDefault'), ['mesh11sd.setup.enabled'])}
                   />
                 )}
               </form.Field>
@@ -365,11 +447,8 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                     <SwitchField
                       field={field}
                       id={`${id}-auto`}
-                      label="Auto-configure mesh interfaces"
-                      {...explain(
-                        'Lets mesh11sd create and manage the 802.11s backhaul and gate APs, which also renames this router’s Wi-Fi networks and sets their password to the gate’s. Keep off for a dry run first.',
-                        ['mesh11sd.setup.auto_config'],
-                      )}
+                      label={tx('mesh', 'page.autoConfigureMeshInterfaces')}
+                      {...explain(tx('mesh', 'page.letsMesh11sdCreateAndManageThe802'), ['mesh11sd.setup.auto_config'])}
                     />
                   )}
                 </form.Field>
@@ -379,9 +458,9 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
             {values.enabled && (
               <>
                 <div className="grid gap-2">
-                  <span className="text-sm font-medium">Role</span>
+                  <span className="text-sm font-medium">{tx('mesh', 'page.role')}</span>
                   <ChoiceCards
-                    label="Mesh role"
+                    label={tx('mesh', 'page.meshRole')}
                     value={values.role}
                     options={ROLE_OPTIONS}
                     columns={3}
@@ -391,8 +470,9 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                   />
                   {values.role === 'peer' && (
                     <Note tone="warning" icon={<TriangleAlertIcon />}>
-                      Keep the WAN port unplugged on an access point peer so <span className="font-mono">mesh11sd</span> stays in
-                      peer mode (<span className="font-mono">portal_detect=1</span>).
+                      {tx('mesh', 'page.keepTheWANPortUnpluggedOnAn')} <span className="font-mono">{meshSyntax.daemon}</span>{' '}
+                      {tx('mesh', 'page.staysInPeerMode')}
+                      <span className="font-mono">{meshSyntax.portalDetect}</span>).
                     </Note>
                   )}
                 </div>
@@ -403,13 +483,11 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                       <TextField
                         field={field}
                         id={`${id}-mesh-id`}
-                        label="Mesh ID"
+                        label={tx('mesh', 'page.meshID')}
                         className="max-w-sm font-mono"
-                        placeholder="MilkFlintMesh"
+                        placeholder={meshSyntax.meshId}
                         trim
-                        {...explain('Shared name hashed into the 802.11s mesh ID on every node.', [
-                          'mesh11sd.setup.auto_mesh_id',
-                        ])}
+                        {...explain(tx('mesh', 'page.sharedNameHashedIntoThe80211s'), ['mesh11sd.setup.auto_mesh_id'])}
                       />
                     )}
                   </form.Field>
@@ -419,10 +497,8 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                       <FormField
                         field={field}
                         id={`${id}-mesh-key`}
-                        label="Mesh key"
-                        {...explain('Passphrase for the encrypted 802.11s backhaul, the same on every node.', [
-                          'mesh11sd.setup.auto_mesh_key',
-                        ])}
+                        label={tx('mesh', 'page.meshKey')}
+                        {...explain(tx('mesh', 'page.passphraseForTheEncrypted80211sBackhaul'), ['mesh11sd.setup.auto_mesh_key'])}
                       >
                         {(control) => (
                           <div className="max-w-sm">
@@ -430,7 +506,7 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                               id={control.id}
                               name={field.name}
                               value={field.state.value}
-                              placeholder="8 or more characters"
+                              placeholder={tx('mesh', 'page.8OrMoreCharacters')}
                               invalid={control['aria-invalid'] === true}
                               describedBy={control['aria-describedby']}
                               onChange={(v) => {
@@ -449,29 +525,25 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                       <SegmentedField
                         field={field}
                         id={`${id}-band`}
-                        label="Backhaul band"
+                        label={tx('mesh', 'page.backhaulBand')}
                         options={data.bands.map((b) => ({ value: b, label: bandLabel(b) }))}
-                        {...explain('Radio used for AP-to-AP backhaul. 5 GHz is faster; 2.4 GHz reaches further through walls.', [
-                          'mesh11sd.setup.auto_mesh_band',
-                        ])}
+                        {...explain(tx('mesh', 'page.radioUsedForAPToAPBackhaul'), ['mesh11sd.setup.auto_mesh_band'])}
                       />
                     )}
                   </form.Field>
                 </div>
 
-                <MoreSettings summary={`Gate AP: ${gateSummary(values)}`} forceOpen={gateError}>
+                <MoreSettings summary={tx('mesh', 'page.gateAP', { value: gateSummary(values) })} forceOpen={gateError}>
                   <form.Field name="gateSsid">
                     {(field) => (
                       <TextField
                         field={field}
                         id={`${id}-gate-ssid`}
-                        label="Gate Wi-Fi name (SSID)"
+                        label={tx('mesh', 'page.gateWiFiNameSSID')}
                         className="max-w-sm"
                         maxLength={values.ssidSuffix ? 22 : 30}
                         placeholder="MilkFlint"
-                        {...explain('Wi-Fi name broadcast by mesh gate APs; spaces are stripped.', [
-                          'mesh11sd.setup.mesh_gate_base_ssid',
-                        ])}
+                        {...explain(tx('mesh', 'page.wiFiNameBroadcastByMeshGate'), ['mesh11sd.setup.mesh_gate_base_ssid'])}
                       />
                     )}
                   </form.Field>
@@ -481,10 +553,10 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                       <SelectField
                         field={field}
                         id={`${id}-gate-enc`}
-                        label="Gate encryption"
+                        label={tx('mesh', 'page.gateEncryption')}
                         triggerClassName="max-w-xs"
                         options={GATE_ENCRYPTIONS.map((v) => ({ value: v, label: encryptionLabel(v) }))}
-                        {...explain('Security mode for the mesh gate Wi-Fi.', ['mesh11sd.setup.mesh_gate_encryption'])}
+                        {...explain(tx('mesh', 'page.securityModeForTheMeshGateWi'), ['mesh11sd.setup.mesh_gate_encryption'])}
                       />
                     )}
                   </form.Field>
@@ -495,8 +567,8 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                         <FormField
                           field={field}
                           id={`${id}-gate-key`}
-                          label="Gate password"
-                          {...explain('Wi-Fi password for the gate SSID (8–63 characters).', ['mesh11sd.setup.mesh_gate_key'])}
+                          label={tx('mesh', 'page.gatePassword')}
+                          {...explain(tx('mesh', 'page.wiFiPasswordForTheGateSSID'), ['mesh11sd.setup.mesh_gate_key'])}
                         >
                           {(control) => (
                             <div className="max-w-sm">
@@ -504,7 +576,7 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                                 id={control.id}
                                 name={field.name}
                                 value={field.state.value}
-                                placeholder="8–63 characters"
+                                placeholder={tx('mesh', 'page.863Characters')}
                                 invalid={control['aria-invalid'] === true}
                                 describedBy={control['aria-describedby']}
                                 onChange={(v) => {
@@ -524,11 +596,8 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                       <SwitchField
                         field={field}
                         id={`${id}-suffix`}
-                        label="Append MAC suffix to SSID"
-                        {...explain(
-                          'Adds the last four hex digits of each AP’s MAC to its SSID. Leave off for one shared roaming SSID.',
-                          ['mesh11sd.setup.ssid_suffix_enable'],
-                        )}
+                        label={tx('mesh', 'page.appendMACSuffixToSSID')}
+                        {...explain(tx('mesh', 'page.addsTheLastFourHexDigitsOf'), ['mesh11sd.setup.ssid_suffix_enable'])}
                       />
                     )}
                   </form.Field>
@@ -539,16 +608,18 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
         </Card>
 
         <Card className="pb-0">
-          <CardHeading title="Mesh peers" description="Live 802.11s neighbours and path metrics seen by this router." />
+          <CardHeading title={tx('mesh', 'page.meshPeers')} description={tx('mesh', 'page.live80211sNeighboursAndPathMetrics')} />
           <DataTable
-            label="Mesh peers"
+            label={tx('mesh', 'page.meshPeers')}
             columns={peerColumns}
             rows={peers}
             rowKey={(p) => `${p.iface}-${p.mac}`}
             empty={
-              data.form.enabled
-                ? 'No peers connected yet. Power on another OpenWrt 25.12+ AP with the same Mesh ID, key and band.'
-                : 'Mesh is off.'
+              status?.running !== data.form.enabled
+                ? '–'
+                : data.form.enabled
+                  ? tx('mesh', 'page.noPeersConnectedYetPowerOnAnother')
+                  : tx('mesh', 'page.meshIsOff')
             }
             framed={false}
             inset
@@ -558,8 +629,8 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
 
         <Card>
           <CardHeading
-            title="Add another OpenWrt AP"
-            description="Flash an OpenWrt 25.12+ peer AP with this first-boot script to join the same mesh."
+            title={tx('mesh', 'page.addAnotherOpenWrtAP')}
+            description={tx('mesh', 'page.flashAnOpenWrt2512PeerAP')}
             action={
               <div className="flex gap-2">
                 <Button
@@ -574,7 +645,7 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                     }, 1500);
                   }}
                 >
-                  {copied ? <CheckIcon /> : <CopyIcon />} {copied ? 'Copied' : 'Copy script'}
+                  {copied ? <CheckIcon /> : <CopyIcon />} {copied ? tx('mesh', 'page.copied') : tx('mesh', 'page.copyScript')}
                 </Button>
                 <Button
                   type="button"
@@ -584,7 +655,7 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
                     downloadText('milkflint-mesh-peer.sh', script);
                   }}
                 >
-                  <DownloadIcon /> Download
+                  <DownloadIcon /> {tx('mesh', 'page.download')}
                 </Button>
               </div>
             }
@@ -592,16 +663,14 @@ function MeshSettings({ data, status }: { data: MeshData; status: MeshStatus | u
           <CardContent className="flex flex-col gap-3">
             <ol className="list-decimal space-y-1.5 pl-5 text-sm text-muted-foreground">
               <li>
-                In OpenWrt Firmware Selector (25.12+), replace basic wpad with{' '}
-                <code className="font-mono text-foreground">
-                  -wpad-basic-mbedtls wpad-mbedtls mesh11sd ip-full vxlan kmod-nft-bridge
-                </code>
-                .
+                {tx('mesh', 'page.inOpenWrtFirmwareSelector2512Replace')}{' '}
+                <code className="font-mono text-foreground">{meshSyntax.packages}</code>.
               </li>
-              <li>Paste the script below into the first-boot box, flash the AP, and leave its WAN port unplugged.</li>
+              <li>{tx('mesh', 'page.pasteTheScriptBelowIntoTheFirst')}</li>
               <li>
-                Once <code className="font-mono text-foreground">mesh11sd status</code> looks healthy, turn{' '}
-                <code className="font-mono text-foreground">auto_config</code> on.
+                {tx('mesh', 'page.once')} <code className="font-mono text-foreground">{meshSyntax.statusCommand}</code>{' '}
+                {tx('mesh', 'page.looksHealthyTurn')} <code className="font-mono text-foreground">{meshSyntax.autoConfig}</code>
+                {carryOn(tx('mesh', 'page.on'))}
               </li>
             </ol>
             <pre className="max-h-56 overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-5 text-foreground">

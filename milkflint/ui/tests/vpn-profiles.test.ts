@@ -2,6 +2,7 @@
 // milkflint sections, shared by every WireGuard tunnel; milkflint.vpn_profiles
 // says which one each tunnel runs (active for wg_out, active_<tunnel> for the
 // others), and a profile runs in one tunnel at most.
+import { newAwg } from '../src/lib/api/amneziawg.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { blankTunnel, type ClientData, toChanges, type TunnelForm, withTunnel } from '../src/features/vpn-client/model.ts';
@@ -384,4 +385,19 @@ test('saveAsChanges: a new profile holding the tunnel, made the one it runs, in 
     values: { active_wg_out2: 'vpnp_3' },
   });
   assert.equal(second[0]?.op === 'add' && second[0].name, 'vpnp_3', 'not vpnp_2, which a pointer names though no profile has it');
+});
+test('a saved AmneziaWG profile round-trips and switching profiles also switches the protocol', () => {
+  const tunnel = full({ awg: newAwg() });
+  const profileA = profile('vpnp_1', 'Home', tunnel);
+  const profileB = profile('vpnp_2', 'Work');
+  const reread = sectionToProfile(stored(profileA), data());
+  assert.deepEqual(reread, profileA);
+  assert.equal(differs(profileA, full(), data()), true);
+  assert.equal(withProfile(tunnel, profileB).awg, undefined);
+  assert.deepEqual(withProfile(full(), reread).awg, tunnel.awg);
+  assert.ok(
+    updateChanges(profileA, profileB.form).some(
+      (c) => c.op === 'unset' && c.options.includes('awg_h1') && c.options.includes('proto'),
+    ),
+  );
 });

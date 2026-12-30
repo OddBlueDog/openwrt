@@ -27,6 +27,23 @@ const REACHABLE = 0x02;
 const STALE = 0x04;
 const lan = { address: '192.168.1.1', mask: 24 };
 
+test('dashboard recognises fresh bridge traffic once, ignores a pending check and defers to Wi-Fi', () => {
+  const mac = '02:aa:bb:00:00:35';
+  const active = { mac, state: STALE, ip: '192.168.1.35', dev: 'br-lan', active: true };
+  const waiting = { ...active, mac: '02:aa:bb:00:00:36', ip: '192.168.1.36', state: 8, active: false };
+  const neighbors = [
+    active,
+    { ...active, mac: mac.toUpperCase().replaceAll(':', '-'), ip: '192.168.1.34' },
+    { ...active, mac: 'ff:ff:ff:ff:ff:ff' },
+    { ...active, mac: '00:00:00:00:00:00' },
+    waiting,
+  ];
+  assert.equal(wiredDevices(neighbors, lan, new Set(), new Set())?.size, 1);
+  assert.equal(wiredDevices(neighbors, lan, new Set([mac]), new Set())?.size, 0);
+  assert.equal(wiredDevices([{ ...active, active: false }], lan, new Set(), new Set())?.size, 0);
+  assert.equal(wiredDevices([{ ...active, via_wifi: true }], lan, new Set(), new Set())?.size, 0);
+});
+
 test('wired devices: answering LAN neighbours that aren’t on the Wi-Fi', () => {
   const n = (ip: string, mac: string, state = REACHABLE): { ip: string; mac: string; dev: string; state: number } => ({
     ip,
@@ -47,7 +64,12 @@ test('wired devices: answering LAN neighbours that aren’t on the Wi-Fi', () =>
     n('192.168.1.1', 'aa:00:00:00:00:05'),
     n('192.168.1.254', 'aa:00:00:00:00:06'),
   ];
-  assert.equal(wiredDevices(neighbors, lan, new Set(['aa:00:00:00:00:03']), new Set(['192.168.1.254'])), 1);
+  assert.equal(wiredDevices(neighbors, lan, new Set(['aa:00:00:00:00:03']), new Set(['192.168.1.254']))?.size, 1);
+  // each with the first address it answered on
+  assert.deepEqual(
+    [...(wiredDevices(neighbors.slice(0, 3), lan, new Set(), new Set()) ?? [])],
+    [['aa:00:00:00:00:01', '192.168.1.10']],
+  );
   // nothing known: no table, an empty one (a router without the reader), no LAN address
   assert.equal(wiredDevices(undefined, lan, new Set(), new Set()), undefined);
   assert.equal(wiredDevices([], lan, new Set(), new Set()), undefined);

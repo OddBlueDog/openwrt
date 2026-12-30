@@ -1,10 +1,16 @@
+import { tx } from '@/i18n/core';
+import { macVendor, useMacVendors } from '@/lib/mac-vendor';
+import { T } from '@/i18n/react';
+import { formatLocale } from '@/i18n/intl';
 // Adding or editing a group of devices or a single device on the Device
 // control page (and the Firewall page's Block a device): a group's name, the
 // devices, when their internet is off (at set times, always, or only when
-// paused), Guest Wi-Fi at their times, and SafeSearch. Saving writes their
+// paused), Guest Wi-Fi at their times, their own filtering, the apps they're
+// kept from and their time limit. Saving writes their
 // milkflint section and their firewall rules in one apply; the Firewall
 // page shows the same rules. A device only an older rule covers is taken
 // over here: its rule goes, and its times become Device control's.
+import { isPrivateMac } from '@/lib/api/network';
 import { pageLink } from '@/lib/router';
 import { Link } from '@tanstack/react-router';
 import { InfoIcon, PlusIcon, SearchIcon, ShieldBanIcon, Trash2Icon, TriangleAlertIcon, XIcon } from 'lucide-react';
@@ -19,9 +25,18 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Segmented } from '@/components/ui/segmented';
 import type { Change, Section } from '@/lib/api/uci';
-import { cn } from '@/lib/utils';
+import { cn, errorMessage } from '@/lib/utils';
+import { enableForRules } from '../dnsfilter/api';
+import { chosen as ownChoice, choiceOf, filterOn } from '../dnsfilter/choice';
+import { ChoiceFields } from '../dnsfilter/choice-fields';
+import { useFilterWrite } from '../dnsfilter/queries';
 import type { FirewallConfig } from '../firewall/model';
 import { DialogField, ScheduleFields, SwitchRow } from '../firewall/parts';
+import { useWed } from '../tuning/use-wed';
+import type { AdGuard } from './api';
+import { BlocksEditor, LimitFields } from './app-fields';
+import { needsFilter, roomError } from './limits-model';
+import { Notices } from './notices';
 import { isMac } from '../firewall/model';
 import {
   DAYS,
@@ -62,18 +77,19 @@ export interface SheetData {
   people: readonly Person[];
   devices: readonly PickDevice[];
   guestZones: readonly string[];
-  /** AdGuard Home: answering, installed but not answering, not in this firmware */
-  adguard: 'on' | 'off' | 'none';
+  adguard: AdGuard;
   /** DNS intercept on the home network */
   intercept: boolean;
+  /** outside encrypted DNS is refused */
+  blockDot: boolean;
 }
 
 function ago(s: number | undefined): string | undefined {
   if (s === undefined) return undefined;
-  if (s < 90) return 'seen just now';
-  if (s < 3600) return `seen ${String(Math.round(s / 60))} min ago`;
-  if (s < 2 * 86400) return `seen ${String(Math.round(s / 3600))} h ago`;
-  return `seen ${String(Math.round(s / 86400))} days ago`;
+  if (s < 90) return tx('device-control', 'seen.justNow');
+  if (s < 3600) return tx('device-control', 'personSheet.seenMinAgo', { value: String(Math.round(s / 60)) });
+  if (s < 2 * 86400) return tx('device-control', 'personSheet.seenHAgo', { value: String(Math.round(s / 3600)) });
+  return tx('device-control', 'personSheet.seenDaysAgo', { value: String(Math.round(s / 86400)) });
 }
 
 /**
@@ -102,6 +118,7 @@ function DeviceChecklist({
 }): ReactElement {
   const [q, setQ] = useState('');
   const query = q.trim().toLowerCase();
+  const vendors = useMacVendors();
   // what the list opened with: a device chosen then, or chosen since but not listed then (typed in), goes first
   const [opened] = useState(() => ({ chosen: new Set(chosen), listed: new Set(devices.map((d) => d.mac)) }));
   const first = (mac: string): boolean => opened.chosen.has(mac) || (chosen.includes(mac) && !opened.listed.has(mac));
@@ -113,15 +130,19 @@ function DeviceChecklist({
     return (a.name ?? a.ip ?? a.mac).localeCompare(b.name ?? b.ip ?? b.mac);
   });
   const shown =
-    query === '' ? sorted : sorted.filter((d) => `${d.name ?? ''} ${d.ip ?? ''} ${d.mac}`.toLowerCase().includes(query));
+    query === ''
+      ? sorted
+      : sorted.filter((d) =>
+          `${d.name ?? ''} ${d.ip ?? ''} ${d.mac} ${macVendor(d.mac, vendors) ?? ''}`.toLowerCase().includes(query),
+        );
   return (
     <div className="grid gap-2">
       {devices.length > 8 && (
         <div className="relative">
           <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
-            aria-label="Find a device"
-            placeholder="Find a device"
+            aria-label={tx('device-control', 'sheet.find')}
+            placeholder={tx('device-control', 'sheet.find')}
             className="pl-9"
             value={q}
             onChange={(e) => {
@@ -130,20 +151,26 @@ function DeviceChecklist({
           />
         </div>
       )}
-      <ul id={id} className="grid max-h-80 gap-px overflow-y-auto rounded-lg border bg-border" aria-label="Devices">
-        {shown.length === 0 && <li className="bg-card px-3 py-3 text-sm text-muted-foreground">No device by that name.</li>}
+      <ul
+        id={id}
+        className="grid max-h-80 gap-px overflow-y-auto rounded-lg border bg-border"
+        aria-label={tx('device-control', 'sheet.devices.list')}
+      >
+        {shown.length === 0 && (
+          <li className="bg-card px-3 py-3 text-sm text-muted-foreground">{tx('device-control', 'sheet.devices.noMatch')}</li>
+        )}
         {shown.map((d) => {
           const on = chosen.includes(d.mac);
           const other = takenBy.get(d.mac);
           const title = d.name ?? d.ip ?? d.mac;
           const details = [
-            d.online === true ? 'online' : ago(d.seen),
+            d.online === true ? tx('device-control', 'device.online') : ago(d.seen),
             d.ip === title ? undefined : d.ip,
             d.mac === title ? undefined : d.mac,
-            d.guest ? 'on Guest Wi-Fi' : undefined,
-            d.privateMac ? 'private address' : undefined,
-            d.mac === me ? 'this device' : undefined,
-            other === undefined ? undefined : `in ${other}`,
+            d.guest ? tx('device-control', 'device.onGuest') : undefined,
+            d.privateMac ? tx('device-control', 'device.privateMac') : macVendor(d.mac, vendors),
+            d.mac === me ? tx('device-control', 'device.thisDevice') : undefined,
+            other === undefined ? undefined : tx('device-control', 'person.inGroup', { group: other }),
           ].filter((x) => x !== undefined);
           return (
             <li key={d.mac} className="bg-card">
@@ -226,15 +253,26 @@ export function PersonSheet({
         : entry.macs.length === 1;
   // what it opened with: the form's saved settings
   const [start] = useState<SheetForm>(() => {
-    const first = initialForm(entry, single ? 'device' : 'person', blocking);
+    const first = initialForm(entry, single ? 'device' : 'person', blocking, data.milkflint);
     return entry === undefined && initialDevices !== undefined ? { ...first, devices: [...initialDevices] } : first;
   });
   const schema = useMemo(() => sheetFormSchema(single), [single]);
   const [failed, setFailed] = useState<string>();
+  const filter = useFilterWrite();
   const settings = useSettingsForm({
     schema,
     saved: start,
     onSave: async (values) => {
+      setFailed(undefined);
+      // before the rest: the router may refuse, and then nothing is saved
+      if (values.turnOn && canTurnOn(values)) {
+        try {
+          await filter.mutateAsync(enableForRules);
+        } catch (err) {
+          setFailed(errorMessage(err));
+          return;
+        }
+      }
       const changes = changesOf(values);
       if (onSubmit !== undefined) setFailed(await onSubmit(changes));
       else onSave?.(changes);
@@ -252,7 +290,9 @@ export function PersonSheet({
     }
   };
   const isNew = entry === undefined;
+  const filtered = filterOn(data.milkflint);
   const taking = entry !== undefined && entry.person === undefined;
+  const wed = useWed();
 
   const takenBy = useMemo(() => {
     const m = new Map<string, string>();
@@ -273,7 +313,7 @@ export function PersonSheet({
         mac,
         name: deviceName(mac),
         ip: undefined,
-        privateMac: (parseInt(mac.slice(0, 2), 16) & 2) !== 0,
+        privateMac: isPrivateMac(mac),
         guest: false,
       })),
   ];
@@ -283,26 +323,32 @@ export function PersonSheet({
     manual === ''
       ? undefined
       : !isMac(manual)
-        ? 'A MAC address like a4:83:e7:12:34:56.'
+        ? tx('device-control', 'sheet.manual.invalid')
         : takenBy.has(manual)
-          ? `It’s in ${takenBy.get(manual) ?? ''} already.`
+          ? tx('device-control', 'personSheet.itsInAlready', { value: takenBy.get(manual) ?? '' })
           : undefined;
 
   // the checks as they stand: the first one to fix holds the save back
   const errors = formErrors(schema, f);
   const nameError = errors['name'];
   const devicesError = errors['devices'];
-  const timesError = errors['windows'];
-  const windowErrors = f.windows.map((_, i) => errors[`windows[${String(i)}]`]);
-  const blocked = nameError ?? devicesError ?? timesError ?? windowErrors.find((e) => e !== undefined);
+  const appsWanted = f.blocks.length > 0 || (f.limit.on && f.limit.then === 'apps');
+  const room = roomError(data.milkflint, entry?.person?.id ?? '', ownChoice(choiceOf(f)) || appsWanted);
+  const blocked = nameError ?? devicesError ?? Object.values(errors)[0] ?? room;
+  // while AdGuard Home is on it has the DNS: it can do SafeSearch, and Filtered Milk has to stay off
+  function canTurnOn(x: SheetForm): boolean {
+    return !filtered && data.adguard !== 'on' && needsFilter(x.blocks, x.limit, x.safeSearch);
+  }
 
   const personFormOf = (x: SheetForm): PersonForm => ({
     name: single ? undefined : x.name.trim(),
     devices: x.devices,
     windows: x.when === 'times' ? x.windows : [],
     always: x.when === 'always',
-    safeSearch: x.safeSearch,
+    ...choiceOf(x),
     guest: x.guest && x.when === 'times',
+    blocks: x.blocks,
+    limit: x.limit,
   });
   const personForm = personFormOf(f);
   const preview = formSpans(personForm.windows, personForm.always);
@@ -324,60 +370,73 @@ export function PersonSheet({
   const title = isNew
     ? single
       ? blocking
-        ? 'Block a device'
-        : 'Add a single device'
-      : 'Add a group of devices'
-    : `Edit ${entry.title}`;
+        ? tx('device-control', 'sheet.title.block')
+        : tx('device-control', 'add.device')
+      : tx('device-control', 'add.group')
+    : tx('device-control', 'personSheet.edit', { title: entry.title });
 
   return (
     <EditorSheet
       title={title}
-      description={
-        single
-          ? 'When this device may use the internet. It stays on your network either way.'
-          : 'Devices that share one set of times, such as one person’s or the games consoles. They stay on your network either way.'
-      }
+      description={single ? tx('device-control', 'sheet.description.device') : tx('device-control', 'sheet.description.group')}
       onClose={onClose}
       status={
-        failed !== undefined ? (
-          <span className="text-xs font-medium text-destructive">{failed}</span>
-        ) : onDelete !== undefined ? (
-          <Button variant="ghost" className="text-destructive" onClick={onDelete}>
-            <Trash2Icon /> Delete
-          </Button>
-        ) : blocked !== undefined && blocked !== devicesError && blocked !== nameError ? (
-          <span className="text-xs text-muted-foreground">{blocked}</span>
-        ) : undefined
+        <>
+          {onDelete !== undefined && (
+            <Button variant="ghost" className="text-destructive" onClick={onDelete}>
+              <Trash2Icon /> {tx('device-control', 'delete.action')}
+            </Button>
+          )}
+          {failed !== undefined ? (
+            <span role="alert" className="text-xs font-medium text-destructive">
+              {failed}
+            </span>
+          ) : (
+            blocked !== undefined &&
+            blocked !== devicesError &&
+            blocked !== nameError && <span className="text-xs text-muted-foreground">{blocked}</span>
+          )}
+        </>
       }
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button disabled={blocked !== undefined || submitting} onClick={settings.save}>
             {isNew && single && blocking ? <ShieldBanIcon /> : null}
-            {isNew ? (single && blocking ? 'Block' : 'Add') : 'Save'}
+            {isNew
+              ? single && blocking
+                ? tx('device-control', 'sheet.block')
+                : tx('device-control', 'sheet.add')
+              : tx('common', 'save')}
           </Button>
         </>
       }
     >
       <div className="flex flex-col gap-6 px-6 py-5">
         {taking && (
-          <Note tone="info" icon={<InfoIcon />} title="Made on the Firewall page">
-            Saving moves it here: its rule is replaced by Device control’s, with the times below.
+          <Note tone="info" icon={<InfoIcon />} title={tx('device-control', 'sheet.takeOver.title')}>
+            {tx('device-control', 'sheet.takeOver.body')}
             {changedMeaning.length > 0 &&
-              ` Over midnight the days now mean the nights you picked (${changedMeaning.map(deviceRuleText).join('; ')} before).`}
+              tx('device-control', 'personSheet.overMidnightTheDaysNowMeanThe', {
+                value: changedMeaning.map(deviceRuleText).join('; '),
+              })}
           </Note>
         )}
 
         {!single && (
-          <DialogField id={`${id}-name`} label="Group name" error={f.name === '' ? undefined : nameError}>
+          <DialogField
+            id={`${id}-name`}
+            label={tx('device-control', 'sheet.name.label')}
+            error={f.name === '' ? undefined : nameError}
+          >
             <Input
               id={`${id}-name`}
               value={f.name}
               maxLength={32}
               autoComplete="off"
-              placeholder="Sam, or Games consoles"
+              placeholder={tx('device-control', 'sheet.name.placeholder')}
               onChange={(e) => {
                 setF((x) => ({ ...x, name: e.target.value }));
               }}
@@ -386,7 +445,9 @@ export function PersonSheet({
         )}
 
         <div className="grid gap-2">
-          <Label htmlFor={`${id}-devices`}>{single ? 'Device' : 'Devices'}</Label>
+          <Label htmlFor={`${id}-devices`}>
+            {single ? tx('device-control', 'sheet.device.label') : tx('device-control', 'sheet.devices.list')}
+          </Label>
           <DeviceChecklist
             id={`${id}-devices`}
             devices={listed}
@@ -400,9 +461,9 @@ export function PersonSheet({
           />
           <div className="flex flex-wrap items-start gap-2">
             <Input
-              aria-label="A device’s MAC address"
+              aria-label={tx('device-control', 'sheet.manual.label')}
               className="w-56 font-mono"
-              placeholder="Or type a MAC address"
+              placeholder={tx('device-control', 'sheet.manual.placeholder')}
               value={f.manual}
               aria-invalid={manualError !== undefined}
               onChange={(e) => {
@@ -416,44 +477,51 @@ export function PersonSheet({
                 setF((x) => ({ ...x, devices: single ? [manual] : [...new Set([...x.devices, manual])], manual: '' }));
               }}
             >
-              <PlusIcon /> Add
+              <PlusIcon /> {tx('device-control', 'sheet.add')}
             </Button>
           </div>
           {manualError !== undefined && <p className="text-xs font-medium text-destructive">{manualError}</p>}
           {privateOnes.length > 0 && (
             <p className="text-xs text-muted-foreground">
-              {new Intl.ListFormat('en-GB').format(privateOnes.map((m) => deviceName(m) ?? m))}{' '}
-              {privateOnes.length === 1 ? 'uses a private Wi-Fi address' : 'use private Wi-Fi addresses'}: kept on your network,
-              but new on Guest Wi-Fi, or every so often if set to rotate. In its Wi-Fi settings, set it to Fixed (iPhone, iPad) or
-              to use the device’s MAC (Android).
+              <T
+                ns="device-control"
+                k="personSheet.keptOnYourNetworkButNewOn"
+                values={{
+                  value: new Intl.ListFormat(formatLocale()).format(privateOnes.map((m) => deviceName(m) ?? m)),
+                  value2:
+                    privateOnes.length === 1
+                      ? tx('device-control', 'personSheet.usesAPrivateWiFiAddress')
+                      : tx('device-control', 'personSheet.usePrivateWiFiAddresses'),
+                }}
+              />
             </p>
           )}
           {me !== undefined && f.devices.includes(me) && (
             <Note tone="warning" icon={<TriangleAlertIcon />}>
-              This is the device you’re using: its times would cut this page off too.
+              {tx('device-control', 'sheet.me')}
             </Note>
           )}
         </div>
 
         <div className="grid gap-3">
           <span className="text-sm font-medium" id={`${id}-when`}>
-            Internet off
+            {tx('device-control', 'sheet.when.label')}
           </span>
           <Segmented<When>
-            label="Internet off"
+            label={tx('device-control', 'sheet.when.label')}
             value={f.when}
             onChange={(when) => {
               setF((x) => ({ ...x, when }));
             }}
             options={[
-              { value: 'times', label: 'At set times' },
-              { value: 'always', label: 'Always' },
-              { value: 'never', label: 'Only when paused' },
+              { value: 'times', label: tx('device-control', 'sheet.when.times') },
+              { value: 'always', label: tx('device-control', 'sheet.when.always') },
+              { value: 'never', label: tx('device-control', 'sheet.when.never') },
             ]}
           />
           {f.when === 'times' && (
             <>
-              <div className="flex flex-wrap gap-2" role="group" aria-label="Add a time">
+              <div className="flex flex-wrap gap-2" role="group" aria-label={tx('device-control', 'sheet.presets.label')}>
                 {PRESETS.map((p) => (
                   <Button
                     key={p.id}
@@ -473,15 +541,24 @@ export function PersonSheet({
                   size="sm"
                   className="h-9"
                   onClick={() => {
-                    form.pushFieldValue('windows', { start: '18:00', stop: '19:00', days: [...DAYS], label: 'Internet off' });
+                    form.pushFieldValue('windows', {
+                      start: '18:00',
+                      stop: '19:00',
+                      days: [...DAYS],
+                      label: tx('device-control', 'sheet.when.label'),
+                    });
                   }}
                 >
-                  <PlusIcon /> Other time
+                  <PlusIcon /> {tx('device-control', 'sheet.presets.other')}
                 </Button>
               </div>
               {f.windows.length === 0 && (
                 <p className="text-sm text-muted-foreground">
-                  Start from Bedtime ({PRESETS[0]?.hint}), School nights, School hours or Weekends, then change the times.
+                  <T
+                    ns="device-control"
+                    k="personSheet.startFromBedtimeSchoolNightsSchoolHours"
+                    values={{ value: PRESETS[0]?.hint }}
+                  />
                 </p>
               )}
               <ol className="grid gap-3">
@@ -495,7 +572,7 @@ export function PersonSheet({
                       <Button
                         variant="ghost"
                         size="icon"
-                        aria-label={`Remove ${w.label}`}
+                        aria-label={tx('device-control', 'personSheet.remove', { label: w.label })}
                         onClick={() => {
                           void form.removeFieldValue('windows', i);
                         }}
@@ -522,12 +599,10 @@ export function PersonSheet({
               </ol>
             </>
           )}
-          {f.when === 'never' && (
-            <p className="text-sm text-muted-foreground">No set times: their internet goes off only when you pause it.</p>
-          )}
+          {f.when === 'never' && <p className="text-sm text-muted-foreground">{tx('device-control', 'sheet.never')}</p>}
           <div className="grid gap-2 rounded-lg bg-muted/50 p-3">
             <p className="text-sm font-medium">{scheduleSummary(personForm.windows, personForm.always)}</p>
-            <WeekTimeline spans={preview} label="The week with these times: time off is filled in" />
+            <WeekTimeline spans={preview} label={tx('device-control', 'sheet.week')} />
           </div>
           {olderOfPerson.length > 0 && (
             <div className="grid gap-2">
@@ -535,9 +610,10 @@ export function PersonSheet({
                 const w = windowOfRule(r);
                 const taken = f.takeOver.includes(r.section);
                 return (
-                  <Note key={r.section} tone="info" icon={<InfoIcon />} title="An older rule also covers one of their devices">
+                  <Note key={r.section} tone="info" icon={<InfoIcon />} title={tx('device-control', 'sheet.older.title')}>
                     <span>
-                      {r.name ?? r.section}: {deviceRuleText(r)}. {taken ? 'It goes when you save.' : ''}
+                      {r.name ?? r.section}: {deviceRuleText(r)}.{' '}
+                      {taken ? tx('device-control', 'personSheet.itGoesWhenYouSave') : ''}
                     </span>
                     {!taken && (
                       <Button
@@ -552,7 +628,7 @@ export function PersonSheet({
                           }));
                         }}
                       >
-                        Take it over
+                        {tx('device-control', 'sheet.older.takeOver')}
                       </Button>
                     )}
                   </Note>
@@ -569,53 +645,107 @@ export function PersonSheet({
             onChange={(guest) => {
               setF((x) => ({ ...x, guest }));
             }}
-            title="Also stop Guest Wi-Fi at these times"
-            hint="A phone that joins Guest Wi-Fi gets a new private address and slips past these times. This turns Guest Wi-Fi’s internet off for everyone on it while they’re on."
+            title={tx('device-control', 'sheet.guest.title')}
+            hint={tx('device-control', 'sheet.guest.hint')}
           />
         )}
 
         <div className="grid gap-2">
-          <SwitchRow
-            id={`${id}-safe`}
-            checked={f.safeSearch}
-            onChange={(safeSearch) => {
-              setF((x) => ({ ...x, safeSearch }));
+          <ChoiceFields
+            id={`${id}-choice`}
+            value={choiceOf(f)}
+            onChange={(choice) => {
+              setF((x) => ({ ...x, ...choice }));
             }}
-            title="SafeSearch and YouTube’s Restricted Mode"
-            hint={
-              data.adguard === 'on'
-                ? `Google, Bing, DuckDuckGo and YouTube for ${single ? 'this device' : 'these devices'}, through AdGuard Home. Apps with their own encrypted DNS, or a VPN app, can get round it.`
-                : `Just for ${single ? 'this device' : 'these devices'}, it needs AdGuard Home on. It’s kept for when it is.`
-            }
+            safeHint={tx(
+              'device-control',
+              filtered
+                ? 'personSheet.safeByFilteredMilk'
+                : data.adguard === 'on'
+                  ? 'personSheet.googleBingDuckDuckGoAndYouTubeForThrough'
+                  : 'personSheet.safeNeedsAFilter',
+              { who: single ? 'device' : 'group' },
+            )}
           />
-          {f.safeSearch && data.adguard !== 'on' && (
+          {!filtered && ownChoice({ ...choiceOf(f), safeSearch: false }) && (
             <p className="text-xs text-muted-foreground">
-              Without AdGuard Home, a family DNS server does it for every device instead:{' '}
+              {tx('device-control', 'personSheet.filteringNeedsFilteredMilk')}{' '}
+              <Link {...pageLink('dnsfilter')} className="link underline-offset-4">
+                {tx('dnsfilter', 'page.filteredMilk')}
+              </Link>
+              .
+            </p>
+          )}
+          {f.safeSearch && !filtered && data.adguard !== 'on' && (
+            <p className="text-xs text-muted-foreground">
+              {tx('device-control', 'personSheet.withoutAdGuardHomeAFamilyDNSServer')}{' '}
               <Link {...pageLink('dns')} className="link underline-offset-4">
                 DNS
               </Link>
               {data.adguard === 'off' && (
                 <>
                   {' '}
-                  or{' '}
+                  {tx('device-control', 'personSheet.or')}{' '}
                   <Link {...pageLink('adguardhome')} className="link underline-offset-4">
-                    turn on AdGuard Home
+                    {tx('device-control', 'personSheet.turnOnAdGuardHome')}
                   </Link>
                 </>
               )}
               .
             </p>
           )}
-          {f.safeSearch && !data.intercept && (
-            <p className="text-xs text-muted-foreground">
-              DNS intercept is off, so a device set to its own DNS server skips it. Turn it on on the{' '}
-              <Link {...pageLink('dns')} className="link underline-offset-4">
-                DNS page
-              </Link>
-              .
-            </p>
-          )}
         </div>
+
+        <div className="grid gap-3">
+          <span className="text-sm font-medium">{tx('device-control', 'apps.title')}</span>
+          <BlocksEditor
+            blocks={f.blocks}
+            onChange={(blocks) => {
+              setF((x) => ({ ...x, blocks }));
+            }}
+          />
+        </div>
+
+        <LimitFields
+          value={f.limit}
+          onChange={(limit) => {
+            setF((x) => ({ ...x, limit }));
+          }}
+        />
+
+        {canTurnOn(f) && (
+          <SwitchRow
+            id={`${id}-filter`}
+            boxed
+            checked={f.turnOn}
+            onChange={(turnOn) => {
+              setF((x) => ({ ...x, turnOn }));
+            }}
+            title={tx('device-control', 'filterOffer.title')}
+            hint={tx('device-control', 'filterOffer.hint')}
+          />
+        )}
+        {appsWanted && (data.adguard === 'on' || (!filtered && !f.turnOn)) && (
+          <Note tone="warning" icon={<TriangleAlertIcon />}>
+            {tx('device-control', 'apps.notInForce')}
+          </Note>
+        )}
+        {room !== undefined && (
+          <Note tone="warning" icon={<TriangleAlertIcon />}>
+            {room}
+          </Note>
+        )}
+        <Notices
+          facts={{
+            apps: appsWanted,
+            safeSearch: f.safeSearch,
+            counted: f.limit.on && f.limit.count === 'active',
+            limited: f.limit.on,
+            intercept: data.intercept,
+            blockDot: data.blockDot,
+            wed: wed.on,
+          }}
+        />
       </div>
     </EditorSheet>
   );

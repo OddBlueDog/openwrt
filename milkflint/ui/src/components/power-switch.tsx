@@ -4,6 +4,7 @@
 // quality use it; a candidate for the shared kit.)
 import { type ReactElement, useId } from 'react';
 import { Switch } from '@/components/ui/switch';
+import { useT } from '@/i18n';
 
 export function PowerSwitch({
   name,
@@ -20,8 +21,12 @@ export function PowerSwitch({
   disabled?: boolean;
   onChange: (on: boolean) => void;
 }): ReactElement {
+  const t = useT('components');
   const id = useId();
-  const state = saved === undefined || on === saved ? (on ? 'On' : 'Off') : on ? 'On when saved' : 'Off when saved';
+  const state =
+    saved === undefined || on === saved
+      ? t(on ? 'powerSwitch.on' : 'powerSwitch.off')
+      : t(on ? 'powerSwitch.onWhenSaved' : 'powerSwitch.offWhenSaved');
   return (
     <div className="flex h-9 items-center gap-2.5 rounded-md border bg-card px-3 shadow-xs">
       <span id={`${id}-state`} className="text-sm font-medium" aria-live="polite">
@@ -31,7 +36,7 @@ export function PowerSwitch({
         checked={on}
         disabled={disabled}
         onCheckedChange={onChange}
-        aria-label={`${name} on`}
+        aria-label={t('powerSwitch.label', { name })}
         aria-describedby={`${id}-state`}
       />
     </div>

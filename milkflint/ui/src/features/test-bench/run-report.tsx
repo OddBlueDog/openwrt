@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { DownloadIcon } from 'lucide-react';
 import { type ReactElement, useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -44,7 +45,7 @@ function ExportButton({
   return (
     <span className="flex flex-col items-end gap-1">
       <Button type="button" size="sm" variant="outline" onClick={save}>
-        <DownloadIcon /> Download JSON
+        <DownloadIcon /> {tx('test-bench', 'report.download')}
       </Button>
       {error !== undefined && <span className="text-xs text-destructive">{error}</span>}
     </span>
@@ -68,8 +69,7 @@ export function RunReport({ data, note }: { data: RunData; note?: string | undef
     <div className="flex flex-col gap-6 [&>section+section]:border-t [&>section+section]:pt-6">
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
         <span className="max-w-prose min-w-0 flex-1 text-xs text-muted-foreground">
-          {note ??
-            'Everything below is worked out in this browser from what the devices and the router recorded; the file has all of it.'}
+          {note ?? tx('test-bench', 'report.note')}
         </span>
         <ExportButton data={data} checks={checks} thresholds={thresholds} />
       </div>
@@ -78,7 +78,7 @@ export function RunReport({ data, note }: { data: RunData; note?: string | undef
         <>
           <LatencyReport rows={rows} members={members} thresholds={thresholds} />
           <section className="flex flex-col gap-3">
-            <h3 className="text-sm font-semibold">Phase by phase</h3>
+            <h3 className="text-sm font-semibold">{tx('test-bench', 'report.phases')}</h3>
             <ResultsTable data={data} run={run} schedule={schedule} members={members} />
           </section>
           <Timelines data={data} />

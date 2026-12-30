@@ -5,6 +5,7 @@
 // devices counted per subnet; and the warning when the main VLAN's ID moves.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { loadLocale, setActiveLocale } from '../src/i18n/core.ts';
 import { formErrors } from '../src/lib/form/errors.ts';
 import type { LanForm } from '../src/features/lan/model.ts';
 import { type VlanSources, vlanDataOf } from '../src/features/vlans/api.ts';
@@ -24,6 +25,7 @@ import {
 } from '../src/features/vlans/model.ts';
 import { portView, withRole } from '../src/features/vlans/ports.ts';
 import { saveRisks } from '../src/features/vlans/risks.ts';
+import { mapLines, portMarks, vlanTints } from '../src/features/vlans/views.ts';
 import {
   devicesOn,
   mainErrors,
@@ -512,4 +514,86 @@ test('a network’s Wi-Fi goes on only once a radio has a country; one that’s 
   assert.deepEqual(errors([undefined, 'DE'], true), []);
   // no Wi-Fi at all: nothing to ask
   assert.deepEqual(errors([], true), []);
+});
+
+test('said once in any language: the ports leaving the main network aren’t warned of beside the lockout that covers them', async () => {
+  const d = vlanDataOf(flint());
+  const saved = toForm(d);
+  const pass = passThrough(saved.vlans);
+  const vlans = withRole([...saved.vlans, pass], pass.key, 'lan2', 'untagged');
+  await loadLocale('de');
+  setActiveLocale('de');
+  try {
+    const r = saveRisks({ ...saved, vlans }, saved, d);
+    assert.equal(r.lockouts.length, 1, r.lockouts.join('\n'));
+    assert.ok(!r.warnings.some((w) => w.includes('LAN 2')), r.warnings.join('\n'));
+  } finally {
+    setActiveLocale('en');
+  }
+});
+
+// ---- the boxes, the port table and the map ------------------------------------------
+
+test('a VLAN keeps its colour when others come and go; past six they have none', () => {
+  const d = vlanDataOf(flint(true));
+  const cameras = withCameras(toForm(d));
+  const tint = (form: VlanForm, key: string): unknown => vlanTints(form.vlans)[key];
+  const main = mainVlan(cameras.vlans)?.key ?? '';
+  assert.deepEqual([tint(cameras, main), tint(cameras, netKey('guest')), tint(cameras, netKey('net1'))], [1, 2, 3]);
+  // the guest network gone: the cameras keep theirs
+  assert.equal(tint({ ...cameras, vlans: cameras.vlans.filter((v) => v.key !== netKey('guest')) }, netKey('net1')), 3);
+  // pass-through VLANs take what's free, lowest ID first, and the seventh goes without
+  const pass = ['104', '101', '102', '103'].map((vid) => ({
+    key: vid,
+    vid,
+    owner: { kind: 'none' as const },
+    local: false,
+    label: '',
+    members: {},
+  }));
+  const all = { ...cameras, vlans: [...cameras.vlans, ...pass] };
+  assert.deepEqual(
+    ['101', '102', '103', '104'].map((k) => tint(all, k)),
+    [4, 5, 6, undefined],
+  );
+});
+
+test('a box draws every LAN port by how it carries the subnet, then any other it has', () => {
+  const d = vlanDataOf(flint());
+  assert.deepEqual(
+    portMarks(d.l2.ports, { plugged: ['LAN 3', 'eth9'], tagged: ['LAN 5'] }).map((m) => [m.label, m.role]),
+    [
+      ['LAN 1', 'off'],
+      ['LAN 2', 'off'],
+      ['LAN 3', 'untagged'],
+      ['LAN 4', 'off'],
+      ['LAN 5', 'tagged'],
+      ['eth9', 'untagged'],
+    ],
+  );
+});
+
+test('the map: a line per subnet with its range and the router’s address, and a VLAN the router isn’t on without one', () => {
+  const d = vlanDataOf(flint());
+  let form = withCameras(toForm(d));
+  form = { ...form, vlans: withTagged(form.vlans, netKey('net1'), 'lan5', true) };
+  const tv = {
+    key: 'tv',
+    vid: '100',
+    owner: { kind: 'none' as const },
+    local: false,
+    label: 'IPTV',
+    members: { lan5: { tagged: true, pvid: false } },
+  };
+  form = { ...form, vlans: [...form.vlans, tv] };
+  const lines = mapLines(subnetRows(d, form), form.vlans, d.l2.ports, (key) => key);
+  assert.deepEqual(
+    lines.map((l) => [l.vid, l.network, l.gateway, l.ports.map((p) => `${p.label} ${p.role}`).join(', ')]),
+    [
+      ['1', '192.168.1.0/24', '192.168.1.1', [1, 2, 3, 4, 5].map((n) => `LAN ${String(n)} untagged`).join(', ')],
+      ['30', '192.168.30.0/24', '192.168.30.1', 'LAN 5 tagged'],
+      ['100', undefined, undefined, 'LAN 5 tagged'],
+    ],
+  );
+  assert.deepEqual(lines[2]?.target, { kind: 'vlan', key: 'tv' });
 });

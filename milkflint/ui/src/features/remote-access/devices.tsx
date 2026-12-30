@@ -1,7 +1,8 @@
-// Remote access's devices: one list for both servers, each row saying which
-// app the device uses (WireGuard or OpenVPN); a row opens the device's side
-// sheet, with its QR code and .conf (WireGuard) or its .ovpn file (OpenVPN)
-// once saved, and Add a device asks which app it uses.
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
+// Each server tab lists its own devices. Add always uses that tab's protocol.
+// A saved device opens its app's QR code or configuration file.
 import { useQuery } from '@tanstack/react-query';
 import {
   CheckIcon,
@@ -24,7 +25,8 @@ import { type Column, DataTable } from '@/components/data-table';
 import { EditorSheet } from '@/components/editor-sheet';
 import { Field } from '@/components/field';
 import { Note } from '@/components/note';
-import { ChoiceCards } from '@/components/page-kit';
+import { fitsQr } from '@/lib/qr';
+import { validAwg } from '@/lib/api/amneziawg';
 import { QrCode } from '@/components/qr-code';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -53,6 +55,11 @@ import { KIND_NAME, ovpnMessage, type Row, type Tone } from './rows';
 import { remoteAccessQueries } from './queries';
 import { OVPN, SERVER } from './sections';
 
+// Protocol names and configuration keys are literal, including in the translated help.
+const technical = { allowedIps: 'allowed_ips', ip: 'ip', ifconfigPush: 'ifconfig-push' } as const;
+
+const protocolOf = (r: Row): string => (r.amneziawg === true ? 'AmneziaWG' : KIND_NAME[r.kind]);
+
 function StateBadge({ tone, text }: { tone: Tone; text: string }): ReactElement {
   return (
     <Badge variant={tone === 'connected' ? 'success' : tone === 'seen' || tone === 'never' ? 'outline' : 'secondary'}>
@@ -64,7 +71,7 @@ function StateBadge({ tone, text }: { tone: Tone; text: string }): ReactElement 
 function From({ from }: { from: string }): ReactElement {
   return (
     <span className="text-xs text-muted-foreground">
-      from <span className="font-mono">{from}</span>
+      {tx('remote-access', 'devices.from')} <span className="font-mono">{from}</span>
     </span>
   );
 }
@@ -73,14 +80,14 @@ function From({ from }: { from: string }): ReactElement {
 function columns(onOpen: (section: string) => void): Column<Row>[] {
   return [
     {
-      label: 'Device',
+      label: tx('remote-access', 'devices.column.device'),
       cell: (r) => <span className="block truncate">{r.label}</span>,
       className: 'max-w-64 font-medium',
     },
-    { label: 'Type', cell: (r) => KIND_NAME[r.kind] },
-    { label: 'Address', cell: (r) => <span className="font-mono text-xs">{r.ip}</span> },
+    { label: tx('remote-access', 'devices.type'), cell: (r) => protocolOf(r) },
+    { label: tx('remote-access', 'devices.column.address'), cell: (r) => <span className="font-mono text-xs">{r.ip}</span> },
     {
-      label: 'Now',
+      label: tx('remote-access', 'devices.column.now'),
       cell: ({ state }) => (
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <StateBadge tone={state.tone} text={state.text} />
@@ -89,18 +96,18 @@ function columns(onOpen: (section: string) => void): Column<Row>[] {
       ),
     },
     {
-      label: 'Carried',
+      label: tx('remote-access', 'devices.column.carried'),
       cell: ({ traffic }) => (traffic === undefined ? '–' : <Traffic down={traffic.down} up={traffic.up} />),
       className: 'text-xs text-muted-foreground',
     },
     {
-      label: 'Open',
+      label: tx('remote-access', 'devices.column.open'),
       hidden: true,
       cell: (r) => (
         <Button
           variant="ghost"
           size="sm"
-          aria-label={`Open ${r.label}`}
+          aria-label={tx('remote-access', 'devices.open2', { label: r.label })}
           onClick={(e) => {
             e.stopPropagation();
             onOpen(r.section);
@@ -115,12 +122,14 @@ function columns(onOpen: (section: string) => void): Column<Row>[] {
   ];
 }
 
-/** Both servers' devices, WireGuard's then OpenVPN's, each in the config's order: a table on a wide screen, a list on a phone. */
+/** The selected server's devices, each in the config's order: a table on a wide screen, a list on a phone. */
 export function Devices({
   rows,
   onOpen,
   onAdd,
+  disabled,
 }: {
+  disabled: boolean;
   rows: readonly Row[];
   onOpen: (section: string) => void;
   onAdd: () => void;
@@ -129,26 +138,26 @@ export function Devices({
   return (
     <Card className="pb-0">
       <CardHeading
-        title="Devices"
+        title={tx('remote-access', 'devices.title')}
         description={
           rows.length === 0
-            ? 'Each phone or laptop that connects, with keys of its own.'
-            : 'Each with keys of its own. Open one for its QR code or its file.'
+            ? tx('remote-access', 'devices.descriptionEmpty')
+            : tx('remote-access', 'devices.eachWithKeysOfItsOwnOpen')
         }
         action={
-          <Button variant="outline" size="sm" onClick={onAdd}>
+          <Button variant="outline" size="sm" onClick={onAdd} disabled={disabled}>
             <PlusIcon />
-            Add a device
+            {tx('remote-access', 'devices.add')}
           </Button>
         }
       />
       <div className="border-t">
         <DataTable
-          label="Devices"
+          label={tx('remote-access', 'devices.title')}
           columns={cols}
           rows={rows}
           rowKey={(r) => r.section}
-          empty="No device is set up. Add one, save, then scan its QR code in the WireGuard app or open its file in OpenVPN’s."
+          empty={tx('remote-access', 'answer.heading.noDevices')}
           framed={false}
           wide="md"
           rowProps={(r) => ({
@@ -171,7 +180,7 @@ export function Devices({
                   <span className="shrink-0 font-mono text-xs text-muted-foreground">{r.ip}</span>
                 </span>
                 <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                  <span>{KIND_NAME[r.kind]}</span>
+                  <span>{protocolOf(r)}</span>
                   <StateBadge tone={r.state.tone} text={r.state.text} />
                   {r.traffic !== undefined && <Traffic down={r.traffic.down} up={r.traffic.up} />}
                 </span>
@@ -199,12 +208,8 @@ function Everything({ id, on, onChange }: { id: string; on: boolean; onChange: (
   return (
     <Field
       id={id}
-      label="Send all its traffic through home"
-      hint={
-        on
-          ? 'Safe on any Wi-Fi: everything goes through your connection.'
-          : 'Only your home networks go through; the rest goes out where the device is.'
-      }
+      label={tx('remote-access', 'config.everything.label')}
+      hint={on ? tx('remote-access', 'config.everything.on') : tx('remote-access', 'devices.onlyYourHomeNetworksGoThroughThe')}
     >
       <Switch id={id} checked={on} onCheckedChange={onChange} />
     </Field>
@@ -215,31 +220,45 @@ function Everything({ id, on, onChange }: { id: string; on: boolean; onChange: (
 function WgConnect({ peer, form, data }: { peer: PeerForm; form: ServerForm; data: ServerData }): ReactElement {
   const [everything, setEverything] = useState(true);
   const conf = peerConfig(peer, form, data, everything);
+  const canScan = conf !== undefined && fitsQr(conf);
+  if (form.awg !== undefined && !validAwg(form.awg))
+    return (
+      <Note tone="warning" icon={<TriangleAlertIcon />}>
+        {tx('vpn', 'awg.invalid')}
+      </Note>
+    );
   return (
     <div className="flex flex-col gap-4">
       <p className="text-sm text-muted-foreground">
-        In the WireGuard app, add a tunnel, then scan this code or import the file.
-        {conf !== undefined &&
+        {conf !== undefined && !canScan
+          ? tx('vpn', 'server.fileOnly')
+          : form.awg === undefined
+            ? tx('remote-access', 'devices.inTheWireGuardAppAddATunnel')
+            : tx('vpn', 'awg.app')}
+        {canScan &&
           (peer.presharedKey === ''
-            ? ' Both contain the device’s private key. Keep them private.'
-            : ' Both contain the device’s private key and preshared key. Keep them private.')}
+            ? tx('remote-access', 'devices.bothContainTheDevicesPrivateKeyKeep')
+            : tx('remote-access', 'devices.bothContainTheDevicesPrivateKeyAnd'))}
       </p>
       <Everything id="conf-everything" on={everything} onChange={setEverything} />
       {conf === undefined ? (
         <Note tone="warning" icon={<TriangleAlertIcon />}>
-          {peer.privateKey === ''
-            ? 'It was set up elsewhere with only its public key, so its config can’t be made here: its own device has it.'
-            : 'There’s no address for devices to connect to yet: the internet port has none. Set one under “Address devices connect to”.'}
+          {peer.privateKey === '' ? tx('remote-access', 'config.noKey') : tx('remote-access', 'config.noEndpoint')}
         </Note>
       ) : (
         <>
-          <div className="flex justify-center">
-            <QrCode
-              text={conf}
-              label={`QR code with the WireGuard config for ${peerLabel(peer)}`}
-              className="size-64 max-w-full rounded-lg border"
-            />
-          </div>
+          {canScan && (
+            <div className="flex justify-center">
+              <QrCode
+                text={conf}
+                label={tx('remote-access', 'devices.qRCodeWithTheWireGuardConfigFor', {
+                  value: peerLabel(peer),
+                  protocol: form.awg === undefined ? 'WireGuard' : 'AmneziaWG',
+                })}
+                className="size-64 max-w-full rounded-lg border"
+              />
+            </div>
+          )}
           <pre className="overflow-x-auto rounded-lg border bg-muted p-3 font-mono text-xs leading-relaxed select-all">
             {conf}
           </pre>
@@ -251,7 +270,7 @@ function WgConnect({ peer, form, data }: { peer: PeerForm; form: ServerForm; dat
             }}
           >
             <DownloadIcon />
-            Download {confFileName(peer)}
+            {tx('remote-access', 'devices.download')} {confFileName(peer)}
           </Button>
         </>
       )}
@@ -282,7 +301,7 @@ function CopyFile({ text }: { text: string }): ReactElement {
       }}
     >
       {copied ? <CheckIcon /> : <CopyIcon />}
-      {copied ? 'Copied' : 'Copy'}
+      {copied ? tx('remote-access', 'devices.copied') : tx('remote-access', 'devices.copy')}
     </Button>
   );
 }
@@ -301,26 +320,26 @@ function OvpnConnect({ device, form, data }: { device: OvpnDeviceForm; form: Ser
   if (target === undefined)
     body = (
       <Note tone="warning" icon={<TriangleAlertIcon />}>
-        There’s no address for devices to connect to yet: the internet port has none. Set one under “Address devices connect to”.
+        {tx('remote-access', 'config.noEndpoint')}
       </Note>
     );
   else if (files.isPending)
     body = (
       <p className="flex items-center gap-2 text-sm text-muted-foreground">
         <LoaderCircleIcon className="size-4 animate-spin" aria-hidden />
-        Getting its certificate from the router…
+        {tx('remote-access', 'devices.gettingItsCertificateFromTheRouter')}
       </p>
     );
   else if (files.isError)
     body = (
       <Note tone="destructive" icon={<TriangleAlertIcon />}>
-        {ovpnMessage(files.error, 'give its certificate')}
+        {ovpnMessage(files.error, tx('remote-access', 'devices.giveItsCertificate'))}
       </Note>
     );
   else if (text === undefined)
     body = (
       <Note tone="warning" icon={<TriangleAlertIcon />}>
-        The router has no certificate for it (it was set up elsewhere, or its files were removed). Remove it and add it again.
+        {tx('remote-access', 'devices.theRouterHasNoCertificateForIt')}
       </Note>
     );
   else
@@ -333,7 +352,7 @@ function OvpnConnect({ device, form, data }: { device: OvpnDeviceForm; form: Ser
             }}
           >
             <DownloadIcon />
-            Download {name}
+            {tx('remote-access', 'devices.download')} {name}
           </Button>
           <CopyFile text={text} />
         </div>
@@ -346,7 +365,7 @@ function OvpnConnect({ device, form, data }: { device: OvpnDeviceForm; form: Ser
           }}
           className="inline-flex w-fit cursor-pointer items-center gap-1 rounded-sm text-sm font-medium link"
         >
-          {shown ? 'Hide the file' : 'Show the file'}
+          {shown ? tx('remote-access', 'devices.hideTheFile') : tx('remote-access', 'devices.showTheFile')}
           <ChevronDownIcon className={cn('size-4 transition-transform duration-fast', shown && 'rotate-180')} aria-hidden />
         </button>
         <pre
@@ -361,11 +380,8 @@ function OvpnConnect({ device, form, data }: { device: OvpnDeviceForm; form: Ser
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-col gap-2 text-sm text-muted-foreground">
-        <p>
-          Import this file in OpenVPN Connect (App Store, Google Play, openvpn.net for computers), Tunnelblick on a Mac or OpenVPN
-          for Android. It holds the device’s own key, so keep it to that device.
-        </p>
-        <p>On a phone: download it and open it, or share it to OpenVPN Connect. It’s too long for a QR code.</p>
+        <p>{tx('remote-access', 'devices.importThisFileInOpenVPNConnectApp')}</p>
+        <p>{tx('remote-access', 'devices.onAPhoneDownloadItAndOpen')}</p>
       </div>
       <Everything id="ovpn-everything" on={everything} onChange={setEverything} />
       {body}
@@ -378,7 +394,7 @@ function stateLine(row: Row | undefined): ReactNode {
   if (row === undefined) return undefined;
   return (
     <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
-      {KIND_NAME[row.kind]} · {row.state.text}
+      {protocolOf(row)} · {row.state.text}
       {row.state.from !== undefined && <From from={row.state.from} />}
       {row.traffic !== undefined && <Traffic down={row.traffic.down} up={row.traffic.up} />}
     </span>
@@ -425,7 +441,7 @@ function SheetBody({
   const section = (
     <section className={cn('flex flex-col gap-3', !canShow && 'border-t pt-4')} aria-labelledby={`${at}-conf`}>
       <h3 id={`${at}-conf`} className="text-sm font-semibold">
-        Connect it
+        {tx('remote-access', 'sheet.connect')}
       </h3>
       {canShow ? (
         connect
@@ -440,7 +456,12 @@ function SheetBody({
     <div className="flex flex-col gap-6 px-6 py-4">
       {canShow && section}
       <div className={cn('divide-y', canShow && 'border-t')}>
-        <Field id={`${at}-name`} label="Name" hint="What this page calls it." error={errors[`${at}-name`]}>
+        <Field
+          id={`${at}-name`}
+          label={tx('remote-access', 'sheet.name.label')}
+          hint={tx('remote-access', 'sheet.name.hint')}
+          error={errors[`${at}-name`]}
+        >
           <Input
             id={`${at}-name`}
             value={name}
@@ -452,10 +473,16 @@ function SheetBody({
             }}
           />
         </Field>
-        <Field id={`${at}-enabled`} label="May connect" hint={pausedHint}>
+        <Field id={`${at}-enabled`} label={tx('remote-access', 'sheet.enabled.label')} hint={pausedHint}>
           <Switch id={`${at}-enabled`} checked={enabled} onCheckedChange={onEnabled} />
         </Field>
-        <Field id={`${at}-ip`} label="Address in the tunnel" status={`In ${subnet}.`} why={why} error={errors[`${at}-ip`]}>
+        <Field
+          id={`${at}-ip`}
+          label={tx('remote-access', 'sheet.ip.label')}
+          status={tx('remote-access', 'devices.subnet', { subnet })}
+          why={why}
+          error={errors[`${at}-ip`]}
+        >
           {errors[`${at}-ip`] === undefined ? (
             <span className="py-2 font-mono text-sm">{ip}</span>
           ) : (
@@ -494,7 +521,7 @@ function RemoveButton({ onRemove }: { onRemove: () => void }): ReactElement {
   return (
     <Button variant="ghost" className="text-destructive hover:bg-destructive-subtle hover:text-destructive" onClick={onRemove}>
       <Trash2Icon />
-      Remove
+      {tx('remote-access', 'sheet.remove')}
     </Button>
   );
 }
@@ -518,7 +545,7 @@ export function WgDeviceSheet({
       title={peerLabel(peer)}
       description={stateLine(row)}
       status={<RemoveButton onRemove={onRemove} />}
-      actions={<Button onClick={onClose}>Done</Button>}
+      actions={<Button onClick={onClose}>{tx('remote-access', 'sheet.done')}</Button>}
       onClose={onClose}
     >
       <SheetBody
@@ -530,18 +557,22 @@ export function WgDeviceSheet({
         subnet={subnetOf(form.address, form.prefix)}
         why={
           <>
-            Its <span className="font-mono">allowed_ips</span> on peer <span className="font-mono">{peer.section}</span> of{' '}
-            {SERVER}
-            {peer.otherIps.length > 0 ? `, with ${peer.otherIps.join(', ')} kept as set in LuCI` : ''}.
+            {tx('remote-access', 'devices.its')} <span className="font-mono">{technical.allowedIps}</span>
+            {carryOn(tx('remote-access', 'devices.onPeer'))} <span className="font-mono">{peer.section}</span>{' '}
+            {tx('remote-access', 'devices.of')} {SERVER}
+            {peer.otherIps.length > 0
+              ? tx('remote-access', 'devices.withKeptAsSetInLuCI', { value: peer.otherIps.join(', ') })
+              : ''}
+            .
           </>
         }
-        pausedHint="Off pauses it: its key stops working until you turn it back on."
+        pausedHint={tx('remote-access', 'devices.pausedHint')}
         canShow={canShow}
         connect={<WgConnect peer={peer} form={saved} data={data} />}
         later={
           !saved.enabled && saved.peers.some((p) => p.section === peer.section)
-            ? 'Its QR code and config file show here while the WireGuard server is on.'
-            : 'Save first: its QR code and config file show here once the settings are saved.'
+            ? tx('remote-access', 'devices.itsQRCodeAndConfigFileShow')
+            : tx('remote-access', 'sheet.connect.saveFirst')
         }
         errors={errors}
         onName={(v) => {
@@ -579,7 +610,7 @@ export function OvpnDeviceSheet({
       title={peerLabel(device)}
       description={stateLine(row)}
       status={<RemoveButton onRemove={onRemove} />}
-      actions={<Button onClick={onClose}>Done</Button>}
+      actions={<Button onClick={onClose}>{tx('remote-access', 'sheet.done')}</Button>}
       onClose={onClose}
     >
       <SheetBody
@@ -591,18 +622,20 @@ export function OvpnDeviceSheet({
         subnet={subnetOf(form.ovpnAddress, form.ovpnPrefix)}
         why={
           <>
-            Its <span className="font-mono">ip</span> in <span className="font-mono">openvpn.{device.section}</span>, which the
-            router turns into its <span className="font-mono">ifconfig-push</span> in {OVPN}’s client config directory. Its
-            certificate is named {device.section}.
+            {tx('remote-access', 'devices.its')} <span className="font-mono">{technical.ip}</span>{' '}
+            {tx('remote-access', 'devices.in')} <span className="font-mono">{'openvpn.' + device.section}</span>
+            {tx('remote-access', 'devices.whichTheRouterTurnsIntoIts')}{' '}
+            <span className="font-mono">{technical.ifconfigPush}</span> {tx('remote-access', 'devices.in')} {OVPN}
+            {tx('remote-access', 'devices.sClientConfigDirectoryItsCertificateIs')} {device.section}.
           </>
         }
-        pausedHint="Off pauses it: the server turns its certificate away until you turn it back on. If it’s connected, the server restarts to send it away, and other OpenVPN devices reconnect within a few seconds."
+        pausedHint={tx('remote-access', 'devices.pausedHint.OffPausesItTheServer')}
         canShow={canShow}
         connect={<OvpnConnect device={device} form={saved} data={data} />}
         later={
           !saved.ovpnEnabled && saved.ovpnDevices.some((p) => p.section === device.section)
-            ? 'Its file shows here while the OpenVPN server is on.'
-            : 'Save first: its file shows here once the settings are saved.'
+            ? tx('remote-access', 'devices.itsFileShowsHereWhileTheOpenVPN')
+            : tx('remote-access', 'devices.saveFirstItsFileShowsHereOnce')
         }
         errors={errors}
         onName={(v) => {
@@ -619,23 +652,24 @@ export function OvpnDeviceSheet({
   );
 }
 
-/** Adding a device: its name and which app it uses; one of a server that's off turns that server on. */
+/** Adding a device: adding the first one turns its server on. */
 export function AddSheet({
   form,
-  data,
+  kind,
   others,
   onClose,
   onAdd,
 }: {
   form: ServerForm;
-  data: ServerData;
+  kind: Kind;
   /** the VPNs that will run besides the one this device's server is */
   others: (kind: Kind) => RunningVpn[];
   onClose: () => void;
   onAdd: (name: string, kind: Kind) => Promise<void>;
 }): ReactElement {
   const [name, setName] = useState('');
-  const [kind, setKind] = useState<Kind>(data.installed || !data.ovpnInstalled ? 'wireguard' : 'openvpn');
+  const awg = kind === 'wireguard' && form.awg !== undefined;
+  const app = awg ? 'AmneziaWG' : KIND_NAME[kind];
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const off = kind === 'wireguard' ? !form.enabled : !form.ovpnEnabled;
@@ -646,23 +680,23 @@ export function AddSheet({
       await onAdd(name.trim(), kind);
       onClose();
     } catch (err) {
-      setError(kind === 'openvpn' ? ovpnMessage(err, 'make its certificate') : errorMessage(err));
+      setError(kind === 'openvpn' ? ovpnMessage(err, tx('remote-access', 'devices.makeItsCertificate')) : errorMessage(err));
     } finally {
       setBusy(false);
     }
   };
   return (
     <EditorSheet
-      title="Add a device"
-      description="Each phone or laptop gets keys of its own, made on the router, so pausing or removing one leaves the others’ keys working."
+      title={tx('remote-access', 'devices.add')}
+      description={tx('remote-access', 'devices.eachPhoneOrLaptopGetsKeysOf')}
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('remote-access', 'add.cancel')}
           </Button>
           <Button disabled={name.trim() === '' || busy} onClick={() => void add()}>
             {busy && <LoaderCircleIcon className="animate-spin" />}
-            Add
+            {tx('remote-access', 'add.add')}
           </Button>
         </>
       }
@@ -670,7 +704,7 @@ export function AddSheet({
     >
       <div className="flex flex-col gap-5 px-6 py-4">
         <div className="-my-3.5">
-          <Field id="new-peer-name" label="Name" hint="What this page calls it, e.g. Sam’s phone.">
+          <Field id="new-peer-name" label={tx('remote-access', 'sheet.name.label')} hint={tx('remote-access', 'add.name.hint')}>
             <Input
               id="new-peer-name"
               value={name}
@@ -686,44 +720,29 @@ export function AddSheet({
         </div>
         <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby="new-peer-app">
           <h3 id="new-peer-app" className="text-sm font-medium">
-            Which app it uses
+            {app}
           </h3>
-          <ChoiceCards
-            label="Which app it uses"
-            value={kind}
-            onChange={(next) => {
-              setKind(next);
-              setError(undefined);
-            }}
-            options={[
-              {
-                value: 'wireguard',
-                label: 'WireGuard',
-                badge: <Badge>Recommended</Badge>,
-                hint: 'Faster and lighter on the router. The WireGuard app scans a QR code.',
-                disabled: !data.installed,
-              },
-              {
-                value: 'openvpn',
-                label: 'OpenVPN',
-                hint: data.ovpnInstalled
-                  ? 'For OpenVPN Connect, Tunnelblick or OpenVPN for Android, or a network that blocks WireGuard. It can run over TCP.'
-                  : 'Not on this router yet: upgrade MilkFlint to get it.',
-                disabled: !data.ovpnInstalled,
-              },
-            ]}
-          />
-          {kind === 'wireguard' && (
-            <p className="text-sm text-muted-foreground">
-              The router generates a new Curve25519 key pair and a separate 256-bit preshared key for each WireGuard device.
-            </p>
-          )}
+          <p className="text-sm text-muted-foreground">
+            {awg
+              ? tx('vpn', 'awg.app')
+              : kind === 'wireguard'
+                ? tx('remote-access', 'devices.theRouterGeneratesANewCurve25519Key')
+                : tx('remote-access', 'devices.forOpenVPNConnectTunnelblickOrOpenVPNFor')}
+          </p>
           {off && (
             <div className="flex flex-col gap-3">
               <Note tone="info" icon={<InfoIcon />}>
-                Adding it turns the {KIND_NAME[kind]} server on
-                {kind === 'openvpn' ? `, on ${form.ovpnTcp ? 'TCP' : 'UDP'} port ${form.ovpnPort}` : `, on UDP port ${form.port}`}
-                .
+                <T
+                  ns="remote-access"
+                  k="devices.addingItTurnsTheServerOn"
+                  values={{
+                    value: app,
+                    value2:
+                      kind === 'openvpn'
+                        ? tx('remote-access', 'devices.onPort', { value: form.ovpnTcp ? 'TCP' : 'UDP', ovpnPort: form.ovpnPort })
+                        : tx('remote-access', 'devices.onUDPPort', { port: form.port }),
+                  }}
+                />
               </Note>
               <OtherVpnsNote others={others(kind)} kind={kind} />
             </div>
@@ -731,7 +750,7 @@ export function AddSheet({
         </section>
         <div role="alert" className="empty:hidden">
           {error !== undefined && (
-            <Note tone="destructive" icon={<TriangleAlertIcon />} title="Couldn’t add it">
+            <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('remote-access', 'devices.couldntAddIt')}>
               {error}
             </Note>
           )}

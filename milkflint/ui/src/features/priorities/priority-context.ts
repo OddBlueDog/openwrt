@@ -1,9 +1,11 @@
 // The finder has no routing verdict. These are the exclusions and warnings
 // we can establish from the page's own settings read.
-import { list, str } from '@/lib/api/uci';
+import { bool, list, str } from '@/lib/api/uci';
+import { activeZone, fw4Enabled } from '@/lib/api/zones';
 import { type Net, overlaps, parseNet } from '@/lib/ip-prefix';
 import { OVPN, SERVER } from '../remote-access/sections';
 import type { NetIf, SqmSources } from '../sqm/model';
+import { TAILSCALE } from '../tailscale/sections';
 import type { PriorityForm } from './priorities';
 
 /** An address range the worker takes packets from: a routed inside network with a static address. */
@@ -14,13 +16,15 @@ export interface SourceNetwork {
   main: boolean;
 }
 
-/** A policy route's firewall rule, as the worker's priorities/lan.rs reads it: its devices skip every priority rule while Smart Queue sorts. */
-export interface RouteSkip {
-  /** the firewall zone it takes devices from; undefined: any */
-  zone: string | undefined;
-  only: string[];
-  except: string[];
-}
+/** Smart Queue exclusions, as the worker's priorities/lan.rs reads them. */
+export type RouteSkip =
+  | { exit: string }
+  | {
+      /** the firewall zone it takes devices from; undefined: any */
+      zone: string | undefined;
+      only: string[];
+      except: string[];
+    };
 
 export interface EndpointContext {
   routerAddresses: string[];
@@ -31,11 +35,12 @@ export interface EndpointContext {
 
 export interface PriorityContext extends EndpointContext {
   routeSkips: RouteSkip[];
-  /** each inside network's firewall zone */
-  zones: Record<string, string>;
-  hasMarkRules: boolean;
+  /** All firewall zones of inside networks on the same device. */
+  zones: Record<string, string[]>;
   hasDscpRules: boolean;
 }
+
+const deviceOf = (i: NetIf) => i.l3_device ?? i.device;
 
 function addresses(i: NetIf) {
   return [...(i['ipv4-address'] ?? []), ...(i['ipv6-address'] ?? [])];
@@ -48,19 +53,19 @@ export function endpointContext(interfaces: readonly NetIf[], inside: (name: str
   const local = new Set<string>();
   const remote = new Set<string>();
   const sources = new Map<string, SourceNetwork>();
-  const deviceOf = (i: NetIf) => i.l3_device ?? i.device;
-  const home = interfaces.find((i) => i.interface === 'lan');
+  const home = interfaces.find((i) => i.interface === 'lan' && i.proto === 'static' && inside(i.interface));
   const homeDevice = home && deviceOf(home);
   for (const i of interfaces) {
     const tunnel = i.interface === SERVER || i.interface === OVPN;
     const own = addresses(i);
     for (const a of own) router.add(a.address);
-    if (!inside(i.interface) && !tunnel && i.interface !== 'lan') continue;
+    const internal = inside(i.interface);
+    if (!internal && !tunnel && i.interface !== 'lan') continue;
     // As priorities/lan.rs: the worker hooks a static inside network's
     // device and takes sources from the prefixes on it. A tunnel placed in
     // an inside zone and a relayed IPv6 prefix are tracked as local
     // connections, and no rule ever sees their packets.
-    const hooked = !tunnel && i.proto === 'static';
+    const hooked = internal && !tunnel && i.proto === 'static';
     const main = i.interface === 'lan' || (homeDevice !== undefined && deviceOf(i) === homeDevice);
     for (const a of [...own, ...(i['ipv6-prefix-assignment'] ?? [])]) {
       const cidr = a.address + '/' + String(a.mask);
@@ -81,39 +86,69 @@ export function endpointContext(interfaces: readonly NetIf[], inside: (name: str
 
 // fw4's src_mac: the MACs a rule matches, and those it matches all but.
 function splitMacs(macs: string[]): { only: string[]; except: string[] } {
-  const except = macs.filter((m) => m.startsWith('!')).map((m) => m.slice(1).trim().toLowerCase());
-  const only = macs
-    .filter((m) => !m.startsWith('!') && m.trim() !== '')
-    .map((m) => m.trim().toLowerCase())
-    .filter((m) => !except.includes(m));
+  const entries = macs.map((m) => m.trim().toLowerCase());
+  const except = entries.filter((m) => m.startsWith('!')).map((m) => m.slice(1).trim());
+  const only = entries.filter((m) => m !== '' && !m.startsWith('!') && !except.includes(m));
   return { only, except: except.filter((m) => m !== '') };
 }
 
 /** `sorted`: Smart Queue sorts by mark. Only then does a policy route, which goes past its queue, leave a device out. */
 export function priorityContext({ firewall, network }: SqmSources, sorted: boolean): PriorityContext {
-  const rules = firewall.filter((s) => s['.type'] === 'rule' && str(s, 'enabled') !== '0');
-  const targets = rules.map((s) => str(s, 'target'));
-  const zones: Record<string, string> = {};
-  const inside = new Set<string>();
-  for (const zone of firewall) {
-    if (zone['.type'] !== 'zone') continue;
-    const name = str(zone, 'name');
+  const rules = firewall.filter((s) => s['.type'] === 'rule' && fw4Enabled(s));
+  const active = firewall.filter(activeZone);
+  const inside = new Set(active.filter((z) => !bool(z, 'masq') && !bool(z, 'masq6')).flatMap((z) => list(z, 'network')));
+  const interfaces = (network?.interfaces ?? []).filter((i) => i.up !== false);
+  const devices = new Map(
+    interfaces
+      .filter((i) => inside.has(i.interface) && i.proto === 'static')
+      .map((i) => [i.interface, deviceOf(i) ?? i.interface]),
+  );
+  // The worker installs one chain per device. Every alias contributes
+  // its policy routes to that chain, even for addresses on other aliases.
+  const byDevice = new Map<string, string[]>();
+  for (const zone of active) {
     for (const net of list(zone, 'network')) {
-      if (name !== undefined) zones[net] ??= name;
-      if (str(zone, 'enabled') !== '0' && str(zone, 'masq') !== '1') inside.add(net);
+      const device = devices.get(net);
+      if (device === undefined) continue;
+      const names = byDevice.get(device) ?? [];
+      if (!names.includes(zone.name)) names.push(zone.name);
+      byDevice.set(device, names);
     }
   }
+  const zones = Object.fromEntries([...devices].map(([name, device]) => [name, byDevice.get(device) ?? []]));
+  const routeSkips: RouteSkip[] = [];
+  if (sorted) {
+    for (const rule of rules) {
+      // fw4 takes the first case-insensitive prefix, MARK before MASQUERADE.
+      const target = str(rule, 'target')?.toUpperCase();
+      if (target === undefined || target === '' || !'MARK'.startsWith(target)) continue;
+      // As priorities/lan.rs: only a rule from a zone to anywhere marks a
+      // packet before its route is chosen.
+      const zone = str(rule, 'src');
+      if (zone === undefined || zone === '*' || str(rule, 'dest') !== '*') continue;
+      routeSkips.push({ zone, ...splitMacs(list(rule, 'src_mac')) });
+    }
+    // An exit node bypasses the queue for the entire input device, including
+    // aliases sharing its bridge. Other networks in the zone are unaffected.
+    const exits = new Set<string>();
+    for (const rule of network?.config ?? []) {
+      if (
+        (rule['.type'] !== 'rule' && rule['.type'] !== 'rule6') ||
+        str(rule, 'disabled') === '1' ||
+        !rule['.name'].startsWith(`${TAILSCALE}_exit_`)
+      )
+        continue;
+      const device = devices.get(str(rule, 'in') ?? '');
+      if (device !== undefined) exits.add(device);
+    }
+    for (const [name, device] of devices) if (exits.has(device)) routeSkips.push({ exit: name });
+  }
   return {
-    ...endpointContext(network?.interfaces ?? [], (name) => inside.has(name)),
-    routeSkips: rules
-      .filter((s) => sorted && str(s, 'target') === 'MARK')
-      .map((s) => {
-        const src = str(s, 'src');
-        return { zone: src === undefined || src === '*' ? undefined : src, ...splitMacs(list(s, 'src_mac')) };
-      }),
+    ...endpointContext(interfaces, (name) => inside.has(name)),
+    routeSkips,
     zones,
-    hasMarkRules: sorted && targets.includes('MARK'),
-    hasDscpRules: targets.includes('DSCP'),
+    // D alone is DROP, DS through DSCP are DSCP.
+    hasDscpRules: rules.some((r) => ['DS', 'DSC', 'DSCP'].includes(str(r, 'target')?.toUpperCase() ?? '')),
   };
 }
 
@@ -164,25 +199,42 @@ export function outsideSources(ip: string, context?: EndpointContext): boolean {
   return context !== undefined && context.sourceNetworks.length > 0 && sourceNetwork(ip, context) === undefined;
 }
 
-/**
- * Whether a policy route (Send through a VPN, or a MARK rule made elsewhere)
- * takes this device out of every priority rule, as the worker reads the
- * firewall: 'skipped' for sure, 'unknown' when it turns on a MAC we don't have.
- */
-export function routeSkip(ip: string, mac: string | undefined, context?: PriorityContext): 'skipped' | 'unknown' | undefined {
+export type PolicyPage = 'vpn-client' | 'tailscale';
+
+/** Which policy leaves this source out. A missing MAC can leave that unknown. */
+function policyFor(ip: string, mac: string | undefined, context?: PriorityContext): PolicyPage | 'unknown' | undefined {
   if (context === undefined || context.routeSkips.length === 0) return undefined;
   const net = sourceNetwork(ip, context);
-  const zone = net && context.zones[net.network];
+  const zones = net && context.zones[net.network];
   const frame = mac?.toLowerCase();
   let unknown = false;
   for (const rule of context.routeSkips) {
-    if (rule.zone !== undefined && rule.zone !== zone) continue;
+    if ('exit' in rule) {
+      if (rule.exit === net?.network) return 'tailscale';
+      continue;
+    }
+    if (rule.zone !== undefined && zones?.includes(rule.zone) !== true) continue;
     if (frame === undefined) {
-      if (rule.only.length === 0 && rule.except.length === 0) return 'skipped';
+      if (rule.only.length === 0 && rule.except.length === 0) return 'vpn-client';
       unknown = true;
-    } else if ((rule.only.length === 0 || rule.only.includes(frame)) && !rule.except.includes(frame)) return 'skipped';
+    } else if ((rule.only.length === 0 || rule.only.includes(frame)) && !rule.except.includes(frame)) return 'vpn-client';
   }
   return unknown ? 'unknown' : undefined;
+}
+
+export function routeSkip(ip: string, mac: string | undefined, context?: PriorityContext): 'skipped' | 'unknown' | undefined {
+  const policy = policyFor(ip, mac, context);
+  return policy === undefined || policy === 'unknown' ? policy : 'skipped';
+}
+
+/** The rule editor can see several addresses for the same device. */
+export function devicePolicy(
+  ips: readonly string[],
+  mac: string | undefined,
+  context?: PriorityContext,
+): PolicyPage | 'unknown' | undefined {
+  const found = ips.map((ip) => policyFor(ip, mac, context));
+  return found.find((p) => p !== undefined && p !== 'unknown') ?? (found.includes('unknown') ? 'unknown' : undefined);
 }
 
 export function localEndpoint(ip: string, context?: EndpointContext): boolean {

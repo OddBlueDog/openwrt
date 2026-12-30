@@ -3,9 +3,10 @@
 // whole app (rpcd stages per session, so two interleaved would mix their
 // changes), and once one is applied every query is refreshed, so the page
 // shows what the router now has without asking.
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useState } from 'react';
 import { applyChanges, applyMove, type Change } from '@/lib/api/uci';
+import { getSessionId } from '@/lib/ubus';
 import { errorMessage } from '@/lib/utils';
 
 export type ApplyState =
@@ -31,14 +32,14 @@ export const APPLY_SCOPE = { id: 'uci-apply' };
  */
 export const REFRESH_WAIT_MS = 2000;
 
-/** `promise`, or after `ms` whatever it's doing by then. */
-async function within(promise: Promise<unknown>, ms: number): Promise<void> {
+/** Every save in APPLY_SCOPE must release the next one even if a read hangs. */
+export async function refreshAfterApply(client: QueryClient): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
-      promise,
+      client.invalidateQueries(),
       new Promise((resolve) => {
-        timer = setTimeout(resolve, ms);
+        timer = setTimeout(resolve, REFRESH_WAIT_MS);
       }),
     ]);
   } finally {
@@ -55,18 +56,23 @@ export function useApply(onApplied?: () => void): {
   reset: () => void;
 } {
   const client = useQueryClient();
+  // Mutations may wait behind a save all the way through signing out.
+  const [session] = useState(getSessionId);
   const [state, setState] = useState<ApplyState>({ phase: 'idle' });
   const { mutateAsync: save } = useMutation({
     scope: APPLY_SCOPE,
-    mutationFn: applyChanges,
+    mutationFn: (changes: readonly Change[]) => applyChanges(changes, session),
+    // its changes carry passwords: not kept once it's done
+    gcTime: 0,
     // part of the save: the next one waits until the pages have what this one wrote (or REFRESH_WAIT_MS)
     onSuccess: async ({ nothingChanged }) => {
-      if (!nothingChanged) await within(client.invalidateQueries(), REFRESH_WAIT_MS);
+      if (!nothingChanged) await refreshAfterApply(client);
     },
   });
   const { mutateAsync: move } = useMutation({
     scope: APPLY_SCOPE,
-    mutationFn: applyMove,
+    mutationFn: (changes: readonly Change[]) => applyMove(changes, session),
+    gcTime: 0,
   });
 
   const apply = useCallback(

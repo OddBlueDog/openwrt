@@ -1,11 +1,15 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { TriangleAlertIcon } from 'lucide-react';
 import { useState, type ReactElement } from 'react';
 import { EditorSheet } from '@/components/editor-sheet';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Segmented } from '@/components/ui/segmented';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { SwitchRow } from '../firewall/parts';
-import { label, newLine, lineError, ruleError, type WanLine, type WanRule } from './model';
+import { label, METERED_INTERVAL, newLine, lineError, ruleError, type WanLine, type WanRule } from './model';
 
 function Field({
   title,
@@ -47,10 +51,10 @@ function Actions({ valid, save, close }: { valid: boolean; save: () => void; clo
   return (
     <>
       <Button variant="ghost" onClick={close}>
-        Cancel
+        {tx('common', 'cancel')}
       </Button>
       <Button disabled={!valid} onClick={save}>
-        Done
+        {tx('multi-wan', 'editors.done')}
       </Button>
     </>
   );
@@ -59,7 +63,7 @@ function remove(onRemove: (() => void) | undefined) {
   return (
     onRemove && (
       <Button variant="ghost" className="text-destructive" onClick={onRemove}>
-        Remove
+        {tx('multi-wan', 'editors.remove')}
       </Button>
     )
   );
@@ -88,8 +92,8 @@ export function LinkEditor({
   );
   return (
     <EditorSheet
-      title={onRemove ? 'Edit ' + label(link) : 'Add an internet link'}
-      description="Changes stay in your draft until you save the page."
+      title={onRemove ? tx('multi-wan', 'editors.edit') + label(link) : tx('multi-wan', 'editors.addAnInternetLink')}
+      description={tx('multi-wan', 'editors.changesStayInYourDraftUntilYou')}
       onClose={onClose}
       status={remove(onRemove)}
       actions={
@@ -105,7 +109,7 @@ export function LinkEditor({
       <div className="flex flex-col gap-5 px-6 py-5 text-sm">
         {!onRemove && (
           <div className="grid gap-2">
-            <span className="font-medium">Connection</span>
+            <span className="font-medium">{tx('multi-wan', 'editors.connection')}</span>
             <Select
               value={link.name}
               onValueChange={(v) => {
@@ -113,13 +117,13 @@ export function LinkEditor({
                 if (next) set(next);
               }}
             >
-              <SelectTrigger aria-label="Connection">
+              <SelectTrigger aria-label={tx('multi-wan', 'editors.connection')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {choices.map((l) => (
                   <SelectItem value={l.name} key={l.name}>
-                    {label(l)} · {l.port.length > 0 ? 'New Ethernet WAN (DHCP)' : l.family.toUpperCase()}
+                    {label(l)} · {l.port.length > 0 ? tx('multi-wan', 'editors.newEthernetWANDHCP') : l.family.toUpperCase()}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -127,13 +131,17 @@ export function LinkEditor({
           </div>
         )}
         {link.port.length > 0 ? (
-          <p className="rounded-lg bg-warning-subtle p-3 text-warning-foreground">
-            Keep {label(link)} unplugged until you save. It leaves your home network and requests an IPv4 address from a second
-            modem. Use Wi-Fi or another port for setup.
-          </p>
+          <Alert variant="warning" role="status">
+            <TriangleAlertIcon />
+            <AlertDescription>
+              <p>
+                <T ns="multi-wan" k="editors.keepUnpluggedUntilYouSaveItLeaves" values={{ value: label(link) }} />
+              </p>
+            </AlertDescription>
+          </Alert>
         ) : (
           <Segmented
-            label="Address family"
+            label={tx('multi-wan', 'editors.addressFamily')}
             value={link.family}
             options={[
               { value: 'ipv4', label: 'IPv4' },
@@ -146,26 +154,34 @@ export function LinkEditor({
           />
         )}
         <div className="grid gap-2">
-          <h3 className="font-semibold">Health checks</h3>
-          <p className="text-muted-foreground">
-            The router pings these addresses through this link. Choose targets on different networks so a single outage won’t take
-            the link offline.
-          </p>
+          <h3 className="font-semibold">{tx('multi-wan', 'editors.healthChecks')}</h3>
+          <p className="text-muted-foreground">{tx('multi-wan', 'editors.theRouterPingsTheseAddressesThroughThis')}</p>
         </div>
         <Field
-          title="Ping targets, separated by spaces"
+          title={tx('multi-wan', 'editors.pingTargetsSeparatedBySpaces')}
           value={link.targets}
           change={(v) => {
             set({ ...link, targets: v });
           }}
         />
         <div className="grid grid-cols-2 gap-4">
-          {number('reliability', 'Replies needed')}
-          {number('interval', 'Check every (s)')}
-          {number('timeout', 'Timeout (s)')}
-          {number('down', 'Misses to fail over')}
-          {number('up', 'Passes to recover')}
+          {number('reliability', tx('multi-wan', 'editors.repliesNeeded'))}
+          {number('interval', tx('multi-wan', 'editors.checkEveryS'))}
+          {number('timeout', tx('multi-wan', 'editors.timeoutS'))}
+          {number('down', tx('multi-wan', 'editors.missesToFailOver'))}
+          {number('up', tx('multi-wan', 'editors.passesToRecover'))}
         </div>
+        {link.port === '' && (
+          <SwitchRow
+            id="metered"
+            title={tx('multi-wan', 'editors.keepDataUseLow')}
+            hint={tx('multi-wan', 'editors.forAMobileBackup')}
+            checked={link.metered}
+            onChange={(metered) => {
+              set({ ...link, metered, interval: metered ? METERED_INTERVAL : newLine(link.name, link.family).interval });
+            }}
+          />
+        )}
         {error !== undefined && (
           <p className="text-destructive" role="alert">
             {error}
@@ -181,8 +197,8 @@ export function RuleEditor({ initial, onClose, onSave, onRemove, links }: Editor
   const issue = ruleError(rule, links);
   return (
     <EditorSheet
-      title={onRemove ? 'Edit traffic rule' : 'Add traffic rule'}
-      description="The first matching rule decides where a new connection goes."
+      title={onRemove ? tx('multi-wan', 'editors.editTrafficRule') : tx('multi-wan', 'editors.addTrafficRule')}
+      description={tx('multi-wan', 'editors.theFirstMatchingRuleDecidesWhereA')}
       onClose={onClose}
       status={remove(onRemove)}
       actions={
@@ -197,7 +213,7 @@ export function RuleEditor({ initial, onClose, onSave, onRemove, links }: Editor
     >
       <div className="flex flex-col gap-5 px-6 py-5 text-sm">
         <div className="grid gap-2">
-          <span className="font-medium">Send through</span>
+          <span className="font-medium">{tx('multi-wan', 'editors.sendThrough')}</span>
           <Select
             value={rule.link}
             onValueChange={(v) => {
@@ -205,7 +221,7 @@ export function RuleEditor({ initial, onClose, onSave, onRemove, links }: Editor
               if (link) set({ ...rule, link: v, family: link.family });
             }}
           >
-            <SelectTrigger aria-label="Send through">
+            <SelectTrigger aria-label={tx('multi-wan', 'editors.sendThrough')}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -219,31 +235,34 @@ export function RuleEditor({ initial, onClose, onSave, onRemove, links }: Editor
         </div>
         <div className="grid gap-2">
           <Field
-            title="Source address or subnet"
-            placeholder="Any device"
+            title={tx('multi-wan', 'editors.sourceAddressOrSubnet')}
+            placeholder={tx('multi-wan', 'editors.anyDevice')}
             value={rule.source}
             change={(v) => {
               set({ ...rule, source: v.trim() });
             }}
           />
           <p className="text-xs text-muted-foreground">
-            Use a reserved address to match a device, or a network such as{' '}
-            {rule.family === 'ipv4' ? '192.168.1.0/24' : 'fd00::/64'}.
+            <T
+              ns="multi-wan"
+              k="editors.useAReservedAddressToMatchA"
+              values={{ value: rule.family === 'ipv4' ? '192.168.1.0/24' : 'fd00::/64' }}
+            />
           </p>
         </div>
         <Field
-          title="Destination address or subnet"
-          placeholder="Anywhere"
+          title={tx('multi-wan', 'editors.destinationAddressOrSubnet')}
+          placeholder={tx('multi-wan', 'editors.anywhere')}
           value={rule.destination}
           change={(v) => {
             set({ ...rule, destination: v.trim() });
           }}
         />
         <Segmented
-          label="Protocol"
+          label={tx('multi-wan', 'editors.protocol')}
           value={rule.proto}
           options={[
-            { value: 'all', label: 'Any protocol' },
+            { value: 'all', label: tx('multi-wan', 'editors.anyProtocol') },
             { value: 'tcp', label: 'TCP' },
             { value: 'udp', label: 'UDP' },
           ]}
@@ -253,9 +272,9 @@ export function RuleEditor({ initial, onClose, onSave, onRemove, links }: Editor
         />
         {rule.proto !== 'all' && (
           <Field
-            title="Destination port or range"
+            title={tx('multi-wan', 'editors.destinationPortOrRange')}
             value={rule.port}
-            placeholder="Any, e.g. 443 or 8000-8010"
+            placeholder={tx('multi-wan', 'editors.anyEG443Or80008010')}
             change={(v) => {
               set({ ...rule, port: v.trim() });
             }}
@@ -267,8 +286,8 @@ export function RuleEditor({ initial, onClose, onSave, onRemove, links }: Editor
           onChange={(fallback) => {
             set({ ...rule, fallback });
           }}
-          title="Use other links if this one fails"
-          hint="Off blocks matching traffic when this link is unavailable."
+          title={tx('multi-wan', 'editors.useOtherLinksIfThisOneFails')}
+          hint={tx('multi-wan', 'editors.offBlocksMatchingTrafficWhenThisLink')}
         />
         <SwitchRow
           id="mw-sticky"
@@ -276,8 +295,8 @@ export function RuleEditor({ initial, onClose, onSave, onRemove, links }: Editor
           onChange={(sticky) => {
             set({ ...rule, sticky });
           }}
-          title="Keep a device on the same link"
-          hint="Useful when a site expects one public address for a session."
+          title={tx('multi-wan', 'editors.keepADeviceOnTheSameLink')}
+          hint={tx('multi-wan', 'editors.usefulWhenASiteExpectsOnePublic')}
         />
         {issue !== undefined && (
           <p role="status" className="text-muted-foreground">

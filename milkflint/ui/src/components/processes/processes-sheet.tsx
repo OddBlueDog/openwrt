@@ -1,3 +1,5 @@
+import { T } from '@/i18n/react';
+import { tx, useT } from '@/i18n';
 // What's running on the router, as top shows it: each process's user, name,
 // share of the processor and memory, in a side sheet opened from Home's CPU
 // card and About's Processor card. Shares its live query (processesQueries),
@@ -35,9 +37,9 @@ function Figure({ label, children }: { label: string; children: ReactNode }): Re
 function sheetColumns(opened: ReadonlySet<string>, ids: string, onToggle: (key: string) => void): Column<ProcessRow>[] {
   return [
     {
-      label: 'Name',
+      label: tx('components', 'processes.column.name'),
       // in line with the names, past the arrows
-      header: <span className="pl-6">Name</span>,
+      header: <span className="pl-6">{tx('components', 'processes.column.name')}</span>,
       cell: (r) => {
         const open = opened.has(r.key);
         const { p } = r;
@@ -59,10 +61,14 @@ function sheetColumns(opened: ReadonlySet<string>, ids: string, onToggle: (key: 
               <span className="truncate font-medium">{r.name}</span>
               {/* wide: the command line; a phone, which has no User or PID column: those */}
               <span className="hidden truncate text-xs text-muted-foreground sm:block">
-                {p.kernel ? 'Kernel thread' : <span className="font-mono">{p.cmd === '' ? p.name : p.cmd}</span>}
+                {p.kernel ? (
+                  tx('components', 'processes.kernelThread')
+                ) : (
+                  <span className="font-mono">{p.cmd === '' ? p.name : p.cmd}</span>
+                )}
               </span>
               <span className="truncate text-xs text-muted-foreground tabular sm:hidden">
-                {p.kernel ? 'Kernel thread' : p.user} · {p.pid}
+                {p.kernel ? tx('components', 'processes.kernelThread') : p.user} · {p.pid}
               </span>
             </span>
           </button>
@@ -72,7 +78,7 @@ function sheetColumns(opened: ReadonlySet<string>, ids: string, onToggle: (key: 
       className: 'w-full max-w-0 py-0',
     },
     {
-      label: 'User',
+      label: tx('components', 'processes.column.user'),
       cell: (r) => r.p.user,
       sort: (r) => r.p.user,
       className: 'hidden whitespace-nowrap text-muted-foreground sm:table-cell',
@@ -97,7 +103,7 @@ function sheetColumns(opened: ReadonlySet<string>, ids: string, onToggle: (key: 
       className: 'text-right whitespace-nowrap tabular',
     },
     {
-      label: 'Memory',
+      label: tx('components', 'processes.column.memory'),
       cell: (r) => (r.p.kernel ? <span className="text-muted-foreground">—</span> : formatBytes(r.p.rss)),
       sort: (r) => r.p.rss,
       sortDescFirst: true,
@@ -132,32 +138,40 @@ function Body({ onClose }: { onClose: () => void }): ReactElement {
     <>
       <div className="flex flex-col gap-1 border-b px-5 py-4 pr-12">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <SheetTitle>Processes</SheetTitle>
+          <SheetTitle>{tx('components', 'processes.title')}</SheetTitle>
           <Link
             {...pageLink('processes')}
             onClick={onClose}
             className="inline-flex items-center gap-0.5 text-sm font-medium link"
           >
-            Full page
+            {tx('components', 'processesSheet.fullPage')}
             <ChevronRightIcon className="size-4" aria-hidden />
           </Link>
         </div>
-        <SheetDescription>What’s running on the router, read every 3 s while this is open.</SheetDescription>
+        <SheetDescription>{tx('components', 'processes.description')}</SheetDescription>
       </div>
 
       <div className="flex flex-col gap-3 border-b px-5 py-3">
         {/* the same overall figures as Home's, then top's count */}
         <dl className="flex flex-wrap gap-x-6 gap-y-2">
-          <Figure label="CPU in use">{snap?.cpu === undefined ? '—' : formatPercent(snap.cpu)}</Figure>
-          <Figure label="Memory in use">{snap === undefined ? '—' : formatPercent(snap.memory)}</Figure>
-          <Figure label="Processes">
+          <Figure label={tx('components', 'processes.figure.cpu')}>
+            {snap?.cpu === undefined ? '—' : formatPercent(snap.cpu)}
+          </Figure>
+          <Figure label={tx('components', 'processes.figure.memory')}>
+            {snap === undefined ? '—' : formatPercent(snap.memory)}
+          </Figure>
+          <Figure label={tx('components', 'processes.title')}>
             {summary === undefined ? (
               '—'
             ) : (
               <>
                 {formatNumber(summary.total)}
                 <span className="ml-1.5 hidden text-sm font-normal text-muted-foreground sm:inline">
-                  {formatNumber(summary.programs)} programs · {formatNumber(summary.kernel)} kernel threads
+                  <T
+                    ns="components"
+                    k="processesSheet.programsKernelThreads"
+                    values={{ value: formatNumber(summary.programs), value2: formatNumber(summary.kernel) }}
+                  />
                 </span>
               </>
             )}
@@ -165,10 +179,10 @@ function Body({ onClose }: { onClose: () => void }): ReactElement {
         </dl>
         {/* wide: one row; a phone: the kind and Pause, then the search under them */}
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <Segmented label="Show" value={view} options={PROCESS_VIEW_OPTIONS} onChange={setView} />
+          <Segmented label={tx('components', 'processes.show')} value={view} options={PROCESS_VIEW_OPTIONS} onChange={setView} />
           <div className="flex items-center gap-3 sm:order-last">
             <span aria-live="polite" className="text-sm text-muted-foreground">
-              {paused ? 'Paused' : ''}
+              {paused ? tx('components', 'processes.paused') : ''}
             </span>
             <Button
               type="button"
@@ -180,7 +194,7 @@ function Body({ onClose }: { onClose: () => void }): ReactElement {
               }}
             >
               {paused ? <PlayIcon aria-hidden /> : <PauseIcon aria-hidden />}
-              {paused ? 'Resume' : 'Pause'}
+              {paused ? tx('components', 'processes.resume') : tx('components', 'processes.pause')}
             </Button>
           </div>
           <div className="relative w-full sm:w-auto sm:min-w-40 sm:flex-1">
@@ -191,8 +205,8 @@ function Body({ onClose }: { onClose: () => void }): ReactElement {
             <Input
               type="search"
               value={query}
-              placeholder="Find a process"
-              aria-label="Find a process by name, command, user or process ID"
+              placeholder={tx('components', 'processes.find.placeholder')}
+              aria-label={tx('components', 'processes.find.label')}
               className="pl-9"
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -207,7 +221,7 @@ function Body({ onClose }: { onClose: () => void }): ReactElement {
         {snap === undefined ? (
           error === undefined ? (
             <div role="status" className="flex flex-col gap-3 px-5 py-4">
-              <span className="sr-only">Reading the process list…</span>
+              <span className="sr-only">{tx('components', 'processes.reading')}</span>
               {Array.from({ length: 8 }, (_, i) => (
                 <Skeleton key={i} className="h-9" />
               ))}
@@ -215,20 +229,25 @@ function Body({ onClose }: { onClose: () => void }): ReactElement {
           ) : isProcessesUnsupported(error) ? (
             <ProcessesUnsupportedNote className="px-5 py-4" />
           ) : (
-            <Note tone="destructive" icon={<TriangleAlertIcon />} title="Couldn’t read the process list" className="px-5 py-4">
+            <Note
+              tone="destructive"
+              icon={<TriangleAlertIcon />}
+              title={tx('components', 'processes.readFailed')}
+              className="px-5 py-4"
+            >
               {errorMessage(error)}
               <Button variant="outline" size="sm" onClick={refresh} className="mt-2 flex">
-                Try again
+                {tx('common', 'tryAgain')}
               </Button>
             </Note>
           )
         ) : (
           <DataTable
-            label="Processes"
+            label={tx('components', 'processes.title')}
             columns={columns}
             rows={rows}
             rowKey={(r) => r.key}
-            empty="No process matches."
+            empty={tx('components', 'processes.noMatch')}
             initialSort={{ id: 'CPU', desc: true }}
             framed={false}
             cards={false}
@@ -268,6 +287,7 @@ export function ProcessesSheet({ open, onOpenChange }: { open: boolean; onOpenCh
  * heading, or an outline button in a page card's.
  */
 export function ProcessesButton({ look }: { look: 'widget' | 'card' }): ReactElement {
+  const t = useT('components');
   const [open, setOpen] = useState(false);
   const show = (): void => {
     setOpen(true);
@@ -280,13 +300,13 @@ export function ProcessesButton({ look }: { look: 'widget' | 'card' }): ReactEle
           onClick={show}
           className="inline-flex min-h-6 cursor-pointer items-center gap-0.5 text-sm font-medium link"
         >
-          Processes
+          {t('processes.title')}
           <ChevronRightIcon className="size-4" aria-hidden="true" />
         </button>
       ) : (
         <Button type="button" variant="outline" size="sm" onClick={show}>
           <ListIcon aria-hidden />
-          Processes
+          {t('processes.title')}
         </Button>
       )}
       <ProcessesSheet open={open} onOpenChange={setOpen} />

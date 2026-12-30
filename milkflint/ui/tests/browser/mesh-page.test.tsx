@@ -28,6 +28,8 @@ const router = vi.hoisted(() => ({
   configs: new Map<string, Map<string, MockSection>>(),
   staged: new Map<string, Map<string, MockSection>>(),
   syncCount: 0,
+  syncFails: false,
+  liveBand: undefined as string | undefined,
 }));
 
 function paramStr(params: Record<string, unknown>, key: string, fallback = ''): string {
@@ -66,7 +68,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
       }
       if (key === 'milkflint.mesh.status') {
         const setup = router.configs.get('mesh11sd')?.get('setup');
-        const running = router.installed && setup?.['enabled'] === '1';
+        const running = router.installed && setup?.['enabled'] === '1' && !router.syncFails;
         return Promise.resolve(
           milkflintSchemas['milkflint.mesh'].status.reply.parse({
             installed: router.installed,
@@ -78,9 +80,9 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
               portal_detect: typeof setup?.['portal_detect'] === 'string' ? setup['portal_detect'] : '1',
               auto_config: typeof setup?.['auto_config'] === 'string' ? setup['auto_config'] : '0',
               mesh_id: typeof setup?.['auto_mesh_id'] === 'string' ? setup['auto_mesh_id'] : null,
-              band: typeof setup?.['auto_mesh_band'] === 'string' ? setup['auto_mesh_band'] : null,
+              band: router.liveBand ?? (typeof setup?.['auto_mesh_band'] === 'string' ? setup['auto_mesh_band'] : null),
               iface: running ? 'phy1-mesh0' : null,
-              channel: running ? '36' : null,
+              channel: running ? (router.liveBand === '2g' ? '6' : '36') : null,
               active_portal: null,
             },
             peers: router.peers,
@@ -91,7 +93,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
         router.syncCount++;
         const setup = router.configs.get('mesh11sd')?.get('setup');
         return Promise.resolve(
-          milkflintSchemas['milkflint.mesh'].sync.reply.parse({ synced: true, enabled: setup?.['enabled'] === '1' }),
+          milkflintSchemas['milkflint.mesh'].sync.reply.parse({ synced: !router.syncFails, enabled: setup?.['enabled'] === '1' }),
         );
       }
       return Promise.reject(new real.UbusError(object, method, real.UbusStatus.methodNotFound));
@@ -160,6 +162,8 @@ beforeEach(() => {
   router.wpadMesh = true;
   router.peers = [];
   router.syncCount = 0;
+  router.syncFails = false;
+  router.liveBand = undefined;
   router.configs = new Map([
     [
       'mesh11sd',
@@ -267,6 +271,7 @@ test('auto-config warns that it takes over the router’s Wi-Fi', async () => {
 
 test('renders live mesh peers and warns when full wpad is absent', async () => {
   router.wpadMesh = false;
+  router.liveBand = '2g';
   router.configs.get('mesh11sd')?.set('setup', {
     '.type': 'mesh11sd',
     '.name': 'setup',
@@ -290,6 +295,7 @@ test('renders live mesh peers and warns when full wpad is absent', async () => {
     },
   ];
   const screen = await openPage();
+  await expect.element(screen.getByText('2.4 GHz backhaul · channel 6')).toBeVisible();
   await expect.element(screen.getByText('Full wpad required for 802.11s mesh')).toBeVisible();
   await expect.element(screen.getByRole('cell', { name: '02:aa:bb:cc:dd:ee' }).first()).toBeVisible();
   await expect.element(screen.getByRole('cell', { name: '-58 dBm' })).toBeVisible();
@@ -300,4 +306,24 @@ test('shows Not in this firmware when mesh11sd is absent', async () => {
   router.installed = false;
   const screen = await openPage();
   await expect.element(screen.getByText('Not in this firmware')).toBeVisible();
+});
+
+test('the service can retry the saved settings without another configuration write', async () => {
+  router.syncFails = true;
+  const screen = await openPage();
+  await screen.getByRole('switch', { name: 'Enable 802.11s mesh' }).click();
+  await screen.getByLabelText('Mesh key').fill('studio-backhaul');
+  await screen.getByLabelText('Gate password').fill('super-secret-wifi');
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  const retry = screen.getByRole('button', { name: 'Try again' });
+  await expect.element(retry).toBeVisible();
+  await expect.element(screen.getByText('Stopped', { exact: true })).toBeVisible();
+  expect(router.syncCount).toBe(1);
+  const saved = router.configs;
+  router.syncFails = false;
+  await retry.click();
+  await expect.element(screen.getByText('Running', { exact: true })).toBeVisible();
+  expect(router.syncCount).toBe(2);
+  expect(router.configs).toBe(saved);
+  expect(retry.query()).toBeNull();
 });

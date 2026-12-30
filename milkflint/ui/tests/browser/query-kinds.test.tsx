@@ -10,8 +10,8 @@ import { cleanup } from 'vitest-browser-react';
 import { z } from 'zod';
 import { liveQuery, settingsQuery } from '@/lib/query/options';
 import { useLive } from '@/lib/query/use-live';
-import { login, logout } from '@/lib/session';
-import { call } from '@/lib/ubus';
+import { login, logout, signedIn } from '@/lib/session';
+import { call, getSessionId, NULL_SESSION, SessionExpiredError, UbusReplyError } from '@/lib/ubus';
 import { renderWithProviders } from './render';
 
 let seen: { at?: number | undefined; next?: number | undefined; data?: unknown; error?: unknown } = {};
@@ -203,10 +203,10 @@ test('three queries mounting together make one POST', async () => {
 
 const SESSION = 'a'.repeat(32);
 
-async function signIn(): Promise<void> {
+async function signIn(id = SESSION): Promise<void> {
   fakeUbus((object, method) =>
     object === 'session' && method === 'login'
-      ? { ubus_rpc_session: SESSION, data: { username: 'root' } }
+      ? { ubus_rpc_session: id, data: { username: 'root' } }
       : object === 'milkflint.adminpassword'
         ? { set: true }
         : { n: 1 },
@@ -221,6 +221,115 @@ test('logout empties the cache', async () => {
   expect(screen.client.getQueryCache().getAll().length).toBeGreaterThan(0);
   await logout();
   expect(screen.client.getQueryCache().getAll()).toHaveLength(0);
+});
+
+test('a session lost while reading the admin password status never becomes a saved login', async () => {
+  fakeUbus((object, method) =>
+    object === 'session' && method === 'login' ? { ubus_rpc_session: SESSION } : new Error('expired'),
+  );
+  await expect(login('root', 'secret')).rejects.toBeInstanceOf(SessionExpiredError);
+  expect(signedIn()).toBe(false);
+  expect(getSessionId()).toBe(NULL_SESSION);
+  expect(sessionStorage.getItem('milkflint.session')).toBeNull();
+});
+
+test('a router without password status can still sign in', async () => {
+  fakeUbus((object, method) => {
+    if (object === 'session' && method === 'login') return { ubus_rpc_session: SESSION };
+    if (object === 'milkflint.adminpassword') return new Error('not allowed');
+    return {};
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  await login('root', 'secret');
+  expect(signedIn()).toBe(true);
+  expect(getSessionId()).toBe(SESSION);
+  await logout();
+});
+
+test('the anonymous session id is never a successful login', async () => {
+  await expect(signIn(NULL_SESSION)).rejects.toBeInstanceOf(UbusReplyError);
+  expect(signedIn()).toBe(false);
+  expect(sessionStorage.getItem('milkflint.session')).toBeNull();
+});
+
+test.each([false, true])('a late login cannot replace a newer one (signed out again: %s)', async (signedOut) => {
+  const pending = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<number>();
+  vi.spyOn(window, 'fetch').mockImplementation((_input, init) => {
+    const [request] = z.array(rpcRequest).parse(JSON.parse(typeof init?.body === 'string' ? init.body : 'null'));
+    if (!request) throw new Error('missing login');
+    started.resolve(request.id);
+    return pending.promise;
+  });
+  const first = login('root', 'secret');
+  const id = await started.promise;
+  vi.restoreAllMocks();
+  const fresh = 'b'.repeat(32);
+  await signIn(fresh);
+  if (signedOut) await logout();
+  pending.resolve(Response.json([{ jsonrpc: '2.0', id, result: [0, { ubus_rpc_session: SESSION }] }]));
+  await expect(first).rejects.toBeInstanceOf(SessionExpiredError);
+  if (signedOut) {
+    expect(getSessionId()).toBe(NULL_SESSION);
+    expect(sessionStorage.getItem('milkflint.session')).toBeNull();
+  } else {
+    expect(getSessionId()).toBe(fresh);
+    expect(sessionStorage.getItem('milkflint.session')).toContain(fresh);
+    await logout();
+  }
+});
+
+test('a late password status cannot sign the user back in after logout', async () => {
+  const pending = Promise.withResolvers<Response>();
+  const checking = Promise.withResolvers<number>();
+  vi.spyOn(window, 'fetch').mockImplementation((input, init) => {
+    if (input !== '/ubus') return Promise.resolve(Response.json({}));
+    const [request] = z.array(rpcRequest).parse(JSON.parse(typeof init?.body === 'string' ? init.body : 'null'));
+    if (!request) throw new Error('missing login request');
+    if (request.params[1] === 'milkflint.adminpassword') {
+      checking.resolve(request.id);
+      return pending.promise;
+    }
+    const data = request.params[2] === 'login' ? { ubus_rpc_session: SESSION } : {};
+    return Promise.resolve(Response.json([{ jsonrpc: '2.0', id: request.id, result: [0, data] }]));
+  });
+  const signingIn = login('root', 'secret');
+  const id = await checking.promise;
+  await logout();
+  pending.resolve(Response.json([{ jsonrpc: '2.0', id, result: [0, { set: true }] }]));
+  await expect(signingIn).rejects.toBeInstanceOf(SessionExpiredError);
+  expect(signedIn()).toBe(false);
+  expect(getSessionId()).toBe(NULL_SESSION);
+  expect(sessionStorage.getItem('milkflint.session')).toBeNull();
+});
+
+test('a sign-out finishing late cannot clear the next login and its cached settings', async () => {
+  await signIn();
+  vi.restoreAllMocks();
+  const first = Promise.withResolvers<Response>();
+  const seen = Promise.withResolvers<number>();
+  vi.spyOn(window, 'fetch').mockImplementation((input, init) => {
+    if (input !== '/ubus') return Promise.resolve(Response.json({}));
+    const [request] = z.array(rpcRequest).parse(JSON.parse(typeof init?.body === 'string' ? init.body : 'null'));
+    if (!request) throw new Error('missing sign-out');
+    seen.resolve(request.id);
+    return first.promise;
+  });
+  const delayed = logout();
+  const id = await seen.promise;
+  vi.restoreAllMocks();
+  fakeUbus(() => ({}));
+  await logout();
+  vi.restoreAllMocks();
+  const fresh = 'b'.repeat(32);
+  await signIn(fresh);
+  const screen = await renderWithProviders(<Reader name="new" />);
+  await expect.element(screen.getByText('new 1')).toBeVisible();
+  first.resolve(Response.json([{ jsonrpc: '2.0', id, result: [0] }]));
+  await delayed;
+  expect(getSessionId()).toBe(fresh);
+  expect(screen.client.getQueryCache().getAll().length).toBeGreaterThan(0);
+  await logout();
 });
 
 test('session expiry empties the cache', async () => {

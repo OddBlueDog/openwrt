@@ -1,3 +1,6 @@
+import { priorityLabel } from './priority-labels';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { ArrowDownIcon, ChevronsDownUpIcon, ChevronsUpDownIcon, Gamepad2Icon, SearchIcon, XIcon } from 'lucide-react';
 import { memo, type ReactElement, useCallback, useMemo } from 'react';
 import { Button } from '@/components/ui/button';
@@ -17,7 +20,6 @@ import { ruleActivity } from './priority-history';
 import type { LanRead } from './priority-readings';
 import { ruleColumns, RuleRow, type RuleRowActions } from './priority-rule-row';
 
-const title = (s: string): string => s.slice(0, 1).toUpperCase() + s.slice(1);
 interface RulesProps {
   form: SettingsFormApi<PriorityForm>;
   rules: PriorityRule[];
@@ -198,10 +200,10 @@ export const Rules = memo(function Rules({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-x-3">
           <h2 tabIndex={-1} id={id + '-title'} className="text-base font-semibold">
-            Rules and exceptions
+            {tx('priorities', 'priorityRules.rulesAndExceptions')}
           </h2>
           <span className="text-xs text-muted-foreground tabular">
-            {rules.length} of {maxRules} rules
+            <T ns="priorities" k="priorityRules.ofRules" values={{ length: rules.length, maxRules }} />
           </span>
         </div>
         {rules.length > 0 && (
@@ -213,7 +215,7 @@ export const Rules = memo(function Rules({
               focusAfterRender(() => document.querySelector('#priority-details [role="tab"][aria-selected="true"]'));
             }}
           >
-            Priority details <ArrowDownIcon aria-hidden />
+            {tx('priorities', 'priorityOverview.priorityDetails')} <ArrowDownIcon aria-hidden />
           </Button>
         )}
       </div>
@@ -227,8 +229,8 @@ export const Rules = memo(function Rules({
             <Input
               type="search"
               ref={input}
-              aria-label="Search rules"
-              placeholder="Search by rule, device or port"
+              aria-label={tx('priorities', 'priorityRules.searchRules')}
+              placeholder={tx('priorities', 'priorityRules.searchByRuleDeviceOrPort')}
               className="px-9 [&::-webkit-search-cancel-button]:hidden"
               value={search}
               onChange={(e) => {
@@ -254,7 +256,7 @@ export const Rules = memo(function Rules({
             {search !== '' && (
               <Button
                 type="button"
-                aria-label="Clear search"
+                aria-label={tx('priorities', 'priorityRules.clearSearch')}
                 variant="ghost"
                 size="icon"
                 className="absolute top-0 right-0 text-muted-foreground"
@@ -275,14 +277,14 @@ export const Rules = memo(function Rules({
               setEditing(new Set());
             }}
           >
-            <SelectTrigger aria-label="Filter rules by priority" className="w-auto min-w-36">
+            <SelectTrigger aria-label={tx('priorities', 'priorityRules.filterRulesByPriority')} className="w-auto min-w-36">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All priorities</SelectItem>
+              <SelectItem value="all">{tx('priorities', 'priorityRules.allPriorities')}</SelectItem>
               {priorities.map((p) => (
                 <SelectItem value={p} key={p}>
-                  {title(p)}
+                  {priorityLabel(p)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -302,7 +304,7 @@ export const Rules = memo(function Rules({
               }}
             >
               {allOpen ? <ChevronsDownUpIcon aria-hidden /> : <ChevronsUpDownIcon aria-hidden />}
-              {allOpen ? 'Collapse all' : 'Expand all'}
+              {allOpen ? tx('priorities', 'priorityRules.collapseAll') : tx('priorities', 'priorityRules.expandAll')}
             </Button>
           )}
         </div>
@@ -317,7 +319,11 @@ export const Rules = memo(function Rules({
       {filtering && (
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
           <span role="status">
-            {rows.filter((r) => r.matches).length} of {rules.length} rules match
+            <T
+              ns="priorities"
+              k="priorityRules.ofRulesMatch"
+              values={{ value: rows.filter((r) => r.matches).length, length: rules.length }}
+            />
           </span>
           {hiddenError !== undefined && (
             <Button
@@ -330,21 +336,26 @@ export const Rules = memo(function Rules({
                 focusRule(hiddenError.i);
               }}
             >
-              Fix rule #{hiddenError.i + 1}
+              {tx('priorities', 'priorityRules.fixRule')}
+              {hiddenError.i + 1}
             </Button>
           )}
           <Button type="button" variant="link" className="text-xs" onClick={clear}>
-            Clear filters
+            {tx('priorities', 'priorityRules.clearFilters')}
           </Button>
         </div>
       )}
       {rules.length === 0 || visible.length === 0 ? (
         <div className="flex flex-wrap items-baseline gap-x-2 border-y py-4">
-          <p className="font-medium">{rules.length === 0 ? 'No custom rules yet' : 'No matching rules'}</p>
+          <p className="font-medium">
+            {rules.length === 0
+              ? tx('priorities', 'priorityRules.noCustomRulesYet')
+              : tx('priorities', 'priorityRules.noMatchingRules')}
+          </p>
           <p className="text-xs text-muted-foreground">
             {rules.length === 0
-              ? 'Start with Find traffic, a preset or Add rule.'
-              : 'Try a device name, an address or a port number.'}
+              ? tx('priorities', 'priorityRules.startWithFindTrafficAPresetOr')
+              : tx('priorities', 'priorityRules.tryADeviceNameAnAddressOr')}
           </p>
         </div>
       ) : (
@@ -356,15 +367,15 @@ export const Rules = memo(function Rules({
             <div className={cn('grid min-w-0 flex-1 items-center', ruleColumns)}>
               <span />
               <span className="text-center">#</span>
-              <span>Rule</span>
-              <span>Source</span>
-              <span>Traffic</span>
-              <span>Priority</span>
-              <span className="text-right">Outgoing matches</span>
+              <span>{tx('priorities', 'priorityActivity.rule')}</span>
+              <span>{tx('priorities', 'priorityCheck.source')}</span>
+              <span>{tx('priorities', 'priorityRules.traffic')}</span>
+              <span>{tx('priorities', 'priorityOrder.priority2')}</span>
+              <span className="text-right">{tx('priorities', 'priorityRules.outgoingMatches')}</span>
             </div>
-            <span className="w-12 text-center">Enabled</span>
+            <span className="w-12 text-center">{tx('priorities', 'priorityMatch.enabled')}</span>
           </div>
-          <ol aria-label="Priority rules" className="min-w-0 divide-y">
+          <ol aria-label={tx('priorities', 'page.priorityRules')} className="min-w-0 divide-y">
             {visible.map((row) => {
               const { rule, i } = row;
               const blockers = blocked.get(i);
@@ -389,7 +400,7 @@ export const Rules = memo(function Rules({
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
-        <span>First matching override wins. Main LAN presets run last.</span>
+        <span>{tx('priorities', 'priorityRules.firstMatchingOverrideWinsMainLANPresets')}</span>
         <Button
           type="button"
           size="sm"
@@ -401,7 +412,7 @@ export const Rules = memo(function Rules({
           }}
         >
           <Gamepad2Icon aria-hidden />
-          Add Bedrock preset
+          {tx('priorities', 'priorityRules.addBedrockPreset')}
         </Button>
       </div>
     </section>

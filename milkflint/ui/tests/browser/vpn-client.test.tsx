@@ -15,7 +15,7 @@
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { page, userEvent } from 'vitest/browser';
+import { page, userEvent, type Locator } from 'vitest/browser';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { loadClient } from '@/features/vpn-client/api';
@@ -48,6 +48,7 @@ const fx = vi.hoisted(() => ({
   extra: [] as Held[],
   /** the firmware has OpenVPN (milkflint.openvpn status, the openvpn config) */
   ovpn: false,
+  awg: false,
   /** what milkflint.openvpn client_import answers */
   imported: undefined as Record<string, unknown> | undefined,
   /** the next uci apply fails */
@@ -122,6 +123,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
         if (CONFIGS.includes(config) && raw !== undefined) raw = replay(withHeld(raw, config), config);
       }
       if (object === 'uci' && method === 'changes') raw = { changes: {} };
+      if (object === 'milkflint.vpn' && method === 'status' && fx.awg) raw = { ...(raw as object), amneziawg: true };
       if (object === 'milkflint.vpn' && method === 'status' && fx.nftset) raw = { ...(raw as object), nftset: true };
       // no /etc/config/openvpn: rpcd's answer for a config that isn't there
       if (raw === undefined && object === 'uci' && method === 'get' && params['config'] === 'openvpn')
@@ -149,6 +151,7 @@ beforeEach(() => {
   fx.held = [];
   fx.extra = [];
   fx.ovpn = false;
+  fx.awg = false;
   fx.imported = undefined;
   fx.failApply = false;
   fx.nftset = false;
@@ -992,4 +995,61 @@ test('while the page reloads after a Save, its buttons and fields take no new ed
   await vi.waitFor(() => {
     expect(fieldset()?.disabled).toBe(false);
   });
+});
+const OBFUSCATED = CONF.replace(
+  '[Interface]',
+  '[Interface]\nJc=6\nJmin=8\nJmax=80\nS1=45\nS2=26\nH1=100\nH2=200\nH3=300\nH4=400',
+);
+
+test('the WireGuard card says AmneziaWG files work too, on a firmware that has it', async () => {
+  fx.ovpn = true;
+  const cards = async (): Promise<Locator> => {
+    const screen = await drawPage();
+    await screen.getByRole('button', { name: 'Add a tunnel' }).click();
+    return screen.getByRole('dialog', { name: 'Add a tunnel' });
+  };
+  let sheet = await cards();
+  await expect.element(sheet.getByText(/Most VPN providers offer it/)).toBeVisible();
+  expect(sheet.getByText(/AmneziaWG/).elements()).toHaveLength(0);
+  await cleanup();
+  fx.awg = true;
+  sheet = await cards();
+  await expect.element(sheet.getByText(/AmneziaWG files work too/)).toBeVisible();
+  // once, not again under the cards
+  expect(sheet.getByText(/AmneziaWG/).elements()).toHaveLength(1);
+});
+
+test('AmneziaWG is detected from the provider file and applied as its own protocol', async () => {
+  fx.awg = true;
+  const screen = await drawPage();
+  await screen.getByRole('button', { name: 'Add a tunnel' }).click();
+  const sheet = screen.getByRole('dialog', { name: 'Add a tunnel' });
+  await expect.element(sheet.getByText(/AmneziaWG profiles are detected/)).toBeVisible();
+  const field = sheet.getByRole('textbox', { name: 'The WireGuard config' });
+  await field.fill(OBFUSCATED.replace('H4=400', 'H4=300'));
+  await sheet.getByRole('button', { name: 'Read it in' }).click();
+  await expect.element(sheet.getByText(/AmneziaWG parameters are incomplete/)).toBeVisible();
+  expect(staged()).toEqual([]);
+  await field.fill(OBFUSCATED);
+  await sheet.getByRole('button', { name: 'Read it in' }).click();
+  await sheet.getByText('AmneziaWG parameters').click();
+  await expect.element(sheet.getByText(/H3 = 300/)).toBeVisible();
+  await sheet.getByRole('button', { name: 'Add tunnel' }).click();
+  await vi.waitFor(() => {
+    expect(applies()).toHaveLength(1);
+  });
+  const iface = forSection('network', 'wg_out').find((c) => c.method === 'add');
+  expect(iface?.params['values']).toMatchObject({ proto: 'amneziawg', awg_jc: '6', awg_h3: '300', awg_s2: '26' });
+  await expect.element(screen.getByText(/AmneziaWG ·/).first()).toBeVisible();
+});
+
+test('the same file on firmware without AmneziaWG is never downgraded to plain WireGuard', async () => {
+  const screen = await drawPage();
+  await screen.getByRole('button', { name: 'Add a tunnel' }).click();
+  const sheet = screen.getByRole('dialog', { name: 'Add a tunnel' });
+  await sheet.getByRole('textbox', { name: 'The WireGuard config' }).fill(OBFUSCATED);
+  await sheet.getByRole('button', { name: 'Read it in' }).click();
+  await expect.element(sheet.getByText(/firmware does not include AmneziaWG/)).toBeVisible();
+  await expect.element(sheet.getByRole('button', { name: 'Add tunnel' })).toBeDisabled();
+  expect(staged()).toEqual([]);
 });

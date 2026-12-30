@@ -1,9 +1,12 @@
+import { tx } from '@/i18n/core';
 // The Smart Queue page's settings, read from sqm's queue for the internet
 // port, and the UCI changes a save makes. Only what changed is written: a
 // setting left as it was keeps what the router has, set in LuCI or not.
 import { z } from 'zod';
 import type { NetworkInterface } from '@/lib/api/network';
 import { bool, type Change, list, type Section, sectionChanges, str } from '@/lib/api/uci';
+import { activeZone } from '@/lib/api/zones';
+import { type Priority, savedPriority } from '@/lib/steering-priority';
 import { isDeviceShaper } from '../speed-limit';
 import { isVpnShaper } from '../vpn-client/sections';
 import { isSubnetShaper } from '../wifi-guest/guest';
@@ -14,6 +17,7 @@ import { cakeRttMs, cakeTargetMs, GSO, optValue, takesWhole, type Whole, wholeOf
 import { type MultiQueue, multiQueueOf, multiQueueValue, usesMultiQueue } from './multi-queue';
 import { manageQueue, type Priorities, prioritiesFor, type QueueEdits } from './managed';
 import { rttOf, rttOptions, rwndTooHigh } from './rtt';
+import { type VaryingErrors, varyingChanges, varyingErrors, varyingFields, varyingOf } from './varying';
 
 // Link-layer presets: how much each packet grows on the wire, so CAKE's
 // shaping matches what the line really carries. mpu (sqm's tcMPU) is the
@@ -37,17 +41,55 @@ export interface LinkPresetDef {
   ptm?: boolean;
 }
 export const linkPresets = {
-  none: { label: 'No compensation', linklayer: 'none', overhead: '0' },
-  ethernet: { label: 'Fibre / Ethernet', linklayer: 'ethernet', overhead: '44', pppoe: '52', mpu: '84' },
-  docsis: { label: 'Cable (DOCSIS)', linklayer: 'ethernet', overhead: '18', pppoe: '26', mpu: '64' },
-  vdsl: { label: 'VDSL2 (PTM)', linklayer: 'ethernet', overhead: '34', mpu: '68', ptm: true },
-  adsl: { label: 'ADSL (ATM)', linklayer: 'atm', overhead: '44' },
+  none: {
+    get label(): string {
+      return tx('sqm', 'link.preset.none');
+    },
+    linklayer: 'none',
+    overhead: '0',
+  },
+  ethernet: {
+    get label(): string {
+      return tx('sqm', 'link.preset.ethernet');
+    },
+    linklayer: 'ethernet',
+    overhead: '44',
+    pppoe: '52',
+    mpu: '84',
+  },
+  docsis: {
+    get label(): string {
+      return tx('sqm', 'link.preset.docsis');
+    },
+    linklayer: 'ethernet',
+    overhead: '18',
+    pppoe: '26',
+    mpu: '64',
+  },
+  vdsl: {
+    get label(): string {
+      return tx('sqm', 'link.preset.vdsl');
+    },
+    linklayer: 'ethernet',
+    overhead: '34',
+    mpu: '68',
+    ptm: true,
+  },
+  adsl: {
+    get label(): string {
+      return tx('sqm', 'link.preset.adsl');
+    },
+    linklayer: 'atm',
+    overhead: '44',
+  },
 } satisfies Record<string, LinkPresetDef>;
 export type LinkPreset = keyof typeof linkPresets;
 
 /** netifd's device for a PPPoE interface's session: pppoe-wan for wan */
 export function pppoeDevice(iface: string): string {
-  return `pppoe-${iface}`;
+  // The session and its download shaper (ifb4 + session) must each
+  // keep the port number within the kernel's 15-byte limit.
+  return `pppoe-${iface.replace(/^mfwan_lan(\d+)$/, 'mf$1')}`;
 }
 
 /** A PPPoE session's own device, where CAKE sees the IP packets inside it. */
@@ -88,8 +130,18 @@ export interface LinkMatch {
 // either way. Other values (LuCI) show as Custom. Set in both directions'
 // opts.
 export const latencyTargets = {
-  standard: { label: 'Standard (100 ms)', rtt: undefined },
-  low: { label: 'Low (50 ms)', rtt: '50ms' },
+  standard: {
+    get label(): string {
+      return tx('sqm', 'latency.target.standard');
+    },
+    rtt: undefined,
+  },
+  low: {
+    get label(): string {
+      return tx('sqm', 'latency.target.low');
+    },
+    rtt: '50ms',
+  },
 } as const;
 export type LatencyTarget = keyof typeof latencyTargets;
 // rtt, and CAKE's named rtt presets
@@ -142,10 +194,13 @@ export function vpnMemlimit(uploadKbit: number, rttMs = 100): number | undefined
 
 // CAKE keywords this page manages in SQM's extra options for each direction
 // (iqdisc_opts, eqdisc_opts); any others, set in LuCI, are kept. Fair share
-// per device on writes its recipe, and off takes the whole of it out again:
-// left behind, the download's ingress mode would go on charging its drops to
-// the shaper with no per-device fairness to show for it.
-const FAIR_INGRESS = ['nat', 'dual-dsthost', 'ingress'];
+// per device on writes its recipe, and off takes the whole of it out again.
+// CAKE's ingress mode isn't in the recipe: with it, a connection that probes
+// for more speed (BBR) keeps a longer queue. It's the Advanced sheet's to turn
+// on, and turning Fair share on leaves it as it is there. But older versions'
+// recipe had it, so off takes it out too.
+const FAIR_INGRESS = ['nat', 'dual-dsthost'];
+const FAIR_INGRESS_OFF = [...FAIR_INGRESS, 'ingress'];
 const FAIR_EGRESS = ['nat', 'dual-srchost'];
 // Whether CAKE takes GRO packets whole (no-split-gso) goes with the speed,
 // unless Performance Tuning sets it (milkflint.gro.whole): ./gso.ts.
@@ -171,6 +226,7 @@ const sqmFields = z.object({
   rttTrack: z.boolean(),
   /** needs rttTrack: the queue each download may keep, 'auto' or ms; '' off (milkflint.cake.rwnd_clamp) */
   rwndClamp: z.string(),
+  ...varyingFields,
 });
 
 export type SqmForm = z.infer<typeof sqmFields>;
@@ -214,6 +270,8 @@ export interface SqmData {
   mpu: string | undefined;
   /** whether CAKE takes GRO packets whole: Performance Tuning's choice, or what the queue does when LuCI changed it (./gso.ts) */
   whole: Whole;
+  /** Performance Tuning's priority: the automatic choices' thresholds go with it (@/lib/steering-priority) */
+  priority: Priority;
 }
 
 /** The preset a queue on this device has, or the one it's near. */
@@ -284,6 +342,7 @@ export interface SqmSources {
 export interface NetIf extends Pick<NetworkInterface, 'ipv4-address' | 'ipv6-address' | 'ipv6-prefix-assignment'> {
   interface: string;
   proto: string;
+  up?: boolean;
   device?: string | undefined;
   l3_device?: string | undefined;
 }
@@ -311,13 +370,16 @@ export function rttWan(firewall: readonly Section[], network: { config: Section[
   const add = (set: Set<string>, d: string | undefined): void => {
     if (d !== undefined && /^[^\s/:,@][^\s/:,]{0,14}$/.test(d) && d !== '.' && d !== '..') set.add(d);
   };
-  for (const zone of firewall.filter((s) => s['.type'] === 'zone' && str(s, 'name') === 'wan')) {
+  for (const zone of firewall.filter((s) => activeZone(s) && str(s, 'name') === 'wan')) {
     for (const net of list(zone, 'network')) {
       const config = network.config.find((s) => s['.type'] === 'interface' && s['.name'] === net);
       const now = network.interfaces.find((i) => i.interface === net);
       const proto = str(config, 'proto') ?? now?.proto;
       if (proto === 'pppoe' || proto === 'pppoa') {
-        devices.add(`${proto}-${net}`);
+        add(
+          devices,
+          [now?.l3_device, str(config, 'pppname')].find((d) => d !== undefined && d !== '') ?? `${proto}-${net}`.slice(0, 15),
+        );
         add(ports, str(config, 'device'));
         add(ports, now?.device);
         continue;
@@ -347,6 +409,7 @@ export function sqmData(sources: SqmSources): SqmData {
   const queue = internetQueue(sqm);
   const defaults = firewall.find((s) => s['.type'] === 'defaults');
   const cake = milkflint?.find((s) => s['.name'] === 'cake');
+  const priority = savedPriority(milkflint);
   // PPPoE's session device is there only while it's connected
   const wanSession = wanProto !== 'pppoe' ? undefined : isPppoeDevice(wanDevice) ? wanDevice : pppoeDevice('wan');
   const wan = wanSession ?? wanDevice;
@@ -379,15 +442,17 @@ export function sqmData(sources: SqmSources): SqmData {
       queue === undefined ? undefined : bool(queue, 'use_mq'),
       Number(str(queue, 'download') ?? '0'),
       pppoe !== undefined,
+      priority,
     ),
     restoreDscp: str(cake, 'dscp_restore') === '1',
     offloadOff: false,
     ...rttOf(str(cake, 'rtt_track'), str(cake, 'rwnd_clamp')),
+    ...varyingOf(queue),
   };
   return {
     form,
     priorities: prioritiesFor(sqm, milkflint, sqm?.filter(isLineQueue) ?? []),
-    loadIssue: milkflint === undefined ? 'Couldn’t read the saved MilkFlint settings. Reload before making changes.' : undefined,
+    loadIssue: milkflint === undefined ? tx('sqm', 'model.couldntReadTheSavedMilkFlintSettingsReload') : undefined,
     // not the VPN's tunnel nor a guest network's: a queue there is theirs; nor a device's speed limit's ifb
     devices: devices.filter(
       (d) =>
@@ -424,7 +489,9 @@ export function sqmData(sources: SqmSources): SqmData {
       ),
       queue === undefined ? null : str(queue, 'iqdisc_opts'),
       Number(str(queue, 'download') ?? '0'),
+      priority,
     ),
+    priority,
     milkflint: milkflint ?? [],
     squash: { squash_dscp: str(queue, 'squash_dscp'), squash_ingress: str(queue, 'squash_ingress') },
   };
@@ -443,7 +510,7 @@ export function downloadTargetMs(latency: SqmForm['latency'], iqdiscOpts: string
   return cakeTargetMs((RTT_PRESETS as readonly string[]).includes(rtt) ? rtt : `rtt ${rtt}`);
 }
 
-export type SqmErrors = Partial<Record<'downloadMbit' | 'uploadMbit' | 'multiQueue' | 'rwndClamp', string>>;
+export type SqmErrors = Partial<Record<'downloadMbit' | 'uploadMbit' | 'multiQueue' | 'rwndClamp', string>> & VaryingErrors;
 
 /** The page's form and its checks, which need the queue as saved (`data`). */
 export function sqmFormSchema(data: SqmData): z.ZodType<SqmForm, SqmForm> {
@@ -455,19 +522,18 @@ export function sqmFormSchema(data: SqmData): z.ZodType<SqmForm, SqmForm> {
       // and the automatic choices go with the speed.
       if (!f.enabled && f.section !== undefined && kbit(f[key]) === kbit(data.form[key])) continue;
       const v = Number(f[key]);
-      if (!Number.isFinite(v) || v <= 0) e[key] = 'Enter your line speed in Mbit/s, e.g. 450.';
-      else if (kbit(f[key]) < 1) e[key] = 'Too slow to shape: at least 0.001 Mbit/s.';
-      else if (v > 10_000) e[key] = 'That’s more than 10 Gbit/s.';
+      if (!Number.isFinite(v) || v <= 0) e[key] = tx('sqm', 'speed.error.missing');
+      else if (kbit(f[key]) < 1) e[key] = tx('sqm', 'speed.error.tooSlow');
+      else if (v > 10_000) e[key] = tx('sqm', 'speed.error.tooFast');
     }
     // the kernel refuses a multi-queue CAKE that estimates the line's speed,
     // and the download then goes unshaped
     if (
       f.enabled &&
-      usesMultiQueue(kbit(f.downloadMbit), f.multiQueue, data.pppoe !== undefined) &&
+      usesMultiQueue(kbit(f.downloadMbit), f.multiQueue, data.pppoe !== undefined, data.priority) &&
       words(data.iqdiscOpts).includes('autorate-ingress')
     ) {
-      e.multiQueue =
-        'Multi-queue CAKE can’t adapt to the line’s speed (autorate-ingress, in Advanced): turn one of them off, or downloads go unshaped.';
+      e.multiQueue = tx('sqm', 'model.multiQueueCAKECantAdaptToThe');
     }
     // an allowance works only below the download's latency target: one chosen
     // now, or a latency target changed under it; one saved so before (by hand)
@@ -477,6 +543,7 @@ export function sqmFormSchema(data: SqmData): z.ZodType<SqmForm, SqmForm> {
       const tooHigh = rwndTooHigh(f.rwndClamp, downloadTargetMs(f.latency, data.iqdiscOpts));
       if (tooHigh !== undefined) e.rwndClamp = tooHigh;
     }
+    Object.assign(e, varyingErrors(f, was));
     for (const [path, message] of Object.entries(e)) ctx.addIssue({ code: 'custom', path: [path], message });
   });
 }
@@ -516,8 +583,8 @@ export function toChanges(f: SqmForm, data: SqmData): Change[] {
   }
   // Automatic's threshold goes with the line: PPPoE or not (./multi-queue.ts)
   const pppoeLine = data.pppoe !== undefined;
-  const multiQueue = usesMultiQueue(download, f.multiQueue, pppoeLine);
-  if (changed('multiQueue') || multiQueue !== usesMultiQueue(wasDownload, f.multiQueue, pppoeLine))
+  const multiQueue = usesMultiQueue(download, f.multiQueue, pppoeLine, data.priority);
+  if (changed('multiQueue') || multiQueue !== usesMultiQueue(wasDownload, f.multiQueue, pppoeLine, data.priority))
     values['use_mq'] = multiQueue ? '1' : '0';
   // the upload stays one CAKE, as the hint says (./multi-queue.ts): first
   // boot set use_mq_egress on the queues it found, and where it's unset
@@ -557,7 +624,7 @@ export function toChanges(f: SqmForm, data: SqmData): Change[] {
     both(RTT, rtt === undefined ? [] : ['rtt', rtt]);
   }
   if (changed('perDevice')) {
-    iq.managed.push(...FAIR_INGRESS);
+    iq.managed.push(...(f.perDevice ? FAIR_INGRESS : FAIR_INGRESS_OFF));
     eq.managed.push(...FAIR_EGRESS);
     if (f.perDevice) {
       iq.wanted.push(...FAIR_INGRESS);
@@ -566,8 +633,11 @@ export function toChanges(f: SqmForm, data: SqmData): Change[] {
   }
   // CAKE taking GRO packets whole: when the speed change changes what the
   // choice gives, and the download's opts don't already say so
-  const whole = takesWhole(download, data.whole);
-  if ((isNew || whole !== takesWhole(wasDownload, data.whole)) && whole !== words(data.iqdiscOpts).includes('no-split-gso')) {
+  const whole = takesWhole(download, data.whole, data.priority);
+  if (
+    (isNew || whole !== takesWhole(wasDownload, data.whole, data.priority)) &&
+    whole !== words(data.iqdiscOpts).includes('no-split-gso')
+  ) {
     iq.managed.push(...GSO);
     if (whole) iq.wanted.push('no-split-gso');
   }
@@ -636,6 +706,7 @@ export function toChanges(f: SqmForm, data: SqmData): Change[] {
   const changes: Change[] = [];
   if (isNew) changes.push({ op: 'add', config: 'sqm', type: 'queue', name: 'wan', values });
   else changes.push(...queueChanges(f.section, edits));
+  changes.push(...varyingChanges(f, was, f.section ?? 'wan', isNew));
   changes.push(...sectionChanges('milkflint', data.milkflint, 'priorities', managed));
   changes.push(...sectionChanges('milkflint', data.milkflint, 'cake', cake));
   if (f.offloadOff) changes.push(...hardwareOffloadOff(data));
@@ -654,7 +725,7 @@ export function queueChanges(name: string | undefined, { values, unset }: QueueE
 /** The queue's own multi-queue, changed on its own by another page. */
 export function multiQueueEdits(data: SqmData, { values, cake }: QueueEdits, choice: MultiQueue): void {
   const download = kbit(data.form.downloadMbit);
-  values['use_mq'] = usesMultiQueue(download, choice, data.pppoe !== undefined) ? '1' : '0';
+  values['use_mq'] = usesMultiQueue(download, choice, data.pppoe !== undefined, data.priority) ? '1' : '0';
   cake['multi_queue'] = multiQueueValue(choice);
 }
 

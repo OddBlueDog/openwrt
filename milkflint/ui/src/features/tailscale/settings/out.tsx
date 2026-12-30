@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The settings of the blocks that let home out: which networks, whose
 // addresses other sites see, and which exit node.
 import { type ReactElement, useId } from 'react';
@@ -43,7 +44,7 @@ function Toggle({
 export function ReachSettings({ form, data, errors, set }: PartProps): ReactElement {
   return (
     <NetworkPicks
-      label="Who can reach it"
+      label={tx('tailscale', 'out.whoCanReachIt')}
       networks={data.networks}
       value={form.reachNets}
       error={errors['reachNets']}
@@ -57,8 +58,8 @@ export function ReachSettings({ form, data, errors, set }: PartProps): ReactElem
 export function RoutesSettings({ form, errors, set }: PartProps): ReactElement {
   return (
     <Toggle
-      label="Show devices’ own addresses"
-      text="Other sites see which device at home is asking, rather than this router. The other site’s router has to accept this home’s networks for replies to find their way back, so share them too."
+      label={tx('tailscale', 'out.showDevicesOwnAddresses')}
+      text={tx('tailscale', 'out.textOtherSitesSee')}
       option={uciOption('keepAddresses')}
       checked={form.keepAddresses}
       error={errors['keepAddresses']}
@@ -72,7 +73,8 @@ export function RoutesSettings({ form, errors, set }: PartProps): ReactElement {
 /** An exit node in the list: its name, and where it is for a VPN provider's. */
 function nodeLabel(n: ExitNode): string {
   const place = [n.city, n.country].filter((x) => x !== null).join(', ');
-  return `${place === '' ? n.name : place}${n.online ? '' : ' (offline)'}`;
+  const name = place === '' ? n.name : place;
+  return n.online ? name : tx('tailscale', 'out.offline', { place: name });
 }
 
 export function ExitSettings({ form, data, status, errors, set }: PartProps): ReactElement {
@@ -80,7 +82,7 @@ export function ExitSettings({ form, data, status, errors, set }: PartProps): Re
   const nodes = useLive({ ...tailscaleQueries.exitNodes(), enabled: status?.state === 'running' }).data;
   const known = form.exitNode === '' || form.exitNode === AUTO || nodes?.some((n) => n.address === form.exitNode) === true;
   const options = [
-    { value: AUTO, label: 'The best one, as Tailscale picks' },
+    { value: AUTO, label: tx('tailscale', 'out.theBestOneAsTailscalePicks') },
     // the one in use stays in the list while the tailnet doesn't offer it
     ...(known ? [] : [{ value: form.exitNode, label: form.exitName === '' ? form.exitNode : form.exitName }]),
     ...(nodes ?? []).map((n) => ({ value: n.address, label: nodeLabel(n), keywords: `${n.name} ${n.address}` })),
@@ -89,13 +91,13 @@ export function ExitSettings({ form, data, status, errors, set }: PartProps): Re
     <>
       <div className="flex flex-col gap-1.5">
         <label htmlFor={id} className="text-sm font-medium">
-          Exit node
+          {tx('tailscale', 'devices.exitNode')}
         </label>
         <SearchSelect
           id={id}
           options={options}
           value={form.exitNode}
-          placeholder="Choose a device"
+          placeholder={tx('tailscale', 'out.chooseADevice')}
           onChange={(exitNode) => {
             const node = nodes?.find((n) => n.address === exitNode);
             set({ exitNode, exitName: node?.name ?? '' });
@@ -107,13 +109,11 @@ export function ExitSettings({ form, data, status, errors, set }: PartProps): Re
           </p>
         )}
         {nodes?.length === 0 && (
-          <p className="text-xs text-muted-foreground">
-            No device offers to be one yet. In its Tailscale app, choose “Run as exit node”, then approve it.
-          </p>
+          <p className="text-xs text-muted-foreground">{tx('tailscale', 'out.noDeviceOffersToBeOneYet')}</p>
         )}
       </div>
       <NetworkPicks
-        label="Whose internet goes through it"
+        label={tx('tailscale', 'out.whoseInternetGoesThroughIt')}
         networks={data.networks}
         value={form.exitNets}
         error={errors['exitNets']}
@@ -122,8 +122,8 @@ export function ExitSettings({ form, data, status, errors, set }: PartProps): Re
         }}
       />
       <Toggle
-        label="Kill switch"
-        text="While Tailscale isn’t connected, those networks have no internet, rather than going out by your own connection. While only the exit node is away, nothing gets out either way."
+        label={tx('tailscale', 'out.killSwitch')}
+        text={tx('tailscale', 'out.textWhileTailscaleIsn')}
         option={uciOption('killSwitch')}
         checked={form.killSwitch}
         onChange={(killSwitch) => {
@@ -131,8 +131,8 @@ export function ExitSettings({ form, data, status, errors, set }: PartProps): Re
         }}
       />
       <Toggle
-        label="The router’s own traffic too"
-        text="The router’s own traffic, DNS lookups among it, goes through the exit node. Off, websites’ names are still looked up over your own connection."
+        label={tx('tailscale', 'out.theRoutersOwnTrafficToo')}
+        text={tx('tailscale', 'out.textTheRouterS')}
         option={uciOption('exitRouter')}
         checked={form.exitRouter}
         onChange={(exitRouter) => {

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the Processes page and sheet read and write (see ARCHITECTURE.md).
 // Both share the single ['processes', 'list'] cache key so the router's
 // milkflint.processes method is never polled twice.
@@ -30,7 +31,7 @@ export function useSendProcessSignal(): UseMutationResult<void, Error, SignalReq
   return useMutation({
     mutationFn: async ({ pid, signal, start }) => {
       const res = await sendProcessSignal(pid, signal, start);
-      if (!res.ok) throw new Error(res.error ?? 'Couldn’t deliver the signal to that process.');
+      if (!res.ok) throw new Error(res.error ?? tx('processes', 'queries.couldntDeliverTheSignalToThatProcess'));
     },
     onSuccess: () => {
       window.setTimeout(() => {

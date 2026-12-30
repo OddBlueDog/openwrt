@@ -1,0 +1,18 @@
+{
+  "choose.title": "Idioma deste roteador",
+  "choose.description": "Todos os dispositivos que abrem estas páginas mostram o idioma escolhido aqui. Em “Automático”, cada dispositivo mostra o idioma do próprio navegador, se for um destes.",
+  "choose.label": "Idioma",
+  "auto.label": "Automático",
+  "auto.hint": "O idioma do navegador de cada dispositivo. Neste dispositivo: {name}.",
+  "partial": "{share, number, percent} traduzido. O restante aparece em inglês.",
+  "luci.title": "LuCI",
+  "luci.description": "As configurações avançadas do LuCI usam este idioma quando o LuCI o tem. Os idiomas do LuCI vêm em pacotes, adicionados com o gerenciador de pacotes.",
+  "luci.following": "O LuCI está em {name}.",
+  "luci.auto": "O LuCI usa o idioma de cada navegador, conforme os pacotes disponíveis: {list}.",
+  "luci.autoNone": "O LuCI não tem pacotes de idioma, então aparece em inglês.",
+  "luci.missing": "O LuCI não tem o pacote de {name}, então aparece em inglês. Para adicioná-lo, execute <code>apk update && apk add luci-i18n-base-{pack}</code> no roteador e escolha {name} aqui de novo.",
+  "luci.none": "O LuCI não tem tradução para {name}, então aparece em inglês.",
+  "about.title": "Sobre as traduções",
+  "about.body": "A interface original está em inglês. Usamos inteligência artificial e tradução automática para preparar os outros idiomas. Se você notar um erro, correções são bem-vindas. O que ainda não foi traduzido aparece em inglês.",
+  "error.notSaved": "O roteador não salvou o idioma ({error})."
+}

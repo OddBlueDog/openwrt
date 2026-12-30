@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Home's own reads: what its widgets show that no page reads the same way.
 // The queries over them are in queries.ts.
 import { getHostHints, hintName } from '@/lib/api/network';
@@ -67,7 +68,10 @@ export async function ovpnServer(): Promise<OvpnServer> {
     on: server !== undefined && (bool(server, 'enabled') || bool(server, 'enable')),
     devices: sections
       .filter((s) => s['.type'] === OVPN_DEVICE_TYPE && str(s, 'server') === OVPN && bool(s, 'enabled', true))
-      .map((s) => ({ section: s['.name'], name: str(s, 'name') ?? `Device ${str(s, 'ip') ?? ''}`.trim() })),
+      .map((s) => ({
+        section: s['.name'],
+        name: str(s, 'name') ?? tx('dashboard', 'reads.device', { value: str(s, 'ip') ?? '' }).trim(),
+      })),
   };
 }
 
@@ -105,7 +109,10 @@ export async function vpnTunnels(): Promise<VpnTunnel[]> {
       return {
         name,
         kind,
-        label: str(meta, 'label') ?? server ?? (kind === 'openvpn' ? 'OpenVPN tunnel' : 'WireGuard tunnel'),
+        label:
+          str(meta, 'label') ??
+          server ??
+          (kind === 'openvpn' ? tx('dashboard', 'reads.openVPNTunnel') : tx('dashboard', 'reads.wireGuardTunnel')),
         server,
       };
     });

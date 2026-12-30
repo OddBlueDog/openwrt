@@ -77,7 +77,7 @@ function Page({ first }: { first: OwnList[] }): ReactElement {
   });
   return (
     <>
-      <Lists form={settings.form} catalog={catalog} status={undefined} />
+      <Lists form={settings.form} catalog={catalog} status={undefined} theirs={new Map()} />
       <FormSaveBar settings={settings} busy={false} />
     </>
   );

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // A band's card on Networks & radios, the whole band in one place: whether
 // it's on air and how it's doing now, its network (name, security, password,
 // the QR code to join it), then its radio (radio-card.tsx).
@@ -5,7 +7,7 @@ import { pageLink } from '@/lib/router';
 import { Link } from '@tanstack/react-router';
 import { ArrowDownIcon, ArrowUpIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useState } from 'react';
-import { SNR_HINT } from '@/components/charts/signal-bars';
+import { snrHint } from '@/lib/snr';
 import { TimeChart } from '@/components/charts/time-chart';
 import { Field } from '@/components/field';
 import { QrCode } from '@/components/qr-code';
@@ -19,7 +21,7 @@ import { wifiQrText } from '@/lib/qr';
 import { cn } from '@/lib/utils';
 import { explain } from '@/components/explain';
 import { channelLabel, LIVE_POLL_MS, LIVE_WINDOW_S, type LiveBand, modeLabel } from './live';
-import { bandLabel, cipherFits, networkErrors, type RadioForm, type RadioOptions } from './model';
+import { bandLabel, cipherAfter, networkErrors, type RadioForm, type RadioOptions } from './model';
 import { SecurityFields } from './security-fields';
 import type { RegRule } from '@/lib/api/wireless';
 import { RadioFields } from './radio-card';
@@ -32,14 +34,14 @@ function StatusBadge({ live }: { live: LiveBand | undefined }): ReactElement | n
   if (live === undefined) return null;
   switch (live.state) {
     case 'online':
-      return <Badge variant="success">Online</Badge>;
+      return <Badge variant="success">{tx('wifi', 'status.online')}</Badge>;
     case 'off':
-      return <Badge variant="outline">Off</Badge>;
+      return <Badge variant="outline">{tx('wifi', 'status.off')}</Badge>;
     case 'failed':
-      return <Badge variant="destructive">Didn’t start</Badge>;
+      return <Badge variant="destructive">{tx('wifi', 'status.failed')}</Badge>;
     case 'checking':
     case 'starting':
-      return <Badge variant="warning">Starting…</Badge>;
+      return <Badge variant="warning">{tx('wifi', 'status.starting')}</Badge>;
   }
 }
 
@@ -56,40 +58,40 @@ function StatusLine({
   if (live === undefined)
     return (
       <span className="inline-block h-4 w-48 rounded-md bg-muted align-middle motion-safe:animate-pulse">
-        <span className="sr-only">Reading its state…</span>
+        <span className="sr-only">{tx('wifi', 'state.reading')}</span>
       </span>
     );
   switch (live.state) {
     case 'online':
       return [channelLabel(live), modeLabel(live.htmode)].filter((x) => x !== undefined).join(' · ');
     case 'off':
-      return form.enabled ? 'Off: it turns on when you save.' : 'Off: turn it on with the switch.';
+      return form.enabled ? tx('wifi', 'state.offTurnsOn') : tx('wifi', 'state.offSwitch');
     case 'failed':
       return (
         <>
-          The network couldn’t start.{' '}
+          {tx('wifi', 'bandCard.theNetworkCouldntStart')}{' '}
           <Link {...pageLink('logs')} className="font-medium text-foreground underline underline-offset-2">
-            The system log
+            {tx('wifi', 'bandCard.theSystemLog')}
           </Link>{' '}
-          says why (filter: hostapd).
+          {tx('wifi', 'bandCard.saysWhyFilterHostapd')}
         </>
       );
     case 'checking':
       return (
         <>
-          Choosing a channel or checking it for radar, usually about a minute.
+          {tx('wifi', 'state.checking')}
           {onShowRadar !== undefined && (
             <>
               {' '}
               <button type="button" onClick={onShowRadar} className="cursor-pointer font-medium link">
-                Radar detection
+                {tx('wifi', 'state.radarLink')}
               </button>
             </>
           )}
         </>
       );
     case 'starting':
-      return 'Waiting for the radio.';
+      return tx('wifi', 'state.starting');
   }
 }
 
@@ -136,7 +138,7 @@ function Way({ way, children, className }: { way: 'down' | 'up'; children: React
   return (
     <span className={cn('inline-flex items-center gap-1', className)}>
       <Icon className={cn('size-[1em] shrink-0', way === 'down' ? 'text-chart-2' : 'text-chart-1')} aria-hidden />
-      <span className="sr-only">{way === 'down' ? 'Down' : 'Up'}</span>
+      <span className="sr-only">{way === 'down' ? tx('wifi', 'way.down') : tx('wifi', 'way.up')}</span>
       {children}
     </span>
   );
@@ -162,46 +164,46 @@ function LiveStats({ b }: { b: LiveBand }): ReactElement {
           {/* a baseline under the line, so a quiet band reads as a flat chart, not a stray mark */}
           <div className="border-b border-border">
             <TimeChart
-              lines={[{ label: 'Down + up', color: 'var(--chart-1)', points: b.history, area: true }]}
+              lines={[{ label: tx('wifi', 'live.sparkline'), color: 'var(--chart-1)', points: b.history, area: true }]}
               from={from}
               to={Math.max(to, from + 1)}
               max={peak}
               step={LIVE_POLL_MS / 1000}
               format={formatBitrate}
-              label="Down + up"
+              label={tx('wifi', 'live.sparkline')}
               className="h-8 w-full"
               bare
             />
           </div>
           <figcaption className="flex justify-between text-xs text-muted-foreground">
-            <span>Down and up, the last 2 minutes</span>
-            <span>Now</span>
+            <span>{tx('wifi', 'live.caption')}</span>
+            <span>{tx('wifi', 'live.now')}</span>
           </figcaption>
         </figure>
       </div>
       <dl className="grid grid-cols-3 gap-x-4 gap-y-2.5">
         <Stat
-          label="Devices"
+          label={tx('wifi', 'live.devices')}
           value={b.clients}
-          sub={b.guests === undefined ? undefined : `${String(b.guests)} on other networks`}
+          sub={b.guests === undefined ? undefined : tx('wifi', 'bandCard.onOtherNetworks', { guests: String(b.guests) })}
         />
         <Stat
-          label="Weakest signal"
+          label={tx('wifi', 'live.weakest')}
           value={weakest === undefined ? '—' : `${String(weakest.signal)} dBm`}
           sub={
             weakest === undefined
               ? undefined
-              : [weakest.snr === undefined ? undefined : `SNR ${String(weakest.snr)} dB`, weakest.name]
+              : [weakest.snr === undefined ? undefined : tx('wifi', 'live.snr', { snr: String(weakest.snr) }), weakest.name]
                   .filter((x) => x !== undefined)
                   .join(' · ')
           }
-          {...(weakest?.snr === undefined ? {} : { subTitle: SNR_HINT })}
+          {...(weakest?.snr === undefined ? {} : { subTitle: snrHint() })}
         />
-        <Stat label="Airtime used" value={b.airtime === undefined ? '—' : formatPercent(b.airtime)} />
-        <Stat label="Noise" value={b.noise === undefined ? '—' : `${String(b.noise)} dBm`} />
-        <Stat label="Transmit power" value={b.txpower === undefined ? '—' : `${String(b.txpower)} dBm`} />
+        <Stat label={tx('wifi', 'live.airtime')} value={b.airtime === undefined ? '—' : formatPercent(b.airtime)} />
+        <Stat label={tx('wifi', 'live.noise')} value={b.noise === undefined ? '—' : `${String(b.noise)} dBm`} />
+        <Stat label={tx('wifi', 'live.txpower')} value={b.txpower === undefined ? '—' : `${String(b.txpower)} dBm`} />
         <Stat
-          label="Since Wi-Fi started"
+          label={tx('wifi', 'live.since')}
           value={b.sent === undefined ? '—' : <Way way="down">{formatBytes(b.sent)}</Way>}
           sub={b.received === undefined ? undefined : <Way way="up">{formatBytes(b.received)}</Way>}
           subStrong
@@ -223,7 +225,7 @@ function JoinCode({ saved, edited }: { saved: RadioForm; edited: boolean }): Rea
   if (encryption !== 'none' && !/^(psk|sae)/.test(encryption))
     return (
       <p className="border-t py-3.5 text-xs text-muted-foreground @min-[28rem]:max-w-32 @min-[28rem]:border-t-0">
-        Networks with a username and password can’t be joined with a QR code.
+        {tx('wifi', 'join.enterprise')}
       </p>
     );
   const text = wifiQrText(saved.ssid, encryption, saved.key, saved.hidden);
@@ -234,25 +236,31 @@ function JoinCode({ saved, edited }: { saved: RadioForm; edited: boolean }): Rea
         onClick={() => {
           setLarge(true);
         }}
-        aria-label={`Show a larger QR code to join ${saved.ssid}`}
+        aria-label={tx('wifi', 'join.larger', { ssid: saved.ssid })}
         className="shrink-0 cursor-pointer rounded-lg border bg-white p-1 transition-colors duration-fast hover:border-primary"
       >
-        <QrCode text={text} label={`QR code to join ${saved.ssid}`} className="block size-24 @min-[28rem]:size-28" />
+        <QrCode text={text} label={tx('wifi', 'join.qr', { ssid: saved.ssid })} className="block size-24 @min-[28rem]:size-28" />
       </button>
       <div className="flex min-w-0 flex-col gap-0.5 @min-[28rem]:max-w-32 @min-[28rem]:items-center @min-[28rem]:text-center">
-        <span className="text-sm font-medium">Join with a camera</span>
-        <span className="text-xs text-muted-foreground">
-          {edited ? 'For the saved network, until you save.' : 'Select it for a larger code.'}
-        </span>
+        <span className="text-sm font-medium">{tx('wifi', 'join.title')}</span>
+        <span className="text-xs text-muted-foreground">{edited ? tx('wifi', 'join.edited') : tx('wifi', 'join.select')}</span>
       </div>
       <Dialog open={large} onOpenChange={setLarge}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Join {bandLabel(saved.band)} with a camera</DialogTitle>
-            <DialogDescription>Point a phone’s camera at it to join {saved.ssid}.</DialogDescription>
+            <DialogTitle>
+              <T ns="wifi" k="bandCard.joinWithACamera" values={{ value: bandLabel(saved.band) }} />
+            </DialogTitle>
+            <DialogDescription>
+              <T ns="wifi" k="join.dialogDescription" values={{ ssid: saved.ssid }} />
+            </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col items-center gap-1.5">
-            <QrCode text={text} label={`QR code to join ${saved.ssid}`} className="size-60 rounded-lg border bg-white p-1" />
+            <QrCode
+              text={text}
+              label={tx('wifi', 'join.qr', { ssid: saved.ssid })}
+              className="size-60 rounded-lg border bg-white p-1"
+            />
             <span className="text-xs text-muted-foreground">{saved.ssid}</span>
           </div>
         </DialogContent>
@@ -303,14 +311,16 @@ export function BandCard({
         </div>
         <div className="flex shrink-0 items-center gap-2.5">
           {form.enabled !== saved.enabled && (
-            <span className="text-xs font-medium text-muted-foreground">{form.enabled ? 'On when saved' : 'Off when saved'}</span>
+            <span className="text-xs font-medium text-muted-foreground">
+              {form.enabled ? tx('wifi', 'card.onWhenSaved') : tx('wifi', 'card.offWhenSaved')}
+            </span>
           )}
           <Switch
             checked={form.enabled}
             onCheckedChange={(v) => {
               set('enabled', v);
             }}
-            aria-label={`${band} Wi-Fi on`}
+            aria-label={tx('wifi', 'card.switch', { band })}
           />
         </div>
       </CardHeader>
@@ -322,9 +332,9 @@ export function BandCard({
           <div className="grid flex-1 grid-rows-[auto_auto_auto_1fr] @min-[28rem]:grid-cols-[minmax(0,1fr)_auto] @min-[28rem]:grid-rows-[auto_auto_1fr] @min-[28rem]:gap-x-6">
             {iface === undefined ? (
               <p className="py-4 text-sm text-muted-foreground">
-                This band has no network of its own.{' '}
+                {tx('wifi', 'bandCard.thisBandHasNoNetworkOfIts')}{' '}
                 <a href={LUCI_WIRELESS} className="font-medium link">
-                  Set one up in LuCI
+                  {tx('wifi', 'bandCard.setOneUpInLuCI')}
                 </a>
                 .
               </p>
@@ -332,11 +342,9 @@ export function BandCard({
               <div className="divide-y">
                 <Field
                   id={id('ssid')}
-                  label="Network name"
+                  label={tx('wifi', 'ssid.label')}
                   error={errors.ssid}
-                  {...explain('The name devices see in their list of Wi-Fi networks. 1 to 32 characters.', [
-                    `wireless.${iface}.ssid`,
-                  ])}
+                  {...explain(tx('wifi', 'ssid.hint'), [`wireless.${iface}.ssid`])}
                 >
                   <Input
                     id={id('ssid')}
@@ -354,10 +362,10 @@ export function BandCard({
                   aps={[iface]}
                   network={form}
                   error={errors.key}
+                  securityError={errors.encryption}
                   onSecurity={(v) => {
                     set('encryption', v);
-                    // A cipher the new mode can't use would prevent the network from starting.
-                    if (form.cipher !== '' && !cipherFits(form.cipher, v)) set('cipher', '');
+                    set('cipher', cipherAfter(form.cipher, v, (form.extraKeys?.length ?? 0) > 0));
                   }}
                   onPassword={(v) => {
                     set('key', v);

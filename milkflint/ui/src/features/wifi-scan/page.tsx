@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Nearby networks: the Wi-Fi around the router (who shares this router's
 // channels, and which are quietest) and, on its second tab, the radar scan
 // of the 5 GHz radar channels (which turns 5 GHz off while it listens). The
@@ -15,8 +16,18 @@ import { NearbyNetworks } from './networks';
 type Tab = 'networks' | 'radar';
 
 const tabs: readonly { id: Tab; label: string }[] = [
-  { id: 'networks', label: 'Networks' },
-  { id: 'radar', label: 'Radar scan' },
+  {
+    id: 'networks',
+    get label(): string {
+      return tx('wifi-scan', 'tab.networks');
+    },
+  },
+  {
+    id: 'radar',
+    get label(): string {
+      return tx('wifi-scan', 'tab.radar');
+    },
+  },
 ];
 
 export function NearbyPage(): ReactElement {
@@ -24,13 +35,10 @@ export function NearbyPage(): ReactElement {
   const navigate = useNavigate();
   return (
     <>
-      <PageHeader
-        title="Nearby networks"
-        description="The Wi-Fi around the router: who’s on your channels and which are quietest, and a radar scan of 5 GHz."
-      />
+      <PageHeader title={tx('wifi-scan', 'page.title')} description={tx('wifi-scan', 'page.description')} />
       <div className="flex flex-col gap-4">
         <Tabs
-          label="Nearby networks"
+          label={tx('wifi-scan', 'page.title')}
           prefix="nearby"
           items={tabs}
           value={tab}

@@ -856,22 +856,41 @@ test('while packages are being installed no image is taken, by hand or dropped',
   expect(uploads.names).toEqual([]);
 });
 
-test('leaving the page stops an upload', async () => {
-  let stopped = false;
+test('two drops before the page redraws cannot send two files to the same firmware path', async () => {
   uploads.next = () => new Promise(() => undefined);
+  const screen = await open();
+  await expect.element(title(screen, 'Choose the firmware')).toBeVisible();
+  for (const name of ['first.bin', 'second.bin']) {
+    const data = new DataTransfer();
+    data.items.add(new File(['x'], name));
+    document.body.dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));
+  }
+  await expect.element(screen.getByText('42%')).toBeVisible();
+  await button(screen, 'Stop').click();
+  await expect.element(title(screen, 'Choose the firmware')).toBeVisible();
+  expect(uploads.names).toEqual(['first.bin']);
+  expect(screen.client.isMutating()).toBe(0);
+});
+
+test('leaving the page stops an upload', async () => {
+  const sent = Promise.withResolvers<undefined>();
+  let upload: AbortSignal | undefined;
   uploads.uploadImage.mockImplementationOnce((_file, _onProgress, signal) => {
-    signal?.addEventListener('abort', () => {
-      stopped = true;
-    });
-    return new Promise(() => undefined);
+    upload = signal;
+    return sent.promise;
   });
   const screen = await open();
   await expect.element(title(screen, 'Choose the firmware')).toBeVisible();
   await userEvent.upload(screen.getByLabelText(/Choose a firmware file/), new File(['x'], 'milkflint-sysupgrade.bin'));
   await expect.element(title(screen, 'Sending the file to the router')).toBeVisible();
-  expect(stopped).toBe(false);
+  // The heading can appear before the mutation starts the request.
+  await expect.poll(() => upload?.aborted).toBe(false);
   await screen.unmount();
-  expect(stopped).toBe(true);
+  expect(upload?.aborted).toBe(true);
+  // Even if the last bytes got through as we left, don't start the check.
+  sent.resolve(undefined);
+  await expect.poll(() => screen.client.isMutating()).toBe(0);
+  expect(asked()).not.toContain('check');
 });
 
 test('all or none of the packages, and what the firmware’s own change', async () => {

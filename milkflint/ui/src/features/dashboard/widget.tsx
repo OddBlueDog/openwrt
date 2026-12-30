@@ -2,6 +2,7 @@
 // the title, from the same Lucide set as the menu), the link to the widget's
 // page, the state dot, and the one-line note a widget shows while its feature
 // is off.
+import { tx } from '@/i18n/core';
 import type { PageLink } from '@/lib/router';
 import { Link } from '@tanstack/react-router';
 import { ArrowDownIcon, ArrowUpIcon, ChevronRightIcon, type LucideIcon } from 'lucide-react';
@@ -200,7 +201,7 @@ export function Way({ dir, className }: { dir: 'down' | 'up'; className?: string
   return (
     <>
       <Icon aria-hidden="true" className={cn('inline size-[1em] shrink-0 align-[-0.125em]', className)} />
-      <span className="sr-only">{dir} </span>
+      <span className="sr-only">{tx('dashboard', dir === 'down' ? 'way.down' : 'way.up')} </span>
     </>
   );
 }

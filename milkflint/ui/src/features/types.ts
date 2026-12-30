@@ -9,25 +9,29 @@ export type GroupId = 'devices' | 'wifi' | 'speed' | 'network' | 'security' | 'b
 /** The menu's three bands: everyday tasks, things set up once, the router itself. */
 export type Band = 'everyday' | 'setup' | 'router';
 
-export interface Group {
+/** A group as groups.ts declares it; its title is in src/locales/<tag>/menu.json (group.<id>). */
+export interface GroupDef {
   id: GroupId;
-  title: string;
   icon: LucideIcon;
   /** Position in the menu, on the same scale as top-level pages' order. */
   order: number;
   band: Band;
 }
 
+/** A group with its title in the language shown. */
+export interface Group extends GroupDef {
+  readonly title: string;
+}
+
 /**
- * One page of the interface. Its folder holds the page, its API calls
- * (api.ts) and this description; its router side, if any, lives in
- * source/feed/milkflint-ui/files/features/<id>/.
+ * One page of the interface, as its feature.ts declares it. Its folder holds
+ * the page, its API calls (api.ts) and this description; its router side, if
+ * any, lives in source/feed/milkflint-ui/files/features/<id>/. Its title,
+ * one-line description and search words are texts in
+ * src/locales/<tag>/menu.json (page.<id>.title, .description, .keywords).
  */
-export interface Feature {
+export interface FeatureDef {
   id: FeatureId;
-  title: string;
-  /** One line under the page title. */
-  description: string;
   icon: LucideIcon;
   /** Omitted: a top-level entry. */
   group?: GroupId;
@@ -44,4 +48,13 @@ export interface Feature {
    * doesn't hold the page's own skeleton back.
    */
   prefetch?: (client: QueryClient) => void;
+}
+
+/** A page with its title and description in the language shown (features/index.ts). */
+export interface Feature extends FeatureDef {
+  readonly title: string;
+  /** One line under the page title. */
+  readonly description: string;
+  /** Other words for what it does, for the menu's search: in the language shown, then in English. */
+  readonly keywords: string;
 }

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // A tunnel's sheet, in parts: who uses it, its protection and speed, and
 // the provider's server (WireGuard's keys and addresses as its config gave
 // them; OpenVPN's file, kept on the router, and the username and password it
@@ -108,7 +110,7 @@ export function SecretInput({
           setShow((v) => !v);
         }}
         className="absolute inset-y-0 right-0 flex w-10 cursor-pointer items-center justify-center rounded-r-md text-muted-foreground hover:text-foreground"
-        aria-label={show ? `Hide ${label}` : `Show ${label}`}
+        aria-label={show ? tx('vpn-client', 'tunnelFields.hide', { label }) : tx('vpn-client', 'tunnelFields.show', { label })}
       >
         {show ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
       </button>
@@ -142,7 +144,7 @@ function DevicePicker({
             return (
               <li key={m} className="flex items-center gap-2 py-1.5">
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm">{d?.name ?? 'Unknown device'}</div>
+                  <div className="truncate text-sm">{d?.name ?? tx('vpn-client', 'picker.unknown')}</div>
                   <div className="font-mono text-xs text-muted-foreground">
                     {[m, d?.ip].filter((x) => x !== undefined).join(' · ')}
                   </div>
@@ -150,7 +152,7 @@ function DevicePicker({
                 <Button
                   variant="ghost"
                   size="icon"
-                  aria-label={`Take ${d?.name ?? m} off the list`}
+                  aria-label={tx('vpn-client', 'tunnelFields.takeOffTheList', { value: d?.name ?? m })}
                   onClick={() => {
                     onChange(macs.filter((x) => x !== m));
                   }}
@@ -168,15 +170,15 @@ function DevicePicker({
           .filter((d) => !macs.includes(d.mac))
           .map((d) => ({ value: d.mac, label: pickerLabel(d, devices), keywords: `${d.mac} ${d.ip ?? ''}` }))}
         value=""
-        placeholder="Add a device the router knows…"
+        placeholder={tx('vpn-client', 'picker.search')}
         onChange={add}
       />
       <div className="flex gap-2">
         <Input
           value={typed}
-          placeholder="or its MAC address"
+          placeholder={tx('vpn-client', 'picker.mac.placeholder')}
           className="font-mono placeholder:font-sans"
-          aria-label="A device’s MAC address"
+          aria-label={tx('vpn-client', 'picker.mac.label')}
           onChange={(e) => {
             setTyped(e.target.value);
           }}
@@ -190,7 +192,7 @@ function DevicePicker({
           }}
         >
           <PlusIcon />
-          Add
+          {tx('vpn-client', 'picker.add')}
         </Button>
       </div>
       {error !== undefined && <p className="text-xs text-destructive">{error}</p>}
@@ -199,14 +201,42 @@ function DevicePicker({
 }
 
 const whoOptions: { value: Who; label: string; hint: string }[] = [
-  { value: 'all', label: 'Every home device', hint: 'Everything on your home network goes through it.' },
-  { value: 'only', label: 'Only these', hint: 'Only the devices listed go through it.' },
+  {
+    value: 'all',
+    get label(): string {
+      return tx('vpn-client', 'who.all.label');
+    },
+    get hint(): string {
+      return tx('vpn-client', 'tunnelFields.everythingOnYourHomeNetworkGoesThrough');
+    },
+  },
+  {
+    value: 'only',
+    get label(): string {
+      return tx('vpn-client', 'who.only.label');
+    },
+    get hint(): string {
+      return tx('vpn-client', 'tunnelFields.onlyTheDevicesListedGoThroughIt');
+    },
+  },
   {
     value: 'except',
-    label: 'All but these',
-    hint: 'Everything on your home network but the devices listed: a games console, a work laptop, a TV app that blocks VPNs.',
+    get label(): string {
+      return tx('vpn-client', 'who.except.label');
+    },
+    get hint(): string {
+      return tx('vpn-client', 'who.except.hint');
+    },
   },
-  { value: 'none', label: 'No home devices', hint: 'Only the networks switched on below go through it.' },
+  {
+    value: 'none',
+    get label(): string {
+      return tx('vpn-client', 'who.none.label');
+    },
+    get hint(): string {
+      return tx('vpn-client', 'tunnelFields.onlyTheNetworksSwitchedOnBelowGo');
+    },
+  },
 ];
 
 /** Who uses it: home-network devices (all, some, all but some, none) and whole guest and VLAN networks. */
@@ -225,10 +255,10 @@ export function WhoSection({
   lost: string[];
 }): ReactElement {
   return (
-    <SheetSection title="Who uses it" description="The rest, and the router itself, go out directly as before.">
+    <SheetSection title={tx('vpn-client', 'whoCard.title')} description={tx('vpn-client', 'whoCard.description')}>
       <div className="flex flex-col gap-4 pt-2">
         <Choice
-          label="Home-network devices"
+          label={tx('vpn-client', 'whoCard.home')}
           value={t.who}
           options={whoOptions}
           columns={2}
@@ -253,11 +283,11 @@ export function WhoSection({
               <Field
                 key={g.id}
                 id={`vpn-t-guest-${g.id}`}
-                label={`Everything on ${g.label}`}
+                label={tx('vpn-client', 'tunnelFields.everythingOn', { label: g.label })}
                 hint={
                   g.noInternet === true
-                    ? 'Every device on this network goes through it, which gives it internet: on Subnets & VLANs it’s set to have none.'
-                    : 'Every device on this network goes through it.'
+                    ? tx('vpn-client', 'tunnelFields.everyDeviceOnThisNetworkGoesThrough')
+                    : tx('vpn-client', 'tunnelFields.everyDeviceOnThisNetworkGoesThrough2')
                 }
               >
                 <Switch
@@ -295,16 +325,19 @@ export function ProtectionSection({
 }): ReactElement {
   const ovpn = t.kind === 'openvpn';
   return (
-    <SheetSection title="Protection and speed">
+    <SheetSection title={tx('vpn-client', 'protection.title')}>
       <div className="divide-y">
         <Field
           id="vpn-t-kill"
-          label="Kill switch"
-          hint="If the tunnel drops, its devices get no internet rather than going out unprotected."
+          label={tx('vpn-client', 'answer.kill.title')}
+          hint={tx('vpn-client', 'answer.kill.textOn')}
           why={
             <>
-              A routing rule ({opt(`${t.name}_kill`)}) sends their traffic nowhere when the tunnel’s routes are gone, and a
-              firewall rule per network ({opt(`${t.name}_leak_lan`)}…) drops what would leave by the internet port.
+              <T
+                ns="vpn-client"
+                k="tunnelFields.aRoutingRuleSendsTheirTrafficNowhere"
+                values={{ value: opt(`${t.name}_kill`), value2: opt(`${t.name}_leak_lan`) }}
+              />
             </>
           }
         >
@@ -318,17 +351,19 @@ export function ProtectionSection({
         </Field>
         <Field
           id="vpn-t-dns"
-          label="Use VPN’s DNS"
+          label={tx('vpn-client', 'tunnelFields.useVPNsDNS')}
           hint={
             ovpn
-              ? 'Its devices look names up with the DNS servers the VPN’s server sends, through the tunnel; other devices keep this router’s DNS. Enter them here if its server sends none.'
-              : 'Its devices look names up with the VPN’s DNS server, through the tunnel; other devices keep this router’s DNS.'
+              ? tx('vpn-client', 'tunnelFields.itsDevicesLookNamesUpWithThe')
+              : tx('vpn-client', 'tunnelFields.itsDevicesLookNamesUpWithThe2')
           }
           why={
             <>
-              Lookups from its devices go to a forwarder of their own ({opt(`dns_${t.name}`)} in {opt('milkflint-vpn')}) that asks
-              the provider’s DNS through the tunnel, while names on your network still come from this router. Its servers are kept
-              in {opt(`milkflint.${t.name}`)}.
+              <T
+                ns="vpn-client"
+                k="tunnelFields.lookupsFromItsDevicesGoToA"
+                values={{ value: opt(`dns_${t.name}`), value2: opt('milkflint-vpn'), value3: opt(`milkflint.${t.name}`) }}
+              />
             </>
           }
           error={errors['dns']}
@@ -343,9 +378,9 @@ export function ProtectionSection({
             />
             {t.useVpnDns && (
               <Input
-                aria-label="VPN DNS servers"
+                aria-label={tx('vpn-client', 'tunnelFields.vPNDNSServers')}
                 value={t.dns.join(', ')}
-                placeholder={ovpn ? 'What its server sends' : '10.64.0.1'}
+                placeholder={ovpn ? tx('vpn-client', 'tunnelFields.whatItsServerSends') : '10.64.0.1'}
                 className="font-mono placeholder:font-sans"
                 aria-invalid={errors['dns'] !== undefined}
                 onChange={(e) => {
@@ -358,14 +393,19 @@ export function ProtectionSection({
         {data.sqm && (
           <Field
             id="vpn-t-shaper"
-            label="Smart Queue in the tunnel"
-            hint="Keeps the tunnel’s devices apart, so one download doesn’t slow the rest."
+            label={tx('vpn-client', 'shaper.label')}
+            hint={tx('vpn-client', 'shaper.hint')}
             why={
               <>
-                The internet port’s queue sees the tunnel as one connection, so it can’t keep its devices apart: this one can.
-                Start {String(Math.round((1 - TUNNEL_SHARE) * 100))}% under the internet port’s rates
-                {data.wanRates === undefined ? '' : ` (${String(data.wanRates.down)}/${String(data.wanRates.up)})`}, and lower
-                them if latency still climbs while one device downloads. It’s SQM’s queue {opt(`sqm.${t.name}`)}.
+                <T
+                  ns="vpn-client"
+                  k="tunnelFields.theInternetPortsQueueSeesTheTunnel"
+                  values={{
+                    value: String(Math.round((1 - TUNNEL_SHARE) * 100)),
+                    value2: data.wanRates === undefined ? '' : ` (${String(data.wanRates.down)}/${String(data.wanRates.up)})`,
+                    value3: opt(`sqm.${t.name}`),
+                  }}
+                />
               </>
             }
             error={errors['shaper']}
@@ -382,13 +422,13 @@ export function ProtectionSection({
                 <div className="grid grid-cols-2 gap-2">
                   {(
                     [
-                      ['downMbit', 'Download', ArrowDownIcon],
-                      ['upMbit', 'Upload', ArrowUpIcon],
+                      ['downMbit', tx('vpn-client', 'tunnelFields.download'), ArrowDownIcon],
+                      ['upMbit', tx('vpn-client', 'tunnelFields.upload'), ArrowUpIcon],
                     ] as const
                   ).map(([key, label, Icon]) => (
                     <div key={key} className="relative">
                       <Input
-                        aria-label={`${label}, Mbit/s`}
+                        aria-label={`${label}, ${tx('units', 'label.mbit')}`}
                         inputMode="decimal"
                         value={t[key]}
                         className="pr-20"
@@ -398,7 +438,7 @@ export function ProtectionSection({
                         }}
                       />
                       <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center gap-1 text-xs text-muted-foreground">
-                        Mbit/s
+                        {tx('units', 'label.mbit')}
                         <Icon className="size-3.5" aria-hidden />
                       </span>
                     </div>
@@ -415,9 +455,10 @@ export function ProtectionSection({
 
 /** What More settings holds that isn't at its usual value. */
 function unusual(t: TunnelForm): string | undefined {
-  const set = [t.presharedKey !== '' ? 'Preshared key' : undefined, t.mtu !== '' ? `MTU ${t.mtu}` : undefined].filter(
-    (x) => x !== undefined,
-  );
+  const set = [
+    t.presharedKey !== '' ? tx('vpn-client', 'server.psk.label') : undefined,
+    t.mtu !== '' ? `MTU ${t.mtu}` : undefined,
+  ].filter((x) => x !== undefined);
   return set.length === 0 ? undefined : set.join(', ');
 }
 
@@ -428,11 +469,15 @@ export function WireGuardFields({ t, set, errors }: { t: TunnelForm; set: SetFie
     <div className="divide-y">
       <Field
         id="vpn-t-host"
-        label="Server"
-        hint="The provider’s server: a hostname or address."
+        label={tx('vpn-client', 'server.host.label')}
+        hint={tx('vpn-client', 'server.host.hint')}
         why={
           <>
-            The config’s [Peer] Endpoint. It’s {opt('endpoint_host')} on peer {opt(peer)}.
+            <T
+              ns="vpn-client"
+              k="tunnelFields.theConfigsPeerEndpointItsOnPeer"
+              values={{ value: opt('endpoint_host'), value2: opt(peer) }}
+            />
           </>
         }
         error={errors['host']}
@@ -448,11 +493,11 @@ export function WireGuardFields({ t, set, errors }: { t: TunnelForm; set: SetFie
       </Field>
       <Field
         id="vpn-t-port"
-        label="Port"
-        hint="UDP, from the same Endpoint."
+        label={tx('vpn-client', 'server.port.label')}
+        hint={tx('vpn-client', 'server.port.hint')}
         why={
           <>
-            It’s {opt('endpoint_port')} on peer {opt(peer)}.
+            <T ns="vpn-client" k="tunnelFields.itsOnPeer" values={{ value: opt('endpoint_port'), value2: opt(peer) }} />
           </>
         }
         error={errors['port']}
@@ -470,11 +515,11 @@ export function WireGuardFields({ t, set, errors }: { t: TunnelForm; set: SetFie
       </Field>
       <Field
         id="vpn-t-public"
-        label="Server’s public key"
-        hint="The config’s [Peer] PublicKey."
+        label={tx('vpn-client', 'server.public.label')}
+        hint={tx('vpn-client', 'server.public.hint')}
         why={
           <>
-            It’s {opt('public_key')} on peer {opt(peer)}.
+            <T ns="vpn-client" k="tunnelFields.itsOnPeer" values={{ value: opt('public_key'), value2: opt(peer) }} />
           </>
         }
         error={errors['public']}
@@ -491,18 +536,22 @@ export function WireGuardFields({ t, set, errors }: { t: TunnelForm; set: SetFie
       </Field>
       <Field
         id="vpn-t-private"
-        label="This router’s private key"
-        hint="What the provider knows this router by."
+        label={tx('vpn-client', 'server.private.label')}
+        hint={tx('vpn-client', 'server.private.hint')}
         why={
           <>
-            The config’s [Interface] PrivateKey: {opt('private_key')} on interface {opt(t.name)}.
+            <T
+              ns="vpn-client"
+              k="tunnelFields.theConfigsInterfacePrivateKeyOnInterface"
+              values={{ value: opt('private_key'), value2: opt(t.name) }}
+            />
           </>
         }
         error={errors['private']}
       >
         <SecretInput
           id="vpn-t-private"
-          label="the key"
+          label={tx('vpn-client', 'tunnelFields.theKey')}
           value={t.privateKey}
           error={errors['private']}
           onChange={(v) => {
@@ -512,11 +561,15 @@ export function WireGuardFields({ t, set, errors }: { t: TunnelForm; set: SetFie
       </Field>
       <Field
         id="vpn-t-addresses"
-        label="Addresses"
-        hint="This router’s in the provider’s network, separated by commas."
+        label={tx('vpn-client', 'server.addresses.label')}
+        hint={tx('vpn-client', 'server.addresses.hint')}
         why={
           <>
-            The config’s [Interface] Address. An IPv6 one carries IPv6 too. It’s {opt('addresses')} on interface {opt(t.name)}.
+            <T
+              ns="vpn-client"
+              k="tunnelFields.theConfigsInterfaceAddressAnIPv6One"
+              values={{ value: opt('addresses'), value2: opt(t.name) }}
+            />
           </>
         }
         error={errors['addresses']}
@@ -539,18 +592,18 @@ export function WireGuardFields({ t, set, errors }: { t: TunnelForm; set: SetFie
         <div className="divide-y">
           <Field
             id="vpn-t-psk"
-            label="Preshared key"
-            hint="Only if the config has one."
+            label={tx('vpn-client', 'server.psk.label')}
+            hint={tx('vpn-client', 'server.psk.hint')}
             why={
               <>
-                {opt('preshared_key')} on peer {opt(peer)}.
+                <T ns="vpn-client" k="tunnelFields.onPeer" values={{ value: opt('preshared_key'), value2: opt(peer) }} />
               </>
             }
             error={errors['psk']}
           >
             <SecretInput
               id="vpn-t-psk"
-              label="the key"
+              label={tx('vpn-client', 'tunnelFields.theKey')}
               value={t.presharedKey}
               error={errors['psk']}
               onChange={(v) => {
@@ -561,10 +614,14 @@ export function WireGuardFields({ t, set, errors }: { t: TunnelForm; set: SetFie
           <Field
             id="vpn-t-mtu"
             label="MTU"
-            hint="Empty for WireGuard’s 1420."
+            hint={tx('vpn-client', 'server.mtu.hint')}
             why={
               <>
-                Lower it only if the provider says so. It’s {opt('mtu')} on interface {opt(t.name)}.
+                <T
+                  ns="vpn-client"
+                  k="tunnelFields.lowerItOnlyIfTheProviderSays"
+                  values={{ value: opt('mtu'), value2: opt(t.name) }}
+                />
               </>
             }
             error={errors['mtu']}
@@ -583,12 +640,15 @@ export function WireGuardFields({ t, set, errors }: { t: TunnelForm; set: SetFie
           </Field>
           <Field
             id="vpn-t-keepalive"
-            label="Keepalive"
-            hint="Seconds between the router’s keepalives: empty for none."
+            label={tx('vpn-client', 'tunnelFields.keepalive')}
+            hint={tx('vpn-client', 'tunnelFields.secondsBetweenTheRoutersKeepalivesEmptyFor')}
             why={
               <>
-                Keeps the provider’s server and any NAT on the way from forgetting the tunnel while it’s quiet. It’s{' '}
-                {opt('persistent_keepalive')} on peer {opt(peer)}.
+                <T
+                  ns="vpn-client"
+                  k="tunnelFields.keepsTheProvidersServerAndAnyNAT"
+                  values={{ value: opt('persistent_keepalive'), value2: opt(peer) }}
+                />
               </>
             }
             error={errors['keepalive']}
@@ -630,11 +690,11 @@ export function WireGuardImport({
     <div className="flex flex-col gap-2">
       <TextDrop
         id="vpn-t-conf"
-        label="The WireGuard config"
+        label={tx('vpn-client', 'import.textLabel')}
         value={text}
-        placeholder="Paste the provider’s WireGuard config, or drop its .conf file here"
+        placeholder={tx('vpn-client', 'tunnelFields.pasteTheProvidersWireGuardConfigOrDrop')}
         accept=".conf,text/plain"
-        fileLabel="Open a .conf file"
+        fileLabel={tx('vpn-client', 'tunnel-fields.fileLabel')}
         invalid={error !== undefined}
         describedBy={error === undefined ? undefined : 'vpn-t-conf-error'}
         onChange={(s, file) => {
@@ -650,7 +710,7 @@ export function WireGuardImport({
               use(text);
             }}
           >
-            {first ? 'Read it in' : 'Use this config'}
+            {first ? tx('vpn-client', 'tunnelFields.readItIn') : tx('vpn-client', 'tunnelFields.useThisConfig')}
           </Button>
         }
       />
@@ -733,11 +793,13 @@ export function OpenVpnImport({
           <FileUpIcon className="size-5 text-muted-foreground" aria-hidden />
         )}
         <span className="font-medium">
-          {busy ? 'Checking it…' : first ? 'Choose the provider’s .ovpn file' : 'Choose a new .ovpn file'}
+          {busy
+            ? tx('vpn-client', 'tunnelFields.checkingIt')
+            : first
+              ? tx('vpn-client', 'tunnelFields.chooseTheProvidersOvpnFile')
+              : tx('vpn-client', 'tunnelFields.chooseANewOvpnFile')}
         </span>
-        <span className="text-xs text-muted-foreground">
-          Or drop it here. If it comes with a certificate or key in files of their own, choose them with it.
-        </span>
+        <span className="text-xs text-muted-foreground">{tx('vpn-client', 'tunnelFields.orDropItHereIfItComes')}</span>
         <input
           type="file"
           multiple
@@ -771,7 +833,7 @@ export function ImportNotes({ notes, warn = [] }: { notes: readonly string[]; wa
         </Note>
       ))}
       {notes.length > 0 && (
-        <Note tone="info" icon={<InfoIcon />} title="Read in, apart from:">
+        <Note tone="info" icon={<InfoIcon />} title={tx('vpn-client', 'server.readIn')}>
           <ul className="list-disc pl-4">
             {notes.map((n) => (
               <li key={n}>{n}</li>
@@ -803,7 +865,7 @@ export function OpenVpnFields({
     <div className="flex flex-col gap-3 pt-2">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted px-3 py-2">
         <div className="flex min-w-0 flex-col">
-          <span className="text-xs text-muted-foreground">Connects to</span>
+          <span className="text-xs text-muted-foreground">{tx('vpn-client', 'tunnelFields.connectsTo')}</span>
           <span className="truncate font-mono text-sm">{serverText(t)}</span>
         </div>
         <Button
@@ -815,7 +877,7 @@ export function OpenVpnFields({
           }}
         >
           <FileUpIcon />
-          {replacing ? 'Keep this file' : 'Use a new file'}
+          {replacing ? tx('vpn-client', 'tunnelFields.keepThisFile') : tx('vpn-client', 'tunnelFields.useANewFile')}
         </Button>
       </div>
       {replacing && (
@@ -834,11 +896,15 @@ export function OpenVpnFields({
           <>
             <Field
               id="vpn-t-user"
-              label="Username"
-              hint="The one your provider gave you for OpenVPN (often not your account’s email)."
+              label={tx('vpn-client', 'tunnelFields.username')}
+              hint={tx('vpn-client', 'tunnelFields.theOneYourProviderGaveYouFor')}
               why={
                 <>
-                  Kept in {opt(`openvpn.${t.name}`)} as {opt('username')}: OpenWrt’s OpenVPN hands it to the server.
+                  <T
+                    ns="vpn-client"
+                    k="tunnelFields.keptInAsOpenWrtsOpenVPNHandsIt"
+                    values={{ value: opt(`openvpn.${t.name}`), value2: opt('username') }}
+                  />
                 </>
               }
               error={errors['username']}
@@ -853,10 +919,10 @@ export function OpenVpnFields({
                 }}
               />
             </Field>
-            <Field id="vpn-t-password" label="Password" error={errors['password']}>
+            <Field id="vpn-t-password" label={tx('vpn-client', 'tunnelFields.password')} error={errors['password']}>
               <SecretInput
                 id="vpn-t-password"
-                label="the password"
+                label={tx('vpn-client', 'tunnelFields.thePassword')}
                 mono={false}
                 value={t.password}
                 error={errors['password']}
@@ -870,18 +936,22 @@ export function OpenVpnFields({
         {t.ovpnKeyPassword && (
           <Field
             id="vpn-t-keypass"
-            label="Key password"
-            hint="Its private key is locked with a password."
+            label={tx('vpn-client', 'tunnelFields.keyPassword')}
+            hint={tx('vpn-client', 'tunnelFields.itsPrivateKeyIsLockedWithA')}
             why={
               <>
-                Kept in {opt(`openvpn.${t.name}`)} as {opt('cert_password')}.
+                <T
+                  ns="vpn-client"
+                  k="tunnelFields.keptInAs"
+                  values={{ value: opt(`openvpn.${t.name}`), value2: opt('cert_password') }}
+                />
               </>
             }
             error={errors['keyPassword']}
           >
             <SecretInput
               id="vpn-t-keypass"
-              label="the password"
+              label={tx('vpn-client', 'tunnelFields.thePassword')}
               mono={false}
               value={t.keyPassword}
               error={errors['keyPassword']}
@@ -896,15 +966,16 @@ export function OpenVpnFields({
         <Field
           id="vpn-t-mtu"
           label="MTU"
-          hint={`Empty: what fits on your internet line, worked out as it connects.${
-            mtuNow === undefined ? '' : ` It’s ${String(mtuNow)} now.`
-          }`}
+          hint={tx('vpn-client', 'tunnelFields.emptyWhatFitsOnYourInternetLine', {
+            value: mtuNow === undefined ? '' : tx('vpn-client', 'tunnelFields.itsNow', { mtuNow: String(mtuNow) }),
+          })}
           why={
             <>
-              The largest packet the tunnel takes. OpenVPN’s own size fix (mssfix) doesn’t run when the router’s kernel carries
-              the tunnel, so the router sizes it to fit in one packet to the server: 1440 on PPPoE to an IPv4 server, where the
-              provider’s usual 1500 would send every full-size packet in two pieces. Enter one only if the provider asks for
-              something smaller. It’s {opt('mtu')} in {opt(`milkflint.${t.name}`)}.
+              <T
+                ns="vpn-client"
+                k="tunnelFields.theLargestPacketTheTunnelTakesOpenVPNs"
+                values={{ value: opt('mtu'), value2: opt(`milkflint.${t.name}`) }}
+              />
             </>
           }
           error={errors['mtu']}
@@ -913,7 +984,7 @@ export function OpenVpnFields({
             id="vpn-t-mtu"
             inputMode="numeric"
             value={t.mtu}
-            placeholder={mtuNow === undefined ? 'Automatic' : String(mtuNow)}
+            placeholder={mtuNow === undefined ? tx('vpn-client', 'tunnelFields.automatic') : String(mtuNow)}
             className="max-w-32 tabular"
             aria-invalid={errors['mtu'] !== undefined}
             onChange={(e) => {

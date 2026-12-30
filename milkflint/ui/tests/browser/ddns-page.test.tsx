@@ -1,7 +1,7 @@
 // Dynamic DNS page against a pretend router: starts empty and off by default,
 // adds multiple providers (DuckDNS and Cloudflare), toggles one off, forces an
 // update, deletes an entry, and shows a clear message when ddns-scripts isn't
-// installed.
+// installed. With Multi-WAN on, a hostname follows it or keeps to one link.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -26,7 +26,31 @@ const router = vi.hoisted(() => ({
   syncCount: 0,
   updatedSections: [] as string[],
   logs: new Map<string, string[]>(),
+  /** Multi-WAN's strategy while it's on, over the WAN port and LAN 2 */
+  multiWan: undefined as string | undefined,
+  multiWanFails: false,
 }));
+
+const named = (sections: Record<string, Record<string, unknown>>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(sections).map(([name, s]) => [name, { '.name': name, ...s }]));
+const link = { '.type': 'interface', enabled: '1', family: 'ipv4', mf_managed: '1', track_ip: ['1.1.1.1'] };
+/** The configs that say which internet connections there are. */
+function connections(config: unknown): Record<string, unknown> | undefined {
+  const on = router.multiWan !== undefined;
+  if (config === 'mwan3')
+    return named({
+      globals: { '.type': 'globals', enabled: on ? '1' : '0', mf_strategy: router.multiWan ?? 'backup' },
+      ...(on ? { wan: link, mfwan_lan2: { ...link, mf_port: 'lan2' } } : {}),
+    });
+  if (config === 'network')
+    return named({
+      wan: { '.type': 'interface', proto: 'dhcp', device: 'eth1' },
+      ...(on ? { mfwan_lan2: { '.type': 'interface', proto: 'dhcp', device: 'lan2', mf_managed: '1' } } : {}),
+    });
+  if (config === 'firewall')
+    return named({ outside: { '.type': 'zone', name: 'wan', network: on ? ['wan', 'mfwan_lan2'] : ['wan'] } });
+  return undefined;
+}
 
 function paramStr(params: Record<string, unknown>, key: string, fallback = ''): string {
   const v = params[key];
@@ -50,6 +74,10 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
         const values = Object.fromEntries(router.sections.entries());
         return Promise.resolve(schema.parse({ values }));
       }
+      if (key === 'uci.get' && params['config'] === 'mwan3' && router.multiWanFails)
+        return Promise.reject(new real.UbusError(object, method, real.UbusStatus.timeout));
+      const values = key === 'uci.get' ? connections(params['config']) : undefined;
+      if (values !== undefined) return Promise.resolve(schema.parse({ values }));
       if (key === 'uci.changes') {
         return Promise.resolve(schema.parse({ changes: {} }));
       }
@@ -173,6 +201,8 @@ beforeEach(() => {
   router.syncCount = 0;
   router.updatedSections = [];
   router.logs = new Map();
+  router.multiWan = undefined;
+  router.multiWanFails = false;
 });
 
 afterEach(async () => {
@@ -250,4 +280,74 @@ test('shows Not in this firmware when ddns-scripts is absent', async () => {
   router.installed = false;
   const screen = await openPage();
   await expect.element(screen.getByText('Not in this firmware')).toBeVisible();
+});
+
+/** Fills in a new DuckDNS hostname and opens More settings. */
+async function newHostname(): Promise<Awaited<ReturnType<typeof openPage>>> {
+  const screen = await openPage();
+  await screen.getByRole('button', { name: 'DuckDNS' }).click();
+  await screen.getByRole('textbox', { name: 'Subdomain' }).fill('myhome');
+  await screen.getByLabelText('Token').fill('duck-secret-token');
+  await screen.getByRole('button', { name: /More settings/ }).click();
+  return screen;
+}
+
+async function saved(screen: Awaited<ReturnType<typeof openPage>>): Promise<unknown[]> {
+  await screen.getByRole('button', { name: 'Add hostname' }).last().click();
+  await vi.waitFor(() => {
+    expect(router.sections.has('duckdns_myhome')).toBe(true);
+  });
+  const s = router.sections.get('duckdns_myhome');
+  return [s?.['interface'], s?.['ip_source'], s?.['ip_network']];
+}
+
+test('one internet connection: no choice of one, and the port’s own address', async () => {
+  const screen = await newHostname();
+  await expect.element(screen.getByRole('radio', { name: 'Internet port' })).toBeChecked();
+  await expect.element(screen.getByText('if this router sits behind another router', { exact: false })).toBeVisible();
+  expect(screen.getByRole('combobox', { name: 'Connection' }).query()).toBeNull();
+  expect(await saved(screen)).toEqual(['wan', 'network', 'wan']);
+});
+
+test('Multi-WAN’s settings can’t be read: the page still works, on the internet port', async () => {
+  router.multiWan = 'backup';
+  router.multiWanFails = true;
+  const screen = await newHostname();
+  await expect.element(screen.getByRole('radio', { name: 'Internet port' })).toBeChecked();
+  expect(await saved(screen)).toEqual(['wan', 'network', 'wan']);
+});
+
+test('Multi-WAN’s failover: a new hostname follows it', async () => {
+  router.multiWan = 'backup';
+  const screen = await newHostname();
+  await expect.element(screen.getByRole('radio', { name: 'Ask the internet' })).toBeChecked();
+  await expect.element(screen.getByText('whichever connection is in use', { exact: false })).toBeVisible();
+  expect(screen.getByRole('combobox', { name: 'Connection' }).query()).toBeNull();
+  expect(screen.getByText('shares new connections', { exact: false }).query()).toBeNull();
+  expect(await saved(screen)).toEqual(['wan', 'web', undefined]);
+});
+
+test('a hostname kept to one of Multi-WAN’s links, which another IP version hasn’t', async () => {
+  router.multiWan = 'backup';
+  const screen = await newHostname();
+  await screen.getByRole('radio', { name: 'Internet port' }).click();
+  const choice = screen.getByRole('combobox', { name: 'Connection' });
+  await expect.element(choice).toHaveTextContent('WAN');
+  await choice.click();
+  await screen.getByRole('option', { name: 'LAN 2' }).click();
+  await screen.getByRole('radio', { name: 'IPv6' }).click();
+  expect(choice.query()).toBeNull();
+  await screen.getByRole('radio', { name: 'IPv4' }).click();
+  await expect.element(choice).toHaveTextContent('WAN');
+  await choice.click();
+  await screen.getByRole('option', { name: 'LAN 2' }).click();
+  expect(await saved(screen)).toEqual(['mfwan_lan2', 'network', 'mfwan_lan2']);
+});
+
+test('Multi-WAN sharing its links: a new hostname keeps to one, and asking the internet warns', async () => {
+  router.multiWan = 'balance';
+  const screen = await newHostname();
+  await expect.element(screen.getByRole('radio', { name: 'Internet port' })).toBeChecked();
+  await screen.getByRole('radio', { name: 'Ask the internet' }).click();
+  await expect.element(screen.getByText('shares new connections', { exact: false })).toBeVisible();
 });

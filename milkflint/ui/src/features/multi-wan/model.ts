@@ -1,17 +1,22 @@
+import { tx } from '@/i18n/core';
 import { z } from 'zod';
 import { type BuiltinPort, isIpv6 } from '@/lib/api/network';
 import { reconcile, type Wanted } from '@/lib/api/owned';
 import { bool, list, str, type Change, type Section } from '@/lib/api/uci';
 import { isIpv4, isPortOrRange } from '@/lib/schemas';
-import { wanName, wanTable } from './sections';
+import { isMainLink, linkNames, modemLink } from './link-name';
+import { isWanPort, wanName, wanTable, wanZone } from './sections';
 import { isNetwork, type Family } from '../static-routes/model';
+import { BACKUP_LINKS } from '../usb-internet/backup';
 
 export interface Config {
   network: Section[];
   firewall: Section[];
   mwan3: Section[];
   ports: BuiltinPort[];
+  ddns?: Section[] | undefined;
 }
+export const METERED_INTERVAL = '60';
 const familySchema = z.enum(['ipv4', 'ipv6']);
 const line = z.object({
   name: z.string(),
@@ -25,6 +30,8 @@ const line = z.object({
   up: z.string(),
   weight: z.string(),
   tier: z.string(),
+  /** a connection to use as little of as can be: a mobile one */
+  metered: z.boolean(),
 });
 const rule = z.object({
   family: familySchema,
@@ -47,14 +54,6 @@ export type WanRule = z.infer<typeof rule>;
 export type Plan = z.infer<typeof fields>;
 const familyOf = (s: Section): Family => (str(s, 'family') === 'ipv6' ? 'ipv6' : 'ipv4');
 const globals = (c: Config) => c.mwan3.find((s) => s['.name'] === 'globals');
-// Follow the same zone as the primary uplink, including a renamed WAN.
-const wanZone = (c: Config) => {
-  const matches = c.firewall.filter(
-    (s) => s['.type'] === 'zone' && bool(s, 'enabled', true) && list(s, 'network').includes('wan'),
-  );
-  const zone = matches[0];
-  return matches.length === 1 && !list(zone, 'network').includes('lan') ? zone : undefined;
-};
 const bridge = (c: Config) =>
   c.network.find(
     (s) =>
@@ -85,14 +84,37 @@ export function newLine(name: string, family: Family, port = ''): WanLine {
     up: '3',
     weight: '1',
     tier: '1',
+    metered: false,
   };
+}
+
+// Only the pages' own modems have a modem's link (./link-name.ts), so a setup
+// made before keeps its links.
+const linkOf = (s: Section): string => modemLink(s)?.name ?? s['.name'];
+/** The network section behind a link. */
+const sectionOf = (c: Config, link: string): Section | undefined =>
+  c.network.find((s) => s['.type'] === 'interface' && linkOf(s) === link);
+/** A saved link's name now: another one once its connection went to or from a modem while Multi-WAN was off. */
+function linkNow(c: Config, link: string): string {
+  if (sectionOf(c, link) !== undefined) return link;
+  const s = c.network.find((x) => x['.type'] === 'interface' && linkNames(x['.name']).includes(link));
+  return s === undefined ? link : linkOf(s);
 }
 function ownedPort(s: Section): boolean {
   const dev = str(s, 'device') ?? '';
   return (
-    s['.type'] === 'interface' && managed(s) && /^lan\d+$/.test(dev) && s['.name'] === wanName(dev) && str(s, 'proto') === 'dhcp'
+    s['.type'] === 'interface' &&
+    managed(s) &&
+    /^lan\d+$/.test(dev) &&
+    s['.name'] === wanName(dev) &&
+    str(s, 'proto') === 'dhcp' &&
+    str(s, 'clientid') === undefined
   );
 }
+// A port's interface edited in LuCI (moved to a VLAN, given a PPPoE sign-in)
+// is the user's own from then on: a link like any other WAN interface, never
+// deleted, its port never put back in the LAN.
+const editedPort = (s: Section): boolean => managed(s) && isWanPort(s['.name']) && !ownedPort(s);
 
 function plainBridge(c: Config): Section | undefined {
   const br = bridge(c);
@@ -111,14 +133,20 @@ function inUse(c: Config, device: string, br?: Section): boolean {
         ['device', 'ifname', 'ports'].some((key) => list(s, key).some((d) => d.split(/[.:]/)[0] === device))),
   );
 }
+// A static route makes the interface the user's own, just like a PPPoE edit.
+const hasRoute = (c: Config, name: string): boolean =>
+  c.network.some((s) => (s['.type'] === 'route' || s['.type'] === 'route6') && str(s, 'interface') === name);
+
 // A VLAN or custom bridge added since activation must never receive a modem port implicitly.
 export function canReturn(c: Config, port: string): boolean {
   const old = c.network.find((s) => ownedPort(s) && str(s, 'device') === port);
   const br = plainBridge(c);
-  return !!old && !!br && str(br, 'name') === (str(old, 'mf_bridge') ?? 'br-lan') && !inUse(c, port, br);
+  return (
+    !!old && !!br && !hasRoute(c, old['.name']) && str(br, 'name') === (str(old, 'mf_bridge') ?? 'br-lan') && !inUse(c, port, br)
+  );
 }
 export function candidates(c: Config): WanLine[] {
-  const zone = wanZone(c);
+  const zone = wanZone(c.firewall);
   if (!zone) return [];
   const names = list(zone, 'network');
   const existing = c.network
@@ -126,20 +154,23 @@ export function candidates(c: Config): WanLine[] {
       (s) =>
         s['.type'] === 'interface' &&
         names.includes(s['.name']) &&
-        !managed(s) &&
+        (!managed(s) || editedPort(s)) &&
         // mwan3 puts the name after mwan3_iface_in_ in a chain's, which iptables takes 28 letters of
-        /^[a-zA-Z0-9_]{1,13}$/.test(s['.name']) &&
+        /^[a-zA-Z0-9_]{1,13}$/.test(linkOf(s)) &&
         !['lan', 'loopback', 'globals'].includes(s['.name']) &&
         !s['.name'].startsWith('mf_') &&
-        !['none', 'wireguard'].includes(str(s, 'proto') ?? 'none') &&
+        !['none', 'wireguard', 'amneziawg'].includes(str(s, 'proto') ?? 'none') &&
         bool(s, 'defaultroute', true) &&
         bool(s, 'auto', true) &&
         !bool(s, 'disabled'),
     )
     .map((s) =>
       newLine(
-        s['.name'],
-        str(s, 'proto') === 'dhcpv6' || (str(s, 'proto') !== 'dhcp' && s['.name'].endsWith('6')) ? 'ipv6' : 'ipv4',
+        linkOf(s),
+        modemLink(s)?.family ??
+          (str(s, 'proto') === 'dhcpv6' || (str(s, 'proto') !== 'dhcp' && !isWanPort(s['.name']) && s['.name'].endsWith('6'))
+            ? 'ipv6'
+            : 'ipv4'),
       ),
     );
   const br = plainBridge(c);
@@ -154,23 +185,27 @@ export function readPlan(c: Config): Plan {
   const g = globals(c);
   const stored = c.mwan3.filter((s) => s['.type'] === 'interface' && managed(s));
   const links = stored.map((s) => {
-    const base = newLine(s['.name'], familyOf(s), str(s, 'mf_port') ?? '');
+    // mf_port remembers the port while Multi-WAN is off and its interface gone
+    const iface = sectionOf(c, s['.name']);
+    const port = iface === undefined ? str(s, 'mf_port') : ownedPort(iface) ? str(iface, 'device') : undefined;
+    const base = newLine(linkNow(c, s['.name']), familyOf(s), port);
     for (const k of ['reliability', 'interval', 'timeout', 'up', 'down'] as const) base[k] = str(s, k) ?? base[k];
     return {
       ...base,
       targets: list(s, 'track_ip').join(' '),
       weight: str(s, 'mf_weight') ?? '1',
       tier: str(s, 'mf_tier') ?? '1',
+      metered: bool(s, 'mf_metered'),
     };
   });
-  if (links.length === 0) links.push(...candidates(c).filter((l) => l.name === 'wan'));
+  if (links.length === 0) links.push(...candidates(c).filter((l) => isMainLink(l.name)));
   const rules = c.mwan3
     .filter((s) => s['.type'] === 'rule' && str(s, 'mf_link') !== undefined)
     .map((s): WanRule => {
       const proto = str(s, 'proto');
       return {
         family: familyOf(s),
-        link: str(s, 'mf_link') ?? '',
+        link: linkNow(c, str(s, 'mf_link') ?? ''),
         proto: proto === 'tcp' || proto === 'udp' ? proto : 'all',
         source: str(s, 'src_ip') ?? '',
         destination: str(s, 'dest_ip') ?? '',
@@ -198,35 +233,34 @@ const integer = (v: string, max: number) => /^[1-9]\d*$/.test(v) && Number(v) <=
 export function lineError(l: WanLine): string | undefined {
   const ips = targets(l);
   if (ips.length === 0 || ips.some((ip) => (l.family === 'ipv4' ? !isIpv4(ip) : !isIpv6(ip))))
-    return 'Enter ping targets for this address family, separated by spaces.';
-  if (new Set(ips).size !== ips.length) return 'Enter each target once.';
-  if (!integer(l.reliability, ips.length)) return 'Required replies must be between 1 and the number of targets.';
+    return tx('multi-wan', 'model.enterPingTargetsForThisAddressFamily');
+  if (new Set(ips).size !== ips.length) return tx('multi-wan', 'model.enterEachTargetOnce');
+  if (!integer(l.reliability, ips.length)) return tx('multi-wan', 'model.requiredRepliesMustBeBetween1And');
   if (!integer(l.interval, 3600) || !integer(l.timeout, 60) || Number(l.timeout) > Number(l.interval))
-    return 'Use a 1–3600 second interval and a timeout up to 60 seconds, no longer than the interval.';
-  if (!integer(l.up, 100) || !integer(l.down, 100)) return 'Use 1–100 checks for failure and recovery.';
-  if (!integer(l.weight, 1000) || !integer(l.tier, 255)) return 'Weight must be 1–1000 and priority 1–255.';
+    return tx('multi-wan', 'model.useA13600SecondIntervalAnd');
+  if (!integer(l.up, 100) || !integer(l.down, 100)) return tx('multi-wan', 'model.use1100ChecksForFailureAnd');
+  if (!integer(l.weight, 1000) || !integer(l.tier, 255)) return tx('multi-wan', 'model.weightMustBe11000AndPriority');
   return undefined;
 }
 export function ruleError(r: WanRule, links: WanLine[]): string | undefined {
-  if (!links.some((l) => l.name === r.link && l.family === r.family)) return 'Choose a link of the same address family.';
+  if (!links.some((l) => l.name === r.link && l.family === r.family)) return tx('multi-wan', 'model.chooseALinkOfTheSameAddress');
   if (r.source.length === 0 && r.destination.length === 0 && r.port.length === 0 && r.proto === 'all')
-    return 'Choose a source, destination or protocol to match.';
+    return tx('multi-wan', 'model.chooseASourceDestinationOrProtocolTo');
   if ([r.source, r.destination].some((ip) => ip !== '' && !isNetwork(ip, r.family)))
-    return 'Enter an address or subnet for this address family.';
-  if (r.port.length > 0 && (r.proto === 'all' || !isPortOrRange(r.port)))
-    return 'Choose TCP or UDP and use a port or a range such as 8000–8010.';
+    return tx('multi-wan', 'model.enterAnAddressOrSubnetForThis');
+  if (r.port.length > 0 && (r.proto === 'all' || !isPortOrRange(r.port))) return tx('multi-wan', 'model.chooseTCPOrUDPAndUseA');
   return undefined;
 }
 export function planError(p: Plan, c: Config): string | undefined {
-  if (customConfig(c)) return 'An existing mwan3 configuration is managed outside MilkFlint.';
+  if (customConfig(c)) return tx('multi-wan', 'model.anExistingMwan3ConfigurationIsManagedOutside');
   const names = new Set(p.links.map((l) => l.name));
-  if (names.size !== p.links.length) return 'Choose different links.';
+  if (names.size !== p.links.length) return tx('multi-wan', 'model.chooseDifferentLinks');
   if (p.enabled && !p.links.some((l) => p.links.some((o) => l.family === o.family && o.name !== l.name)))
-    return 'Add a second connection of the same address family.';
+    return tx('multi-wan', 'model.addASecondConnectionOfTheSame');
   if (p.enabled) {
     // These IDs are shared with the package's routing patch. The 6-bit
     // mask reserves marks 61–63 for blackhole, unreachable and default.
-    if (p.links.length > 60) return 'Multi-WAN supports up to 60 links.';
+    if (p.links.length > 60) return tx('multi-wan', 'model.multiWANSupportsUpTo60Links');
     const clash = c.network.find((s) => {
       const pref = Number(str(s, 'priority'));
       return (
@@ -235,7 +269,7 @@ export function planError(p: Plan, c: Config): string | undefined {
           (pref === 6061 || pref === 6062 || [5000, 6000, 7000].some((base) => pref > base && pref <= base + p.links.length)))
       );
     });
-    if (clash) return 'Routing conflict with network.' + clash['.name'] + '. Change its table or rule priority in LuCI first.';
+    if (clash) return tx('multi-wan', 'model.conflict', { name: clash['.name'] });
   }
   const choices = candidates(c);
   const ports = p.links.filter((l) => l.port.length > 0);
@@ -244,20 +278,22 @@ export function planError(p: Plan, c: Config): string | undefined {
     ports.some((l) => list(plainBridge(c), 'ports').includes(l.port)) &&
     list(plainBridge(c), 'ports').every((port) => ports.some((l) => l.port === port))
   )
-    return 'Keep at least one LAN port for local access.';
+    return tx('multi-wan', 'model.keepAtLeastOneLANPortFor');
   for (const l of p.links) {
     const choice = choices.find((o) => o.name === l.name && o.port === l.port);
-    const iface = c.network.find((s) => s['.name'] === l.name);
-    if (p.enabled && !choice) return 'Remove or reconnect the missing link ' + l.name + '.';
+    const iface = sectionOf(c, l.name);
+    if (p.enabled && !choice) return tx('multi-wan', 'model.removeOrReconnectTheMissingLink') + l.name + '.';
     if (
       p.enabled &&
       choice &&
       choice.family !== l.family &&
-      (l.port !== '' || ['dhcp', 'dhcpv6'].includes(str(iface, 'proto') ?? ''))
+      (l.port !== '' ||
+        (iface !== undefined && modemLink(iface) !== undefined) ||
+        ['dhcp', 'dhcpv6'].includes(str(iface, 'proto') ?? ''))
     )
-      return 'Use ' + choice.family.toUpperCase() + ' for ' + label(l) + '.';
+      return tx('multi-wan', 'model.linkFamily', { family: choice.family.toUpperCase(), name: label(l) });
     if (p.enabled && (str(iface, l.family === 'ipv4' ? 'ip4table' : 'ip6table') ?? 'main') !== 'main')
-      return label(l) + ' uses a separate routing table. Choose a link with a default route in the main table.';
+      return label(l) + tx('multi-wan', 'model.usesASeparateRoutingTableChooseA');
     if (
       p.enabled &&
       l.port !== '' &&
@@ -265,17 +301,17 @@ export function planError(p: Plan, c: Config): string | undefined {
         c.firewall.some(
           (s) =>
             s['.type'] === 'zone' &&
-            s !== wanZone(c) &&
+            s !== wanZone(c.firewall) &&
             (list(s, 'network').includes(l.name) || list(s, 'device').includes(l.port)),
         ))
     )
-      return label(l) + ' is already in use by another network or firewall zone.';
+      return label(l) + tx('multi-wan', 'model.isAlreadyInUseByAnotherNetwork');
     const error = lineError(l);
     if (error !== undefined) return l.name + ' · ' + error;
   }
   for (const [i, r] of p.rules.entries()) {
     const error = ruleError(r, p.links);
-    if (error !== undefined) return 'Rule ' + String(i + 1) + ' · ' + error;
+    if (error !== undefined) return tx('multi-wan', 'model.rule') + String(i + 1) + ' · ' + error;
   }
   return undefined;
 }
@@ -311,7 +347,11 @@ export function changes(p: Plan, c: Config): Change[] {
       down: l.down,
       mf_weight: l.weight,
       mf_tier: l.tier,
-      mf_port: l.port,
+      mf_port: !p.enabled && l.port !== '' && hasRoute(c, l.name) ? undefined : l.port,
+      // checked rarely while all is well, and quickly again once a check fails
+      mf_metered: l.metered ? '1' : undefined,
+      failure_interval: l.metered ? '5' : undefined,
+      recovery_interval: l.metered ? '5' : undefined,
     });
     const member = 'mf_m' + String(i);
     add('member', member, { interface: l.name, metric: String(priority(p, l)), weight: l.weight });
@@ -363,13 +403,19 @@ function uplinkChanges(p: Plan, c: Config): Change[] {
   const active = p.enabled ? p.links : [];
   const ports = active.filter((l) => l.port.length > 0);
   const br = plainBridge(c),
-    zone = wanZone(c);
+    zone = wanZone(c.firewall);
+  const deletedNames = new Set<string>();
   if (old.length > 0 || ports.length > 0) {
     const local = new Set(list(br, 'ports'));
     const wan = new Set(list(zone, 'network'));
     for (const s of old) {
       if (ports.some((l) => l.name === s['.name'])) continue;
+      if (hasRoute(c, s['.name'])) {
+        out.push({ op: 'unset', config: 'network', section: s['.name'], options: ['mf_managed', 'mf_bridge'] });
+        continue;
+      }
       out.push({ op: 'delete', config: 'network', section: s['.name'] });
+      deletedNames.add(s['.name']);
       wan.delete(s['.name']);
       const port = str(s, 'device');
       if (port !== undefined && canReturn(c, port)) local.add(port);
@@ -378,15 +424,50 @@ function uplinkChanges(p: Plan, c: Config): Change[] {
       local.delete(l.port);
       wan.add(l.name);
     }
-    if (br && [...local].join() !== list(br, 'ports').join())
-      out.push({ op: 'set', config: 'network', section: br['.name'], values: { ports: [...local] } });
+    const board = c.ports.filter((x) => x.role !== 'wan').map((x) => x.device);
+    const orderedLocal = [...board.filter((x) => local.has(x)), ...[...local].filter((x) => !board.includes(x))];
+    if (br && orderedLocal.join() !== list(br, 'ports').join())
+      out.push({ op: 'set', config: 'network', section: br['.name'], values: { ports: orderedLocal } });
     if (zone && [...wan].join() !== list(zone, 'network').join())
       out.push({ op: 'set', config: 'firewall', section: zone['.name'], values: { network: [...wan] } });
+  }
+  // Any Dynamic DNS service naming a removed Multi-WAN port interface is updated:
+  // entries pinned to that interface are disabled so they never publish another WAN's IP.
+  if (deletedNames.size > 0 && c.ddns !== undefined) {
+    for (const s of c.ddns) {
+      if (s['.type'] !== 'service') continue;
+      const family: Family = bool(s, 'use_ipv6') ? 'ipv6' : 'ipv4';
+      const badIface = deletedNames.has(str(s, 'interface') ?? '');
+      const badIpNet = deletedNames.has(str(s, 'ip_network') ?? '');
+      const badBind = deletedNames.has(str(s, 'bind_network') ?? '');
+      if (!badIface && !badIpNet && !badBind) continue;
+      const fallback = active.find((l) => l.family === family)?.name ?? (family === 'ipv6' ? 'wan6' : 'wan');
+      const isWeb = str(s, 'ip_source') === 'web';
+      const pinned = (!isWeb && (badIpNet || badIface)) || badBind;
+      const values: Record<string, string> = {};
+      const unset: string[] = [];
+      if (badIface) values['interface'] = fallback;
+      if (badIpNet) {
+        if (isWeb) unset.push('ip_network');
+        else values['ip_network'] = fallback;
+      }
+      if (badBind) unset.push('bind_network');
+      if (pinned && bool(s, 'enabled')) values['enabled'] = '0';
+      if (Object.keys(values).length > 0) out.push({ op: 'set', config: 'ddns', section: s['.name'], values });
+      if (unset.length > 0) out.push({ op: 'unset', config: 'ddns', section: s['.name'], options: unset });
+    }
   }
   // Different route metrics are required even with equal policy weights.
   for (const [i, l] of active.entries()) {
     const values = { metric: String((i + 1) * 10) };
-    const existing = c.network.find((s) => s['.name'] === l.name);
+    const existing = sectionOf(c, l.name);
+    if (existing && editedPort(existing))
+      out.push({
+        op: 'unset',
+        config: 'network',
+        section: existing['.name'],
+        options: ['mf_managed', 'mf_bridge'].filter((o) => existing[o] !== undefined),
+      });
     if (!existing)
       out.push({
         op: 'add',
@@ -399,17 +480,19 @@ function uplinkChanges(p: Plan, c: Config): Change[] {
       out.push({
         op: 'set',
         config: 'network',
-        section: l.name,
+        section: existing['.name'],
         values: { ...values, mf_metric: str(existing, 'metric') ?? 'unset' },
       });
-    else if (str(existing, 'metric') !== values.metric) out.push({ op: 'set', config: 'network', section: l.name, values });
+    else if (str(existing, 'metric') !== values.metric)
+      out.push({ op: 'set', config: 'network', section: existing['.name'], values });
   }
   for (const s of c.network) {
     const saved = str(s, 'mf_metric');
+    const links = linkNames(s['.name']);
     if (
       saved === undefined ||
-      !c.mwan3.some((m) => managed(m) && m['.type'] === 'interface' && m['.name'] === s['.name']) ||
-      active.some((l) => l.name === s['.name'])
+      !c.mwan3.some((m) => managed(m) && m['.type'] === 'interface' && links.includes(m['.name'])) ||
+      active.some((l) => links.includes(l.name))
     )
       continue;
     out.push({
@@ -423,4 +506,9 @@ function uplinkChanges(p: Plan, c: Config): Change[] {
   return out;
 }
 
-export const label = (l: WanLine): string => (l.port.length > 0 ? 'LAN ' + l.port.slice(3) : l.name === 'wan' ? 'WAN' : l.name);
+/** What the pages call a link: "WAN", "USB", "LAN 2" for a port's, else its interface's name. */
+export function label({ name }: Pick<WanLine, 'name'>): string {
+  if (isMainLink(name)) return 'WAN';
+  if (BACKUP_LINKS.includes(name)) return 'USB';
+  return isWanPort(name) ? 'LAN ' + name.slice(wanName('lan').length) : name;
+}

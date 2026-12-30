@@ -1,10 +1,13 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { CrownIcon, WifiOffIcon } from 'lucide-react';
-import type { ReactElement, ReactNode } from 'react';
+import { type ReactElement, type ReactNode, useState } from 'react';
 import { CardHeading } from '@/components/card-heading';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { errorMessage } from '@/lib/utils';
 import { handoff, kick, rename, startRun } from './api';
 import { useBenchWrite } from './queries';
 import { Arrowed } from '@/components/dir';
@@ -59,6 +62,7 @@ function BenchAnswer({
   coordinatorName: string | undefined;
   admin: AdminControls | undefined;
 }): ReactElement {
+  const [failed, setFailed] = useState<string>();
   const p = state.poll;
   const members = p?.members ?? [];
   const devices = devicesStatus(members);
@@ -75,54 +79,83 @@ function BenchAnswer({
   const name = shown ? schedule?.name : undefined;
   const runText = !on ? (
     run?.state === 'done' || run?.state === 'collecting' ? (
-      `${name ?? 'The last run'}: its report is ${shown ? 'below' : 'under Past runs'}.`
+      tx('test-bench', 'benchView.itsReportIs', {
+        value: name ?? tx('test-bench', 'bench.run.lastRun'),
+        value2: shown ? tx('test-bench', 'benchView.below') : tx('test-bench', 'benchView.underPastRuns'),
+      })
     ) : isCoordinator ? (
-      'Pick a plan below and press Start. Nothing runs until then.'
+      tx('test-bench', 'bench.run.pickPlan')
     ) : (
-      'Nothing runs until the coordinator presses Start.'
+      tx('test-bench', 'bench.run.waitForStart')
     )
   ) : phase !== undefined ? (
     <>
-      {name ?? 'The run'}: <Arrowed text={phase.label ?? phaseStyle[phase.kind].name} /> now. Any device can stop it.
+      {name ?? tx('test-bench', 'bench.run.theRun')}: <Arrowed text={phase.label ?? phaseStyle[phase.kind].name} />{' '}
+      {tx('test-bench', 'benchView.nowAnyDeviceCanStopIt')}
     </>
   ) : (
-    `${name ?? 'The run'}. Any device can stop it.`
+    tx('test-bench', 'bench.run.stop', { name: name ?? tx('test-bench', 'bench.run.theRun') })
   );
   return (
     <Card className="gap-0 py-0">
       <div className="grid divide-y md:grid-cols-3 md:divide-x md:divide-y-0">
-        <Cell title="Devices" status={<Badge variant={devices.tone}>{devices.text}</Badge>}>
+        <Cell title={tx('test-bench', 'bench.devices.title')} status={<Badge variant={devices.tone}>{devices.text}</Badge>}>
           {members.length === 0
             ? isCoordinator
-              ? 'Add your other devices with the QR code or the code.'
-              : 'No devices yet.'
-            : `${namesText(members.map((m) => m.name))} ${members.length === 1 ? 'has' : 'have'} joined.`}
+              ? tx('test-bench', 'bench.devices.addOthers')
+              : tx('test-bench', 'bench.devices.none')
+            : tx('test-bench', 'benchView.joined', {
+                names: namesText(members.map((m) => m.name)),
+                count: members.length,
+              })}
         </Cell>
-        <Cell title="Run" status={<Badge variant={status.tone}>{status.text}</Badge>}>
+        <Cell title={tx('test-bench', 'bench.run.title')} status={<Badge variant={status.tone}>{status.text}</Badge>}>
           {runText}
         </Cell>
         <Cell
-          title="Coordinator"
+          title={tx('test-bench', 'bench.coordinator.title')}
           status={
             coordinatorName === undefined ? (
-              <Badge variant="warning">Nobody</Badge>
+              <Badge variant="warning">{tx('test-bench', 'bench.coordinator.nobody')}</Badge>
             ) : (
               <span className="inline-flex items-center gap-1.5 text-sm font-medium">
                 <CrownIcon className="size-4 text-muted-foreground" aria-hidden="true" />
-                {isCoordinator ? `You (${coordinatorName})` : coordinatorName}
+                {isCoordinator ? tx('test-bench', 'benchView.you', { coordinatorName }) : coordinatorName}
               </span>
             )
           }
           action={
             !isCoordinator && admin !== undefined ? (
-              <Button type="button" size="sm" variant="outline" className="w-fit" onClick={() => void admin.onTakeOver()}>
-                <CrownIcon /> Coordinate from here
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="w-fit"
+                  onClick={() => {
+                    setFailed(undefined);
+                    admin.onTakeOver().catch((err: unknown) => {
+                      setFailed(errorMessage(err));
+                    });
+                  }}
+                >
+                  <CrownIcon /> {tx('test-bench', 'bench.coordinator.takeOver')}
+                </Button>
+                {failed !== undefined && <p className="text-xs text-destructive">{failed}</p>}
+              </>
             ) : undefined
           }
         >
-          {coordinatorName === undefined ? 'Nobody picks the plan or starts runs right now.' : 'Picks the plan and starts runs.'}{' '}
-          Any device can stop a run.
+          <T
+            ns="test-bench"
+            k="benchView.anyDeviceCanStopARun"
+            values={{
+              value:
+                coordinatorName === undefined
+                  ? tx('test-bench', 'benchView.nobodyPicksThePlanOrStartsRuns')
+                  : tx('test-bench', 'benchView.picksThePlanAndStartsRuns'),
+            }}
+          />
         </Cell>
       </div>
     </Card>
@@ -188,9 +221,9 @@ export function BenchView({
       {state.pollError !== undefined && (
         <Alert variant="warning">
           <WifiOffIcon />
-          <AlertTitle>Can&apos;t reach the router</AlertTitle>
+          <AlertTitle>{tx('test-bench', 'bench.unreachable.title')}</AlertTitle>
           <AlertDescription>
-            {state.pollError}. Trying again every second; a run this device is in stops its part after a few seconds.
+            <T ns="test-bench" k="benchView.tryingAgainEverySecondARunThis" values={{ pollError: state.pollError }} />
           </AlertDescription>
         </Alert>
       )}
@@ -201,14 +234,17 @@ export function BenchView({
       <div className={inviting ? 'grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]' : 'flex flex-col gap-4'}>
         <Card className="gap-0 overflow-hidden pb-0">
           <CardHeading
-            title={`Devices · ${String(members.length)}`}
-            description="Every device on the bench, and how the router sees it connected"
+            title={tx('test-bench', 'benchView.devices', { length: String(members.length) })}
+            description={tx('test-bench', 'bench.devices.card.description')}
           />
           <div className="mt-4">
             {members.length === 0 ? (
               <p className="border-t px-5 py-4 text-sm text-muted-foreground">
-                No devices yet
-                {inviting ? ': scan the QR code with another device, or type the code on the router’s sign-in page.' : '.'}
+                <T
+                  ns="test-bench"
+                  k="benchView.noDevicesYet"
+                  values={{ value: inviting ? tx('test-bench', 'benchView.scanTheQRCodeWithAnotherDevice') : '.' }}
+                />
               </p>
             ) : (
               <MemberList entries={entries} />

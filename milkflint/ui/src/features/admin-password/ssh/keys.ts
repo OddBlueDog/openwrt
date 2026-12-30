@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // SSH keys that may sign in as root: /etc/dropbear/authorized_keys, one key
 // a line as OpenSSH writes it ([options] type base64 [name]). Each key read
 // from its base64 (type, curve or RSA size), with the fingerprint ssh-keygen -l
@@ -61,17 +63,17 @@ export function keyLabel({ kind, curve }: KeyType): string {
     case 'ed25519':
       return 'Ed25519';
     case 'ed25519-sk':
-      return 'Ed25519 on a security key';
+      return tx('admin-password', 'keys.ed25519OnASecurityKey');
     case 'rsa':
       return 'RSA';
     case 'ecdsa':
       return `ECDSA P-${String(curve)}`;
     case 'ecdsa-sk':
-      return 'ECDSA P-256 on a security key';
+      return tx('admin-password', 'keys.eCDSAP256OnASecurityKey');
     case 'dsa':
       return 'DSA';
     case 'mldsa':
-      return 'ML-DSA + Ed25519 (post-quantum)';
+      return tx('admin-password', 'keys.mLDSAEd25519PostQuantum');
   }
 }
 
@@ -83,36 +85,32 @@ function fitOf(key: KeyType, bits: number | undefined, curves: readonly Curve[] 
   const { kind, curve } = key;
   if (curve !== undefined) {
     if (curves === undefined)
-      return { fit: 'unverified', note: `Couldn’t check whether this router accepts P-${curve}. Keep another way to sign in.` };
+      return { fit: 'unverified', note: tx('admin-password', 'keys.couldntCheckWhetherThisRouterAcceptsP', { curve }) };
     if (!curves.includes(curve))
-      return { fit: 'unsupported', note: `This build of Dropbear can’t use P-${curve} for sign-in. You can still save the key.` };
+      return { fit: 'unsupported', note: tx('admin-password', 'keys.thisBuildOfDropbearCantUseP', { curve }) };
     if (curve !== 256) return { fit: 'recommended', note: undefined };
   }
-  if (kind === 'dsa')
-    return { fit: 'unsupported', note: 'Dropbear no longer accepts DSA keys. Add a new key before removing this one.' };
-  if (kind === 'mldsa')
-    return { fit: 'unsupported', note: 'This post-quantum key can be saved, but Dropbear can’t use it for sign-in yet.' };
+  if (kind === 'dsa') return { fit: 'unsupported', note: tx('admin-password', 'keys.dropbearNoLongerAcceptsDSAKeysAdd') };
+  if (kind === 'mldsa') return { fit: 'unsupported', note: tx('admin-password', 'keys.thisPostQuantumKeyCanBeSaved') };
   if (kind === 'rsa') {
     if (bits !== undefined && bits < 1024)
-      return { fit: 'unsupported', note: `This ${bits}-bit RSA key is too short for Dropbear. Add and test a new key.` };
+      return { fit: 'unsupported', note: tx('admin-password', 'keys.thisBitRSAKeyIsTooShort', { bits }) };
     if (bits !== undefined && bits < 2048)
-      return { fit: 'weak', note: `This ${bits}-bit RSA key is below the 2048-bit minimum we recommend. Replace it soon.` };
+      return { fit: 'weak', note: tx('admin-password', 'keys.thisBitRSAKeyIsBelowThe', { bits }) };
     return { fit: 'works', note: undefined };
   }
   if (kind === 'ecdsa-sk' || kind === 'ed25519-sk')
     return {
       fit: 'review',
-      note: 'Dropbear supports Ed25519 and P-256 on security keys. Switching to a software key would give up hardware protection.',
+      note: tx('admin-password', 'keys.dropbearSupportsEd25519AndP256On'),
     };
-  const choices = preferredCurves(curves)
-    .map((c) => `P-${c}`)
-    .join(' or ');
+  const choices = listFormat({ type: 'disjunction' }).format(preferredCurves(curves).map((c) => `P-${c}`));
   return {
     fit: 'review',
     note:
       choices === ''
-        ? `${keyLabel(key)} still works. Consider updating the firmware for a wider choice of curves.`
-        : `${keyLabel(key)} still works. For a larger security margin, choose ECDSA ${choices} for new keys.`,
+        ? tx('admin-password', 'keys.stillWorksConsiderUpdatingTheFirmwareFor', { value: keyLabel(key) })
+        : tx('admin-password', 'keys.stillWorksForALargerSecurityMargin', { value: keyLabel(key), choices }),
   };
 }
 
@@ -238,8 +236,7 @@ export type AddResult =
  * them, only for what isn't a public key or is one already there.
  */
 export function addKeys(text: string, input: string, curves?: readonly Curve[]): AddResult {
-  if (input.includes('PRIVATE KEY-----'))
-    return { error: 'That’s a private key. Keep it on your computer. Paste only the public key from the .pub file.' };
+  if (input.includes('PRIVATE KEY-----')) return { error: tx('admin-password', 'keys.thatsAPrivateKeyKeepItOn') };
   const known = new Map(keysOf(text, curves).map((k) => [k.fingerprint, k]));
   const added: SshKey[] = [];
   for (const raw of lines(input)) {
@@ -248,11 +245,15 @@ export function addKeys(text: string, input: string, curves?: readonly Curve[]):
     const key = parseKey(l, curves);
     if (key === undefined)
       return {
-        error:
-          'That isn’t an SSH public key. Paste the complete line from the .pub file, including the key type and the encoded key.',
+        error: tx('admin-password', 'keys.thatIsntAnSSHPublicKeyPaste'),
       };
     const same = known.get(key.fingerprint);
-    if (same !== undefined) return { error: `That key is already added${same.comment === '' ? '' : ` (as “${same.comment}”)`}.` };
+    if (same !== undefined)
+      return {
+        error: tx('admin-password', 'keys.thatKeyIsAlreadyAdded', {
+          value: same.comment === '' ? '' : tx('admin-password', 'keys.as', { comment: same.comment }),
+        }),
+      };
     known.set(key.fingerprint, key);
     added.push(key);
   }

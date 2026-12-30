@@ -1,6 +1,8 @@
+import { tx } from '@/i18n/core';
 // What the Tailscale page reads and asks of the router: OpenWrt's config for
 // everything it sets up, and MilkFlint's own object for Tailscale itself
 // (rust/crates/milkflint-network/src/tailscale).
+import { isWireGuard } from '@/lib/api/amneziawg';
 import { ifaceAddress } from '@/lib/api/network';
 import { getBoard } from '@/lib/api/system';
 import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
@@ -23,7 +25,7 @@ function homeNetworks(network: readonly Section[], firewall: readonly Section[],
   const labels = extraLabels(milkflint);
   const iface = (name: string): Section | undefined => network.find((s) => s['.type'] === 'interface' && s['.name'] === name);
   return [
-    { id: 'lan', label: 'Home network', zone: lanZone(parseFirewall([...firewall]))?.name ?? 'lan' },
+    { id: 'lan', label: tx('tailscale', 'api.homeNetwork'), zone: lanZone(parseFirewall([...firewall]))?.name ?? 'lan' },
     ...extraZones(firewall).map((id) => ({ id, label: labels[id], zone: id })),
   ]
     .filter((n) => iface(n.id) !== undefined)
@@ -32,10 +34,10 @@ function homeNetworks(network: readonly Section[], firewall: readonly Section[],
 
 /** The UDP ports the VPN pages' servers have, and which. */
 function takenPorts(network: readonly Section[], openvpn: readonly Section[]): Map<string, string> {
-  const ports = new Map<string, string>([['53', 'The router’s DNS']]);
+  const ports = new Map<string, string>([['53', tx('tailscale', 'api.theRoutersDNS')]]);
   for (const s of network) {
     const port = str(s, 'listen_port');
-    if (s['.type'] === 'interface' && str(s, 'proto') === 'wireguard' && !bool(s, 'disabled') && port !== undefined)
+    if (s['.type'] === 'interface' && isWireGuard(str(s, 'proto')) && !bool(s, 'disabled') && port !== undefined)
       ports.set(port, 'WireGuard');
   }
   for (const s of openvpn) {
@@ -71,7 +73,7 @@ export async function loadTailscale(): Promise<TailscaleData> {
     networks,
     wanZone: wanZone(parseFirewall(firewall))?.name ?? 'wan',
     ports: takenPorts(network, openvpn),
-    routerName: board?.hostname ?? 'this router',
+    routerName: board?.hostname ?? tx('tailscale', 'api.thisRouter'),
     otherVpns: others,
     present: { milkflint, tailscale, firewall, network, dhcp },
   };
@@ -91,17 +93,28 @@ export async function getExitNodes(): Promise<ExitNode[]> {
 }
 
 const loginErrors: Record<string, string> = {
-  off: 'Tailscale is off. Turn it on first.',
-  server: 'The control server’s address can’t be used. It’s one like https://headscale.example.com.',
-  other_server: 'Tailscale is signed in to another control server. Enter that server’s address, or sign out in a terminal first.',
-  not_running: 'Tailscale didn’t start. Its log says why.',
-  timeout: 'Tailscale didn’t answer in time. Check the router’s internet connection, then try again.',
+  get off(): string {
+    return tx('tailscale', 'api.tailscaleIsOffTurnItOnFirst');
+  },
+  get server(): string {
+    return tx('tailscale', 'api.theControlServersAddressCantBeUsed');
+  },
+  get other_server(): string {
+    return tx('tailscale', 'api.tailscaleIsSignedInToAnotherControl');
+  },
+  get not_running(): string {
+    return tx('tailscale', 'api.tailscaleDidntStartItsLogSaysWhy');
+  },
+  get timeout(): string {
+    return tx('tailscale', 'api.tailscaleDidntAnswerInTimeCheckThe');
+  },
 };
 
 /** What Tailscale said itself; a crash is no refusal, and trying again may do. */
 function loginSaid(error: string | null, detail: string | null): string {
-  if (error === 'crashed') return `Tailscale didn’t run: ${detail ?? 'it crashed'}. Try again; its log may say more.`;
-  return detail === null ? 'Tailscale refused.' : `Tailscale refused: ${detail}`;
+  if (error === 'crashed')
+    return tx('tailscale', 'api.tailscaleDidntRunTryAgainItsLog', { value: detail ?? tx('tailscale', 'api.itCrashed') });
+  return detail === null ? tx('tailscale', 'api.tailscaleRefused') : tx('tailscale', 'api.tailscaleRefused2', { detail });
 }
 
 export interface LoginChoice {
@@ -125,7 +138,12 @@ export async function login({ authKey, renew }: LoginChoice): Promise<string | n
 
 export async function logout(): Promise<void> {
   const r = await call('milkflint.tailscale', 'logout', {});
-  if (!r.ok) throw new Error(r.detail === null ? 'Tailscale couldn’t sign out.' : `Tailscale couldn’t sign out: ${r.detail}`);
+  if (!r.ok)
+    throw new Error(
+      r.detail === null
+        ? tx('tailscale', 'api.tailscaleCouldntSignOut')
+        : tx('tailscale', 'api.tailscaleCouldntSignOut2', { detail: r.detail }),
+    );
 }
 
 export function ping(address: string): Promise<PingReply> {
@@ -134,6 +152,6 @@ export function ping(address: string): Promise<PingReply> {
 
 export async function check(): Promise<CheckReply> {
   const r = await call('milkflint.tailscale', 'check', {});
-  if (!r.ok) throw new Error('Tailscale couldn’t check the connection. Try again in a moment.');
+  if (!r.ok) throw new Error(tx('tailscale', 'api.tailscaleCouldntCheckTheConnectionTryAgain'));
   return r;
 }

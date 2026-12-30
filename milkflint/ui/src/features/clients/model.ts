@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the All devices page says about the devices: how many are online and
 // how, what a search found, and what's wrong with an edit (its fixed
 // addresses: ./reservations.ts). And a device's name, the same on every page
@@ -6,15 +7,15 @@ import { z } from 'zod';
 import { type Change, type Section, str } from '@/lib/api/uci';
 import { listText } from '@/lib/format';
 import { portLabel } from '../dashboard/ports';
-import { SPEED_ERROR, speedOk } from '../speed-limit';
+import { speedErrorText, speedOk } from '../speed-limit';
 import type { Device } from './api';
 import { type AddressLine, forgetHostChanges, givenName, lineStates, type ReserveContext } from './reservations';
 
 /** What a device without a name is called, wherever devices are listed; its address goes beside or under it. */
-export const UNNAMED_DEVICE = 'Unnamed device';
+export const unnamedDeviceText = (): string => tx('clients', 'device.unnamed');
 
 /** A device's name, or that it has none. */
-export const deviceLabel = (name: string | undefined): string => name ?? UNNAMED_DEVICE;
+export const deviceLabel = (name: string | undefined): string => name ?? unnamedDeviceText();
 
 /**
  * A device's name, as All devices finds it: the one you gave it there (its
@@ -28,6 +29,7 @@ export function deviceName(given: string | undefined, lease: string | undefined,
 export interface DeviceCounts {
   known: number;
   online: number;
+  unknown?: boolean;
   wifi: number;
   wired: number;
   /** Wi-Fi devices by band, lowest band first */
@@ -37,14 +39,18 @@ export interface DeviceCounts {
 const BAND_ORDER = ['2.4 GHz', '5 GHz', '6 GHz'];
 
 /** How many devices are online, and how: on Wi-Fi (by band) or wired. */
-export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi'>[]): DeviceCounts {
+export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi' | 'unknown'>[]): DeviceCounts {
   const bands = new Map<string, number>();
   let online = 0;
   let wifi = 0;
+  let wired = 0;
   for (const d of devices) {
     if (!d.online) continue;
     online += 1;
-    if (d.wifi === undefined) continue;
+    if (d.wifi === undefined) {
+      if (d.unknown !== true) wired += 1;
+      continue;
+    }
     wifi += 1;
     const band = d.wifi.band ?? 'Wi-Fi';
     bands.set(band, (bands.get(band) ?? 0) + 1);
@@ -55,21 +61,24 @@ export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi'>[]
   };
   return {
     known: devices.length,
+    ...(devices.some((d) => d.unknown === true) ? { unknown: true } : {}),
     online,
     wifi,
-    wired: online - wifi,
+    wired,
     bands: [...bands].map(([band, count]) => ({ band, count })).sort((a, b) => rank(a.band) - rank(b.band)),
   };
 }
 
-/** How it's connected now, in a few words: "5 GHz · Home", "Wired · LAN 2", "Offline". */
-export function connectionText(d: Pick<Device, 'online' | 'wifi' | 'wired'>): string {
-  if (d.wifi !== undefined) return [d.wifi.band ?? 'Wi-Fi', d.wifi.ssid].filter((x) => x !== undefined && x !== '').join(' · ');
-  if (!d.online) return 'Offline';
-  if (d.wired === undefined) return 'Wired';
+/** How it's connected now, in a few words: "5 GHz · Home" ("5 GHz · Home · Cameras" on an extra password), "Wired · LAN 2", "Offline". */
+export function connectionText(d: Pick<Device, 'online' | 'wifi' | 'wired' | 'unknown'>): string {
+  if (d.wifi !== undefined)
+    return [d.wifi.band ?? 'Wi-Fi', d.wifi.ssid, d.wifi.subnet].filter((x) => x !== undefined && x !== '').join(' · ');
+  if (!d.online) return tx('clients', d.unknown === true ? 'connection.unknown' : 'connection.offline');
+  if (d.unknown === true) return tx('clients', 'connection.unknownType');
+  if (d.wired === undefined) return tx('clients', 'connection.wired');
   // as an access point the internet port is one of the network's
   const role = d.wired.port === 'eth1' ? 'wan' : 'lan';
-  return `Wired · ${portLabel({ role, device: d.wired.port })}`;
+  return tx('clients', 'model.wired', { value: portLabel({ role, device: d.wired.port }) });
 }
 
 /** Its link's speed in bit/s: the Wi-Fi rate, or its port's; undefined when it isn't known. */
@@ -79,15 +88,14 @@ export function linkRate(d: Pick<Device, 'wifi' | 'wired'>): number | undefined 
 }
 
 /** Why a wired device's own link may be slower than its port's. */
-export const SHARED_PORT =
-  'Other devices are on this port too, through a switch or an access point. This one’s own cable may be slower.';
+export const sharedPortText = (): string => tx('clients', 'model.otherDevicesAreOnThisPortToo');
 
 /** Which devices the list shows: all, those on Wi-Fi now, or those online on a cable (as the answer counts them). */
 export type DeviceKind = 'all' | 'wifi' | 'wired';
 
-export function ofKind(d: Pick<Device, 'online' | 'wifi'>, kind: DeviceKind): boolean {
+export function ofKind(d: Pick<Device, 'online' | 'wifi' | 'unknown'>, kind: DeviceKind): boolean {
   if (kind === 'all') return true;
-  return kind === 'wifi' ? d.wifi !== undefined : d.online && d.wifi === undefined;
+  return kind === 'wifi' ? d.wifi !== undefined : d.online && d.wifi === undefined && d.unknown !== true;
 }
 
 /** What the search found that a device's row doesn't show: an IPv6 address, a DUID, or a fixed address on another network. */
@@ -128,13 +136,14 @@ export function fullIpv6(s: string): string | undefined {
 export function searchMatch(
   d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids' | 'fixed'>,
   query: string,
+  vendor?: string,
 ): 'shown' | HiddenMatch | undefined {
   const q = query.trim().toLowerCase();
   if (q === '') return 'shown';
   const has = (v: string | undefined): boolean => v?.toLowerCase().includes(q) === true;
   const hex = /^[0-9a-f:-]+$/.test(q) && bareHex(q).length >= 4 ? bareHex(q) : undefined;
   const hexHas = (v: string): boolean => hex !== undefined && bareHex(v).includes(hex);
-  if ([d.name, d.ip, d.mac, d.wifi?.ssid].some(has) || hexHas(d.mac)) return 'shown';
+  if ([d.name, d.ip, d.mac, d.wifi?.ssid, vendor].some(has) || hexHas(d.mac)) return 'shown';
   if (q.length < 4) return undefined;
   const fixed = d.fixed.find(has);
   if (fixed !== undefined) return { label: 'Fixed', value: fixed };
@@ -160,9 +169,9 @@ const NOT_A_NAME = /^(?:ignore|infinite|\d+[smhdw]?)$/i;
  */
 export function nameError(name: string): string | undefined {
   if (name === '') return undefined;
-  if (!/^[A-Za-z0-9-]{1,63}$/.test(name)) return 'Letters, digits and hyphens only (it becomes the device’s local name).';
-  if (name.startsWith('-')) return 'Start with a letter or a digit.';
-  if (NOT_A_NAME.test(name)) return 'The router’s DHCP server reads this as a setting. Add a word to it.';
+  if (!/^[A-Za-z0-9-]{1,63}$/.test(name)) return tx('clients', 'edit.name.error');
+  if (name.startsWith('-')) return tx('clients', 'model.startWithALetterOrADigit');
+  if (NOT_A_NAME.test(name)) return tx('clients', 'model.theRoutersDHCPServerReadsThisAs');
   return undefined;
 }
 
@@ -171,7 +180,7 @@ export function nameError(name: string): string | undefined {
  * keeps it there is the router's memory of it (a lease, a neighbour
  * entry), and its name, fixed addresses and speed limit if it has them.
  */
-export const removable = (d: Pick<Device, 'online'>): boolean => !d.online;
+export const removable = (d: Pick<Device, 'online' | 'unknown'>): boolean => !d.online && d.unknown !== true;
 
 /**
  * The devices "Remove those that have left" takes: offline, with no name
@@ -179,7 +188,7 @@ export const removable = (d: Pick<Device, 'online'>): boolean => !d.online;
  * Those are ones you set up, so they stay until removed one by one.
  */
 export function leftDevices(
-  devices: readonly Pick<Device, 'mac' | 'online' | 'hosts'>[],
+  devices: readonly Pick<Device, 'mac' | 'online' | 'hosts' | 'unknown'>[],
   limited: (mac: string) => boolean,
 ): string[] {
   return devices.filter((d) => removable(d) && d.hosts.length === 0 && !limited(d.mac)).map((d) => d.mac);
@@ -200,18 +209,22 @@ export function forgetChanges(mac: string, hosts: readonly Section[], limitSecti
 /** What a removal's confirm says goes with the device, from what it has: "its name and fixed address". Undefined: nothing but what the router remembers. */
 export function forgetWhat(d: Pick<Device, 'hosts' | 'fixed'>, hasLimit: boolean): string | undefined {
   const parts = [
-    ...(givenName(d.hosts) !== undefined ? ['name'] : []),
-    ...(d.fixed.length === 1 ? ['fixed address'] : d.fixed.length > 1 ? [`${String(d.fixed.length)} fixed addresses`] : []),
-    ...(hasLimit ? ['speed limit'] : []),
+    ...(givenName(d.hosts) !== undefined ? [tx('clients', 'forget.name')] : []),
+    ...(d.fixed.length === 1
+      ? [tx('clients', 'addresses.fixedAddress2')]
+      : d.fixed.length > 1
+        ? [tx('clients', 'model.fixedAddresses', { length: String(d.fixed.length) })]
+        : []),
+    ...(hasLimit ? [tx('clients', 'model.speedLimit')] : []),
     // its section goes with the rest (kept, it would keep the device on the list): it can get an address again
-    ...(d.hosts.some((h) => str(h, 'ip') === 'ignore') ? ['LuCI’s block on giving it an address'] : []),
+    ...(d.hosts.some((h) => str(h, 'ip') === 'ignore') ? [tx('clients', 'model.luCIsBlockOnGivingItAnAddress')] : []),
   ];
-  return parts.length === 0 ? undefined : `its ${listText(parts)}`;
+  return parts.length === 0 ? undefined : tx('clients', 'forget.its', { parts: listText(parts) });
 }
 
 /** A speed limit as typed in the sheet: '' (none) or Mbit/s, to a tenth, from 0.5 to 10,000 (a subnet's are the same). */
 export function speedError(v: string): string | undefined {
-  return speedOk(v) ? undefined : SPEED_ERROR;
+  return speedOk(v) ? undefined : speedErrorText();
 }
 
 /**

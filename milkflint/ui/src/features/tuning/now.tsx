@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { midSentence } from '@/i18n/intl';
 // The page's opening answer: what the router's network path is doing now,
 // read from the drivers and the kernel every 5 s (the steering every 2 s),
 // and which settings differ from what MilkFlint ships with, with the way
@@ -54,61 +56,75 @@ export function InEffectNow({
     diagnostics === undefined
       ? []
       : [
-          diagnostics.counters && 'debug counters',
-          diagnostics.snapshot && 'snapshot on trouble',
-          diagnostics.kfence && 'memory error checker',
+          diagnostics.counters && tx('tuning', 'now.diagnostics.counters'),
+          diagnostics.snapshot && tx('tuning', 'now.diagnostics.snapshot'),
+          diagnostics.kfence && tx('tuning', 'now.diagnostics.kfence'),
         ].filter((x) => x !== false);
   const waiting = status === undefined ? '…' : undefined;
 
   return (
     <Card>
       <CardHeading
-        title="In effect now"
+        title={tx('tuning', 'now.title')}
         status={
           changed.length === 0
-            ? 'Every setting is at MilkFlint’s default.'
-            : `Changed from the defaults: ${changed.map((c) => c.label).join(', ')}.`
+            ? tx('tuning', 'now.allDefault')
+            : tx('tuning', 'now.changedFromTheDefaults', { value: changed.map((c) => c.label).join(', ') })
         }
         action={
           <Button variant="outline" size="sm" disabled={restoreDisabled} onClick={onRestore}>
-            <RotateCcwIcon /> Restore defaults
+            <RotateCcwIcon /> {tx('tuning', 'now.restore')}
           </Button>
         }
       />
       <CardContent>
         <dl className="grid divide-y border-t lg:grid-cols-2 lg:gap-x-10 lg:divide-y-0 lg:[&>div]:border-b">
-          <Row label="Packet steering">
+          <Row label={tx('tuning', 'now.steering')}>
             {live === undefined ? '…' : <Badge variant={spreadBadge(live).variant}>{spreadBadge(live).text}</Badge>}
           </Row>
-          <Row label="Flow offloading">
-            {offload === undefined ? 'Not set in the firewall' : offload ? 'Software, on' : 'Off'}
-            {wed !== undefined && (data.form.wed || wed.loaded === true) && `; WED ${wedNow(data.form.wed, wed).toLowerCase()}`}
+          <Row label={tx('tuning', 'now.offload')}>
+            {offload === undefined
+              ? tx('tuning', 'now.offload.notSet')
+              : offload
+                ? tx('tuning', 'now.offload.on')
+                : tx('tuning', 'now.offload.off')}
+            {wed !== undefined &&
+              (data.form.wed || wed.loaded === true) &&
+              tx('tuning', 'now.wED', { value: midSentence(wedNow(data.form.wed, wed)) })}
           </Row>
-          <Row label={port === undefined ? 'GRO' : `GRO on ${port.dev}`}>
+          <Row label={port === undefined ? 'GRO' : tx('tuning', 'now.groOn', { dev: port.dev })}>
             {port === undefined ? (waiting ?? '—') : groNow(port)}
           </Row>
-          <Row label="Receive interrupt delay">
+          <Row label={tx('tuning', 'now.rxDelay')}>
             {waiting ??
-              (knobs?.rx_delay === null || knobs?.rx_delay === undefined ? 'Not in this image' : rxDelayLabel(knobs.rx_delay))}
+              (knobs?.rx_delay === null || knobs?.rx_delay === undefined
+                ? tx('tuning', 'now.notInImage')
+                : rxDelayLabel(knobs.rx_delay))}
           </Row>
-          <Row label="Smart Queue ECN">{waiting ?? (knobs === undefined ? '—' : ecnNow(knobs.cake_ecn, knobs.cake_loaded))}</Row>
-          <Row label="Smart Queue L4S">
+          <Row label={tx('tuning', 'now.ecn')}>
+            {waiting ?? (knobs === undefined ? '—' : ecnNow(knobs.cake_ecn, knobs.cake_loaded))}
+          </Row>
+          <Row label={tx('tuning', 'now.l4s')}>
             {waiting ?? (knobs === undefined ? '—' : l4sNow(knobs.cake_l4s, knobs.cake_loaded, data.sqm?.targetMs ?? null))}
           </Row>
-          <Row label="Wi-Fi queue limit">
+          <Row label={tx('tuning', 'now.aql')}>
             {waiting ??
               (first === undefined
-                ? 'No radios'
+                ? tx('tuning', 'now.aql.noRadios')
                 : same
                   ? aqlInUse(first)
                   : radios.map((r) => `${r.phy} ${aqlInUse(r)}`).join('; '))}
           </Row>
-          <Row label="Wi-Fi sends per frame">
+          <Row label={tx('tuning', 'now.retries')}>
             {waiting ??
               (knobs?.wifi_retries === null || knobs?.wifi_retries === undefined ? '—' : retriesLabel(knobs.wifi_retries))}
           </Row>
-          <Row label="Diagnostics">
-            {diagnostics === undefined ? '…' : diag.length === 0 ? 'All off' : `On: ${diag.join(', ')}`}
+          <Row label={tx('tuning', 'now.diagnostics')}>
+            {diagnostics === undefined
+              ? '…'
+              : diag.length === 0
+                ? tx('tuning', 'now.diagnostics.allOff')
+                : tx('tuning', 'now.on', { value: diag.join(', ') })}
           </Row>
         </dl>
       </CardContent>

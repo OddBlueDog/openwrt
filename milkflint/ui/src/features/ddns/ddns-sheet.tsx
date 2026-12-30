@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { formatLocale } from '@/i18n/intl';
 // Side sheet to add or edit one Dynamic DNS hostname (/etc/config/ddns).
 // Each curated provider asks only for its own credentials in plain words,
 // mapping down to standard OpenWrt ddns-scripts options.
@@ -18,7 +21,9 @@ import type { Change, Section } from '@/lib/api/uci';
 import { formatDuration } from '@/lib/format';
 import { formErrors } from '@/lib/form/errors';
 import { useSheetForm } from '@/lib/form/use-sheet-form';
+import { label } from '../multi-wan/model';
 import {
+  type Connections,
   type DdnsEntry,
   type DdnsForm,
   ddnsFormSchema,
@@ -26,13 +31,29 @@ import {
   type DdnsStatus,
   emptyForm,
   entryState,
+  followsLinks,
   formOf,
+  isMissingInterface,
+  linkOptions,
   moreSettingsSummary,
   PROVIDERS,
   resolvedHostname,
   toSaveChanges,
 } from './model';
 import { ddnsQueries, useUpdateDdns } from './queries';
+
+const ddnsSyntax = {
+  cloudflarePackage: 'ddns-scripts-cloudflare',
+  dedyn: 'home.dedyn.io',
+  subdomain: 'myhome',
+  freeddns: 'home.freeddns.org',
+  domain: 'example.com',
+  provider: 'dynv6.com',
+  customUrl: 'https://example.com/update?host=[DOMAIN]&ip=[IP]',
+  hostname: 'home.example.com',
+  enabledOption: 'enabled',
+  httpsOption: 'use_https',
+} as const;
 
 function SecretInput({
   id,
@@ -74,7 +95,7 @@ function SecretInput({
       />
       <button
         type="button"
-        aria-label={shown ? 'Hide secret' : 'Show secret'}
+        aria-label={shown ? tx('ddns', 'ddnsSheet.hideSecret') : tx('ddns', 'ddnsSheet.showSecret')}
         onClick={() => {
           setShown((s) => !s);
         }}
@@ -88,23 +109,26 @@ function SecretInput({
 
 function missingFields(f: DdnsForm): string[] {
   const out: string[] = [];
+  const need = (field: 'hostname' | 'token' | 'subdomain' | 'username' | 'password' | 'domain' | 'provider'): void => {
+    out.push(tx('ddns', 'ddnsSheet.neededField', { field }));
+  };
   if (f.provider === 'desec') {
-    if (f.hostname.trim() === '') out.push('hostname');
-    if (f.password.trim() === '') out.push('token');
+    if (f.hostname.trim() === '') need('hostname');
+    if (f.password.trim() === '') need('token');
   } else if (f.provider === 'duckdns') {
-    if (f.duckSubdomain.trim() === '') out.push('subdomain');
-    if (f.password.trim() === '') out.push('token');
+    if (f.duckSubdomain.trim() === '') need('subdomain');
+    if (f.password.trim() === '') need('token');
   } else if (f.provider === 'dynu') {
-    if (f.hostname.trim() === '') out.push('hostname');
-    if (f.username.trim() === '') out.push('username');
-    if (f.password.trim() === '') out.push('password');
+    if (f.hostname.trim() === '') need('hostname');
+    if (f.username.trim() === '') need('username');
+    if (f.password.trim() === '') need('password');
   } else if (f.provider === 'cloudflare') {
-    if (f.cfZone.trim() === '') out.push('domain');
-    if (f.password.trim() === '') out.push('API token');
+    if (f.cfZone.trim() === '') need('domain');
+    if (f.password.trim() === '') out.push(tx('ddns', 'ddnsSheet.aPIToken'));
   } else {
-    if (f.hostname.trim() === '') out.push('hostname');
-    if (f.customMode === 'url' && f.updateUrl.trim() === '') out.push('update URL');
-    if (f.customMode === 'service' && f.serviceName.trim() === '') out.push('provider');
+    if (f.hostname.trim() === '') need('hostname');
+    if (f.customMode === 'url' && f.updateUrl.trim() === '') out.push(tx('ddns', 'ddnsSheet.updateURL'));
+    if (f.customMode === 'service' && f.serviceName.trim() === '') need('provider');
   }
   return out;
 }
@@ -119,6 +143,8 @@ export function DdnsSheet({
   entry,
   initialProvider = 'desec',
   sections,
+  connections,
+  knownInterfaces,
   availableServices,
   status,
   onClose,
@@ -128,6 +154,8 @@ export function DdnsSheet({
   entry: DdnsEntry | undefined;
   initialProvider?: DdnsProvider | undefined;
   sections: readonly Section[];
+  connections: Connections;
+  knownInterfaces?: readonly string[] | undefined;
   availableServices: readonly string[];
   status: DdnsStatus | undefined;
   onClose: () => void;
@@ -137,7 +165,10 @@ export function DdnsSheet({
   onDelete?: (() => void) | undefined;
 }): ReactElement {
   const id = useId();
-  const saved = useMemo(() => (entry === undefined ? emptyForm(initialProvider) : formOf(entry)), [entry, initialProvider]);
+  const saved = useMemo(
+    () => (entry === undefined ? emptyForm(initialProvider, connections) : formOf(entry, connections)),
+    [entry, initialProvider, connections],
+  );
   const {
     settings,
     values: f,
@@ -162,7 +193,9 @@ export function DdnsSheet({
   const changes = toSaveChanges(f, entry, sections);
   const filled = (value: string): boolean => value.trim() !== '';
   const previewHost = resolvedHostname(f);
-  const moreError = errors['checkMinutes'] !== undefined || errors['forceHours'] !== undefined;
+  const missingIface = isMissingInterface(f, knownInterfaces);
+  const moreError = errors['checkMinutes'] !== undefined || errors['forceHours'] !== undefined || missingIface;
+  const links = linkOptions(f.ipVersion, entry, connections);
   const live = entry === undefined ? undefined : entryState(entry, status);
   const cloudflareMissing =
     f.provider === 'cloudflare' && availableServices.length > 0 && !availableServices.includes('cloudflare.com-v4');
@@ -175,26 +208,26 @@ export function DdnsSheet({
 
   return (
     <EditorSheet
-      title={entry === undefined ? 'Add hostname' : entry.hostname !== '' ? entry.hostname : entry.section}
+      title={entry === undefined ? tx('ddns', 'ddnsSheet.addHostname') : entry.hostname !== '' ? entry.hostname : entry.section}
       description={
         entry === undefined
-          ? 'Pick a provider and enter the hostname and credentials.'
-          : `Section ${entry.section} in /etc/config/ddns.`
+          ? tx('ddns', 'ddnsSheet.pickAProviderAndEnterTheHostname')
+          : tx('ddns', 'ddnsSheet.sectionInEtcConfigDdns', { section: entry.section })
       }
       onClose={onClose}
       status={
         <>
           {entry !== undefined && onDelete !== undefined && (
             <Button variant="ghost" className="-ml-2 text-destructive hover:text-destructive" onClick={onDelete}>
-              <Trash2Icon /> Delete
+              <Trash2Icon /> {tx('ddns', 'ddnsSheet.delete')}
             </Button>
           )}
           {failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
           {failed === undefined && !valid && (
             <p className="text-xs text-muted-foreground">
               {missing.length > 0
-                ? `Still needed: ${new Intl.ListFormat('en-GB').format(missing)}.`
-                : 'Fix what’s marked to save.'}
+                ? tx('ddns', 'ddnsSheet.stillNeeded', { value: new Intl.ListFormat(formatLocale()).format(missing) })
+                : tx('ddns', 'ddnsSheet.fixWhatsMarkedToSave')}
             </p>
           )}
         </>
@@ -202,10 +235,10 @@ export function DdnsSheet({
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button disabled={!valid || submitting || (entry !== undefined && changes.length === 0)} onClick={settings.save}>
-            {entry === undefined ? 'Add hostname' : 'Save'}
+            {entry === undefined ? tx('ddns', 'ddnsSheet.addHostname') : tx('common', 'save')}
           </Button>
         </>
       }
@@ -233,7 +266,9 @@ export function DdnsSheet({
                 {live.ip !== undefined && <span className="font-mono text-xs text-foreground">{live.ip}</span>}
                 {live.ageSeconds !== undefined && (
                   <span className="text-xs text-muted-foreground tabular">
-                    {live.ageSeconds < 60 ? 'just now' : `${formatDuration(live.ageSeconds)} ago`}
+                    {live.ageSeconds < 60
+                      ? tx('ddns', 'ddnsSheet.justNow')
+                      : tx('ddns', 'ddnsSheet.ago', { value: formatDuration(live.ageSeconds) })}
                   </span>
                 )}
               </div>
@@ -249,7 +284,7 @@ export function DdnsSheet({
                     }}
                   >
                     <RefreshCwIcon className={updateNow.isPending ? 'animate-spin' : undefined} />
-                    Update now
+                    {tx('ddns', 'ddnsSheet.updateNow')}
                   </Button>
                 )}
                 <Button
@@ -261,7 +296,7 @@ export function DdnsSheet({
                     setShowLog((v) => !v);
                   }}
                 >
-                  <ScrollTextIcon /> Log
+                  <ScrollTextIcon /> {tx('ddns', 'ddnsSheet.log')}
                 </Button>
               </div>
             </div>
@@ -270,11 +305,11 @@ export function DdnsSheet({
             {showLog && (
               <div className="mt-1 max-h-48 overflow-auto rounded-md border bg-card p-2.5 font-mono text-xs text-muted-foreground">
                 {logQuery.isLoading ? (
-                  'Loading log…'
+                  tx('ddns', 'ddnsSheet.loadingLog')
                 ) : logQuery.error !== null ? (
-                  `Could not read log: ${logQuery.error.message}`
+                  tx('ddns', 'ddnsSheet.couldNotReadLog', { message: logQuery.error.message })
                 ) : (logQuery.data?.length ?? 0) === 0 ? (
-                  'No log entries yet.'
+                  tx('ddns', 'ddnsSheet.noLogEntriesYet')
                 ) : (
                   <pre className="break-all whitespace-pre-wrap">{logQuery.data?.join('\n')}</pre>
                 )}
@@ -285,9 +320,9 @@ export function DdnsSheet({
 
         {entry === undefined ? (
           <div className="grid gap-2">
-            <span className="text-sm font-medium">Provider</span>
+            <span className="text-sm font-medium">{tx('ddns', 'ddnsSheet.provider')}</span>
             <ChoiceCards
-              label="Provider"
+              label={tx('ddns', 'ddnsSheet.provider')}
               value={f.provider}
               options={providerChoices}
               columns={2}
@@ -302,7 +337,7 @@ export function DdnsSheet({
               <SelectField
                 field={field}
                 id={`${id}-provider`}
-                label="Provider"
+                label={tx('ddns', 'ddnsSheet.provider')}
                 layout="stacked"
                 options={PROVIDERS.map((p) => ({ value: p.id, label: p.label }))}
               />
@@ -312,7 +347,8 @@ export function DdnsSheet({
 
         {cloudflareMissing && (
           <Note tone="warning" icon={<TriangleAlertIcon />}>
-            Cloudflare needs the <span className="font-mono">ddns-scripts-cloudflare</span> package installed on the router.
+            {tx('ddns', 'ddnsSheet.cloudflareNeedsThe')} <span className="font-mono">{ddnsSyntax.cloudflarePackage}</span>{' '}
+            {tx('ddns', 'ddnsSheet.packageInstalledOnTheRouter')}
           </Note>
         )}
 
@@ -323,13 +359,13 @@ export function DdnsSheet({
                 <TextField
                   field={field}
                   id={`${id}-desec-host`}
-                  label="Hostname"
+                  label={tx('ddns', 'ddnsSheet.hostname')}
                   layout="stacked"
                   showError={filled(f.hostname)}
                   className="font-mono"
-                  placeholder="home.dedyn.io"
+                  placeholder={ddnsSyntax.dedyn}
                   trim
-                  {...explain('Your dedyn.io hostname or custom domain on deSEC.', [
+                  {...explain(tx('ddns', 'ddnsSheet.yourDedynIoHostnameOrCustomDomain'), [
                     'ddns.<section>.lookup_host',
                     'ddns.<section>.domain',
                     'ddns.<section>.username',
@@ -342,17 +378,17 @@ export function DdnsSheet({
                 <FormField
                   field={field}
                   id={`${id}-desec-token`}
-                  label="Token"
+                  label={tx('ddns', 'ddnsSheet.token')}
                   layout="stacked"
                   showError={filled(f.password)}
-                  {...explain('Create a token under Token Management in deSEC.', ['ddns.<section>.password'])}
+                  {...explain(tx('ddns', 'ddnsSheet.createATokenUnderTokenManagementIn'), ['ddns.<section>.password'])}
                 >
                   {(control) => (
                     <SecretInput
                       id={control.id}
                       name={field.name}
                       value={field.state.value}
-                      placeholder="Paste your deSEC token"
+                      placeholder={tx('ddns', 'ddnsSheet.pasteYourDeSECToken')}
                       invalid={control['aria-invalid'] === true}
                       describedBy={control['aria-describedby']}
                       onChange={(v) => {
@@ -375,37 +411,41 @@ export function DdnsSheet({
                   <TextField
                     field={field}
                     id={`${id}-duck-sub`}
-                    label="Subdomain"
+                    label={tx('ddns', 'ddnsSheet.subdomain')}
                     layout="stacked"
                     showError={filled(f.duckSubdomain)}
                     className="font-mono"
-                    placeholder="myhome"
+                    placeholder={ddnsSyntax.subdomain}
                     trim
-                    {...explain('The name before .duckdns.org (pasting the full name works too).', [
+                    {...explain(tx('ddns', 'ddnsSheet.theNameBeforeDuckdnsOrgPastingThe'), [
                       'ddns.<section>.domain',
                       'ddns.<section>.lookup_host',
                     ])}
                   />
                 )}
               </form.Field>
-              {previewHost !== '' && <p className="font-mono text-xs text-muted-foreground">Updates {previewHost}</p>}
+              {previewHost !== '' && (
+                <p className="font-mono text-xs text-muted-foreground">
+                  <T ns="ddns" k="ddnsSheet.updates" values={{ previewHost }} />
+                </p>
+              )}
             </div>
             <form.Field name="password">
               {(field) => (
                 <FormField
                   field={field}
                   id={`${id}-duck-token`}
-                  label="Token"
+                  label={tx('ddns', 'ddnsSheet.token')}
                   layout="stacked"
                   showError={filled(f.password)}
-                  {...explain('Shown at the top of duckdns.org after you sign in.', ['ddns.<section>.password'])}
+                  {...explain(tx('ddns', 'ddnsSheet.shownAtTheTopOfDuckdnsOrg'), ['ddns.<section>.password'])}
                 >
                   {(control) => (
                     <SecretInput
                       id={control.id}
                       name={field.name}
                       value={field.state.value}
-                      placeholder="Paste your DuckDNS token"
+                      placeholder={tx('ddns', 'ddnsSheet.pasteYourDuckDNSToken')}
                       invalid={control['aria-invalid'] === true}
                       describedBy={control['aria-describedby']}
                       onChange={(v) => {
@@ -427,13 +467,16 @@ export function DdnsSheet({
                 <TextField
                   field={field}
                   id={`${id}-dynu-host`}
-                  label="Hostname"
+                  label={tx('ddns', 'ddnsSheet.hostname')}
                   layout="stacked"
                   showError={filled(f.hostname)}
                   className="font-mono"
-                  placeholder="home.freeddns.org"
+                  placeholder={ddnsSyntax.freeddns}
                   trim
-                  {...explain('Your Dynu subdomain or custom domain.', ['ddns.<section>.lookup_host', 'ddns.<section>.domain'])}
+                  {...explain(tx('ddns', 'ddnsSheet.yourDynuSubdomainOrCustomDomain'), [
+                    'ddns.<section>.lookup_host',
+                    'ddns.<section>.domain',
+                  ])}
                 />
               )}
             </form.Field>
@@ -442,12 +485,12 @@ export function DdnsSheet({
                 <TextField
                   field={field}
                   id={`${id}-dynu-user`}
-                  label="Username"
+                  label={tx('ddns', 'ddnsSheet.username')}
                   layout="stacked"
                   showError={filled(f.username)}
-                  placeholder="Dynu username"
+                  placeholder={tx('ddns', 'ddnsSheet.dynuUsername')}
                   trim
-                  {...explain('Your Dynu account username.', ['ddns.<section>.username'])}
+                  {...explain(tx('ddns', 'ddnsSheet.yourDynuAccountUsername'), ['ddns.<section>.username'])}
                 />
               )}
             </form.Field>
@@ -456,17 +499,17 @@ export function DdnsSheet({
                 <FormField
                   field={field}
                   id={`${id}-dynu-pass`}
-                  label="Password"
+                  label={tx('ddns', 'ddnsSheet.password')}
                   layout="stacked"
                   showError={filled(f.password)}
-                  {...explain('Your Dynu account password or IP update password.', ['ddns.<section>.password'])}
+                  {...explain(tx('ddns', 'ddnsSheet.yourDynuAccountPasswordOrIPUpdate'), ['ddns.<section>.password'])}
                 >
                   {(control) => (
                     <SecretInput
                       id={control.id}
                       name={field.name}
                       value={field.state.value}
-                      placeholder="Dynu password"
+                      placeholder={tx('ddns', 'ddnsSheet.dynuPassword')}
                       invalid={control['aria-invalid'] === true}
                       describedBy={control['aria-describedby']}
                       onChange={(v) => {
@@ -490,13 +533,13 @@ export function DdnsSheet({
                     <TextField
                       field={field}
                       id={`${id}-cf-zone`}
-                      label="Domain (zone)"
+                      label={tx('ddns', 'ddnsSheet.domainZone')}
                       layout="stacked"
                       showError={filled(f.cfZone)}
                       className="font-mono"
-                      placeholder="example.com"
+                      placeholder={ddnsSyntax.domain}
                       trim
-                      {...explain('The root domain managed in Cloudflare.', ['ddns.<section>.domain'])}
+                      {...explain(tx('ddns', 'ddnsSheet.theRootDomainManagedInCloudflare'), ['ddns.<section>.domain'])}
                     />
                   )}
                 </form.Field>
@@ -505,31 +548,35 @@ export function DdnsSheet({
                     <TextField
                       field={field}
                       id={`${id}-cf-sub`}
-                      label="Subdomain"
+                      label={tx('ddns', 'ddnsSheet.subdomain')}
                       layout="stacked"
                       showError={filled(f.cfSubdomain)}
                       className="font-mono"
-                      placeholder="home (empty for root)"
+                      placeholder={tx('ddns', 'ddnsSheet.homeEmptyForRoot')}
                       trim
-                      {...explain(
-                        'Leave empty to update the root domain itself. Create the A or AAAA record in Cloudflare first.',
-                        ['ddns.<section>.domain', 'ddns.<section>.lookup_host'],
-                      )}
+                      {...explain(tx('ddns', 'ddnsSheet.leaveEmptyToUpdateTheRootDomain'), [
+                        'ddns.<section>.domain',
+                        'ddns.<section>.lookup_host',
+                      ])}
                     />
                   )}
                 </form.Field>
               </div>
-              {previewHost !== '' && <p className="font-mono text-xs text-muted-foreground">Updates {previewHost}</p>}
+              {previewHost !== '' && (
+                <p className="font-mono text-xs text-muted-foreground">
+                  <T ns="ddns" k="ddnsSheet.updates" values={{ previewHost }} />
+                </p>
+              )}
             </div>
             <form.Field name="password">
               {(field) => (
                 <FormField
                   field={field}
                   id={`${id}-cf-token`}
-                  label={f.cfAuthEmail !== '' ? 'Global API key' : 'API token'}
+                  label={f.cfAuthEmail !== '' ? tx('ddns', 'ddnsSheet.globalAPIKey') : tx('ddns', 'ddnsSheet.aPIToken')}
                   layout="stacked"
                   showError={filled(f.password)}
-                  {...explain('An API token with Zone DNS Edit permission for this domain.', [
+                  {...explain(tx('ddns', 'ddnsSheet.anAPITokenWithZoneDNSEdit'), [
                     'ddns.<section>.username',
                     'ddns.<section>.password',
                   ])}
@@ -539,7 +586,7 @@ export function DdnsSheet({
                       id={control.id}
                       name={field.name}
                       value={field.state.value}
-                      placeholder="Paste your Cloudflare API token"
+                      placeholder={tx('ddns', 'ddnsSheet.pasteYourCloudflareAPIToken')}
                       invalid={control['aria-invalid'] === true}
                       describedBy={control['aria-describedby']}
                       onChange={(v) => {
@@ -561,11 +608,11 @@ export function DdnsSheet({
                 <SegmentedField
                   field={field}
                   id={`${id}-custom-mode`}
-                  label="Setup method"
+                  label={tx('ddns', 'ddnsSheet.setupMethod')}
                   layout="stacked"
                   options={[
-                    { value: 'url', label: 'Custom URL' },
-                    { value: 'service', label: 'OpenWrt provider' },
+                    { value: 'url', label: tx('ddns', 'ddnsSheet.customURL') },
+                    { value: 'service', label: tx('ddns', 'ddnsSheet.openWrtProvider') },
                   ]}
                 />
               )}
@@ -576,10 +623,10 @@ export function DdnsSheet({
                   <FormField
                     field={field}
                     id={`${id}-svc-name`}
-                    label="OpenWrt provider"
+                    label={tx('ddns', 'ddnsSheet.openWrtProvider')}
                     layout="stacked"
                     showError={filled(f.serviceName)}
-                    {...explain('Any provider installed in /usr/share/ddns/default.', ['ddns.<section>.service_name'])}
+                    {...explain(tx('ddns', 'ddnsSheet.anyProviderInstalledInUsrShareDdns'), ['ddns.<section>.service_name'])}
                   >
                     {(control) =>
                       serviceOptions.length > 0 ? (
@@ -587,7 +634,7 @@ export function DdnsSheet({
                           id={control.id}
                           options={serviceOptions}
                           value={field.state.value}
-                          placeholder="Search installed providers"
+                          placeholder={tx('ddns', 'ddnsSheet.searchInstalledProviders')}
                           onChange={(v) => {
                             field.handleChange(v);
                           }}
@@ -597,7 +644,7 @@ export function DdnsSheet({
                           {...control}
                           className="font-mono"
                           value={field.state.value}
-                          placeholder="dynv6.com"
+                          placeholder={ddnsSyntax.provider}
                           onChange={(e) => {
                             field.handleChange(e.target.value.trim());
                           }}
@@ -614,13 +661,13 @@ export function DdnsSheet({
                   <TextField
                     field={field}
                     id={`${id}-custom-url`}
-                    label="Update URL"
+                    label={tx('ddns', 'ddnsSheet.updateURL2')}
                     layout="stacked"
                     showError={filled(f.updateUrl)}
                     className="font-mono"
-                    placeholder="https://example.com/update?host=[DOMAIN]&ip=[IP]"
+                    placeholder={ddnsSyntax.customUrl}
                     trim
-                    {...explain('Placeholders: [DOMAIN], [IP], [USERNAME] and [PASSWORD].', ['ddns.<section>.update_url'])}
+                    {...explain(tx('ddns', 'ddnsSheet.placeholdersDOMAINIPUSERNAMEAndPASSWORD'), ['ddns.<section>.update_url'])}
                   />
                 )}
               </form.Field>
@@ -630,13 +677,13 @@ export function DdnsSheet({
                 <TextField
                   field={field}
                   id={`${id}-custom-host`}
-                  label="Hostname"
+                  label={tx('ddns', 'ddnsSheet.hostname')}
                   layout="stacked"
                   showError={filled(f.hostname)}
                   className="font-mono"
-                  placeholder="home.example.com"
+                  placeholder={ddnsSyntax.hostname}
                   trim
-                  {...explain('Checked in DNS to see when an update is needed.', [
+                  {...explain(tx('ddns', 'ddnsSheet.checkedInDNSToSeeWhenAn'), [
                     'ddns.<section>.lookup_host',
                     'ddns.<section>.domain',
                   ])}
@@ -649,11 +696,11 @@ export function DdnsSheet({
                   <TextField
                     field={field}
                     id={`${id}-custom-user`}
-                    label="Username"
+                    label={tx('ddns', 'ddnsSheet.username')}
                     layout="stacked"
-                    placeholder="Optional"
+                    placeholder={tx('ddns', 'ddnsSheet.optional')}
                     trim
-                    {...explain('Leave empty if your provider only uses a token.', ['ddns.<section>.username'])}
+                    {...explain(tx('ddns', 'ddnsSheet.leaveEmptyIfYourProviderOnlyUses'), ['ddns.<section>.username'])}
                   />
                 )}
               </form.Field>
@@ -662,16 +709,16 @@ export function DdnsSheet({
                   <FormField
                     field={field}
                     id={`${id}-custom-pass`}
-                    label="Password or token"
+                    label={tx('ddns', 'ddnsSheet.passwordOrToken')}
                     layout="stacked"
-                    {...explain('Leave empty if the token is already in the URL.', ['ddns.<section>.password'])}
+                    {...explain(tx('ddns', 'ddnsSheet.leaveEmptyIfTheTokenIsAlready'), ['ddns.<section>.password'])}
                   >
                     {(control) => (
                       <SecretInput
                         id={control.id}
                         name={field.name}
                         value={field.state.value}
-                        placeholder="Optional"
+                        placeholder={tx('ddns', 'ddnsSheet.optional')}
                         invalid={control['aria-invalid'] === true}
                         describedBy={control['aria-describedby']}
                         onChange={(v) => {
@@ -693,12 +740,12 @@ export function DdnsSheet({
               <SwitchField
                 field={field}
                 id={`${id}-enabled`}
-                label="Enabled"
-                hint="Turn off to keep these settings without running updates."
+                label={tx('ddns', 'ddnsSheet.enabled')}
+                hint={tx('ddns', 'ddnsSheet.turnOffToKeepTheseSettingsWithout')}
                 why={
                   <>
-                    Writes <span className="font-mono">enabled</span>. When every hostname is off, the DDNS service stops and
-                    stays off at boot.
+                    {tx('ddns', 'ddnsSheet.writes')} <span className="font-mono">{ddnsSyntax.enabledOption}</span>
+                    {tx('ddns', 'ddnsSheet.whenEveryHostnameIsOffTheDDNS')}
                   </>
                 }
               />
@@ -707,18 +754,25 @@ export function DdnsSheet({
         </div>
 
         <MoreSettings summary={moreSettingsSummary(f)} forceOpen={moreError} layout="stacked">
-          <form.Field name="ipVersion">
+          <form.Field
+            name="ipVersion"
+            listeners={{
+              onChange: ({ value }) => {
+                form.setFieldValue('interfaceName', linkOptions(value, entry, connections)[0]);
+              },
+            }}
+          >
             {(field) => (
               <SegmentedField
                 field={field}
                 id={`${id}-ipv`}
-                label="IP version"
+                label={tx('ddns', 'ddnsSheet.iPVersion')}
                 layout="stacked"
                 options={[
                   { value: 'ipv4', label: 'IPv4' },
                   { value: 'ipv6', label: 'IPv6' },
                 ]}
-                {...explain('To update both IPv4 and IPv6, add a second hostname entry.', [
+                {...explain(tx('ddns', 'ddnsSheet.toUpdateBothIPv4AndIPv6Add'), [
                   'ddns.<section>.use_ipv6',
                   'ddns.<section>.interface',
                 ])}
@@ -730,31 +784,60 @@ export function DdnsSheet({
               <SegmentedField
                 field={field}
                 id={`${id}-ip-src`}
-                label="Find address from"
+                label={tx('ddns', 'ddnsSheet.findAddressFrom')}
                 layout="stacked"
                 options={[
-                  { value: 'network', label: 'Internet port' },
-                  { value: 'web', label: 'Ask the internet' },
+                  { value: 'network', label: tx('ddns', 'ddnsSheet.internetPort') },
+                  { value: 'web', label: tx('ddns', 'ddnsSheet.askTheInternet') },
                 ]}
-                {...explain('Use Ask the internet if this router sits behind another router.', [
-                  'ddns.<section>.ip_source',
-                  'ddns.<section>.ip_network',
-                ])}
+                {...explain(
+                  followsLinks(f.ipVersion, connections)
+                    ? tx('ddns', 'ddnsSheet.askTheInternetFollowsMultiWAN')
+                    : tx('ddns', 'ddnsSheet.useAskTheInternetIfThisRouter'),
+                  ['ddns.<section>.ip_source', 'ddns.<section>.ip_network'],
+                )}
               />
             )}
           </form.Field>
+          {f.ipSource === 'web' && connections.shared.includes(f.ipVersion) && (
+            <Note tone="warning" icon={<TriangleAlertIcon />}>
+              {tx('ddns', 'ddnsSheet.multiWANSharesConnections')}
+            </Note>
+          )}
+          {missingIface && (
+            <Note tone="warning" icon={<TriangleAlertIcon />}>
+              {tx('ddns', 'model.missingInterface', { name: f.interfaceName })}
+            </Note>
+          )}
+          {f.ipSource === 'network' && links.length > 1 && (
+            <form.Field name="interfaceName">
+              {(field) => (
+                <SelectField
+                  field={field}
+                  id={`${id}-link`}
+                  label={tx('ddns', 'ddnsSheet.connection')}
+                  layout="stacked"
+                  options={links.map((name) => ({ value: name, label: label({ name }) }))}
+                  {...explain(tx('ddns', 'ddnsSheet.theHostnameKeepsToThisConnection'), [
+                    'ddns.<section>.interface',
+                    'ddns.<section>.ip_network',
+                  ])}
+                />
+              )}
+            </form.Field>
+          )}
           <div className="grid gap-x-4 gap-y-5 sm:grid-cols-2">
             <form.Field name="checkMinutes">
               {(field) => (
                 <TextField
                   field={field}
                   id={`${id}-check`}
-                  label="Check every (min)"
+                  label={tx('ddns', 'ddnsSheet.checkEveryMin')}
                   layout="stacked"
                   inputMode="numeric"
                   className="tabular"
                   trim
-                  {...explain('How often to check if your address changed.', [
+                  {...explain(tx('ddns', 'ddnsSheet.howOftenToCheckIfYourAddress'), [
                     'ddns.<section>.check_interval',
                     'ddns.<section>.check_unit',
                   ])}
@@ -766,12 +849,12 @@ export function DdnsSheet({
                 <TextField
                   field={field}
                   id={`${id}-force`}
-                  label="Force update (hours)"
+                  label={tx('ddns', 'ddnsSheet.forceUpdateHours')}
                   layout="stacked"
                   inputMode="numeric"
                   className="tabular"
                   trim
-                  {...explain('Refreshes periodically even when unchanged (1–720 hours).', [
+                  {...explain(tx('ddns', 'ddnsSheet.refreshesPeriodicallyEvenWhenUnchanged1720'), [
                     'ddns.<section>.force_interval',
                     'ddns.<section>.force_unit',
                   ])}
@@ -785,12 +868,13 @@ export function DdnsSheet({
                 <SwitchField
                   field={field}
                   id={`${id}-https`}
-                  label="Use HTTPS"
+                  label={tx('ddns', 'ddnsSheet.useHTTPS')}
                   layout="stacked"
-                  hint="Encrypts the update request."
+                  hint={tx('ddns', 'ddnsSheet.encryptsTheUpdateRequest')}
                   why={
                     <>
-                      Writes <span className="font-mono">use_https</span>. Turn off only for a plain HTTP endpoint.
+                      {tx('ddns', 'ddnsSheet.writes')} <span className="font-mono">{ddnsSyntax.httpsOption}</span>
+                      {tx('ddns', 'ddnsSheet.turnOffOnlyForAPlainHTTP')}
                     </>
                   }
                 />

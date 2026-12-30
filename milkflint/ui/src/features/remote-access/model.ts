@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Remote access as the page edits it, and the sections that make it. Two
 // servers, either or both on: OpenWrt's own WireGuard interface (wg_in) with
 // a peer for each device, and OpenWrt's own OpenVPN (openvpn.ovpn_in) with a
@@ -9,6 +10,7 @@
 // keeps a server's every part (LuCI shows them turned off) and closes its
 // port; Remove deletes both.
 import { z } from 'zod';
+import { awgOptions, awgSchema, validAwg } from '@/lib/api/amneziawg';
 import { intToIp, ipToInt, isIpv6, netmaskOf, overlaps, prefixLength } from '@/lib/api/network';
 import { formErrors } from '@/lib/form/errors';
 import { listText } from '@/lib/format';
@@ -17,7 +19,9 @@ import { type Owned, reconcile, type Wanted } from '@/lib/api/owned';
 import { randomId } from '@/lib/api/openvpn';
 import { str, type Section } from '@/lib/api/uci';
 import { formatConf, isKey, joinEndpoint } from '@/lib/api/wireguard';
+import type { ResolvedUplinks, UplinkStrategy } from '@/lib/api/uplinks';
 import { addIntercept, interceptSection } from '../dns/intercept';
+import { label as multiWanLabel } from '../multi-wan/model';
 import type { ExtraId } from '../networks';
 import type { RunningVpn } from '../vpn-running';
 import {
@@ -73,6 +77,7 @@ export type OvpnDeviceForm = z.infer<typeof ovpnDeviceFields>;
 
 const serverFields = z.object({
   // ---- WireGuard ----
+  awg: awgSchema.optional(),
   enabled: z.boolean(),
   /** the router's address in the tunnel */
   address: z.string(),
@@ -140,9 +145,37 @@ export interface Extra {
   range: Range | undefined;
 }
 
+export interface DdnsEndpoint {
+  section: string;
+  hostname: string;
+  enabled: boolean;
+  ipVersion: 'ipv4' | 'ipv6';
+  ipSource: 'network' | 'web';
+  interfaceName: string;
+}
+
+export interface MultiWanSummary {
+  enabled: boolean;
+  strategy: UplinkStrategy;
+  ipv4Shared: boolean;
+  ipv4Links: string[];
+  ipv6Links: string[];
+}
+
+export interface EndpointChoice {
+  hostname: string;
+  families: ('ipv4' | 'ipv6')[];
+}
+
+export interface EndpointNotice {
+  kind: 'paused' | 'pinned' | 'balance';
+  message: string;
+}
+
 export interface ServerData {
   /** WireGuard is in the image (and the VPN pages' plugin) */
   installed: boolean;
+  amneziawg?: boolean | undefined;
   /** network.wg_in exists */
   exists: boolean;
   /** OpenVPN is in the image */
@@ -161,6 +194,14 @@ export interface ServerData {
   /** other networks' addresses, so a tunnel isn't put on one */
   taken: (Range & { name: string })[];
   wan: Wan;
+  /** Active primary WAN interface name chosen by resolveUplinks (e.g. 'mfwan_lan1', 'wan'). */
+  wanIface?: string | undefined;
+  /** Multi-WAN summary when mwan3 is enabled. */
+  multiWan?: MultiWanSummary | undefined;
+  /** Configured Dynamic DNS hostnames from /etc/config/ddns. */
+  ddns?: readonly DdnsEndpoint[] | undefined;
+  /** Resolved active uplinks across single- and Multi-WAN setups. */
+  uplinks?: ResolvedUplinks | undefined;
   /** the DNS page catches devices that use their own DNS: the zones get its redirect too */
   dnsIntercept: boolean;
   /** the ports something else on the router listens on: with the firewall opened for one, that service would answer the internet */
@@ -177,8 +218,12 @@ export type Errors = Partial<Record<string, string>>;
 const TCP_PORT_NAMES: Readonly<Record<number, string>> = {
   22: 'SSH',
   53: 'DNS',
-  80: 'the web interface',
-  443: 'the web interface',
+  get 80(): string {
+    return tx('remote-access', 'model.theWebInterface');
+  },
+  get 443(): string {
+    return tx('remote-access', 'model.theWebInterface');
+  },
 };
 
 /** Those ports, taken as in use when the router can't be asked what listens. */
@@ -220,8 +265,9 @@ export function rangeOf(s: Section | undefined): Range | undefined {
 }
 
 function clashes(ip: number, prefix: number, d: ServerData): string | undefined {
-  if (d.lan !== undefined && overlaps(ip, prefix, d.lan.ip, d.lan.prefix)) return 'your home network';
-  return d.taken.find((t) => overlaps(ip, prefix, t.ip, t.prefix))?.name;
+  if (d.lan !== undefined && overlaps(ip, prefix, d.lan.ip, d.lan.prefix)) return tx('remote-access', 'answer.reach.lan');
+  const taken = d.taken.find((t) => overlaps(ip, prefix, t.ip, t.prefix));
+  return taken === undefined ? undefined : tx('remote-access', 'model.theNetwork', { c: taken.name });
 }
 
 /**
@@ -352,10 +398,10 @@ export function ovpnPortText(f: ServerForm): string {
 /** The ports that are open, in words: "UDP port 51820", "UDP port 51820 and TCP port 443". */
 export function openPorts(f: ServerForm): string {
   const ports = [
-    ...(f.enabled ? [`UDP port ${f.port}`] : []),
-    ...(f.ovpnEnabled ? [`${f.ovpnTcp ? 'TCP' : 'UDP'} port ${f.ovpnPort}`] : []),
+    ...(f.enabled ? [tx('remote-access', 'model.uDPPort', { port: f.port })] : []),
+    ...(f.ovpnEnabled ? [tx('remote-access', 'model.openPort', { protocol: f.ovpnTcp ? 'TCP' : 'UDP', port: f.ovpnPort })] : []),
   ];
-  return ports.join(' and ');
+  return listText(ports);
 }
 
 /** The guest and VLAN networks the devices may reach, of those there are. */
@@ -384,7 +430,7 @@ function forwardsProto(f: { proto?: string[] }, proto: 'tcp' | 'udp'): boolean {
 /** A device's name, or its address for one set up in LuCI without a name. */
 export function peerLabel(p: { name: string; ip: string }): string {
   const name = p.name.trim();
-  return name !== '' ? name : `Device ${p.ip}`;
+  return name !== '' ? name : tx('remote-access', 'peer.unnamed', { ip: p.ip });
 }
 
 /** The form's checks against the router as loaded (ports in use, port forwards, other networks). */
@@ -412,7 +458,7 @@ function issuePath(f: ServerForm, key: string): (string | number)[] {
 }
 
 /** The fields' keys as the page shows their errors. */
-const FIELD_KEYS = ['port', 'address', 'endpoint', 'ovpnPort', 'ovpnAddress'] as const;
+const FIELD_KEYS = ['awg', 'port', 'address', 'endpoint', 'ovpnPort', 'ovpnAddress'] as const;
 
 /** The schema's verdict by the keys the page shows them under: the fields', peer-<section>-name|ip|key, ovpn-<section>-name|ip. */
 export function serverErrors(f: ServerForm, d: ServerData): Errors {
@@ -442,31 +488,34 @@ export function serverErrors(f: ServerForm, d: ServerData): Errors {
 }
 
 /** A port's problem: not a port, in use on the router, or a port forward's. */
-function portError(value: string, proto: 'tcp' | 'udp', d: ServerData): string | undefined {
+function portError(value: string, proto: 'tcp' | 'udp', enabled: boolean, d: ServerData): string | undefined {
   const port = Number(value);
-  if (!/^\d+$/.test(value) || port < 1 || port > 65535) return 'A port from 1 to 65535.';
+  if (!/^\d+$/.test(value) || port < 1 || port > 65535) return tx('remote-access', 'validate.port.range');
+  // An inactive server keeps its settings but opens no port. Check
+  // for another listener or forward when it will actually run.
+  if (!enabled) return undefined;
   if (d.portsInUse[proto].includes(port)) {
     const own = proto === 'tcp' ? TCP_PORT_NAMES[port] : undefined;
     return own === undefined
-      ? `Something on the router already uses this ${proto.toUpperCase()} port.`
-      : `The router uses this TCP port for ${own}.`;
+      ? tx('remote-access', 'model.somethingOnTheRouterAlreadyUsesThis', { value: proto.toUpperCase() })
+      : tx('remote-access', 'model.theRouterUsesThisTCPPortFor', { own });
   }
   const fwd = d.forwards.find((x) => forwardsProto(x, proto) && covers(x.port, port));
-  if (fwd !== undefined) return `The port forward “${fwd.name}” already sends this port to a device.`;
+  if (fwd !== undefined) return tx('remote-access', 'validate.port.forwarded', { name: fwd.name });
   return undefined;
 }
 
 /** A tunnel address's problem: not private, an end of its network, on another network. */
 function addressError(address: string, prefix: number, d: ServerData): string | undefined {
-  const bad = ipv4Error(address, 'An IPv4 address, like 10.42.17.1.');
+  const bad = ipv4Error(address, tx('remote-access', 'validate.address.invalid'));
   if (bad !== undefined) return bad;
   const ip = ipToInt(address);
-  if (ip === undefined) return 'An IPv4 address, like 10.42.17.1.';
-  if (!isPrivate(ip)) return 'A private address: 10.x.x.x, 172.16–31.x.x or 192.168.x.x.';
+  if (ip === undefined) return tx('remote-access', 'validate.address.invalid');
+  if (!isPrivate(ip)) return tx('remote-access', 'validate.address.public');
   if (ip === networkOf(ip, prefix) || ip === lastOf(ip, prefix))
-    return `Not the first or last address of its /${String(prefix)}.`;
+    return tx('remote-access', 'validate.address.end', { prefix: String(prefix) });
   const c = clashes(ip, prefix, d);
-  if (c !== undefined) return `It overlaps ${c === 'your home network' ? c : `the ${c} network`}: pick another.`;
+  if (c !== undefined) return tx('remote-access', 'model.itOverlapsPickAnother', { value: c });
   return undefined;
 }
 
@@ -484,32 +533,37 @@ function inTunnel(ip: number | undefined, router: number | undefined, prefix: nu
 
 function checks(f: ServerForm, d: ServerData): Errors {
   const e: Errors = {};
-  const wgPort = portError(f.port, 'udp', d);
+  if (f.enabled && f.awg !== undefined) {
+    if (d.amneziawg !== true) e['awg'] = tx('vpn', 'awg.missing');
+    else if (!validAwg(f.awg)) e['awg'] = tx('vpn', 'awg.invalid');
+  }
+  const wgPort = portError(f.port, 'udp', f.enabled, d);
   if (wgPort !== undefined) e['port'] = wgPort;
   const wgAddress = addressError(f.address, f.prefix, d);
   if (wgAddress !== undefined) e['address'] = wgAddress;
 
   // OpenVPN's, once it's in the image or set up
   if (d.ovpnInstalled || d.ovpnExists) {
-    const ovpnPort = portError(f.ovpnPort, f.ovpnTcp ? 'tcp' : 'udp', d);
+    const ovpnPort = portError(f.ovpnPort, f.ovpnTcp ? 'tcp' : 'udp', f.ovpnEnabled, d);
     if (ovpnPort !== undefined) e['ovpnPort'] = ovpnPort;
-    else if (f.enabled && f.ovpnEnabled && !f.ovpnTcp && f.port === f.ovpnPort)
-      e['ovpnPort'] = 'WireGuard uses this UDP port: pick another.';
+    else if (f.enabled && f.ovpnEnabled && !f.ovpnTcp && Number(f.port) === Number(f.ovpnPort))
+      e['ovpnPort'] = tx('remote-access', 'model.wireGuardUsesThisUDPPortPickAnother');
     const ovpnAddress = addressError(f.ovpnAddress, f.ovpnPrefix, d);
     const ip = ipToInt(f.ovpnAddress);
     if (ovpnAddress !== undefined) e['ovpnAddress'] = ovpnAddress;
     else if (ip !== undefined && ip !== networkOf(ip, f.ovpnPrefix) + 1)
-      e['ovpnAddress'] =
-        `With OpenVPN the router takes its network’s first address: ${intToIp(networkOf(ip, f.ovpnPrefix) + 1)}.`;
+      e['ovpnAddress'] = tx('remote-access', 'model.withOpenVPNTheRouterTakesItsNetworks', {
+        value: intToIp(networkOf(ip, f.ovpnPrefix) + 1),
+      });
     const wg = ipToInt(f.address);
     if (ip !== undefined && wg !== undefined && overlaps(ip, f.ovpnPrefix, wg, f.prefix)) {
-      e['ovpnAddress'] ??= 'It overlaps WireGuard’s tunnel: pick another.';
-      e['address'] ??= 'It overlaps OpenVPN’s tunnel: pick another.';
+      e['ovpnAddress'] ??= tx('remote-access', 'model.overlapsTunnel', { protocol: 'WireGuard' });
+      e['address'] ??= tx('remote-access', 'model.overlapsTunnel', { protocol: 'OpenVPN' });
     }
   }
 
   const endpoint = f.endpoint.trim();
-  const endpointMessage = 'A hostname (home.example.com) or an address.';
+  const endpointMessage = tx('remote-access', 'validate.endpoint');
   // four numbers are an address to the device, never a name: 203.0.113.010 would be read as octal or not at all
   const endpointError = looksLikeIpv4(endpoint)
     ? ipv4Error(endpoint, endpointMessage)
@@ -522,7 +576,7 @@ function checks(f: ServerForm, d: ServerData): Errors {
   const names = new Set<string>();
   const name = (at: string, value: string): void => {
     const n = value.trim().toLowerCase();
-    if (n !== '' && names.has(n)) e[`${at}-name`] = 'Another device has this name.';
+    if (n !== '' && names.has(n)) e[`${at}-name`] = tx('remote-access', 'validate.peer.nameTaken');
     names.add(n);
   };
   const wgIp = ipToInt(f.address);
@@ -533,10 +587,10 @@ function checks(f: ServerForm, d: ServerData): Errors {
     const pip = ipToInt(p.ip);
     const zeros = leadingZerosError(p.ip);
     if (zeros !== undefined) e[`${at}-ip`] = zeros;
-    else if (!inTunnel(pip, wgIp, f.prefix)) e[`${at}-ip`] = 'An address in the tunnel’s network.';
-    else if (pip !== undefined && wgIps.has(pip)) e[`${at}-ip`] = 'Another device has this address.';
+    else if (!inTunnel(pip, wgIp, f.prefix)) e[`${at}-ip`] = tx('remote-access', 'validate.peer.ipOutside');
+    else if (pip !== undefined && wgIps.has(pip)) e[`${at}-ip`] = tx('remote-access', 'validate.peer.ipTaken');
     if (pip !== undefined) wgIps.add(pip);
-    if (!isKey(p.publicKey)) e[`${at}-key`] = 'Its public key isn’t a WireGuard key.';
+    if (!isKey(p.publicKey)) e[`${at}-key`] = tx('remote-access', 'validate.peer.key');
   }
   const ovpnIp = ipToInt(f.ovpnAddress);
   const ovpnIps = new Set<number>();
@@ -546,8 +600,8 @@ function checks(f: ServerForm, d: ServerData): Errors {
     const pip = ipToInt(p.ip);
     const zeros = leadingZerosError(p.ip);
     if (zeros !== undefined) e[`${at}-ip`] = zeros;
-    else if (!inTunnel(pip, ovpnIp, f.ovpnPrefix)) e[`${at}-ip`] = 'An address in the tunnel’s network.';
-    else if (pip !== undefined && ovpnIps.has(pip)) e[`${at}-ip`] = 'Another device has this address.';
+    else if (!inTunnel(pip, ovpnIp, f.ovpnPrefix)) e[`${at}-ip`] = tx('remote-access', 'validate.peer.ipOutside');
+    else if (pip !== undefined && ovpnIps.has(pip)) e[`${at}-ip`] = tx('remote-access', 'validate.peer.ipTaken');
     if (pip !== undefined) ovpnIps.add(pip);
   }
   return e;
@@ -673,7 +727,8 @@ function wgWanted(f: ServerForm, d: ServerData): Wanted[] {
       type: 'interface',
       name: SERVER,
       values: {
-        proto: 'wireguard',
+        proto: f.awg === undefined ? 'wireguard' : 'amneziawg',
+        ...awgOptions(f.awg),
         private_key: f.privateKey,
         listen_port: f.port,
         addresses: [`${f.address}/${String(f.prefix)}`, ...f.extraAddresses],
@@ -850,54 +905,49 @@ export interface Line {
 
 /** What the settings set up, one line per part, for "What this sets up". */
 export function describe(f: ServerForm, d: ServerData): Line[] {
-  if (!f.enabled && !f.ovpnEnabled)
-    return [{ ok: false, text: 'Off: no port is open on the internet side, and no device can connect.' }];
+  if (!f.enabled && !f.ovpnEnabled) return [{ ok: false, text: tx('remote-access', 'describe.off') }];
   const lines: Line[] = [];
   if (f.enabled)
     lines.push({
       ok: true,
-      text: `Opens UDP port ${f.port} for WireGuard, to the router only. WireGuard answers nothing without a device’s key, so the router still looks closed to scans.`,
+      text: tx('remote-access', 'model.opensUDPPortForWireGuardToThe', { port: f.port }),
     });
   if (f.ovpnEnabled)
     lines.push({
       ok: true,
       text: f.ovpnTcp
-        ? `Opens TCP port ${f.ovpnPort} for OpenVPN, to the router only. A scan sees the port open, but OpenVPN drops anything not signed with a device’s key.`
-        : `Opens UDP port ${f.ovpnPort} for OpenVPN, to the router only. OpenVPN drops anything not signed with a device’s key, so the router still looks closed to scans.`,
+        ? tx('remote-access', 'model.opensTCPPortForOpenVPNToThe', { ovpnPort: f.ovpnPort })
+        : tx('remote-access', 'model.opensUDPPortForOpenVPNToThe', { ovpnPort: f.ovpnPort }),
     });
   const extras = reachedExtras(f, d);
   lines.push(
     {
       ok: f.internet,
-      text: f.internet
-        ? 'Devices that send all their traffic home use the internet through your connection.'
-        : 'Devices can’t use the internet through home.',
+      text: f.internet ? tx('remote-access', 'describe.internet.yes') : tx('remote-access', 'describe.internet.no'),
     },
-    { ok: f.lan, text: f.lan ? 'Devices can reach your home network.' : 'Devices can’t reach your home network.' },
+    { ok: f.lan, text: f.lan ? tx('remote-access', 'describe.lan.yes') : tx('remote-access', 'describe.lan.no') },
   );
   if (d.extras.length > 0)
     lines.push(
       extras.length > 0
-        ? { ok: true, text: `Devices can reach ${listText(extras.map((x) => x.label))}.` }
-        : { ok: false, text: 'Devices can’t reach your guest or VLAN networks.' },
+        ? { ok: true, text: tx('remote-access', 'model.devicesCanReach', { value: listText(extras.map((x) => x.label)) }) }
+        : { ok: false, text: tx('remote-access', 'model.devicesCantReachYourGuestOrVLAN') },
     );
   lines.push(
     {
       ok: f.admin,
-      text: f.admin ? 'Devices can open this router’s settings and SSH.' : 'Devices can’t open this router’s settings or SSH.',
+      text: f.admin ? tx('remote-access', 'describe.admin.yes') : tx('remote-access', 'describe.admin.no'),
     },
-    { ok: f.between, text: f.between ? 'Devices can reach each other.' : 'Devices can’t reach each other.' },
+    { ok: f.between, text: f.between ? tx('remote-access', 'describe.between.yes') : tx('remote-access', 'describe.between.no') },
     {
       ok: true,
-      text: d.dnsIntercept
-        ? 'Devices ask this router for names (DNS), so the DNS page’s settings cover them, even ones set to use their own DNS.'
-        : 'Devices ask this router for names (DNS), so the DNS page’s settings cover them.',
+      text: d.dnsIntercept ? tx('remote-access', 'describe.dnsIntercept') : tx('remote-access', 'describe.dns'),
     },
   );
   if (f.ovpnEnabled)
     lines.push({
       ok: true,
-      text: 'OpenVPN’s certificates are made on this router and stay on it. Each device gets its own, so one can be paused or removed alone.',
+      text: tx('remote-access', 'model.openVPNsCertificatesAreMadeOnThisRouter'),
     });
   return lines;
 }
@@ -905,79 +955,165 @@ export function describe(f: ServerForm, d: ServerData): Line[] {
 /** What a save did, compared with before, in the past tense. */
 export function summary(before: ServerForm | undefined, after: ServerForm, d: ServerData): string[] {
   const out: string[] = [];
+  if (before !== undefined && (before.awg !== undefined) !== (after.awg !== undefined))
+    out.push(tx('vpn', 'awg.changed', { protocol: after.awg === undefined ? 'WireGuard' : 'AmneziaWG' }));
   // WireGuard's port
-  if (after.enabled && before?.enabled !== true) out.push(`Opened UDP port ${after.port} for WireGuard, to the router only.`);
+  if (after.enabled && before?.enabled !== true)
+    out.push(tx('remote-access', 'model.openedUDPPortForWireGuardToThe', { port: after.port }));
   if (before?.enabled === true && !after.enabled)
-    out.push(`Closed UDP port ${before.port}: no WireGuard device can connect until you turn it back on.`);
+    out.push(tx('remote-access', 'model.closedUDPPortNoWireGuardDeviceCan', { port: before.port }));
   if (before?.enabled === true && after.enabled && before.port !== after.port)
-    out.push(`Moved WireGuard from UDP ${before.port} to ${after.port}: each WireGuard device needs its config again.`);
+    out.push(tx('remote-access', 'model.movedWireGuardFromUDPToEachWireGuard', { port: before.port, port2: after.port }));
   if (before !== undefined && before.address !== after.address && before.peers.length > 0)
     out.push(
-      `Moved WireGuard’s tunnel to ${subnetOf(after.address, after.prefix)}: each WireGuard device needs its config again.`,
+      tx('remote-access', 'model.movedWireGuardsTunnelToEachWireGuardDevice', { value: subnetOf(after.address, after.prefix) }),
     );
   // OpenVPN's
-  const words = (f: ServerForm): string => `${f.ovpnTcp ? 'TCP' : 'UDP'} port ${f.ovpnPort}`;
-  if (after.ovpnEnabled && before?.ovpnEnabled !== true) out.push(`Opened ${words(after)} for OpenVPN, to the router only.`);
+  const words = (f: ServerForm): string =>
+    tx('remote-access', 'model.openPort', { protocol: f.ovpnTcp ? 'TCP' : 'UDP', port: f.ovpnPort });
+  if (after.ovpnEnabled && before?.ovpnEnabled !== true)
+    out.push(tx('remote-access', 'model.openedForOpenVPNToTheRouterOnly', { value: words(after) }));
   if (before?.ovpnEnabled === true && !after.ovpnEnabled)
-    out.push(`Closed ${words(before)}: no OpenVPN device can connect until you turn it back on.`);
+    out.push(tx('remote-access', 'model.closedNoOpenVPNDeviceCanConnectUntil', { value: words(before) }));
   if (before?.ovpnEnabled === true && after.ovpnEnabled && ovpnPortText(before) !== ovpnPortText(after))
-    out.push(`Moved OpenVPN from ${ovpnPortText(before)} to ${ovpnPortText(after)}: each OpenVPN device needs its file again.`);
+    out.push(
+      tx('remote-access', 'model.movedOpenVPNFromToEachOpenVPNDevice', {
+        value: ovpnPortText(before),
+        value2: ovpnPortText(after),
+      }),
+    );
   if (before !== undefined && before.ovpnAddress !== after.ovpnAddress && before.ovpnDevices.length > 0)
     out.push(
-      `Moved OpenVPN’s tunnel to ${subnetOf(after.ovpnAddress, after.ovpnPrefix)}: each OpenVPN device connects with its new address.`,
+      tx('remote-access', 'model.movedOpenVPNsTunnelToEachOpenVPNDevice', {
+        value: subnetOf(after.ovpnAddress, after.ovpnPrefix),
+      }),
     );
   // what they may reach
   const flag = (key: 'internet' | 'lan' | 'admin' | 'between', yes: string, no: string): void => {
     if (before !== undefined && before[key] !== after[key]) out.push(after[key] ? yes : no);
   };
-  flag('internet', 'Devices can now use the internet through home.', 'Devices can no longer use the internet through home.');
-  flag('lan', 'Devices can now reach your home network.', 'Devices can no longer reach your home network.');
+  flag('internet', tx('remote-access', 'summary.internet.yes'), tx('remote-access', 'summary.internet.no'));
+  flag('lan', tx('remote-access', 'summary.lan.yes'), tx('remote-access', 'summary.lan.no'));
   if (before !== undefined) {
     for (const x of d.extras) {
       const was = before.networks.includes(x.id);
       const now = after.networks.includes(x.id);
-      if (was !== now) out.push(now ? `Devices can now reach ${x.label}.` : `Devices can no longer reach ${x.label}.`);
+      if (was !== now)
+        out.push(
+          now
+            ? tx('remote-access', 'model.devicesCanNowReach', { label: x.label })
+            : tx('remote-access', 'model.devicesCanNoLongerReach', { label: x.label }),
+        );
     }
   }
-  flag(
-    'admin',
-    'Devices can now open this router’s settings and SSH.',
-    'Devices can no longer open this router’s settings or SSH.',
-  );
-  flag('between', 'Devices can now reach each other.', 'Devices can no longer reach each other.');
+  flag('admin', tx('remote-access', 'summary.admin.yes'), tx('remote-access', 'summary.admin.no'));
+  flag('between', tx('remote-access', 'summary.between.yes'), tx('remote-access', 'summary.between.no'));
   // the devices
   for (const p of after.peers) {
     const old = before?.peers.find((x) => x.section === p.section);
-    if (old === undefined) out.push(`Added ${peerLabel(p)} (WireGuard): open it for its QR code.`);
+    if (old === undefined) out.push(tx('remote-access', 'model.addedWireGuardOpenItForItsQR', { value: peerLabel(p) }));
     else if (old.enabled !== p.enabled)
-      out.push(p.enabled ? `${peerLabel(p)} can connect again.` : `Paused ${peerLabel(p)}: it can’t connect.`);
+      out.push(
+        p.enabled
+          ? tx('remote-access', 'model.canConnectAgain', { value: peerLabel(p) })
+          : tx('remote-access', 'model.pausedItCantConnect', { value: peerLabel(p) }),
+      );
   }
   for (const p of before?.peers ?? [])
-    if (!after.peers.some((x) => x.section === p.section)) out.push(`Removed ${peerLabel(p)}: its key no longer works.`);
+    if (!after.peers.some((x) => x.section === p.section))
+      out.push(tx('remote-access', 'model.removedItsKeyNoLongerWorks', { value: peerLabel(p) }));
   for (const p of after.ovpnDevices) {
     const old = before?.ovpnDevices.find((x) => x.section === p.section);
-    if (old === undefined) out.push(`Added ${peerLabel(p)} (OpenVPN): open it for its file.`);
+    if (old === undefined) out.push(tx('remote-access', 'model.addedOpenVPNOpenItForItsFile', { value: peerLabel(p) }));
     else if (old.enabled !== p.enabled)
-      out.push(p.enabled ? `${peerLabel(p)} can connect again.` : `Paused ${peerLabel(p)}: it can’t connect.`);
+      out.push(
+        p.enabled
+          ? tx('remote-access', 'model.canConnectAgain', { value: peerLabel(p) })
+          : tx('remote-access', 'model.pausedItCantConnect', { value: peerLabel(p) }),
+      );
   }
   let sentAway = false;
   for (const p of before?.ovpnDevices ?? [])
     if (!after.ovpnDevices.some((x) => x.section === p.section)) {
-      out.push(`Removed ${peerLabel(p)}: its certificate no longer gets in.`);
+      out.push(tx('remote-access', 'model.removedItsCertificateNoLongerGetsIn', { value: peerLabel(p) }));
       sentAway = true;
     }
   if (after.ovpnDevices.some((p) => !p.enabled && before?.ovpnDevices.find((x) => x.section === p.section)?.enabled === true))
     sentAway = true;
   // OpenVPN sends a connected device away by restarting the server
-  if (sentAway && after.ovpnEnabled)
-    out.push('OpenVPN sends a connected device away by restarting its server: the other devices reconnect within a few seconds.');
-  if (out.length === 0) out.push('Saved.');
+  if (sentAway && after.ovpnEnabled) out.push(tx('remote-access', 'model.openVPNSendsAConnectedDeviceAwayBy'));
+  if (out.length === 0) out.push(tx('remote-access', 'summary.saved'));
   return out;
 }
 
 // ---- a device's config ----
 
-/** What devices connect to: the hostname set, or the internet port's address. */
+/** Whether the router's internet address stays fixed (static single-WAN only; Multi-WAN can fail over to another IP). */
+export function isFixedAddress(d: Pick<ServerData, 'wan' | 'multiWan'>): boolean {
+  return d.wan.proto === 'static' && d.multiWan?.enabled !== true;
+}
+
+/** Deduplicated enabled DDNS hostnames available as quick-pick endpoint choices. */
+export function endpointChoices(d: Pick<ServerData, 'ddns'>): EndpointChoice[] {
+  const byHost = new Map<string, EndpointChoice>();
+  for (const entry of d.ddns ?? []) {
+    const hostname = entry.hostname.trim();
+    if (!entry.enabled || hostname === '') continue;
+    const key = hostname.toLowerCase();
+    const existing = byHost.get(key);
+    if (existing === undefined) {
+      byHost.set(key, { hostname, families: [entry.ipVersion] });
+    } else if (!existing.families.includes(entry.ipVersion)) {
+      existing.families.push(entry.ipVersion);
+    }
+  }
+  return [...byHost.values()];
+}
+
+/** Enabled DDNS hostnames, deduplicated, for the Dynamic DNS status row. */
+export function activeDdnsHosts(d: Pick<ServerData, 'ddns'>): string[] {
+  return endpointChoices(d).map((c) => c.hostname);
+}
+
+/**
+ * Warnings about the chosen endpoint:
+ * - matches a paused/disabled DDNS hostname (with no enabled entry for it)
+ * - matches a DDNS hostname pinned to one interface under Multi-WAN failover
+ * - matches a "web"-sourced DDNS hostname under Multi-WAN load balancing
+ */
+export function endpointNotices(f: Pick<ServerForm, 'endpoint'>, d: Pick<ServerData, 'ddns' | 'multiWan'>): EndpointNotice[] {
+  const host = f.endpoint.trim().toLowerCase();
+  if (host === '') return [];
+  const matches = (d.ddns ?? []).filter((e) => e.hostname.trim().toLowerCase() === host);
+  if (matches.length === 0) return [];
+
+  const notices: EndpointNotice[] = [];
+  const enabled = matches.filter((e) => e.enabled);
+  if (enabled.length === 0) {
+    notices.push({ kind: 'paused', message: tx('remote-access', 'endpoint.ddnsPaused') });
+    return notices;
+  }
+
+  if (d.multiWan?.enabled === true && d.multiWan.ipv4Links.length > 1) {
+    const v4Enabled = enabled.filter((e) => e.ipVersion === 'ipv4');
+    if (!d.multiWan.ipv4Shared) {
+      const pinned = v4Enabled.find((e) => e.ipSource === 'network');
+      if (pinned !== undefined && !v4Enabled.some((e) => e.ipSource === 'web')) {
+        notices.push({
+          kind: 'pinned',
+          message: tx('remote-access', 'endpoint.ddnsPinnedMultiWan', {
+            link: multiWanLabel({ name: pinned.interfaceName }),
+          }),
+        });
+      }
+    } else if (v4Enabled.some((e) => e.ipSource === 'web')) {
+      notices.push({ kind: 'balance', message: tx('remote-access', 'endpoint.ddnsWebBalance') });
+    }
+  }
+  return notices;
+}
+
+/** What devices connect to: the hostname set, or the active internet uplink's address. */
 export function endpointHost(f: ServerForm, d: ServerData): string | undefined {
   const set = f.endpoint.trim();
   return set !== '' ? set : d.wan.ipv4;
@@ -992,7 +1128,9 @@ export function peerConfig(p: PeerForm, f: ServerForm, d: ServerData, everything
   const host = endpointHost(f, d);
   if (p.privateKey === '' || d.publicKey === undefined || host === undefined) return undefined;
   const home = [subnetOf(f.address, f.prefix), ...reachedRanges(f, d, SERVER).map(cidrOf)];
+  if (f.awg !== undefined && !validAwg(f.awg)) return undefined;
   return formatConf({
+    awg: f.awg,
     privateKey: p.privateKey,
     address: `${p.ip}/32`,
     dns: [f.address],

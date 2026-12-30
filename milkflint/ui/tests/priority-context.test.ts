@@ -11,7 +11,9 @@ import {
 import { priorityData, priorityFormSchema, severalIssue, toChanges } from '../src/features/priorities/model.ts';
 import { internetQueue, sqmData, type SqmSources, toChanges as smartQueueChanges } from '../src/features/sqm/model.ts';
 import { newRule } from '../src/features/priorities/priority-presets.ts';
-import { applied, section } from './uci-fixture.ts';
+import { wanted } from '../src/features/tailscale/build.ts';
+import { DEFAULTS } from '../src/features/tailscale/model.ts';
+import { applied, presentOf, section } from './uci-fixture.ts';
 
 const wan = section('queue', 'internet', {
   interface: 'pppoe-wan',
@@ -27,9 +29,15 @@ const other = ['wg_out', 'ovpn_out2', 'br-guest', 'br-net1', 'sld020000000001', 
   section('queue', d, { interface: d, enabled: '1' }),
 );
 const firewall = [
-  section('zone', 'home', { network: ['lan', 'iot'] }),
-  section('zone', 'internet', { network: 'wan', masq: '1' }),
-  section('rule', 'wg_out_mark_lan', { target: 'MARK', src_mac: ['!02:00:00:00:00:50'], set_xmark: '0x10000000/0xf0000000' }),
+  section('zone', 'home', { name: 'lan', network: ['lan', 'iot'] }),
+  section('zone', 'internet', { name: 'wan', network: 'wan', masq: '1' }),
+  section('rule', 'wg_out_mark_lan', {
+    target: 'MARK',
+    src: 'lan',
+    dest: '*',
+    src_mac: ['!02:00:00:00:00:50'],
+    set_xmark: '0x10000000/0xf0000000',
+  }),
   section('rule', 'remark', { target: 'DSCP', set_dscp: 'CS1' }),
 ];
 const sources: SqmSources = {
@@ -58,7 +66,7 @@ const sources: SqmSources = {
 
 test('connection scope follows router addresses, inside zones and server tunnels without treating every private address as local', () => {
   const ctx = priorityData(sources).context;
-  assert.equal(ctx.hasMarkRules, true);
+  assert.equal(ctx.routeSkips.length, 1);
   assert.equal(ctx.hasDscpRules, true);
   for (const dest of [
     '127.0.0.2',
@@ -84,12 +92,49 @@ test('connection scope follows router addresses, inside zones and server tunnels
   const disabled = priorityData({
     ...sources,
     firewall: [
-      section('rule', 'vpn', { target: 'MARK', enabled: '0' }),
+      section('rule', 'vpn', { target: 'MARK', src: 'lan', dest: '*', enabled: '0' }),
       section('rule', 'other', { target: 'DSCP', enabled: '0' }),
     ],
   }).context;
-  assert.equal(disabled.hasMarkRules, false);
+  assert.equal(disabled.routeSkips.length, 0);
   assert.equal(disabled.hasDscpRules, false);
+});
+
+test('priorities use active inside zones, firewall switches and every mark on a shared bridge', () => {
+  const fw = [
+    section('zone', 'old', { name: 'stale', network: 'lan', enabled: 'off' }),
+    section('zone', 'home', { name: 'home', network: 'lan', enabled: 'yes' }),
+    section('zone', 'alias', { name: 'devices', network: 'alias' }),
+    section('zone', 'iot', { name: 'iot', network: 'iot', masq6: 'true' }),
+    section('zone', 'down', { name: 'down', network: 'other' }),
+    section('rule', 'old_mark', { target: 'MARK', src: 'home', dest: '*', enabled: 'no' }),
+    section('rule', 'bad', { target: 'DSCP', enabled: ['1'] }),
+  ];
+  const interfaces = [
+    ...(sources.network?.interfaces ?? []).map((i) => ({ ...i, l3_device: 'br-' + i.interface })),
+    { interface: 'alias', proto: 'static', l3_device: 'br-lan', 'ipv4-address': [{ address: '192.168.3.1', mask: 24 }] },
+    {
+      interface: 'other',
+      up: false,
+      proto: 'static',
+      l3_device: 'br-down',
+      'ipv4-address': [{ address: '192.168.4.1', mask: 24 }],
+    },
+  ];
+  const read = () => priorityData({ ...sources, firewall: fw, network: { config: [], interfaces } }).context;
+  const plain = read();
+  assert.equal(sourceNetwork('192.168.2.3', plain), undefined);
+  assert.equal(sourceNetwork('192.168.4.3', plain), undefined);
+  assert.equal(plain.hasDscpRules, false);
+  assert.equal(routeSkip('192.168.1.3', undefined, plain), undefined);
+  fw.push(section('rule', 'vpn', { target: 'mAr', src: 'devices', dest: '*', src_mac: '02:00:00:00:00:01' }));
+  fw.push(section('rule', 'qos', { target: 'dscp', enabled: 'on' }));
+  const marked = read();
+  assert.equal(marked.hasDscpRules, true);
+  for (const ip of ['192.168.1.3', '192.168.3.3']) {
+    assert.equal(routeSkip(ip, '02:00:00:00:00:01', marked), 'skipped');
+    assert.equal(routeSkip(ip, '02:00:00:00:00:02', marked), undefined);
+  }
 });
 
 test('covered networks and policy routes are read as the worker reads them', () => {
@@ -97,9 +142,14 @@ test('covered networks and policy routes are read as the worker reads them', () 
     section('zone', 'home', { name: 'lan', network: ['lan', 'wg0', 'relay'] }),
     section('zone', 'visitors', { name: 'guest', network: 'guest' }),
     section('zone', 'internet', { name: 'wan', network: 'wan', masq: '1' }),
-    section('rule', 'wg_out_mark_lan', { target: 'MARK', src: 'lan', src_mac: ['02:00:00:00:00:50', '02:00:00:00:00:51'] }),
-    section('rule', 'wg_out2_mark_guest', { target: 'MARK', src: 'guest' }),
-    section('rule', 'off', { target: 'MARK', src: 'lan', enabled: '0' }),
+    section('rule', 'wg_out_mark_lan', {
+      target: 'MARK',
+      src: 'lan',
+      dest: '*',
+      src_mac: ['02:00:00:00:00:50', '02:00:00:00:00:51'],
+    }),
+    section('rule', 'wg_out2_mark_guest', { target: 'MARK', src: 'guest', dest: '*' }),
+    section('rule', 'off', { target: 'MARK', src: 'lan', dest: '*', enabled: '0' }),
   ];
   const interfaces = [
     {
@@ -156,7 +206,10 @@ test('covered networks and policy routes are read as the worker reads them', () 
   // fw4's "all but": everyone in the zone except the named device.
   const allBut = priorityData({
     ...sources,
-    firewall: [...fw.slice(0, 1), section('rule', 'vpn', { target: 'MARK', src: '*', src_mac: ['!02:00:00:00:00:44'] })],
+    firewall: [
+      ...fw.slice(0, 1),
+      section('rule', 'vpn', { target: 'MARK', src: 'lan', dest: '*', src_mac: ['!02:00:00:00:00:44'] }),
+    ],
     network: { config: [], interfaces },
   }).context;
   assert.equal(routeSkip('192.168.1.50', '02:00:00:00:00:45', allBut), 'skipped');
@@ -165,8 +218,71 @@ test('covered networks and policy routes are read as the worker reads them', () 
   assert.equal(routeSkip('192.168.1.50', '02:00:00:00:00:45', priorityData(sources).context), 'skipped');
 });
 
+test('only a mark rule from a zone to anywhere skips a device', () => {
+  for (const [ends, skipped] of [
+    [{ src: 'lan', dest: '*' }, true],
+    [{ src: 'lan' }, false],
+    [{ src: 'lan', dest: 'wan' }, false],
+    [{ src: '*', dest: '*' }, false],
+    // for what the router itself sends
+    [{}, false],
+    [{ dest: '*' }, false],
+    [{ dest: 'wan' }, false],
+  ] as const) {
+    const rule = section('rule', 'mark', { target: 'MARK', ...ends });
+    const { context } = priorityData({ ...sources, firewall: [...firewall.slice(0, 2), rule] });
+    const skip = routeSkip('192.168.1.50', '02:00:00:00:00:45', context);
+    assert.equal(skip, skipped ? 'skipped' : undefined, JSON.stringify(ends));
+  }
+});
+
+test('the Tailscale page’s exit node skips only its bridge, in both families, while Smart Queue sorts', () => {
+  const saved = presentOf(
+    wanted(
+      { ...DEFAULTS, enabled: true, useExit: true, exitNode: '100.64.0.2', exitNets: ['lan'], killSwitch: true },
+      { networks: [{ id: 'lan', zone: 'lan', label: 'Home', range: '192.168.1.0/24' }], wanZone: 'wan' },
+    ),
+  );
+  const config = saved['network'] ?? [];
+  const interfaces = [
+    ...(sources.network?.interfaces ?? []).map((i) => ({ ...i, l3_device: 'br-' + i.interface })),
+    { interface: 'alias', l3_device: 'br-lan', proto: 'static', 'ipv4-address': [{ address: '192.168.9.1', mask: 24 }] },
+  ];
+  const context = (rules = config, sqm = sources.sqm) =>
+    priorityData({
+      ...sources,
+      sqm,
+      firewall: [section('zone', 'inside', { name: 'lan', network: ['lan', 'iot', 'alias'] })],
+      network: { config: rules, interfaces },
+    }).context;
+  for (const family of ['rule', 'rule6']) {
+    const ctx = context(config.filter((r) => r['.type'] === family));
+    for (const owner of ['192.168.1.10', '2001:db8:1::2', '192.168.9.8'])
+      assert.equal(routeSkip(owner, undefined, ctx), 'skipped');
+    assert.equal(routeSkip('192.168.2.10', undefined, ctx), undefined);
+  }
+  const disabled = config.map((r) => Object.assign({}, r, { disabled: '1' }));
+  assert.equal(routeSkip('192.168.1.10', undefined, context(disabled)), undefined);
+  assert.equal(routeSkip('192.168.1.10', undefined, context(config, [])), undefined);
+});
+
+test('an imported all-but policy accepts whitespace before the exclusion and mixed case MACs', () => {
+  const ctx = priorityData({
+    ...sources,
+    firewall: [
+      section('zone', 'home', { network: 'lan', name: 'lan' }),
+      section('rule', 'vpn', { target: 'MARK', src: 'lan', dest: '*', src_mac: [' ! 02:AB:cd:EF:00:50 '] }),
+    ],
+  }).context;
+  assert.equal(routeSkip('192.168.1.50', '02:ab:cd:ef:00:50', ctx), undefined);
+  assert.equal(routeSkip('192.168.1.51', '02:ab:cd:ef:00:51', ctx), 'skipped');
+});
+
 test('without a queue that sorts by mark, a device on a VPN isn’t skipped', () => {
-  const vpn = { ...sources, firewall: [firewall[0] ?? {}, section('rule', 'vpn', { target: 'MARK', src: '*' })] } as SqmSources;
+  const vpn = {
+    ...sources,
+    firewall: [firewall[0] ?? {}, section('rule', 'vpn', { target: 'MARK', src: 'lan', dest: '*' })],
+  } as SqmSources;
   const skip = (over: Partial<SqmSources>): unknown =>
     routeSkip('192.168.1.50', '02:00:00:00:00:45', priorityData({ ...vpn, ...over }).context);
   assert.equal(skip({}), 'skipped');

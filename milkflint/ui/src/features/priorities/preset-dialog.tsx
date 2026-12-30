@@ -1,3 +1,6 @@
+import { priorityLabel } from './priority-labels';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { DownloadIcon, PlusIcon, UploadIcon } from 'lucide-react';
 import { type ReactElement, useId, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -53,17 +56,17 @@ const emptyService: Service = { priority: 'normal', protocol: 'any', ports: '', 
 function Summary({ item }: { item: AppPreset }): ReactElement {
   return (
     <div className="grid min-w-0 gap-1">
-      <p className="font-medium wrap-anywhere">{item.name}</p>
+      <p className="font-medium wrap-anywhere">{descriptionFor(item)?.name ?? item.name}</p>
       {item.services.map((s, i) => (
         <p key={i} className="text-xs wrap-anywhere text-muted-foreground">
-          <span className="capitalize">{s.priority}</span> · {s.protocol === 'any' ? 'Any protocol' : s.protocol.toUpperCase()}{' '}
-          {portSummary(s)}
+          <span className="capitalize">{priorityLabel(s.priority)}</span> ·{' '}
+          {s.protocol === 'any' ? tx('priorities', 'presetDialog.anyProtocol') : s.protocol.toUpperCase()} {portSummary(s)}
           {s.subnet !== '' ? ' · ' + s.subnet : ''}
           {s.preset === true
-            ? ' · Main LAN, unmarked only'
+            ? tx('priorities', 'presetDialog.mainLANUnmarkedOnly')
             : s.matchDscp === undefined
               ? ''
-              : ' · Match ' + markingLabel(s.matchDscp)}
+              : tx('priorities', 'presetDialog.match') + markingLabel(s.matchDscp)}
         </p>
       ))}
     </div>
@@ -94,21 +97,21 @@ function Library({
       }, 1000);
       setError(undefined);
     } catch {
-      setError('Could not export the selected presets.');
+      setError(tx('priorities', 'presetDialog.couldNotExportTheSelectedPresets'));
     }
   };
   const read = async (input: File): Promise<void> => {
     setLoading(true);
     try {
       if (input.size > maxImportBytes) {
-        setError('Choose a preset file up to 64 KiB.');
+        setError(tx('priorities', 'presetDialog.chooseAPresetFileUpTo64'));
         return;
       }
       const result = importPresets(await input.text(), presets);
       if (result.value === undefined) setError(result.error);
       else show({ page: 'import', items: result.value });
     } catch {
-      setError('Could not read that file. Choose a local JSON file.');
+      setError(tx('priorities', 'presetDialog.couldNotReadThatFileChooseA'));
     } finally {
       setLoading(false);
     }
@@ -116,8 +119,8 @@ function Library({
   return (
     <>
       <DialogHeader className="gap-1">
-        <DialogTitle>Application presets</DialogTitle>
-        <DialogDescription>Choose a game or app, then review the match for your devices.</DialogDescription>
+        <DialogTitle>{tx('priorities', 'page.applicationPresets')}</DialogTitle>
+        <DialogDescription>{tx('priorities', 'presetDialog.chooseAGameOrAppThenReview')}</DialogDescription>
       </DialogHeader>
       <Accuracy />
       <PresetMenu
@@ -139,7 +142,7 @@ function Library({
                   show({ page: 'edit', draft: item, original: item.name });
                 }}
               >
-                Edit
+                {tx('priorities', 'presetDialog.edit')}
               </Button>
               <Button
                 type="button"
@@ -149,7 +152,7 @@ function Library({
                   download([item]);
                 }}
               >
-                Export
+                {tx('priorities', 'presetDialog.export')}
               </Button>
               <Button
                 type="button"
@@ -159,7 +162,7 @@ function Library({
                   show({ page: 'remove', item });
                 }}
               >
-                Delete
+                {tx('priorities', 'presetDialog.delete')}
               </Button>
             </>
           ) : (
@@ -168,10 +171,16 @@ function Library({
               variant="ghost"
               size="sm"
               onClick={() => {
-                show({ page: 'edit', draft: { ...item, name: item.name + ' copy' } });
+                show({
+                  page: 'edit',
+                  draft: {
+                    ...item,
+                    name: tx('priorities', 'presetDialog.copy', { name: descriptionFor(item)?.name ?? item.name }),
+                  },
+                });
               }}
             >
-              Customise
+              {tx('priorities', 'presetDialog.customise')}
             </Button>
           )
         }
@@ -186,7 +195,7 @@ function Library({
             }}
           >
             <PlusIcon />
-            New preset
+            {tx('priorities', 'presetDialog.newPreset')}
           </Button>
           <Button
             type="button"
@@ -198,13 +207,13 @@ function Library({
             }}
           >
             <UploadIcon />
-            Import
+            {tx('priorities', 'presetDialog.import')}
           </Button>
           <input
             ref={file}
             type="file"
             id={id}
-            aria-label="Import preset file"
+            aria-label={tx('priorities', 'presetDialog.importPresetFile')}
             accept=".json,application/json"
             hidden
             onChange={(event) => {
@@ -223,7 +232,7 @@ function Library({
             }}
           >
             <DownloadIcon />
-            Export all
+            {tx('priorities', 'presetDialog.exportAll')}
           </Button>
         </div>
         {error !== undefined && (
@@ -233,7 +242,7 @@ function Library({
         )}
         {presets.length > 0 && (
           <p className="text-xs text-muted-foreground">
-            Exports include personal names, ports and server subnets. Source addresses stay here.
+            {tx('priorities', 'presetDialog.exportsIncludePersonalNamesPortsAndServer')}
           </p>
         )}
       </div>
@@ -271,8 +280,8 @@ function Apply({
   return (
     <>
       <DialogHeader>
-        <DialogTitle>Apply preset</DialogTitle>
-        <DialogDescription>Each service adds one rule per source to your draft. Existing copies are skipped.</DialogDescription>
+        <DialogTitle>{tx('priorities', 'presetDialog.applyPreset')}</DialogTitle>
+        <DialogDescription>{tx('priorities', 'presetDialog.eachServiceAddsOneRulePerSource')}</DialogDescription>
       </DialogHeader>
       <div className="rounded-lg border bg-card p-3">
         <Summary item={item} />
@@ -292,21 +301,27 @@ function Apply({
             guide(details);
           }}
         >
-          Find this traffic on a device instead
+          {tx('priorities', 'presetDialog.findThisTrafficOnADeviceInstead')}
         </Button>
       )}
       {!custom && resumed > 0 && (
         <p className="text-xs">
-          Adding a rule turns on custom rules in your draft. Saving will resume {resumed} existing enabled{' '}
-          {resumed === 1 ? 'rule' : 'rules'}.
+          <T
+            ns="priorities"
+            k="presetDialog.addingARuleTurnsOnCustomRules"
+            values={{
+              resumed,
+              value: tx('priorities', 'presetDialog.ruleWord', { count: resumed }),
+            }}
+          />
         </p>
       )}
       <SourceChoice any={any} change={setAny} multiple />
       {any ? (
         <p className="text-xs text-muted-foreground">
           {item.services.every((s) => s.preset === true)
-            ? 'Applies to unmarked traffic from every device on the main LAN, including new devices.'
-            : 'Applies to all eligible devices, including new devices. Explicit overrides also cover guests.'}
+            ? tx('priorities', 'presetDialog.appliesToUnmarkedTrafficFromEveryDevice')
+            : tx('priorities', 'presetDialog.appliesToAllEligibleDevicesIncludingNew')}
         </p>
       ) : (
         <PriorityDevicePicker
@@ -324,8 +339,11 @@ function Apply({
       )}
       {blocked.length > 0 && (
         <p role="status" className="text-warning">
-          An earlier rule already covers some or all of this selection. Review{' '}
-          {blocked.map((n) => '#' + String(n + 1)).join(', ')} in the draft before saving.
+          <T
+            ns="priorities"
+            k="presetDialog.anEarlierRuleAlreadyCoversSomeOr"
+            values={{ value: blocked.map((n) => '#' + String(n + 1)).join(', ') }}
+          />
         </p>
       )}
       <DialogFooter className="sticky -bottom-4 border-t bg-popover py-3">
@@ -336,7 +354,7 @@ function Apply({
             show({ page: 'list' });
           }}
         >
-          Back
+          {tx('priorities', 'presetDialog.back')}
         </Button>
         <Button
           type="button"
@@ -349,12 +367,13 @@ function Apply({
             }
           }}
         >
-          {custom
-            ? result.value === undefined
-              ? 'Add rules'
-              : 'Add ' + String(result.value.length) + (result.value.length === 1 ? ' rule' : ' rules')
-            : 'Turn on custom rules and add' +
-              (result.value ? ' ' + String(result.value.length) + (result.value.length === 1 ? ' rule' : ' rules') : '')}
+          {result.value === undefined
+            ? custom
+              ? tx('priorities', 'presetDialog.addRules')
+              : tx('priorities', 'presetDialog.turnOnCustomRulesAndAdd')
+            : tx('priorities', custom ? 'presetDialog.addCount' : 'presetDialog.enableAndAddCount', {
+                count: result.value.length,
+              })}
         </Button>
       </DialogFooter>
     </>
@@ -379,13 +398,13 @@ function Edit({
   return (
     <>
       <DialogHeader>
-        <DialogTitle>{original === undefined ? 'New preset' : 'Edit preset'}</DialogTitle>
-        <DialogDescription>
-          Set up one or more services. Changes to a preset leave previously applied rules alone.
-        </DialogDescription>
+        <DialogTitle>
+          {original === undefined ? tx('priorities', 'presetDialog.newPreset') : tx('priorities', 'presetDialog.editPreset')}
+        </DialogTitle>
+        <DialogDescription>{tx('priorities', 'presetDialog.setUpOneOrMoreServicesChanges')}</DialogDescription>
       </DialogHeader>
       <div className="grid gap-1">
-        <label htmlFor={id}>Preset name</label>
+        <label htmlFor={id}>{tx('priorities', 'presetDialog.presetName')}</label>
         <Input
           id={id}
           maxLength={64}
@@ -397,7 +416,9 @@ function Edit({
       </div>
       {services.map((s, i) => (
         <fieldset key={i} className="grid min-w-0 gap-3 border-t pt-3 sm:grid-cols-2">
-          <legend className="pr-2 text-xs font-medium">Service {i + 1}</legend>
+          <legend className="pr-2 text-xs font-medium">
+            {tx('priorities', 'presetDialog.service')} {i + 1}
+          </legend>
           <ServiceFields
             service={s}
             change={(patch) => {
@@ -415,7 +436,7 @@ function Edit({
                 change({ services: services.filter((_, j) => j !== i) });
               }}
             >
-              Remove service
+              {tx('priorities', 'presetDialog.removeService')}
             </Button>
           )}
         </fieldset>
@@ -431,7 +452,7 @@ function Edit({
         }}
       >
         <PlusIcon />
-        Add service
+        {tx('priorities', 'presetDialog.addService')}
       </Button>
       {problem !== undefined && item.name !== '' && !services.some((s) => serviceProblem(s) === problem) && (
         <p role="alert" className="text-destructive">
@@ -446,7 +467,7 @@ function Edit({
             show({ page: 'list' });
           }}
         >
-          Cancel
+          {tx('common', 'cancel')}
         </Button>
         <Button
           type="button"
@@ -456,7 +477,7 @@ function Edit({
             show({ page: 'list' });
           }}
         >
-          Save preset
+          {tx('priorities', 'presetDialog.savePreset')}
         </Button>
       </DialogFooter>
     </>
@@ -489,12 +510,14 @@ export function PresetDialog(props: Props): ReactElement {
           {view.page === 'remove' && (
             <>
               <DialogHeader>
-                <DialogTitle className="wrap-anywhere">Delete {view.item.name}?</DialogTitle>
-                <DialogDescription>Rules created from this preset will keep working.</DialogDescription>
+                <DialogTitle className="wrap-anywhere">
+                  <T ns="priorities" k="presetDialog.delete2" values={{ name: view.item.name }} />
+                </DialogTitle>
+                <DialogDescription>{tx('priorities', 'presetDialog.rulesCreatedFromThisPresetWillKeep')}</DialogDescription>
               </DialogHeader>
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={back}>
-                  Cancel
+                  {tx('common', 'cancel')}
                 </Button>
                 <Button
                   type="button"
@@ -504,7 +527,7 @@ export function PresetDialog(props: Props): ReactElement {
                     back();
                   }}
                 >
-                  Delete preset
+                  {tx('priorities', 'presetDialog.deletePreset')}
                 </Button>
               </DialogFooter>
             </>
@@ -512,10 +535,9 @@ export function PresetDialog(props: Props): ReactElement {
           {view.page === 'import' && (
             <>
               <DialogHeader>
-                <DialogTitle>Review imported presets</DialogTitle>
+                <DialogTitle>{tx('priorities', 'presetDialog.reviewImportedPresets')}</DialogTitle>
                 <DialogDescription>
-                  Existing presets stay unchanged. Identical copies are skipped and name conflicts get a number. Importing adds no
-                  device rules.
+                  {tx('priorities', 'presetDialog.existingPresetsStayUnchangedIdenticalCopiesAre')}
                 </DialogDescription>
               </DialogHeader>
               {view.items.map((p) => (
@@ -523,7 +545,7 @@ export function PresetDialog(props: Props): ReactElement {
               ))}
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={back}>
-                  Cancel
+                  {tx('common', 'cancel')}
                 </Button>
                 <Button
                   type="button"
@@ -532,7 +554,16 @@ export function PresetDialog(props: Props): ReactElement {
                     back();
                   }}
                 >
-                  Import {view.items.length === 1 ? 'preset' : 'presets'}
+                  <T
+                    ns="priorities"
+                    k="presetDialog.import2"
+                    values={{
+                      value:
+                        view.items.length === 1
+                          ? tx('priorities', 'presetDialog.preset')
+                          : tx('priorities', 'presetDialog.presets'),
+                    }}
+                  />
                 </Button>
               </DialogFooter>
             </>

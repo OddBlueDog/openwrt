@@ -1,10 +1,14 @@
+import { priorityLabel, phaseLabel, restorationLabel } from './priority-labels';
+import { readStateLabel } from '../sqm/priority-readings';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { use } from 'react';
 import { type ReactElement, useRef, useState } from 'react';
 import { Sparkline } from '@/components/charts/sparkline';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
 import type { PriorityData } from './model';
-import { classNames, directions } from '../sqm/priority-classes';
+import { sideLabel, classNames, directions } from '../sqm/priority-classes';
 import { Compare } from './priority-compare';
 import type { SavedRun } from './priority-comparison';
 import { restoration } from './priority-diagnostics';
@@ -31,11 +35,11 @@ function CopySummary({ text }: { text: string }): ReactElement {
   async function copy() {
     try {
       await navigator.clipboard.writeText(preview ?? text);
-      setStatus('Summary copied.');
+      setStatus(tx('priorities', 'priorityCheck.summaryCopied'));
     } catch {
       area.current?.focus();
       area.current?.select();
-      setStatus('Select and copy the summary manually.');
+      setStatus(tx('priorities', 'priorityCheck.selectAndCopyTheSummaryManually'));
     }
   }
   return (
@@ -45,14 +49,14 @@ function CopySummary({ text }: { text: string }): ReactElement {
         setStatus('');
       }}
     >
-      <summary className="cursor-pointer font-medium">Preview summary</summary>
+      <summary className="cursor-pointer font-medium">{tx('priorities', 'priorityCheck.previewSummary')}</summary>
       <p className="my-2 text-xs text-muted-foreground">
-        Names, addresses and connection details are excluded. Reopen to refresh this local snapshot.
+        {tx('priorities', 'priorityCheck.namesAddressesAndConnectionDetailsAreExcluded')}
       </p>
       <textarea
         ref={area}
         readOnly
-        aria-label="Summary preview"
+        aria-label={tx('priorities', 'priorityCheck.summaryPreview')}
         value={preview ?? text}
         className="h-52 w-full resize-y rounded-lg border bg-card p-2 text-xs tabular"
       />
@@ -64,7 +68,7 @@ function CopySummary({ text }: { text: string }): ReactElement {
           void copy();
         }}
       >
-        Copy summary
+        {tx('priorities', 'priorityCheck.copySummary')}
       </Button>
       <span role="status" className="ml-2 text-xs">
         {status}
@@ -108,9 +112,9 @@ export function PriorityCheck({
   const progress = Math.min(30, Math.max(m?.seconds ?? 0, result.Download?.seconds ?? 0, result.Upload?.seconds ?? 0));
   const mark =
     rule.preset === true
-      ? 'Unmarked on main LAN after trust checks'
+      ? tx('priorities', 'priorityCheck.unmarkedOnMainLANAfterTrustChecks')
       : rule.matchDscp === undefined
-        ? 'Any incoming mark'
+        ? tx('priorities', 'priorityCheck.anyIncomingMark')
         : markingLabel(rule.matchDscp);
   const port = rule.ports === '' ? 'any' : rule.ports;
   const partial = current?.phase === 'Interrupted' || current?.phase === 'Cancelled';
@@ -133,51 +137,66 @@ export function PriorityCheck({
         <div className="grid min-w-0 auto-rows-max grid-cols-1 gap-5 overflow-y-auto p-5 text-sm wrap-anywhere sm:p-6">
           <header>
             <SheetTitle>
-              Check rule #{index + 1}
+              {tx('priorities', 'priorityCheck.checkRule')}
+              {index + 1}
               {rule.name !== undefined && rule.name !== '' ? ' · ' + rule.name : ''}
             </SheetTitle>
-            <SheetDescription>
-              Start or resume your game or stream. This check uses normal readings and sends no test traffic.
-            </SheetDescription>
+            <SheetDescription>{tx('priorities', 'priorityCheck.startOrResumeYourGameOrStream')}</SheetDescription>
           </header>
           <section className="grid gap-2">
-            <h3 className="font-semibold">Saved rule</h3>
+            <h3 className="font-semibold">{tx('priorities', 'priorityCheck.savedRule')}</h3>
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm [&_dt]:text-muted-foreground">
-              <dt>Source</dt>
+              <dt>{tx('priorities', 'priorityCheck.source')}</dt>
               <dd>
-                {rule.device} · {rule.protocol.toUpperCase()} · port {(rule.sourcePorts ?? '') === '' ? 'any' : rule.sourcePorts}
+                <T
+                  ns="priorities"
+                  k="priorityCheck.port"
+                  values={{
+                    device: rule.device,
+                    value: rule.protocol.toUpperCase(),
+                    value2: (rule.sourcePorts ?? '') === '' ? tx('priorities', 'priorityCheck.any') : rule.sourcePorts,
+                  }}
+                />
               </dd>
-              <dt>Destination</dt>
+              <dt>{tx('priorities', 'priorityCheck.destination')}</dt>
               <dd>
-                {rule.subnet === '' ? 'Any address' : rule.subnet} ·{' '}
-                {rule.ports6 !== undefined && rule.ports6 !== '' ? 'IPv4 ' + port + ' · IPv6 ' + rule.ports6 : 'port ' + port}
+                {rule.subnet === '' ? tx('priorities', 'priorityCheck.anyAddress') : rule.subnet} ·{' '}
+                {rule.ports6 !== undefined && rule.ports6 !== ''
+                  ? 'IPv4 ' + port + tx('priorities', 'priorityCheck.iPv6') + rule.ports6
+                  : tx('priorities', 'priorityCheck.port2') + port}
               </dd>
-              <dt>Match</dt>
+              <dt>{tx('priorities', 'priorityCheck.match')}</dt>
               <dd>
-                {mark} · {rule.preset === true ? 'After explicit rules' : 'Before gaming presets'}
+                {mark} ·{' '}
+                {rule.preset === true
+                  ? tx('priorities', 'priorityCheck.afterExplicitRules')
+                  : tx('priorities', 'priorityCheck.beforeGamingPresets')}
               </dd>
-              <dt>Internet</dt>
+              <dt>{tx('priorities', 'priorityCheck.internet')}</dt>
               <dd>
-                {rule.priority} · {code} ({dscp}) → {name}
+                {priorityLabel(rule.priority)} · {code} ({dscp}) → {name}
               </dd>
-              <dt>{ethernet ? 'Ethernet' : 'Wi-Fi'}</dt>
+              <dt>{ethernet ? tx('priorities', 'priorityCheck.ethernet') : 'Wi-Fi'}</dt>
               <dd>
                 {ethernet
-                  ? 'No Wi-Fi category'
-                  : wifiPriority(rule.priority, maps) + ((maps?.length ?? 0) > 0 ? ' (expected)' : ' (default map)')}
+                  ? tx('priorities', 'priorityCheck.noWiFiCategory')
+                  : wifiPriority(rule.priority, maps) +
+                    ((maps?.length ?? 0) > 0
+                      ? tx('priorities', 'priorityCheck.expected')
+                      : tx('priorities', 'priorityCheck.defaultMap'))}
               </dd>
             </dl>
-            {covered && <p className="text-warning">Covered by earlier rules. Check their order first.</p>}
+            {covered && <p className="text-warning">{tx('priorities', 'priorityCheck.coveredByEarlierRulesCheckTheirOrder')}</p>}
           </section>
           {recent && points.length > 0 && (
             <section>
-              <h3 className="font-medium">Outgoing packets/s · last five minutes</h3>
+              <h3 className="font-medium">{tx('priorities', 'priorityCheck.outgoingPacketsSLastFiveMinutes')}</h3>
               <Sparkline
                 values={points}
                 max={Math.max(1, ...points)}
                 slots={60}
                 step={2}
-                label="Recent outgoing rule matches"
+                label={tx('priorities', 'priorityCheck.recentOutgoingRuleMatches')}
                 className="h-12 w-full"
               />
             </section>
@@ -192,7 +211,7 @@ export function PriorityCheck({
                     setWatch({ ...current, phase: 'Cancelled' });
                   }}
                 >
-                  Cancel watch
+                  {tx('priorities', 'priorityCheck.cancelWatch')}
                 </Button>
               ) : (
                 <Button
@@ -202,94 +221,132 @@ export function PriorityCheck({
                     setWatch(startWatch(Math.max(performance.now(), lan.at ?? 0, queues.at ?? 0), readings.version));
                   }}
                 >
-                  {current ? 'Start again' : 'Watch for 30 seconds'}
+                  {current ? tx('priorities', 'priorityCheck.startAgain') : tx('priorities', 'priorityCheck.watchFor30Seconds')}
                 </Button>
               )}
               <span role="status">
-                {current?.phase ?? 'Recent readings'}
-                {partial ? ' · Partial result' : ''}
+                {current ? phaseLabel(current.phase) : tx('priorities', 'priorityCheck.recentReadings')}
+                {partial ? tx('priorities', 'priorityCheck.partialResult') : ''}
               </span>
             </div>
-            {running && <progress aria-label="Observation progress" className="w-full" max={30} value={progress} />}
+            {running && (
+              <progress
+                aria-label={tx('priorities', 'priorityCheck.observationProgress')}
+                className="w-full"
+                max={30}
+                value={progress}
+              />
+            )}
             {current && (
               <span className="text-xs tabular">
-                {current.gaps} gaps ·{' '}
-                {result.overlap === undefined ? 'Separate source readings' : duration(result.overlap) + ' in common'}
+                <T
+                  ns="priorities"
+                  k="priorityCheck.gaps"
+                  values={{
+                    gaps: current.gaps,
+                    value:
+                      result.overlap === undefined
+                        ? tx('priorities', 'priorityCheck.separateSourceReadings')
+                        : duration(result.overlap) + tx('priorities', 'priorityCheck.inCommon'),
+                  }}
+                />
               </span>
             )}
           </section>
-          {changed && (
-            <p>Settings or the classifier changed. Close this check and refresh saved settings before starting again.</p>
-          )}
+          {changed && <p>{tx('priorities', 'priorityCheck.settingsOrTheClassifierChangedCloseThis')}</p>}
           {(!changed || current) && (
             <>
               <section className="grid gap-1 border-t pt-3">
-                <h3 className="font-semibold">Rule matches</h3>
+                <h3 className="font-semibold">{tx('priorities', 'priorityCheck.ruleMatches')}</h3>
                 <p className="tabular">{matchFinding(m)}</p>
                 {!m && (
                   <p>
                     {lan.state === 'Ready'
                       ? recent?.hits[key] === undefined
-                        ? 'Counter unavailable'
-                        : 'Waiting for readings'
-                      : lan.state}
+                        ? tx('priorities', 'priorityCheck.counterUnavailable')
+                        : tx('priorities', 'priorityActivity.waitingForReadings')
+                      : readStateLabel(lan.state)}
                   </p>
                 )}
                 {m?.seen !== undefined && (
                   <p>
-                    Last observed{' '}
-                    {m.seen === m.end ? 'in the final interval' : duration((m.end - m.seen) / 1000) + ' before the final reading'}
-                    .
+                    <T
+                      ns="priorities"
+                      k="priorityCheck.lastObserved"
+                      values={{
+                        value:
+                          m.seen === m.end
+                            ? tx('priorities', 'priorityCheck.inTheFinalInterval')
+                            : duration((m.end - m.seen) / 1000) + tx('priorities', 'priorityCheck.beforeTheFinalReading'),
+                      }}
+                    />
                   </p>
                 )}
                 <p className="text-xs text-muted-foreground">
-                  Counted before forwarding. One match can set the priority of many replies.
+                  {tx('priorities', 'priorityCheck.countedBeforeForwardingOneMatchCanSet')}
                 </p>
               </section>
               <section className="grid gap-2 border-t pt-3">
-                <h3 className="font-semibold">Queue activity · {name} · All devices</h3>
+                <h3 className="font-semibold">
+                  <T ns="priorities" k="priorityCheck.queueActivityAllDevices" values={{ name }} />
+                </h3>
                 {directions.map((side) => (
                   <div key={side}>
                     <h4 className="font-medium">
-                      {side} · WAN {side === 'Upload' ? 'egress' : 'ingress'}
+                      <T
+                        ns="priorities"
+                        k="priorityCheck.wAN"
+                        values={{
+                          side: sideLabel(side),
+                          value:
+                            side === 'Upload'
+                              ? tx('priorities', 'priorityCheck.egress')
+                              : tx('priorities', 'priorityCheck.ingress'),
+                        }}
+                      />
                     </h4>
                     <p className="tabular">
                       {result[side]
                         ? queueFinding(result[side])
                         : changed
-                          ? 'No complete readings'
-                          : queueLabel(data.sqm, queues, side) + ' · No complete readings'}
+                          ? tx('priorities', 'priorityCheck.noCompleteReadings')
+                          : queueLabel(data.sqm, queues, side) + tx('priorities', 'priorityCheck.noCompleteReadings2')}
                     </p>
                   </div>
                 ))}
                 <p className="text-xs text-muted-foreground">
-                  Reply priorities · {reply}
-                  {reply === 'Configured' && ' (runtime unknown)'}. Class totals can’t confirm an individual rule or reply.
+                  {tx('priorities', 'priorityCheck.replyPriorities')} {restorationLabel(reply)}
+                  {reply === 'Configured' && tx('priorities', 'priorityCheck.runtimeUnknown')}
+                  {tx('priorities', 'priorityCheck.classTotalsCantConfirmAnIndividualRule')}
                 </p>
               </section>
               <section className="grid gap-1 border-t pt-3">
-                <h3 className="font-semibold">Performance under load</h3>
+                <h3 className="font-semibold">{tx('priorities', 'priorityCheck.performanceUnderLoad')}</h3>
                 {directions.map((side) => {
                   const stats = result[side]?.busy;
                   return (
                     <p className="tabular" key={side}>
-                      {side} ·{' '}
+                      {sideLabel(side)} ·{' '}
                       {stats
-                        ? performanceText(stats) + ' · ' + String(stats.count) + ' readings over ' + duration(stats.duration)
-                        : 'Unavailable'}
+                        ? performanceText(stats) +
+                          ' · ' +
+                          String(stats.count) +
+                          tx('priorities', 'priorityCheck.readingsOver') +
+                          duration(stats.duration)
+                        : tx('priorities', 'priorityActivity.unavailable')}
                     </p>
                   );
                 })}
                 <p className="text-xs text-muted-foreground">
-                  Averages describe local queues shared by all devices. Measure application latency separately.
+                  {tx('priorities', 'priorityCheck.averagesDescribeLocalQueuesSharedByAll')}
                 </p>
               </section>
               {m?.packets === 0 && !covered && (
                 <section className="grid gap-1 border-t pt-3">
-                  <h3 className="font-semibold">No matches yet?</h3>
+                  <h3 className="font-semibold">{tx('priorities', 'priorityCheck.noMatchesYet')}</h3>
                   <p>
-                    Restart the app to make a new connection. Check the device, ports, incoming mark, rule order and VPN policy.
-                    {rule.protocol === 'tcp' && ' A TCP rule misses QUIC over UDP.'}
+                    {tx('priorities', 'priorityCheck.restartTheAppToMakeANew')}
+                    {rule.protocol === 'tcp' && tx('priorities', 'priorityCheck.aTCPRuleMissesQUICOverUDP')}
                   </p>
                 </section>
               )}

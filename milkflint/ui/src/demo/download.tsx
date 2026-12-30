@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { DownloadIcon } from 'lucide-react';
 import { type ReactElement, useEffect } from 'react';
 import './download.css';
@@ -42,7 +43,7 @@ export default function DemoDownload({ version }: { version: string | undefined 
       <span aria-hidden="true" className="mf-download__swell mf-download__swell--b" />
       <span aria-hidden="true" className="mf-download__swell mf-download__swell--c" />
       <DownloadIcon aria-hidden="true" />
-      Download MilkFlint
+      {tx('shell', 'demo.download')}
     </a>
   );
 }

@@ -34,9 +34,20 @@ const RULES: readonly { name: string; pattern: RegExp }[] = [
   { name: 'icon tile', pattern: /\bsize-(?:8|9|10|11)\b[^"']*\bbg-primary\/1\d text-primary\b/g },
   // a text link takes the theme's link style (underlined always or on hover, as the theme says)
   { name: 'link without the link style', pattern: /(?<![\w-])text-primary(?![\w-])(?=[^"'`]*\bhover:underline\b)/g },
+  // a state's -foreground is the text for its solid fill; on the state's tint it all but disappears
+  // (a notice is an Alert: the page's text on the tint)
+  {
+    name: 'solid-fill text on a tint',
+    pattern:
+      /\bbg-(success|warning|destructive|info)-subtle\b[^"'`]*\btext-\1-foreground\b|\btext-(success|warning|destructive|info)-foreground\b[^"'`]*\bbg-\2-subtle\b/g,
+  },
   // a component asking which theme is on instead of reading the theme's settings
   { name: 'theme id check', pattern: /['"]minimamilk['"]/g },
 ];
+
+// Drawings whose colours are what they show, not the interface's: the
+// languages' flags are in their nations' own colours in every theme.
+const OWN_COLOURS = new Set([join(src, 'i18n', 'flags.tsx')]);
 
 function files(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
@@ -44,7 +55,7 @@ function files(dir: string): string[] {
     // the themes themselves; development samples; and the demo (src/demo), whose Download
     // button keeps its own blue and violet on every theme and never ships to a router
     if (e.isDirectory()) return e.name === 'theme' || e.name === 'dev' || e.name === 'demo' ? [] : files(path);
-    return /\.(tsx?|css)$/.test(e.name) && e.name !== 'styles.css' ? [path] : [];
+    return /\.(tsx?|css)$/.test(e.name) && e.name !== 'styles.css' && !OWN_COLOURS.has(path) ? [path] : [];
   });
 }
 

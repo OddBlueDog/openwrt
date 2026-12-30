@@ -1,9 +1,10 @@
+import { tx } from '@/i18n/core';
 // The Traffic priorities page's settings and the UCI changes a save makes.
 // They work with or without Smart Queue. While it has a queue for the
 // internet, a save sets that queue up to sort by mark too (../sqm/managed.ts).
 import { z } from 'zod';
 import { type Change, sectionChanges } from '@/lib/api/uci';
-import { type Edits, manageQueue, priorityConflict, type QueueEdits, SEVERAL_QUEUES } from '../sqm/managed';
+import { type Edits, manageQueue, priorityConflict, type QueueEdits, severalQueuesText } from '../sqm/managed';
 import { hardwareOffloadOff, multiQueueEdits, queueChanges, type SqmData, sqmData, type SqmSources } from '../sqm/model';
 import {
   LINE_DOWN,
@@ -56,7 +57,7 @@ export function queueHasSpeed(sqm: SqmData): boolean {
 /** Why a draft can't be saved with the priorities on while several queues could be the internet's. */
 export function severalIssue(sqm: SqmData, draft: Pick<PriorityForm, 'automatic' | 'custom'>): string | undefined {
   const { several, othersShape } = sqm.priorities;
-  return several && (sqm.form.enabled || othersShape) && isOn(draft) ? SEVERAL_QUEUES : undefined;
+  return several && (sqm.form.enabled || othersShape) && isOn(draft) ? severalQueuesText() : undefined;
 }
 
 export type PriorityErrors = Partial<Record<'rules' | 'p2pPeers' | 'p2pMinMbit' | 'lineMbit', string>>;
@@ -68,25 +69,28 @@ export function priorityFormSchema(data: PriorityData): z.ZodType<PriorityForm, 
     if (f.automatic && f.p2p !== 'off') {
       // a swarm's size and pace, checked when changed (as saved, they were the worker's to accept)
       if (f.p2pPeers !== data.form.p2pPeers && swarmPeers(f.p2pPeers) === undefined)
-        e.p2pPeers = `A whole number from ${String(SWARM.peers.min)} to ${String(SWARM.peers.max)}.`;
+        e.p2pPeers = tx('priorities', 'model.aWholeNumberFromTo', { min: String(SWARM.peers.min), max: String(SWARM.peers.max) });
       if (f.p2pMinMbit !== data.form.p2pMinMbit && swarmKbit(f.p2pMinMbit) === undefined)
-        e.p2pMinMbit = `From ${String(SWARM.kbit.min / 1000)} to ${String(SWARM.kbit.max / 1000)} Mbit/s.`;
+        e.p2pMinMbit = tx('priorities', 'model.fromToMbitS', {
+          value: String(SWARM.kbit.min / 1000),
+          value2: String(SWARM.kbit.max / 1000),
+        });
     }
     // the worker reads it whatever is on
     if (isOn(f) && f.lineMbit !== '' && lineKbit(f.lineMbit) === undefined)
-      e.lineMbit = 'Enter your download speed in Mbit/s, e.g. 450, or leave it empty.';
+      e.lineMbit = tx('priorities', 'model.enterYourDownloadSpeedInMbitS');
     if (isOn(f)) {
       const { invalid } = prioritiesOf(data.sqm.milkflint);
       const edited = f.rules !== data.form.rules && JSON.stringify(f.rules) !== JSON.stringify(data.form.rules);
       const checkCustom = f.custom || edited || JSON.stringify(f.presets) !== JSON.stringify(data.form.presets);
       const trustError = trustProblem(f.trustExceptions);
       if (invalid.shared || (f.automatic && invalid.automatic) || (checkCustom && invalid.custom))
-        e.rules = 'Invalid saved priorities. Check milkflint.priorities before saving.';
+        e.rules = tx('priorities', 'model.invalidSavedPrioritiesCheckMilkflintPrioritiesBefore');
       else if (trustError !== undefined) e.rules = trustError;
       else if (checkCustom) {
         const problem = rulesProblem(f.rules) ?? libraryProblem(f.presets);
         if (problem !== undefined)
-          e.rules = f.custom ? problem : 'Turn on Custom rules and presets to fix your edits. ' + problem;
+          e.rules = f.custom ? problem : tx('priorities', 'model.turnOnCustomRulesAndPresetsTo') + problem;
       }
     }
     for (const [path, message] of Object.entries(e)) ctx.addIssue({ code: 'custom', path: [path], message });

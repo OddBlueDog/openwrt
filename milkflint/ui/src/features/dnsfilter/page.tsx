@@ -1,3 +1,6 @@
+import { formatLocale } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Filtered Milk, MilkFlint's own DNS filter: blocks ads, trackers and
 // harmful sites for every device by the names they look up, from lists
 // chosen here. The switch and the
@@ -37,6 +40,7 @@ import { useLive } from '@/lib/query/use-live';
 import { pageLink } from '@/lib/router';
 import { errorMessage } from '@/lib/utils';
 import { type DnsFilterData, type DnsFilterStatus, enableFilter, pause, updateNow } from './api';
+import { ChoicesCard } from './choices-card';
 import { Insights } from './insights';
 import { Lists } from './lists';
 import {
@@ -51,22 +55,23 @@ import {
   usingText,
   whenText,
 } from './model';
-import { dnsFilterQueries, useAfterRound, useFilterWrite } from './queries';
+import { dnsFilterQueries, useAfterRound, useFilterWrite, useHousehold } from './queries';
+import { UnappliedNote } from './unapplied-note';
 import { Rules } from './rules';
+import { alsoOnFor, everyone } from './who';
 
 /** What the Alpha tag beside the title means: said in every theme, not behind a "?". */
-const ALPHA =
-  'Alpha: Filtered Milk is experimental, new and still changing. If it gives you trouble, turn it off, and your devices’ lookups go straight to the router’s DNS.';
+const alphaText = (): string => tx('dnsfilter', 'page.alphaFilteredMilkIsExperimentalNewAnd');
 
 export function DnsFilterPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Filtered Milk"
+        title={tx('dnsfilter', 'page.filteredMilk')}
         mark={<MilkDrop />}
         tag={<AlphaBadge />}
-        description="Every device asks the router for a site’s address before it connects. Filtered Milk works at that first step, at the DNS level: it checks each name against the lists you turn on and answers “nothing there” for the ones on them, so ads, trackers and harmful sites never load, on every device, with nothing to install."
-        status={ALPHA}
+        description={tx('dnsfilter', 'page.everyDeviceAsksTheRouterForA')}
+        status={alphaText()}
       />
       <PageBoundary>
         <Body />
@@ -82,10 +87,22 @@ function Body(): ReactElement {
     <div className="flex flex-col gap-4">
       <StatusCard status={status.data} />
       <Settings data={data} status={status.data} />
+      {status.data?.enabled === true && <Choices />}
       {status.data?.enabled === true && <Rules />}
       {status.data?.enabled === true && <Insights />}
       <SkipNote />
     </div>
+  );
+}
+
+function Choices(): ReactElement {
+  const household = useHousehold();
+  const names = new Map(household.who.map((w) => [w.id, w.name]));
+  return (
+    <>
+      <UnappliedNote name={(id) => names.get(id) ?? id} />
+      <ChoicesCard {...household} />
+    </>
   );
 }
 
@@ -105,7 +122,11 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
   if (status === undefined) {
     return (
       <Card>
-        <CardHeading icon={FilterIcon} title="Status" description="Reading what the filter is doing…" />
+        <CardHeading
+          icon={FilterIcon}
+          title={tx('dnsfilter', 'page.status')}
+          description={tx('dnsfilter', 'page.readingWhatTheFilterIsDoing')}
+        />
       </Card>
     );
   }
@@ -122,10 +143,12 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
         icon={FilterIcon}
         title={d.title}
         description={d.sentence}
-        status={<Badge variant={tones[d.tone]}>{status.enabled ? 'On' : 'Off'}</Badge>}
+        status={
+          <Badge variant={tones[d.tone]}>{status.enabled ? tx('dnsfilter', 'lists.on') : tx('dnsfilter', 'model.off')}</Badge>
+        }
         action={
           <Switch
-            aria-label="Filtered Milk"
+            aria-label={tx('dnsfilter', 'page.filteredMilk')}
             checked={status.enabled}
             disabled={write.isPending || !status.installed}
             onCheckedChange={(on) => {
@@ -144,7 +167,7 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
         {failed !== undefined && (
           <Alert variant="destructive">
             <ShieldAlertIcon />
-            <AlertTitle>Not changed</AlertTitle>
+            <AlertTitle>{tx('dnsfilter', 'page.notChanged')}</AlertTitle>
             <AlertDescription>{failed}</AlertDescription>
           </Alert>
         )}
@@ -152,19 +175,24 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
           <>
             <div className="text-sm text-muted-foreground tabular">
               {front !== null && front.index !== null
-                ? `${front.entries.toLocaleString('en')} names with block rules across ${String(front.lists)} lists. `
+                ? tx('dnsfilter', 'page.namesWithBlockRulesAcrossLists', {
+                    value: front.entries.toLocaleString(formatLocale()),
+                    lists: String(front.lists),
+                  })
                 : ''}
               {update !== null
-                ? `Last update on ${whenText(update.at)}: ${
-                    update.result === 'swapped'
-                      ? 'new lists in use'
-                      : update.result === 'kept'
-                        ? 'kept the lists in use (some didn’t come; it tries again)'
-                        : update.result === 'refused'
-                          ? 'refused, not enough memory'
-                          : 'it didn’t work'
-                  }.`
-                : 'No update yet.'}
+                ? tx('dnsfilter', 'page.lastUpdateOn', {
+                    value: whenText(update.at),
+                    value2:
+                      update.result === 'swapped'
+                        ? tx('dnsfilter', 'page.newListsInUse')
+                        : update.result === 'kept'
+                          ? tx('dnsfilter', 'page.keptTheListsInUseSomeDidnt')
+                          : update.result === 'refused'
+                            ? tx('dnsfilter', 'page.refusedNotEnoughMemory')
+                            : tx('dnsfilter', 'page.itDidntWork'),
+                  })
+                : tx('dnsfilter', 'page.noUpdateYet')}
             </div>
             {using !== undefined && <div className="text-sm text-muted-foreground tabular">{using}</div>}
             <div className="flex flex-wrap gap-2">
@@ -177,7 +205,7 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
                   }}
                   disabled={write.isPending}
                 >
-                  <PlayIcon /> Filter again (paused for {sinceText(front?.paused ?? 0)})
+                  <PlayIcon /> {tx('dnsfilter', 'page.filterAgainPausedFor')} {sinceText(front?.paused ?? 0)})
                 </Button>
               ) : (
                 <>
@@ -189,7 +217,7 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
                     }}
                     disabled={write.isPending}
                   >
-                    <PauseIcon /> Pause 10 minutes
+                    <PauseIcon /> {tx('dnsfilter', 'page.pause10Minutes')}
                   </Button>
                   <Button
                     size="sm"
@@ -199,7 +227,7 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
                     }}
                     disabled={write.isPending}
                   >
-                    <PauseIcon /> Pause an hour
+                    <PauseIcon /> {tx('dnsfilter', 'page.pauseAnHour')}
                   </Button>
                 </>
               )}
@@ -211,22 +239,26 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
                 }}
                 disabled={write.isPending || updating !== null}
               >
-                {write.isPending || updating !== null ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon />} Update
-                the lists now
+                <T
+                  ns="dnsfilter"
+                  k="page.updateTheListsNow"
+                  values={{
+                    value:
+                      write.isPending || updating !== null ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon />,
+                  }}
+                />
               </Button>
             </div>
-            <p className="text-sm text-muted-foreground">
-              A site doesn’t work? Pause, try it, and let its name through under Your own rules.
-            </p>
+            <p className="text-sm text-muted-foreground">{tx('dnsfilter', 'page.aSiteDoesntWorkPauseTryIt')}</p>
           </>
         )}
         {!status.enabled && status.adguardhome && (
           <Note tone="info" icon={<InfoIcon />}>
-            AdGuard Home is on. Only one of them can filter your devices’ lookups: turn AdGuard Home off on{' '}
+            {tx('dnsfilter', 'page.adGuardHomeIsOnOnlyOneOf')}{' '}
             <Link {...pageLink('adguardhome')} className="underline">
-              its page
+              {tx('dnsfilter', 'page.itsPage')}
             </Link>{' '}
-            to use this one.
+            {tx('dnsfilter', 'page.toUseThisOne')}
           </Note>
         )}
       </CardContent>
@@ -237,8 +269,10 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
 function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStatus | undefined }): ReactElement {
   const { sections, catalog } = data;
   const { state, apply } = useApply();
+  const { devices } = useHousehold().household;
+  const theirs = useMemo(() => alsoOnFor(everyone(sections, devices)), [sections, devices]);
   const saved = useMemo(() => toForm(sections, catalog), [sections, catalog]);
-  const schema = useMemo(() => formSchema(catalog), [catalog]);
+  const schema = useMemo(() => formSchema(catalog, theirs), [catalog, theirs]);
   const settings = useSettingsForm({
     schema,
     saved,
@@ -246,17 +280,17 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
   });
   const { form } = settings;
   const f = useFormValues(form);
-  const summary = `${f.mode === 'observe' ? 'Watching only' : 'Blocking'}, ${
-    f.answer === 'nxdomain' ? '“no such name”' : 'an empty answer'
+  const summary = `${f.mode === 'observe' ? tx('dnsfilter', 'model.watchingOnly') : tx('dnsfilter', 'page.blocking')}, ${
+    f.answer === 'nxdomain' ? tx('dnsfilter', 'page.noSuchName') : tx('dnsfilter', 'page.anEmptyAnswer')
   }`;
   return (
     <>
-      <Lists form={form} catalog={catalog} status={status} />
+      <Lists form={form} catalog={catalog} status={status} theirs={theirs} />
       <Card>
         <CardHeading
           icon={SlidersHorizontalIcon}
-          title="Updates and what it does"
-          description="When the lists are fetched again, and what happens if the filter stops."
+          title={tx('dnsfilter', 'page.updatesAndWhatItDoes')}
+          description={tx('dnsfilter', 'page.whenTheListsAreFetchedAgainAnd')}
         />
         <CardContent className="flex flex-col">
           <div className="divide-y border-t">
@@ -264,15 +298,21 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
               {(field) => (
                 <SelectField
                   field={field}
-                  label="Update the lists"
-                  hint="The big lists change about once a day: more often costs only a small check."
+                  label={tx('dnsfilter', 'page.updateTheLists')}
+                  hint={tx('dnsfilter', 'page.theBigListsChangeAboutOnceA')}
                   options={SCHEDULES.map((s) => ({ value: s, label: SCHEDULE_LABELS[s] }))}
                 />
               )}
             </form.Field>
             {f.schedule !== 'never' && (
               <form.Field name="time">
-                {(field) => <TextField field={field} label="At" hint="The time of day (the hour and minute every few hours)." />}
+                {(field) => (
+                  <TextField
+                    field={field}
+                    label={tx('dnsfilter', 'page.at')}
+                    hint={tx('dnsfilter', 'page.theTimeOfDayTheHourAnd')}
+                  />
+                )}
               </form.Field>
             )}
             {f.schedule === 'weekly' && (
@@ -280,8 +320,16 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
                 {(field) => (
                   <SelectField
                     field={field}
-                    label="On"
-                    options={['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((label, i) => ({
+                    label={tx('dnsfilter', 'lists.on')}
+                    options={[
+                      tx('dnsfilter', 'page.sunday'),
+                      tx('dnsfilter', 'page.monday'),
+                      tx('dnsfilter', 'page.tuesday'),
+                      tx('dnsfilter', 'page.wednesday'),
+                      tx('dnsfilter', 'page.thursday'),
+                      tx('dnsfilter', 'page.friday'),
+                      tx('dnsfilter', 'page.saturday'),
+                    ].map((label, i) => ({
                       value: String(i),
                       label,
                     }))}
@@ -293,15 +341,15 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
               {(field) => (
                 <SegmentedField
                   field={field}
-                  label="If it stops working"
+                  label={tx('dnsfilter', 'page.ifItStopsWorking')}
                   hint={
                     f.fallback === 'block'
-                      ? 'Lookups fail until it’s back: nothing gets through unfiltered.'
-                      : 'Your devices get answers from the router, unfiltered, until it’s back.'
+                      ? tx('dnsfilter', 'page.lookupsFailUntilItsBackNothingGets')
+                      : tx('dnsfilter', 'page.yourDevicesGetAnswersFromTheRouter')
                   }
                   options={[
-                    { value: 'open', label: 'Let lookups through' },
-                    { value: 'block', label: 'Block until it’s back' },
+                    { value: 'open', label: tx('dnsfilter', 'page.letLookupsThrough') },
+                    { value: 'block', label: tx('dnsfilter', 'page.blockUntilItsBack') },
                   ]}
                 />
               )}
@@ -310,30 +358,30 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
               {(field) => (
                 <SegmentedField
                   field={field}
-                  label="What it does"
+                  label={tx('dnsfilter', 'lists.whatItDoes')}
                   hint={
                     f.mode === 'observe'
-                      ? 'It counts what it would block, and lets everything through: a way to try a list.'
-                      : 'Blocked names get no address, so the ad or tracker never loads.'
+                      ? tx('dnsfilter', 'page.itCountsWhatItWouldBlockAnd')
+                      : tx('dnsfilter', 'page.blockedNamesGetNoAddressSoThe')
                   }
                   options={[
-                    { value: 'block', label: 'Block' },
-                    { value: 'observe', label: 'Watch only' },
+                    { value: 'block', label: tx('dnsfilter', 'page.block') },
+                    { value: 'observe', label: tx('dnsfilter', 'page.watchOnly') },
                   ]}
                 />
               )}
             </form.Field>
           </div>
-          <MoreSettings title="Advanced" summary={summary}>
+          <MoreSettings title={tx('dnsfilter', 'page.advanced')} summary={summary}>
             <div className="divide-y border-t">
               <form.Field name="answer">
                 {(field) => (
                   <SegmentedField
                     field={field}
-                    label="A blocked name gets"
+                    label={tx('dnsfilter', 'page.aBlockedNameGets')}
                     options={[
-                      { value: 'null', label: 'An empty answer (0.0.0.0)' },
-                      { value: 'nxdomain', label: '“No such name”' },
+                      { value: 'null', label: tx('dnsfilter', 'page.anEmptyAnswer0000') },
+                      { value: 'nxdomain', label: tx('dnsfilter', 'page.noSuchName2') },
                     ]}
                   />
                 )}
@@ -342,8 +390,8 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
                 {(field) => (
                   <TextField
                     field={field}
-                    label="How long devices keep that answer"
-                    hint="Seconds. Short, so a name you let through works again soon."
+                    label={tx('dnsfilter', 'page.howLongDevicesKeepThatAnswer')}
+                    hint={tx('dnsfilter', 'page.secondsShortSoANameYouLet')}
                   />
                 )}
               </form.Field>
@@ -351,9 +399,9 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
                 {(field) => (
                   <SwitchField
                     field={field}
-                    label="Keep browsers using the router’s DNS"
-                    hint="Tells browsers that would use their own encrypted DNS not to, so the filter sees their lookups."
-                    why="Firefox asks for the name use-application-dns.net before it switches to its own encrypted DNS. On, the filter answers “no such name”, the sign Firefox takes from a network that filters, and its lookups stay with the router. Pages load as before. It doesn’t change a browser someone has set to encrypted DNS by hand, or an app with DNS of its own built in."
+                    label={tx('dnsfilter', 'page.keepBrowsersUsingTheRoutersDNS')}
+                    hint={tx('dnsfilter', 'page.tellsBrowsersThatWouldUseTheirOwn')}
+                    why={tx('dnsfilter', 'page.whyFirefoxAsksFor')}
                   />
                 )}
               </form.Field>
@@ -361,9 +409,9 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
                 {(field) => (
                   <SwitchField
                     field={field}
-                    label="Turn off private relays that skip it"
-                    hint="Tells phones and computers that this network filters, so a private relay steps aside here."
-                    why="Apple devices ask for mask.icloud.com and mask-h2.icloud.com before they use iCloud Private Relay. On, the filter answers “no such name”, one of the answers Apple gives networks for this, and the relay stays off on this network only; the device shows its own notice. Sites then see your home’s address in Safari, and Mail may ask before it loads pictures (“Unable to load remote content privately”). Off, a device using the relay sends Safari’s lookups past the filter."
+                    label={tx('dnsfilter', 'page.turnOffPrivateRelaysThatSkipIt')}
+                    hint={tx('dnsfilter', 'page.tellsPhonesAndComputersThatThisNetwork')}
+                    why={tx('dnsfilter', 'page.whyAppleDevicesAsk')}
                   />
                 )}
               </form.Field>
@@ -374,8 +422,8 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
               {(field) => (
                 <SwitchField
                   field={field}
-                  label="Count lookups"
-                  hint="Asked and blocked, counted every five minutes for the last day: the chart in What it is doing, below. Kept in the router’s memory only."
+                  label={tx('dnsfilter', 'page.countLookups')}
+                  hint={tx('dnsfilter', 'page.askedAndBlockedCountedEveryFiveMinutes')}
                 />
               )}
             </form.Field>
@@ -383,8 +431,8 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
               {(field) => (
                 <SwitchField
                   field={field}
-                  label="Keep the busiest names and devices"
-                  hint="The most blocked and asked names, and devices by their lookups: Busiest, in What it is doing below. In memory only, gone at a restart."
+                  label={tx('dnsfilter', 'page.keepTheBusiestNamesAndDevices')}
+                  hint={tx('dnsfilter', 'page.theMostBlockedAndAskedNamesAnd')}
                 />
               )}
             </form.Field>
@@ -392,8 +440,8 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
               {(field) => (
                 <SwitchField
                   field={field}
-                  label="Keep the last lookups"
-                  hint="The last 2,000, with the device and what was done: The last lookups, in What it is doing below. In memory only; never written to storage or the log."
+                  label={tx('dnsfilter', 'page.keepTheLastLookups')}
+                  hint={tx('dnsfilter', 'page.theLast2000WithTheDevice')}
                 />
               )}
             </form.Field>
@@ -409,13 +457,12 @@ function Settings({ data, status }: { data: DnsFilterData; status: DnsFilterStat
 /** Devices that skip the filter: what can, and where it's closed. */
 function SkipNote(): ReactElement {
   return (
-    <Note tone="info" icon={<InfoIcon />} title="Devices that skip Filtered Milk">
-      A device with its own DNS server set, or its own encrypted DNS, doesn’t ask the router. Catch the first on the{' '}
+    <Note tone="info" icon={<InfoIcon />} title={tx('dnsfilter', 'page.devicesThatSkipFilteredMilk')}>
+      {tx('dnsfilter', 'page.aDeviceWithItsOwnDNSServer')}{' '}
       <Link {...pageLink('dns')} className="underline">
-        DNS page
+        {tx('dnsfilter', 'page.dNSPage')}
       </Link>{' '}
-      (send every lookup to the router) and block the encrypted kind there too. Devices given another DNS server by DHCP skip it
-      by your choice.
+      {tx('dnsfilter', 'page.sendEveryLookupToTheRouterAnd')}
     </Note>
   );
 }

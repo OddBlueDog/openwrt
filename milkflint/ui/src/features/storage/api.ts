@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // USB storage's router side: the drives, the services and the account as
 // milkflint.storage reports them, its actions (Safely remove, the sharing
 // password, the media server's rescan), and the settings it edits
@@ -68,7 +69,7 @@ const doneSchema = z.object({ ok: z.boolean(), error: z.string().optional() });
 /** An action's reply: done, or why not (said in words the page shows). */
 async function done(reply: Promise<z.output<typeof doneSchema>>): Promise<void> {
   const r = await reply;
-  if (!r.ok) throw new Error(r.error ?? 'It didn’t work.');
+  if (!r.ok) throw new Error(r.error ?? tx('storage', 'api.itDidntWork'));
 }
 
 const foldersSchema = z.object({ path: z.string(), folders: z.array(z.string()) });

@@ -1,0 +1,175 @@
+/*
+ * Milk glass: MilkGlance's own surface, clear enough for what's behind to
+ * colour it, misted enough to read on. It's made of the theme's colours, so
+ * every theme has it. tests/milk-glass.test.ts lays the text on it over each
+ * colour of each theme and holds it to the theme's contrast; it reads the
+ * shares below from this file.
+ *
+ * The glass is a layer under the content (::before), not the box itself: a box
+ * with a backdrop filter keeps those inside it from seeing what they lie on,
+ * and the pane lies on the panel. So does one that's see-through, clipped or
+ * filtered: whatever moves (style.css) fades the layer and the content, each
+ * on its own, or the glass would only turn misty once it stands still.
+ *
+ * How opaque it is can be set, down to 5 (opacity.ts). As it gets clearer than
+ * its own, the milk thins, the mist lifts, quiet text takes more of the main ink
+ * and all of it a halo of the card's colour. The contrast tested is that of its
+ * own opacity: below it the reader has chosen to see through.
+ *
+ * The frost can be off too: no blur and no milk, only the card's colour as thick
+ * as the opacity says. What's behind is sharp then, so the text gets its halo and
+ * its stronger ink at any opacity.
+ */
+/* 1 frosted, 0 clear: registered, so the one melts into the other */
+@property --glass-frost {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 1;
+}
+.mf-glass {
+  --glass-own: 72;
+  --glass-opacity: var(--glance-opacity, var(--glass-own));
+  /* 1 as it comes, or more opaque; towards 0 as it clears */
+  --glass-part: min(1, var(--glass-opacity) / var(--glass-own));
+  /* the same for the text, which has more to stand up to without the frost */
+  --glass-calm: calc(var(--glass-part) * (0.4 + 0.6 * var(--glass-frost, 1)));
+  --glass-more: calc(45% * (1 - var(--glass-calm)));
+  --glass-veil: calc(var(--glass-opacity) * 1%);
+  --glass-haze: 60%;
+  --glass-rim: 100%;
+  /* the milk it's poured as (style.css): in the dark a hint, not a flash */
+  --glass-drop: 80%;
+  /* text over a changing backdrop takes some of the main ink */
+  --glass-quiet: color-mix(in oklab, var(--foreground) calc(40% + var(--glass-more)), var(--muted-foreground));
+  --glass-success: color-mix(in oklab, var(--foreground) calc(35% + var(--glass-more)), var(--success));
+  --glass-warning: color-mix(in oklab, var(--foreground) calc(35% + var(--glass-more)), var(--warning));
+  --glass-destructive: color-mix(in oklab, var(--foreground) calc(40% + var(--glass-more)), var(--destructive));
+  --glass-tint: color-mix(in oklab, var(--foreground) 7%, transparent);
+  --glass-border: color-mix(in oklab, var(--foreground) 14%, transparent);
+  --glass-milk: color-mix(
+    in oklab,
+    var(--brand-milk) calc(var(--glass-haze) * var(--glass-part) * var(--glass-frost, 1)),
+    transparent
+  );
+  --glass-mist: calc((10px + 24px * var(--glass-part)) * var(--glass-frost, 1));
+  --glass-glow: calc(1 + 0.7 * var(--glass-frost, 1));
+  --glass-halo: color-mix(in oklab, var(--card) min(100%, 160% * (1 - var(--glass-calm))), transparent);
+  --glass-edge: color-mix(in oklab, var(--brand-milk) var(--glass-rim), transparent);
+  background: none;
+}
+.mf-glance {
+  transition: --glass-frost var(--mf-duration-slow) var(--mf-ease-standard);
+}
+.mf-glance[data-frost='off'] {
+  --glass-frost: 0;
+}
+[data-darkmode='true'] .mf-glass {
+  --glass-own: 82;
+  --glass-haze: 6%;
+  --glass-rim: 26%;
+  --glass-drop: 24%;
+}
+.mf-glass::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border: 1px solid var(--glass-border);
+  border-radius: inherit;
+  background-color: color-mix(in oklab, var(--card) var(--glass-veil), transparent);
+  /* milk, thickest where the light falls and again in the far corner */
+  background-image:
+    radial-gradient(110% 85% at 6% 0%, var(--glass-milk), transparent 78%),
+    radial-gradient(80% 70% at 100% 100%, var(--glass-milk), transparent 74%);
+  -webkit-backdrop-filter: blur(var(--glass-mist)) saturate(var(--glass-glow));
+  backdrop-filter: blur(var(--glass-mist)) saturate(var(--glass-glow));
+  /* the edge catches the light at the top left, less at the bottom right */
+  box-shadow:
+    var(--mf-shadow-lg),
+    inset 1px 1px 0 var(--glass-edge),
+    inset -1px -1px 0 color-mix(in oklab, var(--glass-edge) 45%, transparent),
+    inset 0 0 1.5rem color-mix(in oklab, var(--glass-edge) 22%, transparent);
+}
+.mf-glass > * {
+  --muted-foreground: var(--glass-quiet);
+  --success: var(--glass-success);
+  --warning: var(--glass-warning);
+  --destructive: var(--glass-destructive);
+  --accent: var(--glass-tint);
+  --muted: var(--glass-tint);
+  --border: var(--glass-border);
+  text-shadow:
+    0 0 1px var(--glass-halo),
+    0 0 4px var(--glass-halo),
+    0 0 10px var(--glass-halo);
+}
+/* what's under a pane is the panel's own text, so it keeps more of its body */
+.mf-glance-pane {
+  --glass-opacity: max(
+    var(--glance-opacity, var(--glass-own)),
+    var(--glass-own) - (var(--glass-own) - var(--glance-opacity, var(--glass-own))) * 0.35
+  );
+}
+/* and some of its frost, or there'd be text on text */
+.mf-glance[data-frost='off'] .mf-glance-pane {
+  --glass-frost: 0.45;
+}
+/* the arrow is the same glass; its foot covers the panel's rim, so the two are one */
+.mf-glance-arrow {
+  fill: color-mix(in oklab, var(--card) 88%, var(--brand-milk));
+}
+.mf-glance-arrow > :last-child {
+  fill: none;
+  stroke: var(--glass-border);
+}
+/* what scrolls passes under these */
+.mf-glance-head,
+.mf-glance-view > .mf-glance-more {
+  background-color: color-mix(in oklab, var(--card) calc(45% * var(--glass-part)), transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+
+/* clear all over where the panel has the room to show whole, so nothing passes under its title */
+@media (min-width: 64rem) and (min-height: 48rem) {
+  .mf-glance[data-frost='off'] .mf-glance-head {
+    background: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .mf-glass::before,
+  .mf-glance-head,
+  .mf-glance-view > .mf-glance-more {
+    background-color: var(--card);
+  }
+  .mf-glance-settings {
+    display: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .mf-glass::before,
+  .mf-glance-head,
+  .mf-glance-view > .mf-glance-more {
+    background: var(--card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .mf-glass::before {
+    box-shadow: var(--mf-shadow-lg);
+  }
+  .mf-glance[data-frost='off'],
+  .mf-glance[data-frost='off'] .mf-glance-pane {
+    --glass-frost: 1;
+  }
+  .mf-glass {
+    --glass-part: 1;
+    --glass-border: var(--border);
+    --glass-tint: var(--accent);
+  }
+  /* there's nothing to set */
+  .mf-glance-settings {
+    display: none;
+  }
+}

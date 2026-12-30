@@ -9,10 +9,10 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { playwright } from '@vitest/browser-playwright';
 import { defineConfig } from 'vitest/config';
-import { themeStyles } from './vite.config.ts';
+import { localeTexts, themeStyles } from './vite.config.ts';
 
 export default defineConfig({
-  plugins: [themeStyles(), react(), tailwindcss()],
+  plugins: [themeStyles(), localeTexts(), react(), tailwindcss()],
   resolve: {
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
   },

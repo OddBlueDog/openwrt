@@ -1,3 +1,5 @@
+import { dateTimeFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // Step 1: get an image. MilkFlint's newest release, looked up only when the
 // button is pressed, or a file from this device, chosen or dropped anywhere
 // on the page.
@@ -24,22 +26,47 @@ type Look = ReturnType<typeof useReleases>;
 /** MilkFlint's published images: the public fork's releases */
 const RELEASES = 'https://github.com/OddBlueDog/openwrt/releases';
 
-const day = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+const day = () => dateTimeFormat({ day: 'numeric', month: 'long', year: 'numeric' });
 
 function published(release: Release): string {
   const at = new Date(release.published);
   return [
-    release.prerelease ? 'Pre-release' : 'Release',
-    ...(Number.isNaN(at.getTime()) ? [] : [day.format(at)]),
+    release.prerelease ? tx('upgrade', 'choose.prerelease') : tx('upgrade', 'choose.release'),
+    ...(Number.isNaN(at.getTime()) ? [] : [day().format(at)]),
     formatBytes(release.size),
   ].join(' · ');
 }
 
 const relation: Record<Release['direction'], { badge?: ReactNode; line?: string; action: string }> = {
-  newer: { badge: <Badge variant="success">Newer</Badge>, action: 'Download to the router' },
-  same: { line: 'This router already runs it. There’s nothing newer.', action: 'Download it again' },
-  older: { line: 'This router runs a later build than the newest release.', action: 'Download it anyway' },
-  unknown: { action: 'Download to the router' },
+  newer: {
+    get badge() {
+      return <Badge variant="success">{tx('upgrade', 'choose.newer')}</Badge>;
+    },
+    get action(): string {
+      return tx('upgrade', 'choose.downloadToTheRouter');
+    },
+  },
+  same: {
+    get line(): string {
+      return tx('upgrade', 'choose.thisRouterAlreadyRunsItTheresNothing');
+    },
+    get action(): string {
+      return tx('upgrade', 'choose.downloadItAgain');
+    },
+  },
+  older: {
+    get line(): string {
+      return tx('upgrade', 'choose.thisRouterRunsALaterBuildThan');
+    },
+    get action(): string {
+      return tx('upgrade', 'choose.downloadItAnyway');
+    },
+  },
+  unknown: {
+    get action(): string {
+      return tx('upgrade', 'choose.downloadToTheRouter');
+    },
+  },
 };
 
 function NewestRelease({ look, busy }: { look: Look; busy: boolean }): ReactElement {
@@ -60,11 +87,9 @@ function NewestRelease({ look, busy }: { look: Look; busy: boolean }): ReactElem
     <section aria-labelledby="up-newest" className="flex min-w-0 flex-col gap-3">
       <div className="flex flex-col gap-1">
         <h3 id="up-newest" className="text-sm font-medium">
-          MilkFlint’s newest release
+          {tx('upgrade', 'choose.milkFlintsNewestRelease')}
         </h3>
-        <p className="text-sm text-muted-foreground">
-          The router looks it up on GitHub when you press the button, never by itself.
-        </p>
+        <p className="text-sm text-muted-foreground">{tx('upgrade', 'choose.theRouterLooksItUpOnGitHub')}</p>
       </div>
       <div role="status" className="flex flex-col gap-3 empty:hidden">
         {newest !== null && newest !== undefined && how !== undefined && (
@@ -97,12 +122,12 @@ function NewestRelease({ look, busy }: { look: Look; busy: boolean }): ReactElem
           >
             {look.isPending ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon />}
             {look.isPending
-              ? 'Asking GitHub…'
+              ? tx('upgrade', 'choose.askingGitHub')
               : forgotten
-                ? 'Check again'
+                ? tx('upgrade', 'choose.checkAgain')
                 : problem === null || problem === undefined
-                  ? 'Check for a new release'
-                  : 'Try again'}
+                  ? tx('upgrade', 'choose.checkForANewRelease')
+                  : tx('common', 'tryAgain')}
           </Button>
         ) : (
           <>
@@ -123,22 +148,15 @@ function NewestRelease({ look, busy }: { look: Look; busy: boolean }): ReactElem
               rel="noreferrer"
               className="inline-flex items-center gap-1 text-sm font-medium link underline-offset-4"
             >
-              What’s new
+              {tx('upgrade', 'choose.whatsNew')}
               <ExternalLinkIcon className="size-3.5" aria-hidden />
             </a>
           </>
         )}
       </div>
-      <Fold label="What GitHub sees, and what is checked">
-        <p>
-          GitHub sees your internet address, as any website does, and nothing about the router or its settings. The router takes
-          the file for its own model, and only if MilkFlint signed it and its SHA-256 is right.
-        </p>
-        <p className="mt-2">
-          The key that signs releases isn’t kept on GitHub, so someone who got into MilkFlint’s page there couldn’t pass off a
-          file of their own. A file you download yourself isn’t checked this way: compare its SHA-256 with the one on its download
-          page.
-        </p>
+      <Fold label={tx('upgrade', 'choose.whatGitHubSeesAndWhatIsChecked')}>
+        <p>{tx('upgrade', 'choose.gitHubSeesYourInternetAddressAsAny')}</p>
+        <p className="mt-2">{tx('upgrade', 'choose.theKeyThatSignsReleasesIsntKept')}</p>
       </Fold>
     </section>
   );
@@ -154,14 +172,14 @@ function DropZone({ dragging, busy, onFile }: { dragging: boolean; busy: boolean
     <section aria-labelledby="up-own" className="flex min-w-0 flex-col gap-3">
       <div className="flex flex-col gap-1">
         <h3 id="up-own" className="text-sm font-medium">
-          A file of your own
+          {tx('upgrade', 'choose.aFileOfYourOwn')}
         </h3>
         <p className="text-sm text-muted-foreground">
-          A sysupgrade image for this router, from{' '}
+          {tx('upgrade', 'choose.aSysupgradeImageForThisRouterFrom')}{' '}
           <a href={RELEASES} target="_blank" rel="noreferrer" className="font-medium link">
-            MilkFlint’s releases
+            {tx('upgrade', 'choose.milkFlintsReleases')}
           </a>
-          , your own build or openwrt.org.
+          {tx('upgrade', 'choose.yourOwnBuildOrOpenwrtOrg')}
         </p>
       </div>
       <label
@@ -172,7 +190,7 @@ function DropZone({ dragging, busy, onFile }: { dragging: boolean; busy: boolean
         )}
       >
         <CloudUploadIcon className={cn('size-6 text-muted-foreground', dragging && 'text-primary')} aria-hidden />
-        <span className="text-sm font-medium">{dragging ? 'Drop it to upload' : 'Choose a firmware file, or drop it here'}</span>
+        <span className="text-sm font-medium">{dragging ? tx('upgrade', 'drop.dragging') : tx('upgrade', 'drop.choose')}</span>
         <input type="file" accept=".bin,.itb,.img,.gz" className="sr-only" disabled={busy} onChange={choose} />
       </label>
     </section>
@@ -209,8 +227,12 @@ export function Choose({
         </div>
       )}
       {busy && (
-        <Note tone="info" icon={<LoaderCircleIcon className="animate-spin" />} title="Packages are being installed">
-          Choose the firmware when that’s done: the router does one thing at a time.
+        <Note
+          tone="info"
+          icon={<LoaderCircleIcon className="animate-spin" />}
+          title={tx('upgrade', 'choose.packagesAreBeingInstalled')}
+        >
+          {tx('upgrade', 'choose.chooseTheFirmwareWhenThatsDoneThe')}
         </Note>
       )}
       <div className="grid gap-x-8 gap-y-6 md:grid-cols-2">

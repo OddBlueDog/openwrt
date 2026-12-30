@@ -5,7 +5,9 @@
 // Each server says what it blocks and whether it checks DNSSEC: whether it
 // refuses a domain whose DNSSEC signature is broken (dnssec-failed.org,
 // sigfail.verteiltesysteme.net) instead of answering it.
-// No imports from the app, so the tests (ui/tests) load it as it is.
+// The providers' and servers' names are theirs, said as they say them; the
+// descriptions are texts in dns.json (server.<provider>.<server>).
+import { type Key, tx } from '@/i18n';
 
 /** DNS over HTTPS, the same on HTTP/3 (dnsproxy's h3://, HTTP/3 only), TLS and QUIC. */
 export type Proto = 'doh' | 'doh3' | 'dot' | 'doq';
@@ -28,18 +30,24 @@ export const protoCarriers: Record<Proto, string> = {
 /** What a server filters out (phishing counts as malware, trackers as ads). */
 export type Block = 'malware' | 'adult' | 'ads' | 'social' | 'proxies';
 
+const blockKeys = {
+  malware: 'block.malware',
+  adult: 'block.adult',
+  ads: 'block.ads',
+  social: 'block.social',
+  proxies: 'block.proxies',
+} as const satisfies Record<Block, Key<'dns'>>;
+
 /** For a list in a sentence ("blocks malware, ads and adult content"), so none has an "and" of its own. */
-export const blockLabels: Record<Block, string> = {
-  malware: 'malware',
-  adult: 'adult content',
-  ads: 'ads',
-  social: 'social networks',
-  proxies: 'proxies',
-};
+export function blockLabel(b: Block): string {
+  return tx('dns', blockKeys[b]);
+}
 
 export interface DnsServer {
+  /** the provider's name for it, also what's saved (milkflint.dns.server) */
   name: string;
-  description: string;
+  /** its description's text in dns.json */
+  description: Key<'dns'>;
   blocks: readonly Block[];
   /** it checks DNSSEC signatures (the router doesn't: dnsmasq is built without) */
   dnssec: boolean;
@@ -65,7 +73,7 @@ export const providers = {
     servers: [
       {
         name: 'Standard',
-        description: 'Nothing filtered. Fast and privacy-focused.',
+        description: 'server.cloudflare.standard',
         blocks: [],
         dnssec: true,
         doh: 'https://cloudflare-dns.com/dns-query',
@@ -76,7 +84,7 @@ export const providers = {
       },
       {
         name: 'Security',
-        description: 'Blocks known malware and phishing sites.',
+        description: 'server.cloudflare.security',
         blocks: ['malware'],
         dnssec: true,
         doh: 'https://security.cloudflare-dns.com/dns-query',
@@ -87,7 +95,7 @@ export const providers = {
       },
       {
         name: 'Family',
-        description: 'Security, and blocks adult content too.',
+        description: 'server.cloudflare.family',
         blocks: ['malware', 'adult'],
         dnssec: true,
         doh: 'https://family.cloudflare-dns.com/dns-query',
@@ -104,7 +112,7 @@ export const providers = {
     servers: [
       {
         name: 'Default',
-        description: 'Nothing filtered.',
+        description: 'server.google.default',
         blocks: [],
         dnssec: true,
         doh: 'https://dns.google/dns-query',
@@ -121,7 +129,7 @@ export const providers = {
     servers: [
       {
         name: 'Recommended',
-        description: 'Blocks malware.',
+        description: 'server.quad9.recommended',
         blocks: ['malware'],
         dnssec: true,
         doh: 'https://dns.quad9.net/dns-query',
@@ -132,7 +140,7 @@ export const providers = {
       },
       {
         name: 'Secured with ECS',
-        description: 'As Recommended, and passes part of your address on so CDNs pick nearby servers.',
+        description: 'server.quad9.ecs',
         blocks: ['malware'],
         dnssec: true,
         doh: 'https://dns11.quad9.net/dns-query',
@@ -143,7 +151,7 @@ export const providers = {
       },
       {
         name: 'Unsecured',
-        description: 'No malware blocking.',
+        description: 'server.quad9.unsecured',
         blocks: [],
         dnssec: true,
         doh: 'https://dns10.quad9.net/dns-query',
@@ -160,7 +168,7 @@ export const providers = {
     servers: [
       {
         name: 'Default',
-        description: 'Blocks ads and trackers.',
+        description: 'server.adguard.default',
         blocks: ['ads'],
         dnssec: true,
         doh: 'https://dns.adguard-dns.com/dns-query',
@@ -172,7 +180,7 @@ export const providers = {
       },
       {
         name: 'Unfiltered',
-        description: 'Nothing blocked.',
+        description: 'server.adguard.unfiltered',
         blocks: [],
         dnssec: true,
         doh: 'https://unfiltered.adguard-dns.com/dns-query',
@@ -184,7 +192,7 @@ export const providers = {
       },
       {
         name: 'Family',
-        description: 'Blocks ads, trackers and adult content; Safe Search where possible.',
+        description: 'server.adguard.family',
         blocks: ['ads', 'adult'],
         dnssec: true,
         doh: 'https://family.adguard-dns.com/dns-query',
@@ -202,7 +210,7 @@ export const providers = {
     servers: [
       {
         name: 'Standard',
-        description: 'Nothing filtered.',
+        description: 'server.opendns.standard',
         blocks: [],
         dnssec: true,
         doh: 'https://dns.opendns.com/dns-query',
@@ -212,7 +220,7 @@ export const providers = {
       },
       {
         name: 'FamilyShield',
-        description: 'Blocks adult content, proxies and phishing sites.',
+        description: 'server.opendns.familyShield',
         blocks: ['malware', 'adult', 'proxies'],
         dnssec: true,
         doh: 'https://familyshield.opendns.com/dns-query',
@@ -228,7 +236,7 @@ export const providers = {
     servers: [
       {
         name: 'Security Filter',
-        description: 'Blocks phishing, spam and malware domains.',
+        description: 'server.cleanbrowsing.security',
         blocks: ['malware'],
         dnssec: false,
         doh: 'https://doh.cleanbrowsing.org/doh/security-filter/',
@@ -238,7 +246,7 @@ export const providers = {
       },
       {
         name: 'Adult Filter',
-        description: 'Blocks adult sites; Google and Bing in Safe Mode.',
+        description: 'server.cleanbrowsing.adult',
         blocks: ['malware', 'adult'],
         dnssec: false,
         doh: 'https://doh.cleanbrowsing.org/doh/adult-filter/',
@@ -248,7 +256,7 @@ export const providers = {
       },
       {
         name: 'Family Filter',
-        description: 'Adult Filter, and blocks proxies, VPNs and mixed-content sites.',
+        description: 'server.cleanbrowsing.family',
         blocks: ['malware', 'adult', 'proxies'],
         dnssec: false,
         doh: 'https://doh.cleanbrowsing.org/doh/family-filter/',
@@ -264,7 +272,7 @@ export const providers = {
     servers: [
       {
         name: 'Unfiltered',
-        description: 'Nothing blocked.',
+        description: 'server.controld.unfiltered',
         blocks: [],
         dnssec: true,
         doh: 'https://freedns.controld.com/p0',
@@ -276,7 +284,7 @@ export const providers = {
       },
       {
         name: 'Malware',
-        description: 'Blocks malware.',
+        description: 'server.controld.malware',
         blocks: ['malware'],
         dnssec: true,
         doh: 'https://freedns.controld.com/p1',
@@ -288,7 +296,7 @@ export const providers = {
       },
       {
         name: 'Malware + Ads',
-        description: 'Blocks malware, ads and tracking.',
+        description: 'server.controld.ads',
         blocks: ['malware', 'ads'],
         dnssec: true,
         doh: 'https://freedns.controld.com/p2',
@@ -300,7 +308,7 @@ export const providers = {
       },
       {
         name: 'Malware + Ads + Social',
-        description: 'Blocks malware, ads, tracking and social networks.',
+        description: 'server.controld.social',
         blocks: ['malware', 'ads', 'social'],
         dnssec: true,
         doh: 'https://freedns.controld.com/p3',
@@ -312,7 +320,7 @@ export const providers = {
       },
       {
         name: 'Family',
-        description: 'Blocks malware, ads, tracking and adult content.',
+        description: 'server.controld.family',
         blocks: ['malware', 'ads', 'adult'],
         dnssec: true,
         doh: 'https://freedns.controld.com/family',

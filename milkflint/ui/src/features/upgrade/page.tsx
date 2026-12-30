@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The Upgrade page: one way through, in four steps. Get an image (from
 // MilkFlint's releases or this device), see what would happen, download the
 // packages that come along, install. The router keeps where it is
@@ -101,20 +102,25 @@ function useInstall(status: Status | undefined, at: number | undefined) {
     asked === undefined
       ? undefined
       : missed
-        ? new Error('The router never got the request, so nothing was started. Try again.')
+        ? new Error(tx('upgrade', 'page.theRouterNeverGotTheRequestSo'))
         : (start.error ?? undefined);
   return { underWay, asked, install, error };
 }
 
 /** What to expect of the router while it's gone. `going`: what this page asked for, if it did. */
 function about(going: Going | undefined): string {
-  const usual = 'This takes about 2 minutes; the lights may flash.';
+  const usual = tx('upgrade', 'page.thisTakesAbout2MinutesTheLights');
   return going?.keep === false
-    ? `${usual} ${erasedText(going.kind)} If this page doesn’t reload by itself, open the router’s new address.`
-    : `${usual} The page reloads when the router is back.`;
+    ? tx('upgrade', 'page.ifThisPageDoesntReloadByItself', { usual, value: erasedText(going.kind) })
+    : tx('upgrade', 'page.thePageReloadsWhenTheRouterIs', { usual });
 }
 
-const UPGRADING: Pick<Screen, 'at' | 'title'> = { at: 3, title: 'Upgrading… don’t unplug the router' };
+const UPGRADING: Pick<Screen, 'at' | 'title'> = {
+  at: 3,
+  get title(): string {
+    return tx('upgrade', 'upgrading.title');
+  },
+};
 
 export function UpgradePage(): ReactElement {
   const [phase, setPhase] = useState<RestartPhase>('starting');
@@ -143,8 +149,8 @@ export function UpgradePage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Upgrade"
-        description="Install a new firmware image. Upgrading from MilkFlint keeps your settings and brings along the packages you added, wherever the new firmware has them."
+        title={tx('upgrade', 'page.upgrade')}
+        description={tx('upgrade', 'page.installANewFirmwareImageUpgradingFrom')}
       />
       <p role="status" className="sr-only">
         {title}
@@ -176,8 +182,8 @@ export function UpgradePage(): ReactElement {
             >
               <div role="status" className="empty:hidden">
                 {live.error !== undefined && !underWay && (
-                  <Note tone="warning" icon={<TriangleAlertIcon />} title="The router isn’t answering">
-                    This is where it was when it last did. What it was doing carries on without this page.
+                  <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'page.theRouterIsntAnswering')}>
+                    {tx('upgrade', 'page.thisIsWhereItWasWhenIt')}
                   </Note>
                 )}
               </div>

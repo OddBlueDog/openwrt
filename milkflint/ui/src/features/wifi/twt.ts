@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Target Wake Time (802.11ax): a device and the router agree the times it wakes,
 // and it sleeps in between. The device asks and chooses; the settings say whether
 // the radio offers it (wireless' he_twt_responder, which restarts the radio) and
@@ -39,22 +40,30 @@ export const TWT_PRESETS: Record<TwtPreset, TwtLimits> = {
 };
 
 export const TWT_PRESET_LABELS: Record<TwtPreset | 'custom', string> = {
-  balanced: 'Balanced',
-  responsive: 'Responsive',
-  battery: 'Longest battery',
-  custom: 'Custom',
+  get balanced(): string {
+    return tx('wifi', 'twt.preset.balanced');
+  },
+  get responsive(): string {
+    return tx('wifi', 'twt.preset.responsive');
+  },
+  get battery(): string {
+    return tx('wifi', 'twt.preset.battery');
+  },
+  get custom(): string {
+    return tx('wifi', 'twt.preset.custom');
+  },
 };
 
 export function twtPresetHint(preset: TwtPreset | 'custom'): string {
   switch (preset) {
     case 'balanced':
-      return 'Devices choose their own schedule, sleeping up to a minute at a time.';
+      return tx('wifi', 'twt.preset.balanced.hint');
     case 'responsive':
-      return 'Devices wake at least once a second, so nothing waits long for them.';
+      return tx('wifi', 'twt.preset.responsive.hint');
     case 'battery':
-      return 'Devices may sleep up to 4 minutes at a time. Anything sent to them waits that long. A group key change can drop one that sleeps through it; it joins again by itself.';
+      return tx('wifi', 'twt.preset.battery.hint');
     case 'custom':
-      return 'Limits of your own. Only new requests go by them: the agreements devices have stay until they end.';
+      return tx('wifi', 'twt.preset.custom.hint');
   }
 }
 
@@ -65,21 +74,25 @@ export const TWT_FLOWS = [1, 2, 4, 8, 16] as const;
 export const TWT_STA_FLOWS = [1, 2, 4, 8] as const;
 
 export const TWT_TRIGGER_LABELS: Record<TwtTrigger, string> = {
-  allow: 'Allow',
-  never: 'Never',
+  get allow(): string {
+    return tx('wifi', 'twt.trigger.allow');
+  },
+  get never(): string {
+    return tx('wifi', 'twt.trigger.never');
+  },
 };
 
 export function twtTriggerHint(trigger: TwtTrigger): string {
   switch (trigger) {
     case 'allow':
-      return 'In a trigger-enabled schedule a device sends when the router asks, during its wake times. Many devices ask for these.';
+      return tx('wifi', 'twt.trigger.allow.hint');
     case 'never':
-      return 'A device that asks for one is offered a schedule without. Try this if a device has trouble sending on a schedule.';
+      return tx('wifi', 'twt.trigger.never.hint');
   }
 }
 
 export function twtIntervalLabel(ms: number): string {
-  if (ms === 0) return 'No limit';
+  if (ms === 0) return tx('wifi', 'twt.interval.none');
   if (ms < 1_000) return `${String(ms)} ms`;
   if (ms < 60_000) return `${String(ms / 1_000)} s`;
   return `${String(ms / 60_000)} min`;
@@ -175,5 +188,5 @@ export function twtScheduleLabel(intervalUs: number, wakeUs: number): string {
       : ms < 60_000
         ? `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`
         : `${(ms / 60_000).toFixed(1)} min`;
-  return `Sleeps ${part(sleep)}, awake ${part(wakeUs / 1000)}`;
+  return tx('wifi', 'twt.sleepsAwake', { value: part(sleep), value2: part(wakeUs / 1000) });
 }

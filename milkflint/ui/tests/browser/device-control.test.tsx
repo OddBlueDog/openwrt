@@ -18,6 +18,7 @@ import type * as Ubus from '@/lib/ubus';
 import { pickableThemes, setThemeId } from '@/lib/theme';
 import { DEFAULT_THEME_ID } from '@/theme/themes';
 import { renderWithProviders } from './render';
+import { extraHosts } from './router';
 
 vi.mock('@/lib/ubus', async (importOriginal) => {
   const real = await importOriginal<typeof Ubus>();
@@ -33,6 +34,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 });
 
 afterEach(async () => {
+  extraHosts.sections = [];
   await cleanup();
   await page.viewport(1400, 1000);
 });
@@ -65,8 +67,8 @@ test('each card says its state in words, its times and its next change', async (
   // a badge carries its word, never colour alone
   await expect.element(screen.getByText('Paused', { exact: true })).toBeVisible();
   await expect.element(screen.getByRole('button', { name: 'Resume' })).toBeVisible();
-  // SafeSearch is honest about what it needs
-  await expect.element(screen.getByText('SafeSearch needs AdGuard Home')).toBeVisible();
+  // SafeSearch is on through Filtered Milk, which is on here
+  await expect.element(screen.getByText('SafeSearch on')).toBeVisible();
   // the week, for screen readers, in words
   expect(screen.getByText('Monday: off until 07:00 and from 21:00').query()).not.toBeNull();
   expect(screen.getByText('Saturday: on all day').elements().length).toBeGreaterThan(0);
@@ -94,6 +96,24 @@ test('Add a group of devices opens the sheet with a group name and the presets',
     await expect.element(sheet.getByRole('button', { name: label })).toBeVisible();
   await sheet.getByRole('button', { name: 'School nights' }).click();
   await expect.element(sheet.getByText('Off 21:00–07:00 on school nights')).toBeVisible();
+});
+
+test('vendor search picks the individual device, including when several have the same vendor', async () => {
+  extraHosts.sections = Array.from({ length: 9 }, (_, i) => [
+    'computer' + String(i),
+    { name: 'Computer ' + String(i), mac: ['b8:27:eb:01:02:0' + String(i)], ip: '192.168.1.11' + String(i) },
+  ]);
+  const screen = await drawPage();
+  await screen.getByRole('button', { name: 'Add a single device' }).first().click();
+  const sheet = screen.getByRole('dialog', { name: 'Add a single device' });
+  await sheet.getByLabelText('Find a device').fill('raspberry pi');
+  const list = sheet.getByRole('list', { name: 'Devices' });
+  await expect.element(list.getByText(/Raspberry Pi Foundation/).first()).toBeVisible();
+  expect(list.getByRole('radio').elements()).toHaveLength(9);
+  const choice = list.getByRole('radio', { name: /Computer 2/ });
+  await choice.click();
+  await expect.element(choice).toBeChecked();
+  await expect.element(list.getByRole('radio', { name: /Computer 1/ })).not.toBeChecked();
 });
 
 test('Add a single device opens a sheet for one device: no group name, its times, and Add (not Block)', async () => {

@@ -1,11 +1,9 @@
 import { SatelliteDishIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 
 export const feature = {
   id: 'radar-scan',
-  title: 'Radar scan',
-  description: 'Listen for radar on the 5 GHz radar channels, and see what the Wi-Fi chip makes of it.',
   icon: SatelliteDishIcon,
   group: 'wifi',
   order: 40,
@@ -15,4 +13,4 @@ export const feature = {
     () => import('./page'),
     (m) => m.RadarScanPage,
   ),
-} satisfies Feature;
+} satisfies FeatureDef;

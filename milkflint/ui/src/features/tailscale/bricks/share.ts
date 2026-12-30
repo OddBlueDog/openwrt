@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Share home networks: the router is a subnet router for the ones chosen.
 import { listText } from '@/lib/format';
 import type { HomeNetwork } from '../model';
@@ -13,12 +14,20 @@ export const share: Brick = {
   id: 'share',
   side: 'in',
   key: 'share',
-  title: 'Share home networks',
-  description: 'Your tailnet’s devices reach the NAS, printers and cameras at home, with nothing to install on them.',
+  get title(): string {
+    return tx('tailscale', 'share.shareHomeNetworks');
+  },
+  get description(): string {
+    return tx('tailscale', 'share.yourTailnetsDevicesReachTheNASPrinters');
+  },
   turnedOn: (f, ground) => ({ shareNets: f.shareRanges.length > 0 ? f.shareNets : orFirst(f.shareNets, ground) }),
   adds: (f, ground) =>
-    `Your tailnet reaches every device on ${networkNames(f.shareNets, ground, f.shareRanges) ?? 'the networks you choose'}.`,
-  without: 'Your tailnet can’t reach your home networks.',
+    tx('tailscale', 'share.yourTailnetReachesEveryDeviceOn', {
+      value: networkNames(f.shareNets, ground, f.shareRanges) ?? tx('tailscale', 'share.theNetworksYouChoose'),
+    }),
+  get without(): string {
+    return tx('tailscale', 'share.yourTailnetCantReachYourHomeNetworks');
+  },
   sections: (f, ground) => [
     ...chosen(f.shareNets, ground).map((n) =>
       firewall('forwarding', `${TAILSCALE}_to_${n.id}`, { src: TAILSCALE, dest: n.zone }),
@@ -40,7 +49,10 @@ export const share: Brick = {
     const routes = status.me?.routes ?? [];
     if (routes.length === 0) return undefined;
     const waiting = routes.filter((r) => !r.approved).map((r) => rangeLabel(r.range, ground.networks));
-    if (waiting.length === 0) return { tone: 'ok', text: 'Approved: your tailnet’s devices can use it.' };
-    return { tone: 'wait', text: `${listText(waiting)} ${waiting.length === 1 ? 'needs' : 'need'} your approval.` };
+    if (waiting.length === 0) return { tone: 'ok', text: tx('tailscale', 'share.approvedYourTailnetsDevicesCanUseIt') };
+    return {
+      tone: 'wait',
+      text: tx('tailscale', 'share.yourApprovalByCount', { value: listText(waiting), count: waiting.length }),
+    };
   },
 };

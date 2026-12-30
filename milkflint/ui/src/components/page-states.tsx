@@ -3,17 +3,19 @@ import type { ReactElement } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { useT } from '@/i18n';
 import { errorMessage } from '@/lib/utils';
 
 export function LoadError({ error, retry }: { error: unknown; retry: () => void }): ReactElement {
+  const t = useT('common');
   return (
     <Alert variant="destructive">
       <TriangleAlertIcon />
-      <AlertTitle>Couldn&apos;t load the settings</AlertTitle>
+      <AlertTitle>{t('error.loadSettings')}</AlertTitle>
       <AlertDescription>
         {errorMessage(error)}
         <Button variant="outline" size="sm" onClick={retry} className="mt-2">
-          Try again
+          {t('tryAgain')}
         </Button>
       </AlertDescription>
     </Alert>

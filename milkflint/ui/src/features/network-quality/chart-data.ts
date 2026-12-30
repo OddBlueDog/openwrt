@@ -1,6 +1,8 @@
 // The Network Quality charts' data: lines of timed points from the probe's
 // samples or history, and what the chart, its table and the CSV read from
 // them. Pure functions, so they are easy to check (ui/tests).
+import { tx } from '@/i18n/core';
+import { dateTimeFormat, numberFormat } from '@/i18n/intl';
 import type { Bucket, History, Sample, Stat } from './api';
 
 export interface LinePoint {
@@ -109,9 +111,10 @@ export function lineStats(line: ChartLine): LineStats {
 /** A share lost: a rare loss over a long span still shows, "0.3%". */
 export function formatLoss(share: number): string {
   const pct = share * 100;
-  if (pct === 0) return '0%';
-  if (pct < 0.1) return '<0.1%';
-  return `${String(Math.round(pct * (pct < 10 ? 10 : 1)) / (pct < 10 ? 10 : 1))}%`;
+  const percent = (digits: number): Intl.NumberFormat => numberFormat({ style: 'percent', maximumFractionDigits: digits });
+  if (pct === 0) return percent(0).format(0);
+  if (pct < 0.1) return tx('network-quality', 'loss.under', { share: percent(1).format(0.001) });
+  return percent(pct < 10 ? 1 : 0).format(share);
 }
 
 /**
@@ -193,7 +196,7 @@ export function chartScale(lines: readonly ChartLine[], minSpan: number): Scale 
   return { ...range, above: count === 0 ? undefined : { count, highest } };
 }
 
-/** Clock times on round marks between `start` and `end`, in the browser's time zone. */
+/** Clock times on round marks between `start` and `end`, in the browser's time zone, written the language's way. */
 export function timeTicks(start: number, end: number): { t: number; label: string }[] {
   const span = end - start;
   const days = span > 36 * 3600;
@@ -208,8 +211,8 @@ export function timeTicks(start: number, end: number): { t: number; label: strin
     out.push({
       t: at,
       label: days
-        ? date.toLocaleDateString(undefined, { weekday: 'short' })
-        : date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
+        ? dateTimeFormat({ weekday: 'short' }).format(date)
+        : dateTimeFormat({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date),
     });
   }
   return out;
@@ -329,9 +332,10 @@ export function lossSliceAt(
 export function formatSliceTime(from: number, to: number, spanSeconds: number): string {
   const opts: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
   if (to - from < 60) opts.second = '2-digit';
-  const time = (t: number): string => new Date(t * 1000).toLocaleTimeString(undefined, opts);
-  const day = spanSeconds > 36 * 3600 ? `${new Date(from * 1000).toLocaleDateString(undefined, { weekday: 'short' })} ` : '';
-  return `${day}${time(from)}–${time(to)}`;
+  const time = (t: number): string => dateTimeFormat(opts).format(new Date(t * 1000));
+  if (spanSeconds <= 36 * 3600) return tx('network-quality', 'slice.range', { from: time(from), to: time(to) });
+  const day = dateTimeFormat({ weekday: 'short' }).format(new Date(from * 1000));
+  return tx('network-quality', 'slice.dayRange', { day, from: time(from), to: time(to) });
 }
 
 /**
@@ -363,9 +367,9 @@ export function slotValues(
     upper.push(worst);
     notes.push(
       worst !== undefined
-        ? `worst ${format(worst)}`
+        ? tx('network-quality', 'hover.worst', { value: format(worst) })
         : near !== undefined && near.v === undefined && line.countLoss
-          ? 'lost'
+          ? tx('network-quality', 'hover.lost')
           : undefined,
     );
   }

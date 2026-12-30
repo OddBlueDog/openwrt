@@ -1,3 +1,6 @@
+import { priorityLabel } from './priority-labels';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import {
   BookmarkIcon,
   ChevronRightIcon,
@@ -17,6 +20,7 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 import {
+  categoryLabel,
   descriptionFor,
   entriesFor,
   type Entry,
@@ -45,8 +49,8 @@ export function Accuracy({ item }: { item?: AppPreset }): ReactElement {
       <InfoIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
       <div>
         <p>
-          <strong className="font-semibold">Presets can be inaccurate.</strong> Apps can share ports or change them. Check the
-          match while the app is running.
+          <strong className="font-semibold">{tx('priorities', 'presetMenu.presetsCanBeInaccurate')}</strong>{' '}
+          {tx('priorities', 'presetMenu.appsCanSharePortsOrChangeThem')}
         </p>
         {detail !== undefined && <p className="mt-1">{detail}</p>}
       </div>
@@ -56,11 +60,11 @@ export function Accuracy({ item }: { item?: AppPreset }): ReactElement {
 
 function serviceText(item: AppPreset): string {
   const first = item.services[0];
-  if (!first) return 'No services';
-  const transport = first.protocol === 'any' ? 'TCP / UDP' : first.protocol.toUpperCase();
+  if (!first) return tx('priorities', 'presetMenu.noServices');
+  const transport = first.protocol === 'any' ? tx('priorities', 'presetMenu.tCPUDP') : first.protocol.toUpperCase();
   const direction =
     first.sourcePorts !== undefined && first.sourcePorts !== '' && first.ports === ''
-      ? 'client ' + first.sourcePorts
+      ? tx('priorities', 'presetMenu.clientPort', { port: first.sourcePorts })
       : portSummary(first);
   const summary = transport + ' ' + direction;
   if (item.services.length === 1) return summary;
@@ -71,7 +75,7 @@ function serviceText(item: AppPreset): string {
     )
   )
     return summary + ', ' + (item.services[1]?.ports ?? '');
-  return summary + ' + ' + String(item.services.length - 1) + ' more';
+  return tx('priorities', 'presetMenu.plusMore', { summary, count: item.services.length - 1 });
 }
 
 function MatchLine({ entry }: { entry: Entry }): ReactElement {
@@ -79,15 +83,21 @@ function MatchLine({ entry }: { entry: Entry }): ReactElement {
   if (!item)
     return (
       <p className="text-xs text-muted-foreground">
-        {entry.group === 'Consoles' ? 'Switch & Switch 2 · Match by connection' : 'Match by connection'}
+        {entry.group === 'Consoles'
+          ? tx('priorities', 'presetMenu.switchSwitch2MatchByConnection')
+          : tx('priorities', 'presetMenu.matchByConnection')}
       </p>
     );
   return (
     <div className="flex flex-wrap items-baseline gap-x-1.5 text-xs">
       {entry.group === 'Consoles' && (
-        <span className="text-muted-foreground">{entry.name === 'Xbox Live' ? 'One & Series X|S' : 'PS5 & PS4'} ·</span>
+        <span className="text-muted-foreground">
+          {entry.name === 'Xbox Live' ? tx('priorities', 'presetMenu.oneSeriesXS') : tx('priorities', 'presetMenu.pS5PS4')} ·
+        </span>
       )}
-      <span className="font-medium capitalize">{[...new Set(item.services.map((s) => s.priority))].join(' / ')}</span>
+      <span className="font-medium capitalize">
+        {[...new Set(item.services.map((s) => priorityLabel(s.priority)))].join(' / ')}
+      </span>
       <span aria-hidden className="text-muted-foreground">
         ·
       </span>
@@ -128,16 +138,18 @@ export function PresetMenu({ presets, state, change, choose, guide, manage }: Me
     if (list.current) list.current.scrollTop = 0;
     change(next);
   };
-  const groupNames = category === 'All' ? ['My presets', ...groups.filter((g) => g !== 'My presets')] : [category];
+  const groupNames: Filter[] = category === 'All' ? ['My presets', ...groups.filter((g) => g !== 'My presets')] : [category];
   return (
     <div className="@container/library flex min-h-64 min-w-0 flex-1 flex-col gap-3">
       <div className="grid gap-2 @min-[26rem]/library:grid-cols-[minmax(0,1fr)_auto] @min-[40rem]/library:grid-cols-1">
         <div className="relative">
           <SearchIcon aria-hidden className="pointer-events-none absolute top-3 left-3 size-4 text-muted-foreground" />
           <Input
-            aria-label={manage ? 'Search presets' : 'Search application presets'}
+            aria-label={
+              manage ? tx('priorities', 'presetMenu.searchPresets') : tx('priorities', 'presetMenu.searchApplicationPresets')
+            }
             type="search"
-            placeholder="Search games, apps or ports"
+            placeholder={tx('priorities', 'presetMenu.searchGamesAppsOrPorts')}
             className="h-10 pl-9"
             value={query}
             onChange={(e) => {
@@ -153,13 +165,13 @@ export function PresetMenu({ presets, state, change, choose, guide, manage }: Me
               if (choice !== undefined) update({ ...state, category: choice });
             }}
           >
-            <SelectTrigger aria-label="Preset category" className="h-10">
+            <SelectTrigger aria-label={tx('priorities', 'presetMenu.presetCategory')} className="h-10">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               {filters.map((f) => (
                 <SelectItem value={f} key={f}>
-                  {f === 'All' ? 'All categories' : f} · {count(f)}
+                  {f === 'All' ? tx('priorities', 'presetMenu.allCategories') : categoryLabel(f)} · {count(f)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -169,7 +181,7 @@ export function PresetMenu({ presets, state, change, choose, guide, manage }: Me
       <div className="grid min-h-0 flex-1 grid-cols-1 @min-[40rem]/library:grid-cols-[11rem_minmax(0,1fr)]">
         <div
           role="group"
-          aria-label="Preset categories"
+          aria-label={tx('priorities', 'presetMenu.presetCategories')}
           className="hidden min-h-0 flex-col gap-1 overflow-y-auto border-r pr-3 @min-[40rem]/library:flex"
         >
           {filters.map((f) => {
@@ -188,7 +200,7 @@ export function PresetMenu({ presets, state, change, choose, guide, manage }: Me
                 )}
               >
                 <Icon aria-hidden className="size-4" />
-                {f}
+                {categoryLabel(f)}
                 <span className="ml-auto text-xs tabular">{count(f)}</span>
               </button>
             );
@@ -196,14 +208,16 @@ export function PresetMenu({ presets, state, change, choose, guide, manage }: Me
         </div>
         <div ref={list} className="min-h-0 overflow-y-auto overscroll-contain pr-1 @min-[40rem]/library:pl-4">
           <p className="sr-only" role="status">
-            {visible.length} results in {category}
+            <T ns="priorities" k="presetMenu.resultsIn" values={{ length: visible.length, category: categoryLabel(category) }} />
           </p>
           {visible.length === 0 && (
             <div className="grid justify-items-start gap-2 py-5">
               <p className="font-medium">
-                {category === 'My presets' && presets.length === 0 ? 'No personal presets yet' : 'No matching presets'}
+                {category === 'My presets' && presets.length === 0
+                  ? tx('priorities', 'presetMenu.noPersonalPresetsYet')
+                  : tx('priorities', 'presetMenu.noMatchingPresets')}
               </p>
-              <p className="text-xs text-muted-foreground">Try another name or search by a port number.</p>
+              <p className="text-xs text-muted-foreground">{tx('priorities', 'presetMenu.tryAnotherNameOrSearchByA')}</p>
               <Button
                 type="button"
                 variant="outline"
@@ -211,7 +225,7 @@ export function PresetMenu({ presets, state, change, choose, guide, manage }: Me
                   update(initialMenu);
                 }}
               >
-                Show all presets
+                {tx('priorities', 'presetMenu.showAllPresets')}
               </Button>
             </div>
           )}
@@ -221,7 +235,7 @@ export function PresetMenu({ presets, state, change, choose, guide, manage }: Me
             return (
               <section key={name} className="mb-4 grid min-w-0 grid-cols-1">
                 <h3 className="flex items-center gap-2 border-b py-2 text-xs font-semibold text-muted-foreground">
-                  {name}
+                  {categoryLabel(name)}
                   <span className="font-normal tabular">{entries.length}</span>
                 </h3>
                 <div className="divide-y">
@@ -251,13 +265,21 @@ export function PresetMenu({ presets, state, change, choose, guide, manage }: Me
                             className="min-h-9 px-2.5"
                             id={'preset-' + String(index)}
                             aria-describedby={title}
-                            aria-label={manage ? undefined : (item ? 'Review ' : 'Find traffic for ') + entry.name}
+                            aria-label={
+                              manage
+                                ? undefined
+                                : tx('priorities', item ? 'presetMenu.reviewNamed' : 'presetMenu.findNamed', { name: entry.name })
+                            }
                             onClick={() => {
                               if (item) choose(item);
                               else guide(entry);
                             }}
                           >
-                            {item ? (manage ? 'Apply' : 'Review') : 'Find traffic'}
+                            {item
+                              ? manage
+                                ? tx('priorities', 'presetMenu.apply')
+                                : tx('priorities', 'presetMenu.review')
+                              : tx('priorities', 'presetMenu.findTraffic')}
                             <ChevronRightIcon aria-hidden />
                           </Button>
                           {item && manage?.(item, personal)}

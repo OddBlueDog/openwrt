@@ -1,3 +1,5 @@
+import { tx } from '@/i18n';
+import { dateTimeFormat, listFormat } from '@/i18n/intl';
 // Device control's model: people (a name and their devices), the times
 // their internet is off, and what's in force now. The times live only in the
 // firewall's own rules (/etc/config/firewall), so the Firewall page and LuCI
@@ -15,20 +17,33 @@
 // a device sent through a VPN tunnel leaves by the tunnel's zone.
 import { type Values, type Wanted, reconcile, type Owned } from '@/lib/api/owned';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
+import { type Choice, choiceOf, choiceValues, parseChoice } from '../dnsfilter/choice';
 import { GUEST_IDS } from '../wifi-guest/guest';
-import { type FirewallConfig, normalizeDay, type Rule, toInternet, WEEKDAYS, wanZone } from '../firewall/model';
+import { type FirewallConfig, parseFirewall, parseWeekdays, type Rule, toInternet, WEEKDAYS, wanZone } from '../firewall/model';
 import {
   devctlPart,
   type DevctlPart,
   EXTRA_SET,
   GLOBAL_SECTIONS,
   isPersonId,
+  LIMIT_RULE,
+  OVER_SET,
   PAUSE_RULE,
   PAUSED_SET,
   PREFIX,
   RESTORE_INCLUDE,
   RESTORE_PATH,
 } from './names';
+import {
+  type AppBlock,
+  blockSections,
+  controlsOf,
+  type LimitForm,
+  limitSections,
+  ownedBlocks,
+  ownedLimit,
+  takesInternet,
+} from './limits-model';
 
 export type Day = (typeof WEEKDAYS)[number];
 export const DAYS: readonly Day[] = WEEKDAYS;
@@ -57,39 +72,73 @@ export interface Window {
   stop: string;
   /** the days it starts on, Mon … Sun order */
   days: Day[];
-  /** what it's called in the rule's name: a preset's name, or "Internet off" */
+  /**
+   * what it's called in the rule's name: a preset's name, or "Internet off",
+   * in the language shown when it was added (then it's the rule's own name)
+   */
   label: string;
 }
 
-export const DEFAULT_LABEL = 'Internet off';
-
-export interface Preset {
-  id: 'bedtime' | 'school-nights' | 'school-hours' | 'weekends';
-  window: Window;
-  /** one line under its name */
-  hint: string;
+/** A window's label when it has no name of its own. */
+export function defaultLabel(): string {
+  return tx('device-control', 'window.defaultLabel');
 }
 
+export interface Preset {
+  readonly id: 'bedtime' | 'school-nights' | 'school-hours' | 'weekends';
+  /** a fresh copy each time, its label in the language shown */
+  readonly window: Window;
+  /** one line under its name */
+  readonly hint: string;
+}
+
+// the texts are read when asked for (getters), never when this module loads
 export const PRESETS: readonly Preset[] = [
   {
     id: 'bedtime',
-    window: { start: '21:00', stop: '07:00', days: [...DAYS], label: 'Bedtime' },
-    hint: '21:00–07:00 every night',
+    get window(): Window {
+      return { start: '21:00', stop: '07:00', days: [...DAYS], label: tx('device-control', 'preset.bedtime.name') };
+    },
+    get hint(): string {
+      return tx('device-control', 'preset.bedtime.hint');
+    },
   },
   {
     id: 'school-nights',
-    window: { start: '21:00', stop: '07:00', days: ['Mon', 'Tue', 'Wed', 'Thu', 'Sun'], label: 'School nights' },
-    hint: '21:00–07:00, Sunday to Thursday night',
+    get window(): Window {
+      return {
+        start: '21:00',
+        stop: '07:00',
+        days: ['Mon', 'Tue', 'Wed', 'Thu', 'Sun'],
+        label: tx('device-control', 'preset.schoolNights.name'),
+      };
+    },
+    get hint(): string {
+      return tx('device-control', 'preset.schoolNights.hint');
+    },
   },
   {
     id: 'school-hours',
-    window: { start: '08:30', stop: '15:30', days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], label: 'School hours' },
-    hint: '08:30–15:30 on weekdays',
+    get window(): Window {
+      return {
+        start: '08:30',
+        stop: '15:30',
+        days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+        label: tx('device-control', 'preset.schoolHours.name'),
+      };
+    },
+    get hint(): string {
+      return tx('device-control', 'preset.schoolHours.hint');
+    },
   },
   {
     id: 'weekends',
-    window: { start: '23:00', stop: '08:00', days: ['Fri', 'Sat'], label: 'Weekends' },
-    hint: '23:00–08:00 on Friday and Saturday night',
+    get window(): Window {
+      return { start: '23:00', stop: '08:00', days: ['Fri', 'Sat'], label: tx('device-control', 'preset.weekends.name') };
+    },
+    get hint(): string {
+      return tx('device-control', 'preset.weekends.hint');
+    },
   },
 ];
 
@@ -105,10 +154,10 @@ export function isOvernight(w: Pick<Window, 'start' | 'stop'>): boolean {
   return w.stop !== '00:00' && minutesOf(w.stop) < minutesOf(w.start);
 }
 
-export function windowError(w: Window): string | undefined {
-  if (!HHMM.test(w.start) || !HHMM.test(w.stop)) return 'Times as hh:mm, e.g. 21:00.';
-  if (w.start === w.stop) return 'It can’t start and end at the same time.';
-  if (w.days.length === 0) return 'Pick at least one day.';
+export function windowError(w: Pick<Window, 'start' | 'stop' | 'days'>): string | undefined {
+  if (!HHMM.test(w.start) || !HHMM.test(w.stop)) return tx('device-control', 'window.error.format');
+  if (w.start === w.stop) return tx('device-control', 'window.error.sameTime');
+  if (w.days.length === 0) return tx('device-control', 'window.error.noDays');
   return undefined;
 }
 
@@ -125,14 +174,13 @@ function shiftDays(days: readonly Day[], by: number): Day[] {
 
 // ---- People ----
 
-export interface Person {
+export interface Person extends Choice {
   /** its milkflint section: devctl_ab12 */
   id: string;
   /** undefined: a device on its own, named by its device */
   name: string | undefined;
   /** MACs, lower case */
   devices: string[];
-  safeSearch: boolean;
   /** also stop Guest Wi-Fi's internet during their windows */
   guest: boolean;
 }
@@ -150,7 +198,7 @@ export function parsePeople(milkflint: readonly Section[]): Person[] {
       id: s['.name'],
       name: blankless(str(s, 'name')),
       devices: [...new Set(list(s, 'device').map((m) => m.toLowerCase()))],
-      safeSearch: bool(s, 'safesearch'),
+      ...parseChoice(s),
       guest: bool(s, 'guest'),
     }));
 }
@@ -191,7 +239,8 @@ export function parseTime(v: string | undefined): number | undefined {
   return h * 3600 + mi * 60 + s;
 }
 
-function hhmm(sec: number): string {
+/** Seconds of the day as "21:00". */
+export function hhmm(sec: number): string {
   const m = Math.floor(sec / 60);
   return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 }
@@ -199,13 +248,8 @@ function hhmm(sec: number): string {
 /** fw4's weekdays: names or prefixes of them, the whole list inverted by a leading "!". */
 export function parseDays(values: readonly string[]): { days: Day[]; invert: boolean } | undefined {
   if (values.length === 0) return undefined;
-  const first = values[0] ?? '';
-  const invert = first.startsWith('!');
-  const names = values.map((v, i) => (i === 0 && invert ? v.slice(1) : v)).filter((v) => v !== '');
-  const days = names.map(normalizeDay);
-  if (days.some((d) => d === undefined)) return undefined;
-  const set = new Set(days);
-  return { days: DAYS.filter((d) => set.has(d)), invert };
+  const { days, invert, valid } = parseWeekdays(values);
+  return valid ? { days, invert } : undefined;
 }
 
 /** One rule of a person, read from its section. */
@@ -234,14 +278,18 @@ const sameSet = (a: readonly string[], b: readonly string[]): boolean => {
   return x.size === y.size && [...x].every((v) => y.has(v));
 };
 
-/** Name of the person a rule is for, as written: "Sam: Bedtime" → "Bedtime" (and " (morning)" taken off). */
+/**
+ * Name of the person a rule is for, as written: "Sam: Bedtime" → "Bedtime" (and " (morning)" taken off).
+ * The rule names' own markers (" (morning)", ", Guest Wi-Fi", "always off") stay English in every
+ * language: they're the router's config, read back here whichever language wrote them.
+ */
 function labelOf(name: string | undefined): string {
   const after = name?.includes(': ') === true ? name.slice(name.indexOf(': ') + 2) : '';
   const label = after
     .replace(/, (Guest Wi-Fi|guest[23]?)$/, '')
     .replace(/ \(morning\)$/, '')
     .trim();
-  return label === '' || label === 'always off' ? DEFAULT_LABEL : label;
+  return label === '' || label === 'always off' ? defaultLabel() : label;
 }
 
 /** Where the rules block to: any zone, so the internet port and every VPN tunnel. */
@@ -444,13 +492,16 @@ export function ruleName(who: string, rest: string): string {
   return `${short}: ${rest}`;
 }
 
-export interface PersonForm {
+export interface PersonForm extends Choice {
   name: string | undefined;
   devices: string[];
   windows: Window[];
   always: boolean;
-  safeSearch: boolean;
   guest: boolean;
+  /** apps blocked; absent, those saved stay */
+  blocks?: AppBlock[] | undefined;
+  /** a time limit; absent, the one saved stays */
+  limit?: LimitForm | undefined;
 }
 
 export interface SaveContext {
@@ -460,14 +511,31 @@ export interface SaveContext {
   deviceName: (mac: string) => string | undefined;
 }
 
-function globals(): Wanted[] {
+function globals(limited: boolean): Wanted[] {
   const set = (name: string): Wanted => ({
     config: 'firewall',
     type: 'ipset',
     name,
     values: { name, family: 'any', match: ['src_mac'], timeout: '0' },
   });
+  const limit: Wanted[] = [
+    set(OVER_SET),
+    {
+      config: 'firewall',
+      type: 'rule',
+      name: LIMIT_RULE,
+      values: {
+        name: 'Device control: time used up',
+        src: '*',
+        dest: ANYWHERE,
+        ipset: OVER_SET,
+        proto: 'all',
+        target: 'REJECT',
+      },
+    },
+  ];
   return [
+    ...(limited ? limit : []),
     set(PAUSED_SET),
     set(EXTRA_SET),
     {
@@ -475,6 +543,7 @@ function globals(): Wanted[] {
       type: 'rule',
       name: PAUSE_RULE,
       values: {
+        // the rule's name in the router's config: the same in every language
         name: 'Device control: paused',
         src: '*',
         dest: ANYWHERE,
@@ -516,18 +585,25 @@ export function personChanges(id: string, form: PersonForm | undefined, ctx: Sav
       config: 'firewall',
       name,
     })),
+    // app blocks and a limit the form says nothing about are left as they are
+    ...(form === undefined ? controlsOf(milkflint, id) : []),
+    ...(form?.blocks === undefined ? [] : ownedBlocks(milkflint, id)),
+    ...(form?.limit === undefined ? [] : ownedLimit(milkflint, id)),
   ];
   const wanted: Wanted[] = [];
   if (form !== undefined) {
     const devices = [...new Set(form.devices.map((m) => m.toLowerCase()))];
-    const person: Person = { id, name: blankless(form.name), devices, safeSearch: form.safeSearch, guest: form.guest };
+    const choice = choiceOf(form);
+    const person: Person = { id, name: blankless(form.name), devices, ...choice, guest: form.guest };
     const values: Values = {
       name: person.name,
       device: devices,
-      safesearch: form.safeSearch ? '1' : undefined,
+      ...choiceValues(choice),
       guest: form.guest ? '1' : undefined,
     };
     wanted.push({ config: 'milkflint', type: 'person', name: id, values });
+    if (form.blocks !== undefined) wanted.push(...blockSections(milkflint, id, form.blocks));
+    if (form.limit !== undefined) wanted.push(...limitSections(milkflint, id, form.limit));
     const who = whoName(person, ctx.deviceName);
     const base = (name: string): Values => ({
       name,
@@ -541,6 +617,8 @@ export function personChanges(id: string, form: PersonForm | undefined, ctx: Sav
       stop_time: undefined,
       weekdays: undefined,
     });
+    // the rules' names: the person's name and the window's label, with English markers
+    // (" (morning)", ", Guest Wi-Fi", "always off") that labelOf reads back in any language
     if (form.always && devices.length > 0) {
       wanted.push({ config: 'firewall', type: 'rule', name: `${id}_always`, values: base(ruleName(who, 'always off')) });
     }
@@ -589,8 +667,68 @@ export function personChanges(id: string, form: PersonForm | undefined, ctx: Sav
   }
   // the shared sections: there while anyone is set up, gone with the last
   const anyoneLeft = people.some((p) => p.id !== id) || form !== undefined;
-  const globalWanted = anyoneLeft ? globals() : [];
+  const limited =
+    form?.limit === undefined
+      ? takesInternet(form === undefined ? milkflint.filter((s) => str(s, 'target') !== id) : milkflint)
+      : (form.limit.on && form.limit.then === 'internet') || takesInternet(milkflint.filter((s) => str(s, 'target') !== id));
+  const globalWanted = anyoneLeft ? globals(limited) : [];
   return reconcile([...globalWanted, ...wanted], [...owned, ...GLOBAL_OWNED], { firewall, milkflint });
+}
+
+/**
+ * The Guest Wi-Fi rules any person with `guest` on needs for newly added
+ * guest zones (`added`), given every guest zone that will exist after the
+ * save (`allZones`). Called by Subnets & VLANs when a guest network is added
+ * after Device control is already set up.
+ */
+export function guestRulesForZones(
+  added: readonly string[],
+  allZones: readonly string[],
+  firewall: readonly Section[],
+  milkflint: readonly Section[],
+): Wanted[] {
+  if (added.length === 0) return [];
+  const people = parsePeople(milkflint).filter((p) => p.guest && p.devices.length > 0);
+  if (people.length === 0) return [];
+  const cfg = parseFirewall(firewall, milkflint);
+  const out: Wanted[] = [];
+  for (const person of people) {
+    const existing = personRules(cfg, firewall, person);
+    const seen = new Set<number>();
+    for (const [sectionName, entry] of existing.bySection) {
+      if (entry === 'always') continue;
+      const part = devctlPart(sectionName);
+      if (part?.kind !== 'window' || part.guest !== undefined || part.morning || seen.has(part.n)) continue;
+      seen.add(part.n);
+      const ruleSection = firewall.find((s) => s['.name'] === sectionName);
+      const fullName = str(ruleSection, 'name');
+      const who =
+        fullName?.includes(': ') === true ? fullName.slice(0, fullName.indexOf(': ')) : whoName(person, () => undefined);
+      for (const t of windowTimes(entry)) {
+        const label = t.morning ? `${entry.label} (morning)` : entry.label;
+        for (const zone of added) {
+          out.push({
+            config: 'firewall',
+            type: 'rule',
+            name: `${person.id}_w${String(part.n)}_${zone}${t.morning ? '_am' : ''}`,
+            values: {
+              name: ruleName(who, `${label}, ${allZones.length > 1 ? zone : 'Guest Wi-Fi'}`),
+              src: zone,
+              dest: ANYWHERE,
+              src_mac: undefined,
+              ipset: undefined,
+              proto: 'all',
+              target: 'REJECT',
+              start_time: t.start_time,
+              stop_time: t.stop_time,
+              weekdays: t.weekdays,
+            },
+          });
+        }
+      }
+    }
+  }
+  return out;
 }
 
 // ---- Old "Block a device" rules and any other rule that keeps devices off the internet ----
@@ -618,12 +756,14 @@ export interface DeviceRule {
  * block part of a device's traffic, so they don't count.
  */
 export function deviceRules(cfg: FirewallConfig): DeviceRule[] {
+  const zones = new Set(cfg.zones.filter((z) => z.enabled).map((z) => z.name));
   return cfg.rules.flatMap((r: Rule): DeviceRule[] => {
     if (!r.enabled || (r.target !== 'REJECT' && r.target !== 'DROP')) return [];
+    if (r.src !== undefined && r.src !== '*' && !zones.has(r.src)) return [];
     if (!toInternet(r.dest, cfg) || r.srcMac.length === 0) return [];
     if (r.srcIp.length > 0 || r.destIp.length > 0 || r.destPort.length > 0 || r.srcPort.length > 0) return [];
     if (!r.proto.includes('all') || r.limit !== undefined) return [];
-    if (r.extra.some((o) => o !== 'ipset')) return [];
+    if (r.extra.some((o) => o !== 'ipset' || r.ipset !== `!${EXTRA_SET}`)) return [];
     const part = devctlPart(r.section);
     const s = r.schedule;
     const d = s === undefined ? undefined : parseDays(s.weekdays);
@@ -683,7 +823,11 @@ export interface Overrides {
 
 export const NO_OVERRIDES: Overrides = { paused: new Map(), extra: new Map() };
 
-export type Reason = 'paused' | 'always' | 'schedule' | 'extra' | 'free';
+/**
+ * 'limit' and 'session': off because a time limit is used up, or counts by
+ * sessions and none is running (view.ts, from what the router says).
+ */
+export type Reason = 'paused' | 'always' | 'schedule' | 'extra' | 'free' | 'limit' | 'session';
 
 export interface DeviceState {
   blocked: boolean;
@@ -714,7 +858,7 @@ function stateAt(mac: string, rules: readonly DeviceRule[], o: Overrides, t: num
   return lifted ? 'extra' : 'free';
 }
 
-const blocking = (r: Reason): boolean => r === 'paused' || r === 'always' || r === 'schedule';
+const blocking = (r: Reason): boolean => r !== 'extra' && r !== 'free';
 
 /** The moments within a week of `from` where a device's state can change. */
 function edges(mac: string, rules: readonly DeviceRule[], o: Overrides, from: number, offset: number): number[] {
@@ -816,6 +960,12 @@ export function extraUntil(choice: ExtraChoice, mac: string, rules: readonly Dev
 
 // ---- Words ----
 
+/** A day's name in the language shown: "Mon" (short) or "Monday" (long). */
+export function dayName(d: Day, width: 'short' | 'long'): string {
+  // 1 January 2024 was a Monday
+  return dateTimeFormat({ weekday: width, timeZone: 'UTC' }).format(Date.UTC(2024, 0, 1 + DAYS.indexOf(d)));
+}
+
 function dayRange(days: readonly Day[]): string {
   // runs of consecutive days (Mon–Thu), the rest by name
   const idx = days.map((d) => DAYS.indexOf(d)).sort((a, b) => a - b);
@@ -825,78 +975,94 @@ function dayRange(days: readonly Day[]): string {
     if (last?.at(-1) === i - 1) last.push(i);
     else runs.push([i]);
   }
-  const parts = runs.map((r) =>
-    r.length >= 3 ? `${DAYS[r[0] ?? 0] ?? ''}–${DAYS[r.at(-1) ?? 0] ?? ''}` : r.map((i) => DAYS[i] ?? '').join(', '),
+  const short = (i: number | undefined): string => dayName(DAYS[i ?? 0] ?? 'Mon', 'short');
+  const parts = runs.flatMap((r) =>
+    r.length >= 3 ? [tx('device-control', 'days.range', { from: short(r[0]), to: short(r.at(-1)) })] : r.map(short),
   );
-  return new Intl.ListFormat('en-GB').format(parts.join(', ').split(', '));
+  return listFormat().format(parts);
 }
-
-const FULL: Record<Day, string> = {
-  Mon: 'Monday',
-  Tue: 'Tuesday',
-  Wed: 'Wednesday',
-  Thu: 'Thursday',
-  Fri: 'Friday',
-  Sat: 'Saturday',
-  Sun: 'Sunday',
-};
 
 /** The days of a window in words: "on school nights", "on weekdays", "every night", "on Fri and Sat nights". */
 export function daysText(win: Pick<Window, 'days' | 'start' | 'stop'>): string {
   const w = { ...win, days: ordered(win.days) };
   const d = w.days.join(' ');
   const night = isOvernight(w);
-  if (w.days.length === 7) return night ? 'every night' : 'every day';
-  if (night && d === 'Mon Tue Wed Thu Sun') return 'on school nights';
-  if (!night && d === 'Mon Tue Wed Thu Fri') return 'on weekdays';
-  if (!night && d === 'Sat Sun') return 'at weekends';
-  if (night && d === 'Fri Sat') return 'on Friday and Saturday nights';
-  if (w.days.length === 1) return night ? `on ${FULL[w.days[0] ?? 'Mon']} nights` : `on ${FULL[w.days[0] ?? 'Mon']}s`;
-  return night ? `on ${dayRange(w.days)} nights` : `on ${dayRange(w.days)}`;
+  if (w.days.length === 7) return night ? tx('device-control', 'days.everyNight') : tx('device-control', 'days.everyDay');
+  if (night && d === 'Mon Tue Wed Thu Sun') return tx('device-control', 'days.schoolNights');
+  if (!night && d === 'Mon Tue Wed Thu Fri') return tx('device-control', 'days.weekdays');
+  if (!night && d === 'Sat Sun') return tx('device-control', 'days.weekends');
+  if (night && d === 'Fri Sat') return tx('device-control', 'days.friSatNights');
+  if (w.days.length === 1) {
+    const day = w.days[0] ?? 'Mon';
+    return night ? tx('device-control', 'days.oneNight', { day }) : tx('device-control', 'days.oneDay', { day });
+  }
+  return night
+    ? tx('device-control', 'days.nights', { days: dayRange(w.days) })
+    : tx('device-control', 'days.days', { days: dayRange(w.days) });
 }
 
 export function windowText(w: Window): string {
-  return `${w.start}–${w.stop} ${daysText(w)}`;
+  return tx('device-control', 'window.text', { start: w.start, stop: w.stop, days: daysText(w) });
 }
 
 /** "Off 21:00–07:00 on school nights and 08:30–15:30 on weekdays". */
 export function scheduleSummary(windows: readonly Window[], always: boolean): string {
-  if (always) return 'Always off';
-  if (windows.length === 0) return 'No set times';
-  return `Off ${new Intl.ListFormat('en-GB').format(windows.map(windowText))}`;
+  if (always) return tx('device-control', 'schedule.always');
+  if (windows.length === 0) return tx('device-control', 'schedule.none');
+  return tx('device-control', 'schedule.off', { windows: listFormat().format(windows.map(windowText)) });
+}
+
+/** A time from now on the router's clock: its day too ("Monday"), past the next 24 hours. */
+function atParts(t: number, clock: Clock): { day: string | undefined; time: string } {
+  const { sec, day } = localParts(t, clock.offset);
+  const time = hhmm(sec);
+  if (t - clock.now < 86400 - 60) return { day: undefined, time };
+  return { day: dayName(DAYS[day] ?? 'Mon', 'long'), time };
 }
 
 /** A time from now on the router's clock: "07:00", "Monday 07:00" past the next 24 hours. */
 export function atText(t: number, clock: Clock): string {
-  const { sec, day } = localParts(t, clock.offset);
-  const time = hhmm(sec);
-  if (t - clock.now < 86400 - 60) return time;
-  return `${FULL[DAYS[day] ?? 'Mon']} ${time}`;
+  const { day, time } = atParts(t, clock);
+  return day === undefined ? time : tx('device-control', 'at.dayTime', { day, time });
 }
 
-/** The state in words: "Off until 07:00", "Paused until 19:30", "Extra time until 21:30", "Can use the internet". */
-export function stateText(s: DeviceState, clock: Clock): string {
+/**
+ * The state in words: "Off until 07:00", "Paused until 19:30", "Extra time until 21:30", "Can use the internet".
+ * `mid`: as it reads after "Sam: " ("Sam: paused until 19:30").
+ */
+export function stateText(s: DeviceState, clock: Clock, form: 'start' | 'mid' = 'start'): string {
   const until = s.until === undefined || s.until === null ? undefined : atText(s.until, clock);
   switch (s.reason) {
     case 'paused':
-      return s.until === null ? 'Paused until you resume' : `Paused until ${until ?? ''}`;
+      return s.until === null
+        ? tx('device-control', 'state.pausedResume', { form })
+        : tx('device-control', 'state.pausedUntil', { form, at: until ?? '' });
     case 'always':
-      return 'Always off';
+      return tx('device-control', 'state.always', { form });
+    case 'limit':
+      return tx('device-control', 'state.limit', { form });
+    case 'session':
+      return tx('device-control', 'state.session', { form });
     case 'schedule':
-      return until === undefined ? 'Off' : `Off until ${until}`;
+      return until === undefined
+        ? tx('device-control', 'state.off', { form })
+        : tx('device-control', 'state.offUntil', { form, at: until });
     case 'extra':
-      return until === undefined ? 'Extra time' : `Extra time until ${until}`;
+      return until === undefined
+        ? tx('device-control', 'state.extra', { form })
+        : tx('device-control', 'state.extraUntil', { form, at: until });
     case 'free':
-      return 'Can use the internet';
+      return tx('device-control', 'state.free', { form });
   }
 }
 
 /** What happens next: "Back on at 07:00", "Off at 21:00", or nothing. */
 export function nextText(s: DeviceState, clock: Clock): string | undefined {
   if (s.until === undefined || s.until === null) return undefined;
-  const at = atText(s.until, clock);
-  const day = at.includes(' ');
-  return s.blocked ? `Back on ${day ? '' : 'at '}${at}` : `Off ${day ? '' : 'at '}${at}`;
+  const { day, time } = atParts(s.until, clock);
+  if (day === undefined)
+    return s.blocked ? tx('device-control', 'next.backOnAt', { time }) : tx('device-control', 'next.offAt', { time });
+  return s.blocked ? tx('device-control', 'next.backOnDay', { day, time }) : tx('device-control', 'next.offDay', { day, time });
 }
 
 /**
@@ -905,17 +1071,25 @@ export function nextText(s: DeviceState, clock: Clock): string | undefined {
  * ticked, its early morning and its evening.
  */
 export function deviceRuleText(r: DeviceRule): string {
-  if (r.start === undefined && r.stop === undefined && r.days === undefined) return 'Always off';
+  if (r.start === undefined && r.stop === undefined && r.days === undefined) return tx('device-control', 'rule.always');
   const s = r.start === undefined ? undefined : hhmm(r.start);
   const e = r.stop === undefined ? undefined : hhmm(r.stop === END_OF_DAY ? 0 : r.stop);
   const days = r.days === undefined ? undefined : r.invertDays ? DAYS.filter((d) => !(r.days ?? []).includes(d)) : r.days;
-  const dayWords = days === undefined || days.length === 7 ? 'every day' : `on ${dayRange(days)}`;
+  const every = days === undefined || days.length === 7;
+  const dayWords = every ? '' : dayRange(days);
   if (s !== undefined && e !== undefined && r.start !== undefined && r.stop !== undefined && r.start > r.stop) {
-    return days === undefined || days.length === 7 ? `Off ${s}–${e} every night` : `Off until ${e} and from ${s} ${dayWords}`;
+    return every
+      ? tx('device-control', 'rule.overnightEveryNight', { start: s, stop: e })
+      : tx('device-control', 'rule.overnight', { start: s, stop: e, days: dayWords });
   }
-  const time =
-    s !== undefined && e !== undefined ? `${s}–${e}` : s !== undefined ? `from ${s}` : e !== undefined ? `until ${e}` : 'all day';
-  return `Off ${time} ${dayWords}`;
+  const time = s !== undefined && e !== undefined ? 'range' : s !== undefined ? 'from' : e !== undefined ? 'until' : 'allDay';
+  return tx('device-control', 'rule.off', {
+    time,
+    start: s ?? '',
+    stop: e ?? '',
+    every: every ? 'yes' : 'no',
+    days: dayWords,
+  });
 }
 
 /** Whether an old rule means something different from what Device control would write for the same times. */
@@ -930,7 +1104,7 @@ export function windowOfRule(r: DeviceRule): Window | undefined {
     start: hhmm(r.start),
     stop: r.stop === END_OF_DAY ? '00:00' : hhmm(r.stop),
     days: r.days ?? [...DAYS],
-    label: DEFAULT_LABEL,
+    label: defaultLabel(),
   };
 }
 
@@ -962,10 +1136,7 @@ export function devctlRows(
     if (part.kind === 'global') {
       out.set(s['.name'], {
         who: undefined,
-        text:
-          s['.name'] === PAUSE_RULE
-            ? 'Keeps devices off the internet while they’re paused on Device control.'
-            : 'Kept up by Device control for its pause and extra time.',
+        text: s['.name'] === PAUSE_RULE ? tx('device-control', 'firewall.pauseRule') : tx('device-control', 'firewall.shared'),
         byHand: false,
         href: '#/device-control',
       });
@@ -974,10 +1145,7 @@ export function devctlRows(
     const p = people.find((x) => x.id === part.person);
     out.set(s['.name'], {
       who: p === undefined ? undefined : whoName(p, deviceName),
-      text:
-        p === undefined
-          ? 'Its group or device is gone from Device control: it’s left as it is.'
-          : 'Changed by hand: Device control leaves it as it is.',
+      text: p === undefined ? tx('device-control', 'firewall.gone') : tx('device-control', 'firewall.byHand'),
       byHand: true,
       href: `#/device-control/${part.person}`,
     });
@@ -989,7 +1157,10 @@ export function devctlRows(
       const onGuest = guest?.kind === 'window' && guest.guest !== undefined;
       out.set(section, {
         who,
-        text: w === 'always' ? `${who}: always off` : `${who}: off ${windowText(w)}${onGuest ? ', Guest Wi-Fi too' : ''}`,
+        text:
+          w === 'always'
+            ? tx('device-control', 'firewall.always', { who })
+            : tx('device-control', 'firewall.window', { who, window: windowText(w), guest: onGuest ? 'yes' : 'no' }),
         byHand: false,
         href: `#/device-control/${p.id}`,
       });

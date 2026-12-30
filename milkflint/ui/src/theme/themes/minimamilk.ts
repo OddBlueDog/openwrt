@@ -196,6 +196,8 @@ export const minimamilk = {
       { id: 'wifi', size: { w: 1, h: 1 } },
       { id: 'devices', size: { w: 1, h: 1 } },
       { id: 'throughput', size: { w: 4, h: 1 } },
+      // last, as only a router with a UPS shows it
+      { id: 'ups', size: { w: 1, h: 1 } },
     ],
   },
 } as const satisfies Theme;

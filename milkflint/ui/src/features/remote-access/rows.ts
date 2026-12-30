@@ -1,5 +1,5 @@
-// A device in Remote access's one list, whichever server it's on, and the
-// words both its row and its sheet use.
+import { tx } from '@/i18n/core';
+// A device on a Remote access tab and the labels shared by its row and sheet.
 import { UbusError, UbusStatus } from '@/lib/ubus';
 import { errorMessage } from '@/lib/utils';
 import type { Kind } from './model';
@@ -16,6 +16,7 @@ export interface DeviceState {
 /** One device in the list, whichever server it's on. */
 export interface Row {
   kind: Kind;
+  amneziawg?: boolean;
   section: string;
   label: string;
   ip: string;
@@ -44,6 +45,6 @@ export function ovpnMessage(err: unknown, what: string): string {
     err instanceof UbusError &&
     (err.code === UbusStatus.notFound || err.code === UbusStatus.methodNotFound || err.code === UbusStatus.permissionDenied)
   )
-    return `The router couldn’t ${what}: its OpenVPN part (milkflint.openvpn) didn’t answer. Upgrade MilkFlint to get it.`;
+    return tx('remote-access', 'rows.theRouterCouldntItsOpenVPNPartMilkflint', { what });
   return errorMessage(err);
 }

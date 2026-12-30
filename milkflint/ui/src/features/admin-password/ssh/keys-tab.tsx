@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The SSH keys tab: the keys that sign in as root without a password
 // (/etc/dropbear/authorized_keys), added by pasting, dropping or picking a
 // .pub file, removed after a confirm, each with the fingerprint your
@@ -24,7 +26,7 @@ import { addKeys, type Fit, keyLabel, removeKey, signsIn, type SshKey } from './
 import { MakeKeyCard } from './make-key';
 import { canSignInWithPassword, serversOf } from './model';
 
-const nameOf = (k: SshKey): string => (k.comment === '' ? 'No name' : k.comment);
+const nameOf = (k: SshKey): string => (k.comment === '' ? tx('admin-password', 'keysTab.noName') : k.comment);
 
 function KeyName({ k }: { k: SshKey }): ReactElement {
   return (
@@ -32,7 +34,7 @@ function KeyName({ k }: { k: SshKey }): ReactElement {
       <span className={k.comment === '' ? 'text-muted-foreground' : undefined}>{nameOf(k)}</span>
       {k.options !== undefined && (
         <span className="truncate font-mono text-xs text-muted-foreground" title={k.options}>
-          Only: {k.options}
+          <T ns="admin-password" k="keysTab.only" values={{ options: k.options }} />
         </span>
       )}
     </span>
@@ -43,7 +45,11 @@ function KeyType({ k }: { k: SshKey }): ReactElement {
   return (
     <span className="flex flex-wrap items-center gap-2">
       {keyLabel(k)}
-      {k.bits !== undefined && <span className="text-muted-foreground tabular">{k.bits}-bit</span>}
+      {k.bits !== undefined && (
+        <span className="text-muted-foreground tabular">
+          <T ns="admin-password" k="keysTab.bit" values={{ bits: k.bits }} />
+        </span>
+      )}
       {fitBadge[k.fit]}
     </span>
   );
@@ -51,12 +57,22 @@ function KeyType({ k }: { k: SshKey }): ReactElement {
 
 // works: no word needed
 const fitBadge: Readonly<Record<Fit, ReactNode>> = {
-  recommended: <Badge variant="success">Recommended</Badge>,
+  get recommended() {
+    return <Badge variant="success">{tx('admin-password', 'keysTab.recommended')}</Badge>;
+  },
   works: null,
-  review: <Badge variant="info">Review</Badge>,
-  weak: <Badge variant="warning">Weak</Badge>,
-  unsupported: <Badge variant="warning">Can’t sign in</Badge>,
-  unverified: <Badge variant="warning">Unverified</Badge>,
+  get review() {
+    return <Badge variant="info">{tx('admin-password', 'keysTab.review')}</Badge>;
+  },
+  get weak() {
+    return <Badge variant="warning">{tx('admin-password', 'keysTab.weak')}</Badge>;
+  },
+  get unsupported() {
+    return <Badge variant="warning">{tx('admin-password', 'keysTab.cantSignIn')}</Badge>;
+  },
+  get unverified() {
+    return <Badge variant="warning">{tx('admin-password', 'keysTab.unverified')}</Badge>;
+  },
 };
 
 function keyNote(k: SshKey): ReactElement | undefined {
@@ -80,7 +96,7 @@ function RemoveKey({ k, onRemove }: { k: SshKey; onRemove: (k: SshKey) => void }
       variant="ghost"
       size="icon"
       className="size-8 shrink-0"
-      aria-label={`Remove ${nameOf(k)}`}
+      aria-label={tx('admin-password', 'keysTab.remove', { value: nameOf(k) })}
       onClick={() => {
         onRemove(k);
       }}
@@ -107,10 +123,15 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
   const [removing, setRemoving] = useState<SshKey>();
   const columns = useMemo(
     (): readonly Column<SshKey>[] => [
-      { label: 'Name', cell: (k) => <KeyName k={k} />, sort: nameOf, className: 'max-w-64' },
-      { label: 'Type', cell: (k) => <KeyType k={k} />, sort: keyLabel },
-      { label: 'Fingerprint', cell: fingerprintOf },
-      { label: 'Remove', hidden: true, cell: (k) => <RemoveKey k={k} onRemove={setRemoving} />, className: 'w-10 text-right' },
+      { label: tx('admin-password', 'tab.name'), cell: (k) => <KeyName k={k} />, sort: nameOf, className: 'max-w-64' },
+      { label: tx('admin-password', 'keysTab.type'), cell: (k) => <KeyType k={k} />, sort: keyLabel },
+      { label: tx('admin-password', 'keysTab.fingerprint'), cell: fingerprintOf },
+      {
+        label: tx('admin-password', 'tab.remove2'),
+        hidden: true,
+        cell: (k) => <RemoveKey k={k} onRemove={setRemoving} />,
+        className: 'w-10 text-right',
+      },
     ],
     [setRemoving],
   );
@@ -139,8 +160,15 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
     const r = pending;
     if (r === undefined || r.error !== undefined || r.added === 0) return;
     const one = r.added === 1;
-    const note = r.notes.length > 0 ? r.notes.join(' ') : 'Test sign-in in a second terminal before removing your old key.';
-    if (await write(r.text, one ? 'Key added' : `${String(r.added)} keys added`, note)) setInput('');
+    const note = r.notes.length > 0 ? r.notes.join(' ') : tx('admin-password', 'keysTab.testSignInInASecondTerminal');
+    if (
+      await write(
+        r.text,
+        one ? tx('admin-password', 'keysTab.keyAdded') : tx('admin-password', 'keysTab.keysAdded', { added: String(r.added) }),
+        note,
+      )
+    )
+      setInput('');
   };
 
   return (
@@ -148,11 +176,11 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
       <div className="flex flex-col gap-4">
         <Card className="pb-0">
           <CardHeading
-            title="SSH keys for root"
-            description="Add only the public key (.pub). Keep the private key on your computer. Each supported key gives full access to the router."
+            title={tx('admin-password', 'keysTab.sSHKeysForRoot')}
+            description={tx('admin-password', 'keysTab.addOnlyThePublicKeyPubKeep')}
           />
           <DataTable
-            label="SSH keys"
+            label={tx('admin-password', 'page.sSHKeys')}
             columns={columns}
             card={(k) => (
               <div className="flex flex-col gap-1.5 px-5 py-3 text-sm">
@@ -170,10 +198,10 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
             detail={keyNote}
             empty={
               <span className="flex items-center gap-2">
-                <KeyRoundIcon className="size-4" aria-hidden="true" /> No SSH keys listed.
+                <KeyRoundIcon className="size-4" aria-hidden="true" /> {tx('admin-password', 'keysTab.noSSHKeysListed')}
               </span>
             }
-            defaultOrder="As in the file"
+            defaultOrder={tx('admin-password', 'keys-tab.defaultOrder')}
             framed={false}
             inset
             wide="md"
@@ -181,18 +209,18 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
           <CardContent className="flex flex-col gap-2 border-t py-4">
             <TextDrop
               id="ssh-key-add"
-              label="A public key to add"
+              label={tx('admin-password', 'keysTab.aPublicKeyToAdd')}
               value={input}
               onChange={setInput}
               placeholder={selection.placeholder}
               accept=".pub,text/plain"
-              fileLabel="Open a .pub file"
+              fileLabel={tx('admin-password', 'keys-tab.fileLabel')}
               invalid={error !== undefined}
               describedBy={error === undefined ? 'ssh-key-advice' : 'ssh-key-add-error'}
               actions={
                 <Button size="sm" disabled={(pending?.added ?? 0) === 0 || busy} onClick={() => void add()}>
                   {busy && <LoaderCircleIcon className="animate-spin" />}
-                  Add key
+                  {tx('admin-password', 'tab.addKey')}
                 </Button>
               }
             />
@@ -213,10 +241,10 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
           </CardContent>
         </Card>
         {usable.length > 0 && passwords && (
-          <Note tone="info" icon={<ShieldAlertIcon />} title="Test key sign-in first">
-            Once you’ve signed in with your key in a second terminal, you can turn off password logins in{' '}
+          <Note tone="info" icon={<ShieldAlertIcon />} title={tx('admin-password', 'keysTab.testKeySignInFirst')}>
+            {tx('admin-password', 'keysTab.onceYouveSignedInWithYourKey')}{' '}
             <GoLink to={tabLink('admin-password', 'ssh', 'password')} className="inline-flex">
-              SSH settings
+              {tx('admin-password', 'page.sSHSettings')}
             </GoLink>
             .
           </Note>
@@ -231,11 +259,17 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Remove {removing === undefined ? 'this key' : nameOf(removing)}?</DialogTitle>
+            <DialogTitle>
+              <T
+                ns="admin-password"
+                k="tab.remove3"
+                values={{ value: removing === undefined ? tx('admin-password', 'keysTab.thisKey') : nameOf(removing) }}
+              />
+            </DialogTitle>
             <DialogDescription>
               {lastWayIn
-                ? 'Password logins are off. Add and test another supported key before removing this one.'
-                : 'Test another way to sign in before you remove this key.'}
+                ? tx('admin-password', 'keysTab.passwordLoginsAreOffAddAndTest')
+                : tx('admin-password', 'keysTab.testAnotherWayToSignInBefore')}
             </DialogDescription>
           </DialogHeader>
           {removing !== undefined && <p className="font-mono text-xs break-all text-muted-foreground">{removing.fingerprint}</p>}
@@ -246,19 +280,23 @@ export function KeysTab({ data, onStatus }: { data: SshState; onStatus: (s: Appl
                 setRemoving(undefined);
               }}
             >
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
             <Button
               variant="destructive"
               disabled={lastWayIn || busy}
               onClick={() => {
                 if (removing === undefined) return;
-                void write(removeKey(data.keys, removing.line), 'Key removed', 'It no longer signs in.').then(() => {
+                void write(
+                  removeKey(data.keys, removing.line),
+                  tx('admin-password', 'keysTab.keyRemoved'),
+                  tx('admin-password', 'keysTab.itNoLongerSignsIn'),
+                ).then(() => {
                   setRemoving(undefined);
                 });
               }}
             >
-              Remove
+              {tx('admin-password', 'tab.remove2')}
             </Button>
           </DialogFooter>
         </DialogContent>

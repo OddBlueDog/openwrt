@@ -1,12 +1,14 @@
+import { formatLocale } from '@/i18n/intl';
+import { priorityLabel } from './priority-labels';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { evaluate } from '@tanstack/react-form';
-import { Link } from '@tanstack/react-router';
 import { TriangleAlertIcon } from 'lucide-react';
 import { memo, type ReactElement, use, useId, useMemo, useState } from 'react';
 import { Note } from '@/components/note';
 import { ChoiceCards } from '@/components/page-kit';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { pageLink } from '@/lib/router';
 import { isMac } from '@/lib/schemas';
 import type { Conn } from '../lan/connections-api';
 import { type PriorityData, type PriorityForm, priorityFormSchema, severalIssue } from './model';
@@ -19,15 +21,16 @@ import {
   possibleMatches,
   reviewRules,
   ruleFromConnection,
+  sourceLabel,
   sourceOf,
 } from './priority-candidates';
 import { classNames } from '../sqm/priority-classes';
-import { routeSkip, sourceNetwork } from './priority-context';
+import { devicePolicy, sourceNetwork } from './priority-context';
 import { deviceKey } from './priority-devices';
 import { MapContext } from './priority-map-context';
 import { markingLabel, priorityMap, wifiPriority } from './priority-match';
 import { type AppPreset, type PriorityRule, type Service, expandPreset, portSummary, priorities } from './priority-presets';
-import { ExistingMark, TrafficFields } from './priority-service';
+import { ExistingMark, PolicyLink, TrafficFields } from './priority-service';
 import { connectionProblem } from './priority-eligibility';
 import { Accuracy } from './preset-menu';
 import { descriptionFor } from './preset-catalogue';
@@ -38,21 +41,32 @@ export interface Review {
   preset?: AppPreset;
 }
 type Priority = Service['priority'];
-const title = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const guidance: Record<Priority, string> = {
-  voice: 'Calls and audio',
-  gaming: 'Real-time gameplay',
-  video: 'Video streams',
-  normal: 'Keep or reset to Normal',
-  background: 'Transfers and backups',
+  get voice(): string {
+    return tx('priorities', 'priorityRuleReview.callsAndAudio');
+  },
+  get gaming(): string {
+    return tx('priorities', 'priorityRuleReview.realTimeGameplay');
+  },
+  get video(): string {
+    return tx('priorities', 'priorityRuleReview.videoStreams');
+  },
+  get normal(): string {
+    return tx('priorities', 'priorityRuleReview.keepOrResetToNormal');
+  },
+  get background(): string {
+    return tx('priorities', 'priorityRuleReview.transfersAndBackups');
+  },
 };
 
 function effect(service: Service) {
-  if (service.preset === true) return 'Unmarked on main LAN after trust';
-  if (service.matchDscp === undefined) return 'Replace any incoming mark';
+  if (service.preset === true) return tx('priorities', 'priorityRuleReview.unmarkedOnMainLANAfterTrust');
+  if (service.matchDscp === undefined) return tx('priorities', 'priorityRuleReview.replaceAnyIncomingMark');
   if (service.matchDscp === 0)
-    return service.priority === 'normal' ? 'Keep unmarked traffic Normal before detection' : 'Unmarked only';
-  return 'Replace ' + markingLabel(service.matchDscp) + ' only';
+    return service.priority === 'normal'
+      ? tx('priorities', 'priorityRuleReview.keepUnmarkedTrafficNormalBeforeDetection')
+      : tx('priorities', 'priorityRuleReview.unmarkedOnly');
+  return tx('priorities', 'priorityRuleReview.replaceOnly', { mark: markingLabel(service.matchDscp) });
 }
 
 function Expected({ rule }: { rule: PriorityRule }): ReactElement {
@@ -62,18 +76,27 @@ function Expected({ rule }: { rule: PriorityRule }): ReactElement {
     <div className="grid gap-1 py-2">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <p className="font-medium">
-          {title(rule.priority)} · {code} ({dscp})
+          {priorityLabel(rule.priority)} · {code} ({dscp})
         </p>
         <p className="text-xs text-muted-foreground">{effect(rule)}</p>
       </div>
       <p className="tabular">
-        {rule.protocol.toUpperCase()} · {portSummary(rule)} · {rule.subnet === '' ? 'Any server' : rule.subnet}
+        {rule.protocol.toUpperCase()} · {portSummary(rule)} ·{' '}
+        {rule.subnet === '' ? tx('priorities', 'priorityRuleReview.anyServer') : rule.subnet}
       </p>
       <p className="text-xs text-muted-foreground">
-        Internet · {classNames[tin]} ·{' '}
-        {ethernet
-          ? 'Ethernet has no Wi-Fi category'
-          : ((maps?.length ?? 0) > 0 ? 'Wi-Fi' : 'Wi-Fi default') + ' · ' + wifiPriority(rule.priority, maps)}
+        <T
+          ns="priorities"
+          k="priorityRuleReview.internet"
+          values={{
+            value: classNames[tin],
+            value2: ethernet
+              ? tx('priorities', 'priorityOverview.ethernetHasNoWiFiCategory')
+              : ((maps?.length ?? 0) > 0 ? 'Wi-Fi' : tx('priorities', 'priorityOrder.wiFiDefault')) +
+                ' · ' +
+                wifiPriority(rule.priority, maps),
+          }}
+        />
       </p>
     </div>
   );
@@ -121,7 +144,7 @@ function preview(review: Review, index: DeviceIndex, data: PriorityData, values:
     const result = ruleFromConnection(proposed, index, data.context);
     return { rules: result.value ? [result.value] : [], error: result.error };
   }
-  return { rules: [], error: 'Select a service first.' };
+  return { rules: [], error: tx('priorities', 'priorityRuleReview.selectAServiceFirst') };
 }
 
 export const RuleReview = memo(function RuleReview({
@@ -159,8 +182,7 @@ export const RuleReview = memo(function RuleReview({
   const guest = owners.length > 0 && owners.every((ip) => sourceNetwork(ip, context)?.main === false);
   const skipped = useMemo(() => {
     const frame = mac ? source.key : index.names.get(deviceKey(owners[0] ?? ''))?.mac;
-    const found = owners.map((ip) => routeSkip(ip, frame, context));
-    return found.includes('skipped') ? 'skipped' : found.includes('unknown') ? 'unknown' : undefined;
+    return devicePolicy(owners, frame, context);
   }, [owners, mac, source.key, index, context]);
   const listed = values.trustExceptions.some((e) => deviceKey(e) === source.key || source.ips.includes(deviceKey(e)));
   // trust is the main LAN's: there a device's own marks are cleared after the explicit rules have run
@@ -225,32 +247,61 @@ export const RuleReview = memo(function RuleReview({
         <>
           <section className="grid gap-1">
             <h3 className="font-semibold">
-              {source.label} · {c.l4.toUpperCase()} to {c.remote} on port {c.rport}
+              <T
+                ns="priorities"
+                k="priorityRuleReview.toOnPort"
+                values={{ label: sourceLabel(source), value: c.l4.toUpperCase(), remote: c.remote, rport: c.rport }}
+              />
             </h3>
             <p className="text-xs text-muted-foreground">
-              Snapshot · {new Date(draft.at).toLocaleTimeString()} · {c.owner} · {c.l3 === 'ipv6' ? 'IPv6' : 'IPv4'}
+              <T
+                ns="priorities"
+                k="priorityRuleReview.snapshot"
+                values={{
+                  value: new Date(draft.at).toLocaleTimeString(formatLocale()),
+                  owner: c.owner,
+                  value2: c.l3 === 'ipv6' ? 'IPv6' : 'IPv4',
+                }}
+              />
             </p>
             <p>
-              {draft.priority !== undefined ? 'Apply ' + title(draft.priority) : 'Choose a priority'} for{' '}
-              {draft.match.matchDscp === 0 ? 'unmarked ' : ''}traffic from this device to{' '}
-              {scope === 'host' ? 'this server only' : scope === 'any' ? 'any server' : draft.match.subnet}
-              {scope === 'host' || draft.match.ports === '' ? '' : ' on port ' + draft.match.ports}.
+              <T
+                ns="priorities"
+                k="priorityRuleReview.forTrafficFromThisDeviceTo"
+                values={{
+                  value:
+                    draft.priority !== undefined
+                      ? tx('priorities', 'priorityRuleReview.applyPriority', { priority: priorityLabel(draft.priority) })
+                      : tx('priorities', 'priorityRuleReview.chooseAPriority'),
+                  value2: draft.match.matchDscp === 0 ? tx('priorities', 'priorityRuleReview.unmarked') : '',
+                  value3:
+                    scope === 'host'
+                      ? tx('priorities', 'priorityRuleReview.thisServerOnly')
+                      : scope === 'any'
+                        ? tx('priorities', 'priorityRuleReview.anyServer2')
+                        : draft.match.subnet,
+                  value4:
+                    scope === 'host' || draft.match.ports === ''
+                      ? ''
+                      : tx('priorities', 'priorityRuleReview.onPort') + draft.match.ports,
+                }}
+              />
             </p>
           </section>
           <div className="[&_[role=radio]]:gap-0.5 [&_[role=radio]]:px-3 [&_[role=radio]]:py-2.5 [&>[role=radiogroup]]:gap-2">
             <ChoiceCards<Priority | ''>
-              label="Choose a priority"
+              label={tx('priorities', 'priorityRuleReview.chooseAPriority')}
               value={draft.priority ?? ''}
               columns={2}
               options={priorities.map((key) => ({
                 value: key,
-                label: title(key),
+                label: priorityLabel(key),
                 hint:
                   key !== 'gaming' || draft.match.protocol === 'udp'
                     ? guidance[key]
                     : c.l4 === 'udp'
-                      ? 'Needs UDP. Set the protocol back to UDP under Adjust match.'
-                      : 'Needs UDP. This is a TCP connection.',
+                      ? tx('priorities', 'priorityRuleReview.needsUDPSetTheProtocolBackTo')
+                      : tx('priorities', 'priorityRuleReview.needsUDPThisIsATCPConnection'),
                 disabled: key === 'gaming' && draft.match.protocol !== 'udp',
               }))}
               onChange={(priority) => {
@@ -260,25 +311,38 @@ export const RuleReview = memo(function RuleReview({
           </div>
           {c.rport === 443 && (
             <p className="text-xs text-warning">
-              Shared port · {c.l4 === 'udp' ? 'QUIC' : 'encrypted web traffic'} from other apps may match too.
+              <T
+                ns="priorities"
+                k="priorityRuleReview.sharedPortFromOtherAppsMayMatch"
+                values={{ value: c.l4 === 'udp' ? 'QUIC' : tx('priorities', 'priorityFinder.encryptedWebTraffic') }}
+              />
             </p>
           )}
           <p className="text-xs">
             {scope === 'any'
-              ? 'Other apps and servers on this port can match.' + (mac ? ' This includes both IPv4 and IPv6.' : '')
+              ? tx('priorities', 'priorityRuleReview.otherAppsAndServersOnThisPort') +
+                (mac ? tx('priorities', 'priorityRuleReview.thisIncludesBothIPv4AndIPv6') : '')
               : scope === 'host'
-                ? 'A new server address needs a new rule.'
-                : 'Servers in ' + draft.match.subnet + ' are included.'}
+                ? tx('priorities', 'priorityRuleReview.aNewServerAddressNeedsANew')
+                : tx('priorities', 'priorityRuleReview.serversIn') +
+                  draft.match.subnet +
+                  tx('priorities', 'priorityRuleReview.areIncluded')}
           </p>
           <details>
-            <summary className="cursor-pointer py-2 font-medium hover:text-primary">Adjust match</summary>
+            <summary className="cursor-pointer py-2 font-medium hover:text-primary">
+              {tx('priorities', 'priorityRuleReview.adjustMatch')}
+            </summary>
             <div className="grid gap-3 py-2 sm:grid-cols-2 [&>button]:sm:col-span-2 [&>p]:sm:col-span-2">
               {/* the rule row's own fields, filled in from the connection */}
               <TrafficFields service={service} change={adjust} idPrefix={id + '-match'} />
               <ExistingMark explicit service={service} change={adjust} />
               <p className="text-xs text-muted-foreground">
-                Blank fields match anything.
-                {c.lport !== null && <> Leave client port {c.lport} blank unless the app always uses it.</>}
+                {tx('priorities', 'priorityRuleReview.blankFieldsMatchAnything')}
+                {c.lport !== null && (
+                  <>
+                    <T ns="priorities" k="priorityRuleReview.leaveClientPortBlankUnlessTheApp" values={{ lport: c.lport }} />
+                  </>
+                )}
               </p>
               {!evaluate(draft.match, matchOf(c)) && (
                 <Button
@@ -289,12 +353,12 @@ export const RuleReview = memo(function RuleReview({
                     edit({ match: matchOf(c) });
                   }}
                 >
-                  Reset to this connection
+                  {tx('priorities', 'priorityRuleReview.resetToThisConnection')}
                 </Button>
               )}
               {alternatives.length > 0 && (
                 <>
-                  <p className="text-xs">These preset services match the endpoint. A port alone can’t identify the app.</p>
+                  <p className="text-xs">{tx('priorities', 'priorityRuleReview.thesePresetServicesMatchTheEndpointA')}</p>
                   {alternatives.map(({ preset: item }) => (
                     <Button
                       type="button"
@@ -307,22 +371,25 @@ export const RuleReview = memo(function RuleReview({
                         update({ source, proposed: draft, preset: item });
                       }}
                     >
-                      Review {item.name}
-                      {descriptionFor(item) ? '' : ' (personal)'} instead
+                      <T
+                        ns="priorities"
+                        k="priorityRuleReview.reviewInstead"
+                        values={{
+                          name: descriptionFor(item)?.name ?? item.name,
+                          value: descriptionFor(item) ? '' : tx('priorities', 'priorityFinder.personal'),
+                        }}
+                      />
                     </Button>
                   ))}
                 </>
               )}
               {draft.priority === 'normal' && (
-                <p className="text-xs">
-                  Unmarked only keeps these packets Normal before detection. Choosing an existing mark clears it to Normal
-                  instead.
-                </p>
+                <p className="text-xs">{tx('priorities', 'priorityRuleReview.unmarkedOnlyKeepsThesePacketsNormalBefore')}</p>
               )}
             </div>
           </details>
           <label htmlFor={id} className="grid gap-1">
-            Rule name
+            {tx('priorities', 'priorityRuleReview.ruleName')}
             <Input
               id={id}
               value={draft.name}
@@ -337,10 +404,10 @@ export const RuleReview = memo(function RuleReview({
       {preset && (
         <div className="grid gap-2">
           <h3 className="font-semibold">
-            {preset.name} · {source.label}
+            {descriptionFor(preset)?.name ?? preset.name} · {sourceLabel(source)}
           </h3>
           <Accuracy item={preset} />
-          <p>The preset’s full service ranges can match other servers too.</p>
+          <p>{tx('priorities', 'priorityRuleReview.thePresetsFullServiceRangesCanMatch')}</p>
           {draft && (
             <Button
               variant="link"
@@ -350,18 +417,22 @@ export const RuleReview = memo(function RuleReview({
                 edit({});
               }}
             >
-              Return to this connection
+              {tx('priorities', 'priorityRuleReview.returnToThisConnection')}
             </Button>
           )}
         </div>
       )}
       <section className="grid gap-1 border-t pt-3">
-        <h3 className="font-semibold">What this will match</h3>
+        <h3 className="font-semibold">{tx('priorities', 'priorityRuleReview.whatThisWillMatch')}</h3>
         <p>
-          Source · <span className="font-mono text-xs">{source.key}</span>
+          {tx('priorities', 'priorityRuleReview.source')} <span className="font-mono text-xs">{source.key}</span>
         </p>
-        {!mac && <p className="text-xs text-warning">This rule follows the IP address, even if another device takes it.</p>}
-        {c && <p className="text-xs text-muted-foreground">This connection’s original mark is unknown.</p>}
+        {!mac && <p className="text-xs text-warning">{tx('priorities', 'priorityRuleReview.thisRuleFollowsTheIPAddressEven')}</p>}
+        {c && (
+          <p className="text-xs text-muted-foreground">
+            {tx('priorities', 'priorityRuleReview.thisConnectionsOriginalMarkIsUnknown')}
+          </p>
+        )}
         {ambiguous && (
           <label className="flex gap-2 py-2 font-medium">
             <input
@@ -371,15 +442,13 @@ export const RuleReview = memo(function RuleReview({
                 confirmIp(e.target.checked);
               }}
             />
-            More than one device uses this address. I’ve verified the exact source IP.
+            {tx('priorities', 'priorityRuleReview.moreThanOneDeviceUsesThisAddress')}
           </label>
         )}
-        {stalePreset && (
-          <p role="alert">The device linked to this address changed. Choose the current device before using this preset.</p>
-        )}
+        {stalePreset && <p role="alert">{tx('priorities', 'priorityRuleReview.theDeviceLinkedToThisAddressChanged')}</p>}
         {changed && (
           <div>
-            <p role="alert">The device linked to this address changed. Review the source before adding.</p>
+            <p role="alert">{tx('priorities', 'priorityRuleReview.theDeviceLinkedToThisAddressChanged2')}</p>
             <Button
               type="button"
               variant="link"
@@ -399,7 +468,11 @@ export const RuleReview = memo(function RuleReview({
                   });
               }}
             >
-              Use current owner · {current.label} · {current.key}
+              <T
+                ns="priorities"
+                k="priorityRuleReview.useCurrentOwner"
+                values={{ label: sourceLabel(current), key: current.key }}
+              />
             </Button>
           </div>
         )}
@@ -410,32 +483,47 @@ export const RuleReview = memo(function RuleReview({
         </div>
         {rules.length > 0 && rows.length > 0 && (
           <p className="text-xs">
-            Possible scope · {count} of {rows.length} sampled connections. Marks, earlier rules and forwarding can narrow this.
+            <T
+              ns="priorities"
+              k="priorityRuleReview.possibleScopeOfSampledConnectionsMarksEarlier"
+              values={{ count, length: rows.length }}
+            />
           </p>
         )}
         <p className="text-xs">
-          {rules.some((r) => r.preset !== true) ? 'Explicit rules run first, including on eligible guests. ' : ''}
-          {rules.some((r) => r.preset === true) ? 'Gaming presets run on the main LAN after explicit rules and trust. ' : ''}
-          {skipped === 'unknown' ? 'VPN or routing policy may skip this device. ' : ''}Access and speed limits stay in place.
+          <T
+            ns="priorities"
+            k="priorityRuleReview.accessAndSpeedLimitsStayInPlace"
+            values={{
+              value: rules.some((r) => r.preset !== true)
+                ? tx('priorities', 'priorityRuleReview.explicitRulesRunFirstIncludingOnEligible')
+                : '',
+              value2: rules.some((r) => r.preset === true)
+                ? tx('priorities', 'priorityRuleReview.gamingPresetsRunOnTheMainLAN')
+                : '',
+              value3: skipped === 'unknown' ? tx('priorities', 'priorityRuleReview.vPNOrRoutingPolicyMaySkipThis') : '',
+            }}
+          />
         </p>
         {guest && review.preset?.services.some((service) => service.preset === true) === true && (
-          <p className="text-xs">
-            This is a guest or VLAN network, where gaming presets don’t run. We’ll add explicit rules for unmarked traffic.
-          </p>
+          <p className="text-xs">{tx('priorities', 'priorityRuleReview.thisIsAGuestOrVLANNetwork')}</p>
         )}
         {marksIgnored && rules.some((r) => r.preset !== true && r.matchDscp === 0) && (
           <p className="text-xs">
-            Marked packets miss this rule. The router clears their marks afterwards, so they go out as Normal.
-            {draft ? ' To include them, choose Any marking under Adjust match.' : ''}
+            <T
+              ns="priorities"
+              k="priorityRuleReview.markedPacketsMissThisRuleTheRouter"
+              values={{ value: draft ? tx('priorities', 'priorityRuleReview.toIncludeThemChooseAnyMarkingUnder') : '' }}
+            />
           </p>
         )}
-        {skipped === 'skipped' && (
-          <Note tone="warning" icon={<TriangleAlertIcon />} title="A routing policy skips this device">
-            You can add this rule, but it won’t match while the policy names this device, even for direct traffic. Check{' '}
-            <Link className="link" {...pageLink('vpn-client')}>
-              Send through a VPN
-            </Link>
-            .
+        {skipped !== undefined && skipped !== 'unknown' && (
+          <Note
+            tone="warning"
+            icon={<TriangleAlertIcon />}
+            title={tx('priorities', 'priorityFinder.aRoutingPolicySkipsThisDevice')}
+          >
+            {tx('priorities', 'priorityRuleReview.youCanAddThisRuleButIt')} <PolicyLink page={skipped} />.
           </Note>
         )}
         {needsOverride && (
@@ -447,7 +535,7 @@ export const RuleReview = memo(function RuleReview({
                 confirm(e.target.checked);
               }}
             />
-            Replace existing marks on matching traffic
+            {tx('priorities', 'priorityRuleReview.replaceExistingMarksOnMatchingTraffic')}
           </label>
         )}
       </section>
@@ -455,11 +543,12 @@ export const RuleReview = memo(function RuleReview({
         <section className="grid justify-items-start gap-2">
           <p className="font-medium">
             {order.duplicate >= 0
-              ? 'Existing copy'
+              ? tx('priorities', 'priorityRuleReview.existingCopy')
               : order.earlier !== undefined
-                ? 'Covered by'
-                : 'Same match with a different priority'}{' '}
-            · draft rule #{previous + 1} {values.rules[previous]?.enabled === false ? '(disabled)' : ''}
+                ? tx('priorities', 'priorityRuleReview.coveredBy')
+                : tx('priorities', 'priorityRuleReview.sameMatchWithADifferentPriority')}{' '}
+            {tx('priorities', 'priorityRuleReview.draftRule')}
+            {previous + 1} {values.rules[previous]?.enabled === false ? tx('priorities', 'priorityRuleReview.disabled') : ''}
           </p>
           <Button
             type="button"
@@ -468,7 +557,7 @@ export const RuleReview = memo(function RuleReview({
               earlier(previous);
             }}
           >
-            Review earlier rule
+            {tx('priorities', 'priorityRuleReview.reviewEarlierRule')}
           </Button>
           {order.before && order.duplicate < 0 && (
             <label className="flex gap-2">
@@ -479,18 +568,25 @@ export const RuleReview = memo(function RuleReview({
                   place(e.target.checked);
                 }}
               />
-              Place before it. The new rule takes precedence.
+              {tx('priorities', 'priorityRuleReview.placeBeforeItTheNewRuleTakes')}
             </label>
           )}
         </section>
       )}
       <p className="text-xs text-muted-foreground">
-        Preset exports include names, server prefixes and ports. Avoid personal details.
+        {tx('priorities', 'priorityRuleReview.presetExportsIncludeNamesServerPrefixesAnd')}
       </p>
       {!values.custom && resumed > 0 && (
         <p>
-          Saving will resume {resumed} enabled {resumed === 1 ? 'rule' : 'rules'}. Automatic stays{' '}
-          {values.automatic ? 'on' : 'off'}.
+          <T
+            ns="priorities"
+            k="priorityRuleReview.savingWillResumeEnabledAutomaticStays"
+            values={{
+              resumed,
+              value: tx('priorities', 'presetDialog.ruleWord', { count: resumed }),
+              value2: values.automatic ? tx('priorities', 'priorityRuleReview.on') : tx('priorities', 'priorityRuleReview.off'),
+            }}
+          />
         </p>
       )}
       {problem !== undefined && (draft?.priority !== undefined || preset !== undefined || unavailable !== undefined) && (
@@ -499,7 +595,7 @@ export const RuleReview = memo(function RuleReview({
         </p>
       )}
       <div className="grid justify-items-start gap-2">
-        <p className="text-xs">Only Save &amp; apply changes the router.</p>
+        <p className="text-xs">{tx('priorities', 'priorityRuleReview.onlySaveApplyChangesTheRouter')}</p>
         <Button
           type="button"
           disabled={!canAdd}
@@ -510,7 +606,9 @@ export const RuleReview = memo(function RuleReview({
             if (checked.error === undefined && checked.rules.length > 0 && next.success) add(checked.rules, position);
           }}
         >
-          {values.custom ? 'Add to draft' : 'Turn on custom rules and add'}
+          {values.custom
+            ? tx('priorities', 'priorityRuleReview.addToDraft')
+            : tx('priorities', 'presetDialog.turnOnCustomRulesAndAdd')}
         </Button>
       </div>
     </>

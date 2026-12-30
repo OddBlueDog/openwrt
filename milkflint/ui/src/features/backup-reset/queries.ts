@@ -2,8 +2,7 @@
 // restart or factory reset after which the page waits for the router and
 // reloads.
 import { useMutation, type UseMutationResult } from '@tanstack/react-query';
-import { reboot } from '@/lib/api/system';
-import { factoryReset, saveBackup, waitForRouterAndReload } from './api';
+import { askToRestart, saveBackup, waitForRouterAndReload } from './api';
 
 /** Save the settings to a file in the browser's downloads. */
 export function useSaveBackup(): UseMutationResult<void, Error, void> {
@@ -14,11 +13,7 @@ export function useSaveBackup(): UseMutationResult<void, Error, void> {
 export function useRestart(): UseMutationResult<never, Error, 'restart' | 'reset'> {
   return useMutation({
     mutationFn: async (what: 'restart' | 'reset') => {
-      try {
-        await (what === 'restart' ? reboot() : factoryReset());
-      } catch {
-        // the router may drop the connection while answering
-      }
+      await askToRestart(what);
       return waitForRouterAndReload();
     },
   });

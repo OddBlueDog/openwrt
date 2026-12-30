@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the Smart Queue page shows on its surface, from the form and the live
 // figures, kept apart from the drawing so it can be tested: what's folded
 // under More settings and not at its usual value, whether the connection
@@ -15,6 +16,7 @@ import {
   type SqmForm,
 } from './model';
 import { RWND_AUTO } from './rtt';
+import { SENSITIVITIES } from './varying';
 
 /**
  * Whether the page should ask for the connection type instead of showing
@@ -40,15 +42,15 @@ function gapSentence(gap: LinkGap, near: LinkNear, device: string): string {
     case 'overhead': {
       const wanted = presetOverhead(preset, device);
       return isPppoeDevice(device)
-        ? `The overhead is ${near.overhead} bytes; for a PPPoE connection like yours this page would set ${wanted}.`
-        : `The overhead is ${near.overhead} bytes, the figure for PPPoE; for this connection this page would set ${wanted}.`;
+        ? tx('sqm', 'surface.theOverheadIsBytesForAPPPoE', { overhead: near.overhead, wanted })
+        : tx('sqm', 'surface.theOverheadIsBytesTheFigureFor', { overhead: near.overhead, wanted });
     }
     case 'mpu':
-      return `No smallest packet size is set; this page would set ${preset.mpu ?? '0'} bytes.`;
+      return tx('sqm', 'surface.noSmallestPacketSizeIsSetThis', { value: preset.mpu ?? '0' });
     case 'ptm':
-      return 'PTM isn’t set; this page would set it.';
+      return tx('sqm', 'surface.pTMIsntSetThisPageWouldSet');
     case 'mechanism':
-      return 'It uses tc’s size table (set in LuCI); this page would use CAKE’s own.';
+      return tx('sqm', 'surface.itUsesTcsSizeTableSetIn');
   }
 }
 
@@ -60,15 +62,17 @@ function gapSentence(gap: LinkGap, near: LinkNear, device: string): string {
 export function linkNearText(near: LinkNear, device: string): string {
   const label = linkPresets[near.preset].label;
   return [
-    `Custom settings, close to ${label}.`,
+    tx('sqm', 'surface.customSettingsCloseTo', { label }),
     ...near.gaps.map((g) => gapSentence(g, near, device)),
-    `If that’s what you want, leave it. To use this page’s values, choose ${label} again and save.`,
+    tx('sqm', 'surface.ifThatsWhatYouWantLeaveIt', { label }),
   ].join(' ');
 }
 
 /** The Connection type's item for link options that are no preset's */
 export function customLinkLabel(near: LinkMatch['near']): string {
-  return near === undefined ? 'Custom: see Advanced' : `Custom (close to ${linkPresets[near.preset].label})`;
+  return near === undefined
+    ? tx('sqm', 'link.option.custom')
+    : tx('sqm', 'surface.customCloseTo', { value: linkPresets[near.preset].label });
 }
 
 /**
@@ -77,15 +81,24 @@ export function customLinkLabel(near: LinkMatch['near']): string {
  */
 export function moreSummary(form: SqmForm, data: SqmData): string[] {
   const out: string[] = [];
-  if (form.latency === 'low') out.push('Low latency target');
-  else if (form.latency === 'custom') out.push('Custom latency target');
-  if (data.priorities.on) out.push('Sorted by Traffic priorities');
-  else if (form.prioritise) out.push('Sorted by traffic type');
-  if (data.wanDevice !== undefined && form.device !== data.wanDevice) out.push(`Shapes ${form.device}`);
+  if (form.latency === 'low') out.push(tx('sqm', 'more.lowLatency'));
+  else if (form.latency === 'custom') out.push(tx('sqm', 'more.customLatency'));
+  if (data.priorities.on) out.push(tx('sqm', 'surface.sortedByTrafficPriorities'));
+  else if (form.prioritise) out.push(tx('sqm', 'surface.sortedByTrafficType'));
+  if (data.wanDevice !== undefined && form.device !== data.wanDevice) out.push(tx('sqm', 'more.shapes', { device: form.device }));
   // the round trips: the setting that uses the measurement says it's on
   if (form.rttTrack) {
-    if (form.rwndClamp === '') out.push('Round trips measured');
-    else out.push(`Downloads held to their share${form.rwndClamp === RWND_AUTO ? '' : ` (${form.rwndClamp} ms)`}`);
+    if (form.rwndClamp === '') out.push(tx('sqm', 'surface.roundTripsMeasured'));
+    else
+      out.push(
+        tx('sqm', 'surface.downloadsHeldToTheirShare', {
+          value: form.rwndClamp === RWND_AUTO ? '' : tx('sqm', 'surface.ms', { rwndClamp: form.rwndClamp }),
+        }),
+      );
+  }
+  if (form.speedMode === 'varying') {
+    if (!SENSITIVITIES.some((s) => s.ms === form.delayMs)) out.push(tx('sqm', 'varying.delayOf', { ms: form.delayMs }));
+    if (form.reflectors.trim() !== '') out.push(tx('sqm', 'varying.ownServers'));
   }
   return out;
 }
@@ -98,12 +111,12 @@ export function moreSummary(form: SqmForm, data: SqmData): string[] {
  * both a download and an upload CAKE there.
  */
 export function rttIdle(form: SqmForm, data: SqmData): string | undefined {
-  if (!form.enabled) return 'Needs Smart Queue on: it measures at Smart Queue’s queues.';
+  if (!form.enabled) return tx('sqm', 'surface.needsSmartQueueOnItMeasuresAt');
   const wan = data.rttWan;
   if (wan === undefined || wan.devices.includes(form.device)) return undefined;
   if (wan.pppoePorts.includes(form.device))
-    return `Needs Smart Queue on the PPPoE session’s own device${data.pppoe === undefined ? '' : `, ${data.pppoe}`} (Interface, above): on the port under it, CAKE can’t read the connections.`;
-  return `Needs Smart Queue on your internet connection (Interface, above): ${form.device} isn’t one of its devices.`;
+    return tx('sqm', 'surface.needsSmartQueueOnThePPPoESessions', { value: data.pppoe === undefined ? '' : `, ${data.pppoe}` });
+  return tx('sqm', 'surface.needsSmartQueueOnYourInternetConnection', { device: form.device });
 }
 
 /** cake_mq's sub-queue number, from its parent (1:3 is 3); 0 for a plain CAKE */

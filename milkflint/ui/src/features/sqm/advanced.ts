@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Smart Queue's advanced settings: what sqm-scripts and CAKE take for the
 // internet port's queue, as LuCI has them, in one sheet. Each direction's
 // CAKE keywords (sqm's iqdisc_opts for the download, eqdisc_opts for the
@@ -13,12 +14,13 @@
 // the download while squash_dscp is on (its default). The opts come last.
 // The fq_codel-only options (limits, targets, ECN) don't apply to CAKE.
 //
-// The sheet's experimental download settings are sch_cake's and ifb's module
-// parameters, saved in milkflint.cake (./cake-extras.ts): they change no sqm
-// option, and take effect without a restart.
+// The sheet's experimental download setting is sch_cake's module parameter,
+// saved in milkflint.cake (./cake-extras.ts): it changes no sqm option, and
+// takes effect without a restart.
 import { z } from 'zod';
 import { bool, type Change, type Section, sectionChanges, str } from '@/lib/api/uci';
-import { cakeExtrasOf, cakeExtrasOptions, SPARSE_AHEAD_MAX } from './cake-extras';
+import { type Priority, savedPriority } from '@/lib/steering-priority';
+import { cakeExtrasOf, cakeExtrasOptions, CAKE_EXTRA_MAX, isCakeExtra } from './cake-extras';
 import { takesWhole, type Whole, wholeOf, wholeValue, words } from './gso';
 import { type LinkPresetDef, presetOverhead } from './model';
 import { type MultiQueue, multiQueueOf, multiQueueValue, usesMultiQueue } from './multi-queue';
@@ -68,7 +70,7 @@ const directionFields = z.object({
   nat: z.custom<'' | 'nat' | 'nonat'>(),
   /** '': the default (the download's follows squash_dscp, the upload's doesn't wash) */
   wash: z.custom<'' | 'wash' | 'nowash'>(),
-  /** '': CAKE's egress mode; the download's queue wants ingress */
+  /** '': CAKE's egress mode; ingress counts the download's drops towards the speed */
   ingress: z.custom<'' | 'ingress' | 'egress'>(),
   ackFilter: z.custom<'' | 'ack-filter' | 'ack-filter-aggressive' | 'no-ack-filter'>(),
   /** '': CAKE's (split) */
@@ -93,11 +95,11 @@ const advancedFields = z.object({
   whole: z.custom<Whole>(),
   /** multi-queue CAKE for the download (./multi-queue.ts): sqm's use_mq and milkflint.cake.multi_queue */
   multiQueue: z.custom<MultiQueue>(),
-  /** experimental: CAKE drops one packet of a group it takes whole (milkflint.cake.drop_one_segment, ./cake-extras.ts) */
-  dropOneSegment: z.boolean(),
   /** experimental: how far ahead of the shaper a new flow's packet may go, µs; '' off (milkflint.cake.sparse_ahead) */
   sparseAhead: z.string(),
-  /** experimental: ifb hands the download back straight from CAKE's dequeue (milkflint.cake.ifb_direct) */
+  /** how late the shaper may send, so that packets leave together, µs; '' 0 (milkflint.cake.wake_slack) */
+  wakeSlack: z.string(),
+  /** ifb hands a shaped download back straight from CAKE's dequeue (milkflint.cake.ifb_direct, "0" off) */
   ifbDirect: z.boolean(),
   script: z.string(),
   /** squash_dscp: the download's CAKE clears DSCP marks (sqm's default) */
@@ -143,6 +145,8 @@ export interface AdvancedData {
   dscpRestore: boolean;
   /** the internet connection is PPPoE: Automatic multi-queue's threshold is its (./multi-queue.ts) */
   pppoe: boolean;
+  /** Performance Tuning's priority: Automatic's thresholds go with it (@/lib/steering-priority) */
+  priority: Priority;
 }
 
 interface Item {
@@ -246,6 +250,7 @@ export function advancedData(queue: Section, milkflint: Section[], pppoe: boolea
   const iq = str(queue, 'iqdisc_opts');
   const mqEgress = str(queue, 'use_mq_egress');
   const cake = milkflint.find((s) => s['.name'] === 'cake');
+  const priority = savedPriority(milkflint);
   return {
     form: {
       down: directionOf(iq),
@@ -257,9 +262,10 @@ export function advancedData(queue: Section, milkflint: Section[], pppoe: boolea
         ),
         iq,
         downloadKbit,
+        priority,
       ),
-      multiQueue: multiQueueOf(str(cake, 'multi_queue'), bool(queue, 'use_mq'), downloadKbit, pppoe),
-      ...cakeExtrasOf(str(cake, 'drop_one_segment'), str(cake, 'sparse_ahead'), str(cake, 'ifb_direct')),
+      multiQueue: multiQueueOf(str(cake, 'multi_queue'), bool(queue, 'use_mq'), downloadKbit, pppoe, priority),
+      ...cakeExtrasOf(str(cake, 'sparse_ahead'), str(cake, 'wake_slack'), str(cake, 'ifb_direct')),
       script: str(queue, 'script') ?? '',
       squashDscp: str(queue, 'squash_dscp') !== '0',
       squashIngress: str(queue, 'squash_ingress') !== '0',
@@ -282,6 +288,7 @@ export function advancedData(queue: Section, milkflint: Section[], pppoe: boolea
     useMq: bool(queue, 'use_mq'),
     dscpRestore: str(cake, 'dscp_restore') === '1',
     pppoe,
+    priority,
   };
 }
 
@@ -307,7 +314,7 @@ export type AdvancedErrors = Partial<Record<string, string>>;
 
 /** Whether the download runs multi-queue CAKE with these settings. */
 export function downloadMq(f: AdvancedForm, data: AdvancedData): boolean {
-  return usesMultiQueue(data.downloadKbit, f.multiQueue, data.pppoe);
+  return usesMultiQueue(data.downloadKbit, f.multiQueue, data.pppoe, data.priority);
 }
 
 const TIME = /^\d+(?:\.\d+)?(?:us|ms|s)$/;
@@ -321,30 +328,31 @@ export function advancedFormSchema(data: AdvancedData): z.ZodType<AdvancedForm, 
   return advancedFields.superRefine((f, ctx) => {
     const e: AdvancedErrors = {};
     // the kernel refuses it with multi-queue CAKE, and the download then goes unshaped
-    if (f.down.autorate && downloadMq(f, data))
-      e['down.autorate'] = 'Not with multi-queue CAKE, which can’t: turn Multi-queue off first.';
+    if (f.down.autorate && downloadMq(f, data)) e['down.autorate'] = tx('sqm', 'advanced.error.autorate');
     for (const dir of ['down', 'up'] as const) {
       const d = f[dir];
       if (d.rtt !== '' && !(RTT_PRESETS as readonly string[]).includes(d.rtt) && !TIME.test(d.rtt))
-        e[`${dir}.rtt`] = 'A time such as 50ms, 1s or 500us.';
-      if (d.memlimit !== '' && !SIZE.test(d.memlimit)) e[`${dir}.memlimit`] = 'Bytes, or with a unit: 4mb, 512kb.';
-      if (d.fwmark !== '' && !MARK.test(d.fwmark)) e[`${dir}.fwmark`] = 'A mask such as 0xff.';
+        e[`${dir}.rtt`] = tx('sqm', 'advanced.error.rtt');
+      if (d.memlimit !== '' && !SIZE.test(d.memlimit)) e[`${dir}.memlimit`] = tx('sqm', 'advanced.error.memlimit');
+      if (d.fwmark !== '' && !MARK.test(d.fwmark)) e[`${dir}.fwmark`] = tx('sqm', 'advanced.error.fwmark');
       const extra = words(d.extra);
       const taken = extra.find((w) => groupOf(w) !== undefined || SQM_OWN.has(w));
       const last = extra.at(-1);
       if (taken !== undefined)
-        e[`${dir}.extra`] = SQM_OWN.has(taken) ? `sqm sets ${taken} itself.` : `${taken} has its own setting above.`;
-      else if (last !== undefined && TAKES_VALUE.has(last)) e[`${dir}.extra`] = `${last} needs a value after it.`;
-      else if (extra.some((w) => !/^[\w.:-]+$/.test(w)))
-        e[`${dir}.extra`] = 'CAKE keywords only: letters, digits, dots, colons and dashes.';
+        e[`${dir}.extra`] = SQM_OWN.has(taken)
+          ? tx('sqm', 'advanced.sqmSetsItself', { taken })
+          : tx('sqm', 'advanced.hasItsOwnSettingAbove', { taken });
+      else if (last !== undefined && TAKES_VALUE.has(last))
+        e[`${dir}.extra`] = tx('sqm', 'advanced.needsAValueAfterIt', { last });
+      else if (extra.some((w) => !/^[\w.:-]+$/.test(w))) e[`${dir}.extra`] = tx('sqm', 'advanced.error.keywords');
     }
-    if (!int(f.overhead, -64, 256)) e['overhead'] = 'Bytes, -64 to 256.';
-    if (f.mpu !== '' && !int(f.mpu, 0, 256)) e['mpu'] = 'Bytes, 0 to 256.';
-    if (f.mtu !== '' && !int(f.mtu, 0, 65535)) e['mtu'] = 'Bytes, up to 65535.';
-    if (f.tsize !== '' && !int(f.tsize, 1, 65535)) e['tsize'] = 'Entries, 1 to 65535.';
-    // as cake-shaper takes it (anything else it ignores, and runs with it off), written as typed: no leading 0
-    if (f.sparseAhead !== '' && !(/^[1-9]\d{0,3}$/.test(f.sparseAhead) && Number(f.sparseAhead) <= SPARSE_AHEAD_MAX))
-      e['sparseAhead'] = `Microseconds, 1 to ${String(SPARSE_AHEAD_MAX)}.`;
+    if (!int(f.overhead, -64, 256)) e['overhead'] = tx('sqm', 'advanced.error.overhead');
+    if (f.mpu !== '' && !int(f.mpu, 0, 256)) e['mpu'] = tx('sqm', 'advanced.error.mpu');
+    if (f.mtu !== '' && !int(f.mtu, 0, 65535)) e['mtu'] = tx('sqm', 'advanced.error.mtu');
+    if (f.tsize !== '' && !int(f.tsize, 1, 65535)) e['tsize'] = tx('sqm', 'advanced.error.tsize');
+    // as cake-shaper takes them: anything else it ignores, and runs with 0
+    for (const key of ['sparseAhead', 'wakeSlack'] as const)
+      if (!isCakeExtra(f[key])) e[key] = tx('sqm', 'advanced.microseconds1To', { SPARSE_AHEAD_MAX: String(CAKE_EXTRA_MAX) });
     for (const [name, message] of Object.entries(e)) {
       if (message !== undefined) ctx.addIssue({ code: 'custom', path: name.split('.'), message });
     }
@@ -354,7 +362,7 @@ export function advancedFormSchema(data: AdvancedData): z.ZodType<AdvancedForm, 
 /** A direction's settings as saved: the GRO choice sets the download's gso group, when CAKE doesn't already do what it gives. */
 function directionWith(f: AdvancedForm, data: AdvancedData, dir: Direction): DirectionForm {
   if (dir === 'up' || f.whole === data.form.whole) return f[dir];
-  const whole = takesWhole(data.downloadKbit, f.whole);
+  const whole = takesWhole(data.downloadKbit, f.whole, data.priority);
   return whole === (data.form.down.gso === 'no-split-gso') ? f.down : { ...f.down, gso: whole ? 'no-split-gso' : '' };
 }
 
@@ -412,12 +420,12 @@ export function advancedChanges(f: AdvancedForm, data: AdvancedData): Change[] {
   if (Object.keys(values).length > 0) changes.push({ op: 'set', config: 'sqm', section: data.section, values });
   if (unset.length > 0) changes.push({ op: 'unset', config: 'sqm', section: data.section, options: unset });
   if (f.whole !== was.whole) changes.push(...sectionChanges('milkflint', data.milkflint, 'gro', { whole: wholeValue(f.whole) }));
-  // milkflint.cake: the multi-queue choice and the experimental settings, each only when it changed
+  // milkflint.cake: the multi-queue choice, and sch_cake's and ifb's own settings, each only when it changed
   const extras = cakeExtrasOptions(f);
   const cake: Record<string, string | undefined> = {
     ...(f.multiQueue === was.multiQueue ? {} : { multi_queue: multiQueueValue(f.multiQueue) }),
-    ...(f.dropOneSegment === was.dropOneSegment ? {} : { drop_one_segment: extras.drop_one_segment }),
     ...(f.sparseAhead === was.sparseAhead ? {} : { sparse_ahead: extras.sparse_ahead }),
+    ...(f.wakeSlack === was.wakeSlack ? {} : { wake_slack: extras.wake_slack }),
     ...(f.ifbDirect === was.ifbDirect ? {} : { ifb_direct: extras.ifb_direct }),
   };
   if (Object.keys(cake).length > 0) changes.push(...sectionChanges('milkflint', data.milkflint, 'cake', cake));

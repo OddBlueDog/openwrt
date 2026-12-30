@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Lookups and blocked lookups over time, with their totals as the key: the
 // DNS pages' chart (AdGuard Home's figures, the DNS filter's), so the two
 // read alike.
@@ -62,13 +63,13 @@ export function LookupsChart({
           keyBeside && '@sm:shrink-0 @sm:flex-col @sm:flex-nowrap @sm:justify-center @sm:gap-1',
         )}
       >
-        <Key color={LOOKUPS} label="Lookups" value={total} />
-        <Key color={BLOCKED} label="Blocked" value={totalBlocked} />
+        <Key color={LOOKUPS} label={tx('components', 'lookupsChart.lookups')} value={total} />
+        <Key color={BLOCKED} label={tx('components', 'lookupsChart.blocked')} value={totalBlocked} />
       </dl>
       <TimeChart
         lines={[
-          { label: 'Lookups', color: LOOKUPS, points: lookups, area: true, dots },
-          { label: 'Blocked', color: BLOCKED, points: blocked, area: true, dots },
+          { label: tx('components', 'lookupsChart.lookups'), color: LOOKUPS, points: lookups, area: true, dots },
+          { label: tx('components', 'lookupsChart.blocked'), color: BLOCKED, points: blocked, area: true, dots },
         ]}
         from={from}
         to={to}

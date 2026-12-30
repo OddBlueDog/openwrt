@@ -1,10 +1,12 @@
-// One port's sheet: one network for a
+import { formatBitrate } from '@/lib/format';
+import { tx } from '@/i18n/core';
+// One port's editor: one network for a
 // device plugged in there, several networks on one cable (a trunk) for a
 // managed switch or access point, or nothing. A port set up in LuCI's own
 // way is shown as that, with the table to change it.
 import { CableIcon, CircleOffIcon, InfoIcon, NetworkIcon, TableIcon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
-import { EditorSheet } from '@/components/editor-sheet';
+import { EditorDialog } from '@/components/editor-sheet';
 import { explain } from '@/components/explain';
 import { Field } from '@/components/field';
 import { Note } from '@/components/note';
@@ -25,17 +27,34 @@ type Mode = 'access' | 'trunk' | 'off';
 const modes: ChoiceOption<Mode>[] = [
   {
     value: 'access',
-    label: 'One network',
-    hint: 'For a computer, a camera, a printer: it’s on the network you pick.',
+    get label(): string {
+      return tx('vlans', 'portSheet.oneNetwork');
+    },
+    get hint(): string {
+      return tx('vlans', 'portSheet.forAComputerACameraAPrinter');
+    },
     icon: CableIcon,
   },
   {
     value: 'trunk',
-    label: 'Several networks',
-    hint: 'A trunk, for a managed switch or access point: each network tagged with its VLAN ID, one untagged if you like.',
+    get label(): string {
+      return tx('vlans', 'portSheet.severalNetworks');
+    },
+    get hint(): string {
+      return tx('vlans', 'portSheet.aTrunkForAManagedSwitchOr');
+    },
     icon: NetworkIcon,
   },
-  { value: 'off', label: 'Not used', hint: 'Nothing on this port reaches any network.', icon: CircleOffIcon },
+  {
+    value: 'off',
+    get label(): string {
+      return tx('vlans', 'model.notUsed');
+    },
+    get hint(): string {
+      return tx('vlans', 'portSheet.nothingOnThisPortReachesAnyNetwork');
+    },
+    icon: CircleOffIcon,
+  },
 ];
 
 /** The networks a port can carry: every VLAN (each subnet has one, ports or not). */
@@ -68,7 +87,9 @@ export function PortSheet({
   const label = (key: string): string => {
     const o = options.find((x) => x.key === key);
     if (o === undefined) return key;
-    return o.vid === undefined ? `${o.label} (gets a VLAN)` : `${o.label} · VLAN ${o.vid}`;
+    return o.vid === undefined
+      ? tx('vlans', 'portSheet.getsAVLAN', { label: o.label })
+      : tx('vlans', 'portSheet.vLAN', { label: o.label, vid: o.vid });
   };
 
   /** the form with the port as `next` */
@@ -87,42 +108,45 @@ export function PortSheet({
   };
 
   return (
-    <EditorSheet
+    <EditorDialog
+      size="md"
+      edited={sheet.changes.length > 0}
       title={port.label}
       description={
         link?.up === true
-          ? `Connected${link.mbit === undefined ? '' : ` at ${link.mbit >= 1000 ? `${String(link.mbit / 1000)} Gbit/s` : `${String(link.mbit)} Mbit/s`}`}. Port ${port.device}.`
-          : `Nothing plugged in. Port ${port.device}.`
+          ? tx('vlans', 'portSheet.connectedPort', {
+              value: link.mbit === undefined ? '' : tx('vlans', 'portSheet.atSpeed', { rate: formatBitrate(link.mbit * 1e6) }),
+              device: port.device,
+            })
+          : tx('vlans', 'portSheet.nothingPluggedInPort', { device: port.device })
       }
       onClose={onClose}
       status={<SheetStatus sheet={sheet} />}
-      actions={<SheetActions sheet={sheet} save="Save" onClose={onClose} />}
+      actions={<SheetActions sheet={sheet} save={tx('common', 'save')} onClose={onClose} />}
     >
       <div className="flex flex-col gap-6 px-6 py-5">
         {taken !== undefined ? (
-          <Note tone="info" icon={<InfoIcon />} title={`Used by ${taken}`}>
-            <p>
-              It’s in a bridge of its own set up in LuCI (Network → Interfaces → Devices), and a port can be in one bridge only.
-              Take it out there to use it here.
-            </p>
+          <Note tone="info" icon={<InfoIcon />} title={tx('vlans', 'portPicker.usedBy', { taken })}>
+            <p>{tx('vlans', 'portSheet.itsInABridgeOfItsOwn')}</p>
           </Note>
         ) : mode === undefined ? (
-          <Note tone="info" icon={<TableIcon />} title="Set up in LuCI’s own way">
-            <p>
-              It takes untagged frames into more than one VLAN, or a tagged one as its primary: more than this sheet shows. The
-              table shows and changes each VLAN on it.
-            </p>
+          <Note tone="info" icon={<TableIcon />} title={tx('vlans', 'portSheet.setUpInLuCIsOwnWay')}>
+            <p>{tx('vlans', 'portSheet.itTakesUntaggedFramesIntoMoreThan')}</p>
             <Button variant="outline" size="sm" className="mt-2" onClick={onTable}>
-              <TableIcon /> Open the table
+              <TableIcon /> {tx('vlans', 'portSheet.openTheTable')}
             </Button>
           </Note>
         ) : (
-          <ChoiceCards label="What it carries" value={mode} options={modes} onChange={pick} />
+          <ChoiceCards label={tx('vlans', 'portSheet.whatItCarries')} value={mode} options={modes} columns={3} onChange={pick} />
         )}
 
         {taken === undefined && mode === 'access' && view.mode === 'access' && (
           <div className="divide-y border-t">
-            <Field id={`${port.device}-net`} label="Network" {...explain('Devices plugged in here are on this network.', [])}>
+            <Field
+              id={`${port.device}-net`}
+              label={tx('vlans', 'portSheet.network')}
+              {...explain(tx('vlans', 'portSheet.devicesPluggedInHereAreOnThis'), [])}
+            >
               <Select
                 value={view.vlan}
                 onValueChange={(vlan) => {
@@ -148,11 +172,8 @@ export function PortSheet({
           <div className="divide-y border-t">
             <Field
               id={`${port.device}-native`}
-              label="Untagged"
-              {...explain(
-                'Frames without a VLAN tag (a plain device on the switch, the access point’s own address) go to this network. None: they’re dropped.',
-                [],
-              )}
+              label={tx('vlans', 'bridge.untagged')}
+              {...explain(tx('vlans', 'portSheet.framesWithoutAVLANTagAPlain'), [])}
             >
               <Select
                 value={trunk.native ?? '-'}
@@ -165,7 +186,7 @@ export function PortSheet({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="-">None: tagged frames only</SelectItem>
+                  <SelectItem value="-">{tx('vlans', 'portSheet.noneTaggedFramesOnly')}</SelectItem>
                   {options.map((o) => (
                     <SelectItem key={o.key} value={o.key}>
                       {label(o.key)}
@@ -176,10 +197,10 @@ export function PortSheet({
             </Field>
             <Field
               id={`${port.device}-tagged`}
-              label="Tagged"
-              {...explain('Each one’s frames carry its VLAN ID: the switch or access point needs the same IDs set up.', [])}
+              label={tx('vlans', 'bridge.tagged')}
+              {...explain(tx('vlans', 'portSheet.eachOnesFramesCarryItsVLANID'), [])}
             >
-              <div className="flex flex-wrap gap-2" role="group" aria-label="Tagged networks">
+              <div className="flex flex-wrap gap-2" role="group" aria-label={tx('vlans', 'portSheet.taggedNetworks')}>
                 {options
                   .filter((o) => o.key !== trunk.native)
                   .map((o) => {
@@ -214,6 +235,6 @@ export function PortSheet({
 
         <SaveNote warnings={sheet.warnings} lockouts={sheet.lockouts} />
       </div>
-    </EditorSheet>
+    </EditorDialog>
   );
 }

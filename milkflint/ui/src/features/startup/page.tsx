@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 // Startup: LuCI's System → Startup. Services: every script in /etc/init.d
 // in start order, whether procd runs it now, whether it starts at boot (a
 // switch), and Start, Restart, Reload and Stop; stopping or turning off one
@@ -33,30 +36,76 @@ import { startupQueries, useRunInit, useSaveRcLocal } from './queries';
 
 type Tab = 'services' | 'local';
 const TABS: readonly { id: Tab; label: string }[] = [
-  { id: 'services', label: 'Services' },
-  { id: 'local', label: 'Local startup' },
+  {
+    id: 'services',
+    get label(): string {
+      return tx('startup', 'page.services');
+    },
+  },
+  {
+    id: 'local',
+    get label(): string {
+      return tx('startup', 'page.localStartup');
+    },
+  },
 ];
 
 const RUN: readonly { action: InitAction; label: string }[] = [
-  { action: 'start', label: 'Start' },
-  { action: 'restart', label: 'Restart' },
-  { action: 'reload', label: 'Reload' },
-  { action: 'stop', label: 'Stop' },
+  {
+    action: 'start',
+    get label(): string {
+      return tx('startup', 'page.start');
+    },
+  },
+  {
+    action: 'restart',
+    get label(): string {
+      return tx('startup', 'page.restart');
+    },
+  },
+  {
+    action: 'reload',
+    get label(): string {
+      return tx('common', 'reload');
+    },
+  },
+  {
+    action: 'stop',
+    get label(): string {
+      return tx('startup', 'page.stop');
+    },
+  },
 ];
 
 const done: Readonly<Record<InitAction, string>> = {
-  start: 'Started',
-  restart: 'Restarted',
-  reload: 'Reloaded',
-  stop: 'Stopped',
-  enable: 'Starts at boot:',
-  disable: 'Off at boot:',
+  get start(): string {
+    return tx('startup', 'page.started');
+  },
+  get restart(): string {
+    return tx('startup', 'page.restarted');
+  },
+  get reload(): string {
+    return tx('startup', 'page.reloaded');
+  },
+  get stop(): string {
+    return tx('startup', 'page.stopped');
+  },
+  get enable(): string {
+    return tx('startup', 'page.startsAtBoot');
+  },
+  get disable(): string {
+    return tx('startup', 'page.offAtBoot');
+  },
 };
 
 /** procd says whether it runs now only for the services it keeps running; the others run once. */
 function Now({ s }: { s: Service }): ReactElement {
-  if (s.running === true) return <Badge variant="success">Running</Badge>;
-  return <span className="text-xs text-muted-foreground">{s.running === false ? 'Not running' : 'Runs once'}</span>;
+  if (s.running === true) return <Badge variant="success">{tx('startup', 'page.running')}</Badge>;
+  return (
+    <span className="text-xs text-muted-foreground">
+      {s.running === false ? tx('startup', 'page.notRunning') : tx('startup', 'page.runsOnce')}
+    </span>
+  );
 }
 
 const orderOf = (s: Service): ReactElement => (
@@ -96,7 +145,7 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
         await mutateAsync({ name, action });
         onStatus({ phase: 'done', nothingChanged: false, title: `${done[action]} ${name}` });
       } catch (err) {
-        onStatus({ phase: 'failed', title: `Couldn’t ${action} ${name}`, message: errorMessage(err) });
+        onStatus({ phase: 'failed', title: tx('startup', 'page.couldntAction', { action, name }), message: errorMessage(err) });
       } finally {
         setPending(undefined);
       }
@@ -120,7 +169,7 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
         <Switch
           checked={s.enabled}
           disabled={busy}
-          aria-label={`${s.name} starts at boot`}
+          aria-label={tx('startup', 'page.startsAtBoot2', { name: s.name })}
           onCheckedChange={(on) => {
             ask({ name: s.name, action: on ? 'enable' : 'disable' });
           }}
@@ -151,11 +200,21 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
 
   const columns = useMemo(
     (): readonly Column<Service>[] => [
-      { label: 'Order', cell: orderOf, sort: (s) => s.start, title: 'Its place in the start order at boot', className: 'w-16' },
-      { label: 'Service', cell: (s) => <ServiceName s={s} />, sort: (s) => s.name },
-      { label: 'Now', cell: (s) => <Now s={s} />, sort: (s) => (s.running === undefined ? undefined : s.running ? 0 : 1) },
-      { label: 'At boot', cell: parts.boot, sort: (s) => (s.enabled ? 0 : 1) },
-      { label: 'Run', hidden: true, cell: parts.run, className: 'text-right' },
+      {
+        label: tx('startup', 'page.order'),
+        cell: orderOf,
+        sort: (s) => s.start,
+        title: tx('startup', 'page.itsPlaceInTheStartOrderAt'),
+        className: 'w-16',
+      },
+      { label: tx('startup', 'page.service'), cell: (s) => <ServiceName s={s} />, sort: (s) => s.name },
+      {
+        label: tx('startup', 'page.now'),
+        cell: (s) => <Now s={s} />,
+        sort: (s) => (s.running === undefined ? undefined : s.running ? 0 : 1),
+      },
+      { label: tx('startup', 'page.atBoot'), cell: parts.boot, sort: (s) => (s.enabled ? 0 : 1) },
+      { label: tx('startup', 'page.run'), hidden: true, cell: parts.run, className: 'text-right' },
     ],
     [parts],
   );
@@ -169,16 +228,16 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
   return (
     <Card className="pb-0">
       <CardHeading
-        title="Services"
-        description="What the router runs, from /etc/init.d. A switch changes what starts at the next boot; Start and Stop act now."
-        status={`${String(atBoot)} of ${String(all.length)} start at boot · ${String(running)} running now`}
+        title={tx('startup', 'page.services')}
+        description={tx('startup', 'page.whatTheRouterRunsFromEtcInit')}
+        status={tx('startup', 'page.serviceTotals', { atBoot, total: all.length, running })}
         action={
           <div className="relative">
             <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               type="search"
-              aria-label="Find a service"
-              placeholder="Find a service"
+              aria-label={tx('startup', 'page.findAService')}
+              placeholder={tx('startup', 'page.findAService')}
               className="h-8 w-48 pl-8"
               value={filter}
               onChange={(e) => {
@@ -189,11 +248,11 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
         }
       />
       <DataTable
-        label="Services"
+        label={tx('startup', 'page.services')}
         columns={columns}
         rows={rows}
         rowKey={(s) => s.name}
-        empty={words === '' ? 'No services.' : `No service matches “${filter.trim()}”.`}
+        empty={words === '' ? tx('startup', 'page.noServices') : tx('startup', 'page.noServiceMatches', { value: filter.trim() })}
         initialSort={{ id: 'Order', desc: false }}
         card={(s) => (
           <div className="flex flex-col gap-2 px-5 py-3 text-sm">
@@ -203,7 +262,9 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-3 text-xs text-muted-foreground">
-                <span>Order {orderOf(s)}</span>
+                <span>
+                  <T ns="startup" k="page.order2" values={{ value: orderOf(s) }} />
+                </span>
                 <Now s={s} />
               </span>
               {parts.run(s)}
@@ -223,13 +284,15 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {asking?.action === 'disable' ? `Turn ${asking.name} off at boot?` : `Stop ${asking?.name ?? ''}?`}
+              {asking?.action === 'disable'
+                ? tx('startup', 'page.turnOffAtBoot', { name: asking.name })
+                : tx('startup', 'page.stop2', { value: asking?.name ?? '' })}
             </DialogTitle>
             <DialogDescription>
               {stopping}{' '}
               {asking?.action === 'disable'
-                ? 'From the next boot on, until it’s turned back on: the router may not be reachable to do that.'
-                : 'Until it’s started again, or the router restarts.'}
+                ? tx('startup', 'page.fromTheNextBootOnUntilIts')
+                : tx('startup', 'page.untilItsStartedAgainOrTheRouter')}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -239,7 +302,7 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
                 setAsking(undefined);
               }}
             >
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
             <Button
               variant="destructive"
@@ -247,7 +310,7 @@ function ServicesTab({ onStatus }: { onStatus: (s: ApplyState) => void }): React
                 if (asking !== undefined) void run(asking);
               }}
             >
-              {asking?.action === 'disable' ? 'Turn off at boot' : 'Stop'}
+              {asking?.action === 'disable' ? tx('startup', 'page.turnOffAtBoot2') : tx('startup', 'page.stop')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -266,7 +329,7 @@ function LocalStartupTab({ onStatus }: { onStatus: (s: ApplyState) => void }): R
       onStatus({ phase: 'applying' });
       try {
         await write.mutateAsync({ text: rcLocalText(text), before: saved });
-        onStatus({ phase: 'done', nothingChanged: false, note: 'It runs at the next boot.' });
+        onStatus({ phase: 'done', nothingChanged: false, note: tx('startup', 'page.itRunsAtTheNextBoot') });
       } catch (err) {
         onStatus({ phase: 'failed', message: errorMessage(err) });
       }
@@ -277,12 +340,11 @@ function LocalStartupTab({ onStatus }: { onStatus: (s: ApplyState) => void }): R
   return (
     <Card>
       <CardHeading
-        title="Local startup"
+        title={tx('startup', 'page.localStartup')}
         description={
           <>
-            Commands of your own, run once as root when the router has started:{' '}
-            <span className="font-mono text-xs">{RC_LOCAL}</span>. Put them before{' '}
-            <span className="font-mono text-xs">exit 0</span>.
+            {tx('startup', 'page.commandsOfYourOwnRunOnceAs')} <span className="font-mono text-xs">{RC_LOCAL}</span>
+            {tx('startup', 'page.putThemBefore')} <span className="font-mono text-xs">{tx('startup', 'page.exit0')}</span>.
           </>
         }
       />
@@ -305,8 +367,8 @@ function LocalStartupTab({ onStatus }: { onStatus: (s: ApplyState) => void }): R
           )}
         </form.Field>
         <Note tone="info" icon={<TerminalIcon />}>
-          A command that keeps running holds up the rest of the start (the lights, the clock): end it with{' '}
-          <span className="font-mono text-xs">&amp;</span> to run it in the background.
+          {tx('startup', 'page.aCommandThatKeepsRunningHoldsUp')} <span className="font-mono text-xs">&amp;</span>
+          {carryOn(tx('startup', 'page.toRunItInTheBackground'))}
         </Note>
       </CardContent>
       <SaveBar
@@ -327,11 +389,11 @@ export function StartupPage(): ReactElement {
   const [status, setStatus] = useState<ApplyState>({ phase: 'idle' });
   return (
     <>
-      <PageHeader title="Startup" description="The services the router runs, and your own commands at boot." />
+      <PageHeader title={tx('startup', 'page.startup')} description={tx('startup', 'page.theServicesTheRouterRunsAndYour')} />
       <div className="flex flex-col gap-4">
         <ApplyStatus state={status} />
         <Tabs
-          label="Startup"
+          label={tx('startup', 'page.startup')}
           prefix="startup"
           items={TABS}
           value={tab}

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Multi-user scheduling (MU-MIMO & OFDMA), per band. The four flags go live
 // to the Wi-Fi driver (milkflint.wifi.muru_<band>_*, features/wifi/bin/wifi-muru)
 // without restarting Wi-Fi. Downlink defaults on; uplink defaults off because
@@ -83,9 +84,9 @@ export interface MuruBand {
 export function muruNow(now: MuruStatus | undefined, band: MuruBand): string {
   if (now?.running !== true || !now.supported) return '';
   const active: string[] = [];
-  if (now.mimo_dl === true && band.muMimo) active.push('download MU-MIMO');
-  if (now.ofdma_dl === true && band.wifi6) active.push('download OFDMA');
-  if (now.mimo_ul === true && band.wifi6) active.push('upload MU-MIMO');
-  if (now.ofdma_ul === true && band.wifi6) active.push('upload OFDMA');
-  return active.length === 0 ? 'In use now: all off.' : `In use now: ${active.join(', ')}.`;
+  if (now.mimo_dl === true && band.muMimo) active.push(tx('wifi', 'muru.now.mimoDl'));
+  if (now.ofdma_dl === true && band.wifi6) active.push(tx('wifi', 'muru.now.ofdmaDl'));
+  if (now.mimo_ul === true && band.wifi6) active.push(tx('wifi', 'muru.now.mimoUl'));
+  if (now.ofdma_ul === true && band.wifi6) active.push(tx('wifi', 'muru.now.ofdmaUl'));
+  return active.length === 0 ? tx('wifi', 'muru.now.allOff') : tx('wifi', 'muru.inUseNow', { value: active.join(', ') });
 }

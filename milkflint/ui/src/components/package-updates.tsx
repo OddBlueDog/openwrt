@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The Updates card for a package MilkFlint updates from its own feed
 // (AdGuard Home, banIP): what's installed, the newest version tested with this
 // release, Check, Update, and going back to an earlier one. The router side is
@@ -69,25 +71,30 @@ export function PackageUpdatesCard({
             }}
           >
             {working && u.action === 'check' && <LoaderCircleIcon className="animate-spin" />}
-            Check
+            {tx('components', 'packageUpdates.check')}
           </Button>
         }
       />
       <CardContent className="flex flex-col gap-3">
         <div className="divide-y">
-          <InfoRow label="Installed">
+          <InfoRow label={tx('components', 'packageUpdates.installed')}>
             {versionLabel(choice.installed)}
-            {choice.pinned && ' (kept back)'}
+            {choice.pinned && tx('components', 'packageUpdates.keptBack')}
           </InfoRow>
-          <InfoRow label="Newest tested">{newestText(u, choice.latest)}</InfoRow>
-          {checked !== undefined && <InfoRow label="Checked">{checked.toLocaleString()}</InfoRow>}
+          <InfoRow label={tx('components', 'packageUpdates.newestTested')}>{newestText(u, choice.latest)}</InfoRow>
+          {checked !== undefined && (
+            <InfoRow label={tx('components', 'packageUpdates.checked')}>{checked.toLocaleString()}</InfoRow>
+          )}
         </div>
         {working && u.action === 'install' && (
           <p className="flex items-center gap-2 text-sm text-muted-foreground">
             <LoaderCircleIcon className="size-4 animate-spin" />
             {u.waiting === true
-              ? 'Waiting for another update to finish.'
-              : `Installing ${label}${installing === undefined ? '' : `; ${installing}`}.`}
+              ? tx('components', 'packageUpdates.waitingForAnotherUpdateToFinish')
+              : tx('components', 'packageUpdates.installing', {
+                  label,
+                  value: installing === undefined ? '' : `; ${installing}`,
+                })}
           </p>
         )}
         {failed !== undefined && <p className="text-sm text-destructive">{failed}</p>}
@@ -103,7 +110,7 @@ export function PackageUpdatesCard({
                 act.mutate({ action: 'install', version: '' });
               }}
             >
-              Update to {versionLabel(choice.latest)}
+              <T ns="components" k="packageUpdates.updateTo" values={{ value: versionLabel(choice.latest) }} />
             </Button>
           )}
           {choice.pinned && !choice.newer && choice.latest !== undefined && choice.latest !== choice.installed && (
@@ -115,22 +122,22 @@ export function PackageUpdatesCard({
                 act.mutate({ action: 'install', version: '' });
               }}
             >
-              Back to the newest
+              {tx('components', 'packageUpdates.backToTheNewest')}
             </Button>
           )}
         </div>
         {choice.earlier.length > 0 && (
           <Field
             id={`${name}-back`}
-            label="Go back"
-            hint="If an update misbehaves: an earlier tested version, kept until you update again."
+            label={tx('components', 'packageUpdates.goBack')}
+            hint={tx('components', 'packageUpdates.ifAnUpdateMisbehavesAnEarlierTested')}
             className="pb-0"
           >
             <div className="flex flex-col gap-1.5">
               <div className="flex gap-2">
                 <Select value={back ?? ''} onValueChange={setBack}>
                   <SelectTrigger id={`${name}-back`} className="min-w-0 flex-1">
-                    <SelectValue placeholder="An earlier version" />
+                    <SelectValue placeholder={tx('components', 'packageUpdates.anEarlierVersion')} />
                   </SelectTrigger>
                   <SelectContent>
                     {choice.earlier.map((v) => (
@@ -147,7 +154,7 @@ export function PackageUpdatesCard({
                     if (back !== undefined) act.mutate({ action: 'install', version: back });
                   }}
                 >
-                  <RotateCcwIcon /> Install
+                  <RotateCcwIcon /> {tx('components', 'packageUpdates.install')}
                 </Button>
               </div>
               {backNote !== undefined && <p className="text-xs text-muted-foreground">{backNote}</p>}

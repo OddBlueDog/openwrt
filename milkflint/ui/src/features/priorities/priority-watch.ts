@@ -1,6 +1,8 @@
+import { phaseLabel, restorationLabel, priorityLabel } from './priority-labels';
+import { tx } from '@/i18n/core';
 // A watch is a bounded view of the two existing histories. No router calls,
 // wall-clock ticks, or resets. Freeze the last good figures on interruption.
-import { classNames, directions, type ClassIndex, type Side } from '../sqm/priority-classes';
+import { sideLabel, classNames, directions, type ClassIndex, type Side } from '../sqm/priority-classes';
 import type { Restoration } from './priority-diagnostics';
 import type { MatchHistory } from './priority-history';
 import { busySummary } from '../sqm/priority-load';
@@ -171,16 +173,15 @@ export function observe(w: Watch, readings: PriorityReadings, index: number, tin
 }
 
 export function coverageText(span: Coverage): string {
-  return duration(span.seconds) + ' · ' + String(span.samples) + ' intervals';
+  return duration(span.seconds) + ' · ' + tx('priorities', 'priorityWatch.intervals', { count: span.samples });
 }
 
 export function matchFinding(m: Evidence['matches']): string {
-  if (!m) return 'No complete readings';
+  if (!m) return tx('priorities', 'priorityCheck.noCompleteReadings');
   return (
     formatNumber(m.packets) +
-    ' outgoing matches · ' +
-    formatNumber(m.packets / m.seconds, 1) +
-    ' packets/s' +
+    tx('priorities', 'priorityWatch.outgoingMatches') +
+    tx('priorities', 'priorityWatch.packetRate', { rate: formatNumber(m.packets / m.seconds, 1) }) +
     (m.bytes === undefined ? '' : ' · ' + formatBytes(m.bytes)) +
     ' · ' +
     coverageText(m)
@@ -188,13 +189,22 @@ export function matchFinding(m: Evidence['matches']): string {
 }
 
 export function queueFinding(q: Evidence[Side]): string {
-  if (!q) return 'No complete readings';
-  const state = q.rate === undefined ? 'Class unavailable' : q.rate === 0 ? 'No arrivals' : rateText(q.rate) + ' arriving';
+  if (!q) return tx('priorities', 'priorityCheck.noCompleteReadings');
+  const state =
+    q.rate === undefined
+      ? tx('priorities', 'priorityWatch.classUnavailable')
+      : q.rate === 0
+        ? tx('priorities', 'priorityWatch.noArrivals')
+        : tx('priorities', 'priorityWatch.arriving', { rate: rateText(q.rate) });
   return [
-    q.mode ?? 'Unknown mode',
+    q.mode ?? tx('priorities', 'priorityWatch.unknownMode'),
     state,
-    q.use === undefined ? 'Limit use unknown' : utilisation(q.use) + ' line use',
-    q.waiting ? 'Traffic waiting, delay may be old' : 'Highest average ' + delayMs(q.wait),
+    q.use === undefined
+      ? tx('priorities', 'priorityWatch.limitUseUnknown')
+      : utilisation(q.use) + tx('priorities', 'priorityPerformance.lineUse3'),
+    q.waiting
+      ? tx('priorities', 'priorityPerformance.trafficWaitingDelayMayBeOld')
+      : tx('priorities', 'priorityWatch.highestAverage') + delayMs(q.wait),
     coverageText(q),
   ].join(' · ');
 }
@@ -211,21 +221,38 @@ export function report(
 ): string {
   const name = classNames[priorityMap[rule.priority].tin];
   return [
-    'Rule #' + String(index + 1) + ' · ' + rule.protocol.toUpperCase() + ' · ' + rule.priority + ' · ' + name,
-    watch ? watch.phase + ' · ' + String(watch.gaps) + ' gaps' : 'Recent readings',
-    'LAN ingress · ' + matchFinding(result.matches),
-    ...(covered ? ['Covered by earlier rules'] : []),
-    'Reply priority restoration · ' + reply,
+    tx('priorities', 'priorityFinder.rule') +
+      String(index + 1) +
+      ' · ' +
+      rule.protocol.toUpperCase() +
+      ' · ' +
+      priorityLabel(rule.priority) +
+      ' · ' +
+      name,
+    watch
+      ? phaseLabel(watch.phase) + ' · ' + tx('priorities', 'priorityWatch.gapCount', { gaps: watch.gaps })
+      : tx('priorities', 'priorityCheck.recentReadings'),
+    tx('priorities', 'priorityWatch.lANIngress') + matchFinding(result.matches),
+    ...(covered ? [tx('priorities', 'priorityWatch.coveredByEarlierRules')] : []),
+    tx('priorities', 'priorityWatch.replyPriorityRestoration') + restorationLabel(reply),
     ...directions.flatMap((side) => {
       const q = result[side];
       return [
-        side + ' · all devices · ' + queueFinding(q),
+        sideLabel(side) + tx('priorities', 'priorityWatch.allDevices') + queueFinding(q),
         ...(q === undefined
           ? []
-          : [performanceText(q.busy) + ' · ' + String(q.busy.count) + ' busy readings · ' + duration(q.busy.duration)]),
+          : [
+              performanceText(q.busy) +
+                ' · ' +
+                String(q.busy.count) +
+                tx('priorities', 'priorityWatch.busyReadings') +
+                duration(q.busy.duration),
+            ]),
       ];
     }),
-    ...(result.overlap === undefined ? [] : ['Common observation window · ' + duration(result.overlap)]),
-    'Class traffic is shared. It cannot verify individual replies.',
+    ...(result.overlap === undefined
+      ? []
+      : [tx('priorities', 'priorityWatch.commonObservationWindow') + duration(result.overlap)]),
+    tx('priorities', 'priorityWatch.classTrafficIsSharedItCannotVerify'),
   ].join('\n');
 }

@@ -1,9 +1,9 @@
+import { tx } from '@/i18n/core';
 // The Port forwards page's answer: which ports are open to which devices
 // (port forwards that are on, and ports devices opened themselves through
 // UPnP), and whether anything on the internet can reach the router at all.
 import { wanBehindNat } from '../firewall/api';
-import { isDmz, isInternetForward, type FirewallConfig, type Redirect } from '../firewall/model';
-import { plural } from '../firewall/summary';
+import { activeInternetForward, isDmz, isInternetForward, type FirewallConfig, type Redirect } from '../firewall/model';
 
 /** One open port (or range) as the summary lists it. */
 export interface OpenPort {
@@ -54,12 +54,12 @@ export interface Mapping {
 const dash = (p: string): string => p.replace(/[-:]/, '–');
 
 function protoShort(r: Redirect): string {
-  return r.proto.includes('all') ? 'any' : r.proto.join('/');
+  return r.proto.includes('all') ? tx('port-forwards', 'summary.anyProto') : r.proto.join('/');
 }
 
 /** "tcp 25565", "tcp/udp 27015–27030", "tcp 8080 → 80", "every port". */
 export function portText(r: Redirect): string {
-  if (isDmz(r)) return 'every port';
+  if (isDmz(r)) return tx('port-forwards', 'summary.everyPort');
   const ext = r.srcDport === undefined ? '' : dash(r.srcDport);
   const int = r.destPort === undefined ? ext : dash(r.destPort);
   return `${protoShort(r)} ${ext}${int !== ext && int !== '' ? ` → ${int}` : ''}`.trim();
@@ -71,8 +71,8 @@ export function forwardsSummary(
   upnpOn: boolean | undefined,
   mappings: readonly Mapping[] | undefined,
 ): ForwardsSummary {
-  const internet = cfg.redirects.filter((r) => r.target === 'DNAT' && isInternetForward(r, cfg));
-  const on = internet.filter((r) => r.enabled);
+  const internet = cfg.redirects.filter((r) => isInternetForward(r, cfg));
+  const on = internet.filter((r) => activeInternetForward(r, cfg));
   const byIp = new Map<string, Destination>();
   const at = (ip: string | undefined): Destination => {
     const key = ip ?? '';
@@ -107,13 +107,11 @@ export function forwardsSummary(
 /** The page's headline: "No ports open", "3 ports open to 2 devices", "Every port open to one device". */
 export function headline(s: ForwardsSummary): string {
   const ports = s.destinations.reduce((n, d) => n + d.ports.length, 0);
-  if (ports === 0) return 'No ports open';
+  if (ports === 0) return tx('port-forwards', 'headline.none');
   const devices = s.destinations.filter((d) => d.ip !== undefined).length;
   const router = s.destinations.some((d) => d.ip === undefined);
   const dmz = s.destinations.filter((d) => d.dmz).length;
-  if (dmz > 0) return `Every port open to ${dmz === 1 ? 'one device' : plural(dmz, 'device')}`;
-  const to = [devices > 0 ? plural(devices, 'device') : undefined, router ? 'the router' : undefined]
-    .filter((x) => x !== undefined)
-    .join(' and ');
-  return `${plural(ports, 'port')} open to ${to}`;
+  if (dmz > 0) return tx('port-forwards', 'headline.dmz', { n: dmz });
+  if (devices === 0) return tx('port-forwards', 'headline.toRouter', { ports });
+  return tx('port-forwards', router ? 'headline.toBoth' : 'headline.toDevices', { ports, devices });
 }

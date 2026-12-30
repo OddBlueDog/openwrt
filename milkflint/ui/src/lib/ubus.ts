@@ -87,7 +87,12 @@ export function getSessionId(): string {
   return sessionId;
 }
 
-/** Called whenever a call comes back "access denied" for a logged-in session. */
+/** A queued save or a later step of one must still belong to this login. */
+export function requireSession(id: string): void {
+  if (id !== sessionId) throw new SessionExpiredError();
+}
+
+/** Called when the router confirms that the current session is no longer valid. */
 export function onSessionExpired(listener: () => void): () => void {
   expiredListeners.add(listener);
   return () => expiredListeners.delete(listener);
@@ -113,14 +118,18 @@ interface Pending {
 let nextId = 1;
 let queue: Pending[] = [];
 
-async function flush(): Promise<void> {
+function flush(): void {
   const batch = queue;
   queue = [];
+  void send(batch);
+}
 
+async function send(batch: Pending[], signal?: AbortSignal): Promise<void> {
   let body: unknown;
   try {
     const res = await fetch('/ubus', {
       method: 'POST',
+      signal: signal ?? null,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(
         batch.map((p) => ({
@@ -163,36 +172,31 @@ async function flush(): Promise<void> {
     }
   }
 
-  if (denied.length > 0) await settleDenied(denied);
+  if (denied.length > 0) await settleDenied(denied, signal);
 }
 
 /**
  * Calls refused for a logged-in session: if the session still answers
  * session.access (allowed for every live session), they were missing from
- * its permissions and only they fail; otherwise the session expired.
+ * its permissions. Only a matching denial of session.access confirms
+ * expiry. A missing or malformed reply during a reload proves neither.
  */
-async function settleDenied(denied: readonly Pending[]): Promise<void> {
-  let alive: boolean;
-  try {
-    const res = await fetch('/ubus', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'call', params: [denied[0]?.session, 'session', 'access', {}] }),
-    });
-    alive = rpcResponse.safeParse(await res.json()).data?.result !== undefined;
-  } catch {
-    // unreachable: leave it to the next call to find out
-    alive = true;
-  }
+async function settleDenied(denied: readonly Pending[], signal?: AbortSignal): Promise<void> {
+  const first = denied[0];
+  if (!first) return;
+  const health = await checkSession(first.session, signal);
   for (const p of denied) {
-    if (alive) {
-      console.error(`ubus: ${p.object}.${p.method} isn't in this session's permissions (ACL)`);
-      p.reject(new UbusError(p.object, p.method, UbusStatus.permissionDenied));
-    } else {
+    if (health === 'restarted') {
       p.reject(new SessionExpiredError());
+    } else {
+      if (health === 'up') {
+        console.error(`ubus: ${p.object}.${p.method} isn't in this session's permissions (ACL)`);
+      }
+      p.reject(new UbusError(p.object, p.method, UbusStatus.permissionDenied));
     }
   }
-  if (!alive) for (const listener of expiredListeners) listener();
+  // A new sign-in can finish while the session.access check is in flight.
+  if (health === 'restarted' && first.session === sessionId) for (const listener of expiredListeners) listener();
 }
 
 function checked<S extends z.ZodType>(object: string, method: string, schema: S, data: unknown): z.output<S> {
@@ -201,10 +205,16 @@ function checked<S extends z.ZodType>(object: string, method: string, schema: S,
   return parsed.data;
 }
 
-function enqueue(object: string, method: string, params: unknown, session: string): Promise<unknown> {
+function enqueue(object: string, method: string, params: unknown, session: string, signal?: AbortSignal): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    if (queue.length === 0) queueMicrotask(() => void flush());
-    queue.push({ id: nextId++, object, method, params, session, resolve, reject });
+    const pending = { id: nextId++, object, method, params, session, resolve, reject };
+    if (signal !== undefined) {
+      // Its deadline mustn't cancel unrelated calls in the same tick.
+      void send([pending], signal);
+      return;
+    }
+    if (queue.length === 0) queueMicrotask(flush);
+    queue.push(pending);
   });
 }
 
@@ -217,6 +227,8 @@ const replySchemas = new Map<string, z.ZodType>(
 /** Which session a call is made with: the signed-in one unless `session` is given (a test bench member's). */
 export interface CallOptions {
   session?: string;
+  /** A call with a deadline gets its own request. */
+  signal?: AbortSignal;
 }
 
 /** Call a typed `milkflint.*` method with `params` and check the result against its generated schema. */
@@ -247,7 +259,7 @@ export async function call(
   if (schema === undefined) {
     throw new UbusReplyError(object, method, 'no generated schema for call');
   }
-  const data = await enqueue(object, method, params, options.session ?? sessionId);
+  const data = await enqueue(object, method, params, options.session ?? sessionId, options.signal);
   // rpcd passes an empty table on as no data at all: a milkflint method that
   // answered {} (every field of its reply left out, as Home's layout with
   // none saved) arrives as null, which its generated object schema refuses
@@ -261,7 +273,7 @@ export async function exec(
   params: Record<string, unknown> = {},
   options: CallOptions = {},
 ): Promise<void> {
-  await enqueue(object, method, params, options.session ?? sessionId);
+  await enqueue(object, method, params, options.session ?? sessionId, options.signal);
 }
 
 /** A call made without a session (only `session.login` is allowed that way). */
@@ -281,17 +293,22 @@ export async function callAnonymous<S extends z.ZodType>(
  * 'down' also covers a router that answers but whose API isn't up yet.
  */
 export async function routerHealth(session: string, timeoutMs: number): Promise<'up' | 'restarted' | 'down'> {
+  return checkSession(session, AbortSignal.timeout(timeoutMs));
+}
+
+async function checkSession(session: string, signal?: AbortSignal): Promise<'up' | 'restarted' | 'down'> {
   try {
     const res = await fetch('/ubus', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'call', params: [session, 'session', 'access', {}] }),
       cache: 'no-store',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ?? null,
     });
     const reply = rpcResponse.safeParse(await res.json()).data;
-    if (reply?.result !== undefined) return 'up';
-    return reply?.error?.code === -32002 ? 'restarted' : 'down';
+    if (!res.ok || reply?.id !== 0) return 'down';
+    if (reply.result !== undefined) return reply.error === undefined && reply.result[0] === UbusStatus.ok ? 'up' : 'down';
+    return reply.error?.code === -32002 ? 'restarted' : 'down';
   } catch {
     return 'down';
   }

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n';
 // Whether an upgrade keeps the settings, to start with. Upgrading from an
 // earlier MilkFlint keeps them (the release notes say so); coming from or
 // going to another firmware starts afresh. The router's check of the image
@@ -56,49 +57,44 @@ export function keepChoice({
   allowBackup: boolean | undefined;
 }): KeepChoice {
   const kind = imageKind(image, distribution);
-  if (allowBackup === false) return { keep: false, allowed: false, kind, reason: 'This image can’t keep the current settings.' };
+  if (allowBackup === false) return { keep: false, allowed: false, kind, reason: tx('upgrade', 'reason.notAllowed') };
   const fromMilkFlint = running?.trim().toLowerCase() === 'milkflint';
   if (!fromMilkFlint) {
     return {
       keep: false,
       allowed: true,
       kind,
-      reason:
-        running === undefined
-          ? 'Couldn’t read which firmware the router runs now, so settings are erased unless you turn this on.'
-          : `The router runs ${running} now, not MilkFlint: start the new firmware with factory settings.`,
+      reason: running === undefined ? tx('upgrade', 'reason.runningUnknown') : tx('upgrade', 'reason.runningOther', { running }),
     };
   }
   switch (kind) {
     case 'milkflint':
-      return { keep: true, allowed: true, kind, reason: 'A MilkFlint image: upgrading from MilkFlint keeps your settings.' };
+      return { keep: true, allowed: true, kind, reason: tx('upgrade', 'reason.milkflint') };
     case 'openwrt':
       return {
         keep: false,
         allowed: true,
         kind,
-        reason: 'A stock OpenWrt image: MilkFlint’s settings may not suit it, so it starts with factory settings.',
+        reason: tx('upgrade', 'reason.openwrt'),
       };
     case 'glinet':
       return {
         keep: false,
         allowed: true,
         kind,
-        reason: 'A GL.iNet image: MilkFlint’s settings may not suit it, so it starts with factory settings.',
+        reason: tx('upgrade', 'reason.glinet'),
       };
     case 'unknown':
       return {
         keep: false,
         allowed: true,
         kind,
-        reason: 'It doesn’t say which firmware it is: turn this on if it’s a MilkFlint image.',
+        reason: tx('upgrade', 'keep.itDoesntSayWhichFirmwareItIs'),
       };
   }
 }
 
 /** What an upgrade that erases the settings leaves the router as. */
 export function erasedText(kind: ImageKind): string {
-  return kind === 'glinet'
-    ? 'It comes back with GL.iNet’s own factory settings.'
-    : 'It comes back as new, at http://192.168.1.1/, with no admin password and Wi-Fi off: only a device on a cable can sign in.';
+  return kind === 'glinet' ? tx('upgrade', 'erased.glinet') : tx('upgrade', 'erased.new', { address: 'http://192.168.1.1/' });
 }

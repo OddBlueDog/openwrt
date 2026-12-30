@@ -1,0 +1,18 @@
+{
+  "choose.title": "このルーターの言語",
+  "choose.description": "ここで選んだ言語は、この画面を開くすべてのデバイスに適用されます。「自動」を選ぶと、各デバイスのブラウザーで設定した言語が対応言語に含まれている場合、その言語で表示されます。",
+  "choose.label": "言語",
+  "auto.label": "自動",
+  "auto.hint": "各デバイスのブラウザーの言語です。このデバイスでは{name}です。",
+  "partial": "{share, number, percent}が翻訳済みです。残りは英語で表示されます。",
+  "luci.title": "LuCI",
+  "luci.description": "LuCIが選択した言語に対応している場合は、詳細設定も同じ言語で表示されます。LuCIの言語パックはパッケージマネージャーで追加できます。",
+  "luci.following": "LuCIは{name}で表示されます。",
+  "luci.auto": "LuCIは、インストール済みの言語パック（{list}）から各ブラウザーの設定に合う言語を選んで表示します。",
+  "luci.autoNone": "LuCIには言語パックがないため、英語で表示されます。",
+  "luci.missing": "LuCIに{name}の言語パックがないため、英語で表示されます。追加するには、ルーターで<code>apk update && apk add luci-i18n-base-{pack}</code>を実行してから、ここでもう一度{name}を選んでください。",
+  "luci.none": "LuCIには{name}の翻訳がないため、英語で表示されます。",
+  "about.title": "翻訳について",
+  "about.body": "管理画面の原文は英語です。ほかの言語への翻訳にはAIと機械翻訳を使用しました。誤りにお気づきの際は修正案をお寄せください。未翻訳の部分は英語で表示されます。",
+  "error.notSaved": "言語設定をルーターに保存できませんでした（{error}）。"
+}

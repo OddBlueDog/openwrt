@@ -1,4 +1,4 @@
-// When the menu's logo has a snowman in it: 1 December to 1 January, both
+// When the menu's logo has a snowman in it: 21 to 26 December, both
 // days included, on the router's calendar.
 
 /**
@@ -8,5 +8,5 @@
  */
 export function inSnowSeason(localMs: number): boolean {
   const day = new Date(localMs);
-  return day.getUTCMonth() === 11 || (day.getUTCMonth() === 0 && day.getUTCDate() === 1);
+  return day.getUTCMonth() === 11 && day.getUTCDate() >= 21 && day.getUTCDate() <= 26;
 }

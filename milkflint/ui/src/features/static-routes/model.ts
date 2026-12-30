@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Static routes: netifd's route and route6 sections in /etc/config/network,
 // as LuCI's Network → Routing writes them. A route reaches a network through
 // a gateway (another router at home, say), or directly on an interface. The
@@ -118,21 +119,24 @@ export function routeFormSchema(
       issue(
         'target',
         v6
-          ? 'An IPv6 network with its prefix length, such as fd00:20::/64, or one address.'
-          : 'An IPv4 network with its prefix length, such as 10.0.20.0/24, or one address.',
+          ? tx('static-routes', 'model.anIPv6NetworkWithItsPrefixLength')
+          : tx('static-routes', 'model.anIPv4NetworkWithItsPrefixLength'),
       );
     }
     if (f.gateway !== '' && !isAddress(f.gateway, f.family)) {
-      issue('gateway', v6 ? 'An IPv6 address, such as fd00::2.' : 'An IPv4 address, such as 192.168.1.2.');
+      issue(
+        'gateway',
+        v6 ? tx('static-routes', 'model.anIPv6AddressSuchAsFd002') : tx('static-routes', 'model.anIPv4AddressSuchAs192168'),
+      );
     }
-    if (!interfaces.includes(f.interface)) issue('interface', 'Choose the interface it goes out on.');
+    if (!interfaces.includes(f.interface)) issue('interface', tx('static-routes', 'model.chooseTheInterfaceItGoesOutOn'));
     // no leading zero: uci and netifd read numbers the way C does (010 is octal)
     const number = (v: string, min: number): boolean =>
       /^(0|[1-9]\d{0,9})$/.test(v) && Number(v) >= min && Number(v) <= 4294967295;
-    if (f.metric !== '' && !number(f.metric, 0)) issue('metric', 'A whole number, 0 or more.');
-    if (wanTable(Number(f.table), links)) issue('table', 'Multi-WAN uses this routing table. Choose another number.');
+    if (f.metric !== '' && !number(f.metric, 0)) issue('metric', tx('static-routes', 'model.aWholeNumber0OrMore'));
+    if (wanTable(Number(f.table), links)) issue('table', tx('static-routes', 'model.multiWANUsesThisRoutingTableChoose'));
     if (f.table !== '' && !number(f.table, 1) && !/^[a-z][\w-]*$/i.test(f.table)) {
-      issue('table', 'A table’s number, or its name, such as main.');
+      issue('table', tx('static-routes', 'model.aTablesNumberOrItsNameSuch'));
     }
   });
 }

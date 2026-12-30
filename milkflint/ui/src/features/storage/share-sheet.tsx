@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A shared folder in a side sheet: its name (what computers see), the drive
 // or folder it shares, who may open it (the sharing account's password, or
 // anyone on the main network) and whether they can change files. A save
@@ -15,8 +16,18 @@ import { FolderPicker } from './folder-picker';
 import { type Drive, newShare, type Share, shareChanges, shareFormSchema } from './model';
 
 const whoOptions = [
-  { value: 'password', label: 'Password' },
-  { value: 'anyone', label: 'Anyone on my network' },
+  {
+    value: 'password',
+    get label(): string {
+      return tx('storage', 'page.password');
+    },
+  },
+  {
+    value: 'anyone',
+    get label(): string {
+      return tx('storage', 'page.anyoneOnMyNetwork');
+    },
+  },
 ] as const;
 
 export function ShareSheet({
@@ -56,8 +67,8 @@ export function ShareSheet({
 
   return (
     <EditorSheet
-      title={share === undefined ? 'Share a folder' : share.name}
-      description="Computers and phones on your main network see it by this name."
+      title={share === undefined ? tx('storage', 'page.shareAFolder') : share.name}
+      description={tx('storage', 'shareSheet.computersAndPhonesOnYourMainNetwork')}
       onClose={onClose}
       focusSheet={share !== undefined}
       status={
@@ -69,7 +80,7 @@ export function ShareSheet({
               disabled={applying}
               onClick={onDelete}
             >
-              <Trash2Icon /> Stop sharing
+              <Trash2Icon /> {tx('storage', 'shareSheet.stopSharing')}
             </Button>
           )}
           {failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
@@ -78,10 +89,10 @@ export function ShareSheet({
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button disabled={Object.keys(errors).length > 0 || !settings.dirty || submitting || applying} onClick={settings.save}>
-            {share === undefined ? 'Share it' : 'Save'}
+            {share === undefined ? tx('storage', 'shareSheet.shareIt') : tx('common', 'save')}
           </Button>
         </>
       }
@@ -92,17 +103,23 @@ export function ShareSheet({
             <TextField
               field={field}
               id={`${id}-name`}
-              label="Name"
+              label={tx('storage', 'page.name')}
               layout="stacked"
               showError={f.name !== ''}
-              placeholder="Photos"
-              hint="Letters, digits and spaces; each shared folder has its own."
+              placeholder={tx('storage', 'shareSheet.photos')}
+              hint={tx('storage', 'shareSheet.lettersDigitsAndSpacesEachSharedFolder')}
             />
           )}
         </form.Field>
         <form.Field name="path">
           {(field) => (
-            <FormField field={field} id={`${id}-path`} label="Folder" layout="stacked" hint="A whole drive, or a folder on one.">
+            <FormField
+              field={field}
+              id={`${id}-path`}
+              label={tx('storage', 'page.folder')}
+              layout="stacked"
+              hint={tx('storage', 'shareSheet.aWholeDriveOrAFolderOn')}
+            >
               {(control) => (
                 <FolderPicker
                   id={control.id}
@@ -122,13 +139,13 @@ export function ShareSheet({
             <SegmentedField
               field={field}
               id={`${id}-who`}
-              label="Who can open it"
+              label={tx('storage', 'shareSheet.whoCanOpenIt')}
               layout="stacked"
               options={whoOptions}
               hint={
                 f.who === 'password'
-                  ? `The sharing account (${account}) and its password.`
-                  : 'Every device on your main network, without a password.'
+                  ? tx('storage', 'shareSheet.theSharingAccountAndItsPassword', { account })
+                  : tx('storage', 'shareSheet.everyDeviceOnYourMainNetworkWithout')
               }
             />
           )}
@@ -138,9 +155,9 @@ export function ShareSheet({
             <SwitchField
               field={field}
               id={`${id}-write`}
-              label="Can change files"
+              label={tx('storage', 'page.canChangeFiles')}
               layout="stacked"
-              hint="Off: they can open and copy files, but not add, change or delete them."
+              hint={tx('storage', 'shareSheet.offTheyCanOpenAndCopyFiles')}
             />
           )}
         </form.Field>

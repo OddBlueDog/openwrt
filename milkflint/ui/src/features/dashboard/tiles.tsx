@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The status tiles, each a widget's one-column size: its icon and state in a
 // word or figure, a line or two of detail, the last minutes as a graph that
 // fills the rest of the tile (without one, the detail sits at the foot), and
@@ -20,13 +21,24 @@ import { delayMs, othersText } from '../sqm/cake';
 import { CoreRings } from './core-rings';
 import { CpuHistory } from './resources-cards';
 import { useFit, WIDGET_CLIP, WIDGET_ROOT } from './fit';
-import { headroom, ms, pingScale, responsiveness, SHAPING_BUSY, shapingShare, temperatureLevel, type Tone } from './model';
+import {
+  displayBand,
+  headroom,
+  ms,
+  pingScale,
+  responsiveness,
+  SHAPING_BUSY,
+  shapingShare,
+  temperatureLevel,
+  type Tone,
+} from './model';
 import { useBusyDevices } from './busy';
 import { sensorLabel, slotted, STEP_S, useSensorHistory } from './sensors';
 import { type CakeDirection, type Dashboard, HISTORY, POLL_MS } from './use-dashboard';
 import { Dot, Way } from './widget';
 import { useWidgetInfo } from './widget-info';
 import { useDecorativeIcons } from '@/lib/presentation';
+import { useUsbLine } from '../usb-internet/use-usb-line';
 import { devicesGlance, internetGlance, mainRouter, responsivenessGlance, wifiGlance } from './glance';
 
 // its link's focus ring around the whole tile, on the tile: it clips what's in it (WIDGET_CLIP)
@@ -167,6 +179,7 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
   const latest = d.history[d.history.length - 1];
   const times = d.history.map((s) => s.t);
   const g = internetGlance(d, ap);
+  const usb = useUsbLine(d.wan, d.wanUsb);
   if (ap) {
     // in access point mode the way out is the LAN, to the main router
     const gateway = mainRouter(d.lan);
@@ -178,7 +191,12 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
         tone={g.tone}
         value={g.value}
         lines={
-          online ? [`Via ${gateway}`, `This router ${ipv4(d.lan)?.split('/')[0] ?? 'has no IPv4'}`] : ['No address from it yet']
+          online
+            ? [
+                tx('dashboard', 'path.uplink.via', { gateway: gateway ?? '—' }),
+                tx('dashboard', 'tiles.thisRouter', { value: ipv4(d.lan)?.split('/')[0] ?? tx('dashboard', 'tiles.hasNoIPv4') }),
+              ]
+            : [tx('dashboard', 'path.uplink.noAddress')]
         }
         times={times}
       />
@@ -204,6 +222,7 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
       lines={
         online
           ? [
+              ...(usb === undefined ? [] : [usb]),
               // down and up on lines of their own: a growing rate never pushes the other out of view
               ...(latest?.wanDown === undefined
                 ? []
@@ -215,9 +234,9 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
                       <Way dir="up" /> {formatBitrate(latest.wanUp ?? 0)}
                     </>,
                   ]),
-              `Connected for ${formatDurationShort(d.wan?.uptime ?? 0)}`,
+              tx('dashboard', 'tiles.connectedFor', { value: formatDurationShort(d.wan?.uptime ?? 0) }),
             ]
-          : [d.wan === undefined ? 'Set up the connection' : 'The WAN link is down']
+          : [d.wan === undefined ? tx('dashboard', 'tile.internet.setUp') : tx('dashboard', 'path.internet.linkDown')]
       }
       footer={
         online && addresses.length > 0 ? (
@@ -229,7 +248,7 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
                 <span className="truncate font-mono text-foreground" title={value}>
                   {value}
                 </span>
-                <CopyButton value={value} label={`${label} address`} className="relative z-10" />
+                <CopyButton value={value} label={tx('dashboard', 'tiles.address', { label })} className="relative z-10" />
               </span>
             ))}
           </div>
@@ -241,7 +260,7 @@ export function InternetTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactEle
               values: wanDownValues,
               max: headroom(wanDownValues),
               color: 'var(--chart-2)',
-              label: 'Download',
+              label: tx('dashboard', 'tile.internet.spark'),
               format: formatBitrate,
             }
           : undefined
@@ -264,10 +283,10 @@ export function WifiTile({ d }: { d: Dashboard }): ReactElement {
       value={g.value}
       lines={
         d.radios.length === 0
-          ? ['No band is turned on']
+          ? [tx('dashboard', 'tile.wifi.none')]
           : d.radios.map(
               (r) =>
-                `${r.band ?? r.name} · ${r.off ? 'off' : r.up ? `${formatNumber(r.clients)} device${r.clients === 1 ? '' : 's'}` : 'down'}`,
+                `${displayBand(r.band ?? r.name)} · ${r.off ? tx('dashboard', 'state.disabled') : r.up ? tx('dashboard', 'guest.devices', { count: r.clients }) : tx('dashboard', 'state.notUp')}`,
             )
       }
       spark={
@@ -277,7 +296,7 @@ export function WifiTile({ d }: { d: Dashboard }): ReactElement {
               values: traffic,
               max: headroom(traffic),
               color: 'var(--chart-3)',
-              label: 'Wi-Fi traffic',
+              label: tx('dashboard', 'tile.wifi.spark'),
               format: formatBitrate,
             }
       }
@@ -296,13 +315,16 @@ export function DevicesTile({ d }: { d: Dashboard }): ReactElement {
       route={g.route}
       tone={g.tone}
       value={`${g.value} ${g.detail ?? ''}`.trim()}
-      lines={[`${formatNumber(wifi)} on Wi-Fi`, ...(d.wired === undefined ? [] : [`${formatNumber(d.wired)} wired`])]}
+      lines={[
+        tx('dashboard', 'tile.devices.wifi', { count: wifi }),
+        ...(d.wired === undefined ? [] : [tx('dashboard', 'tile.devices.wired', { count: d.wired })]),
+      ]}
       spark={{
         values: deviceValues,
         max: headroom(deviceValues),
         color: 'var(--chart-1)',
-        label: 'Devices',
-        format: (n) => `${formatNumber(Math.round(n))} online`,
+        label: tx('dashboard', 'glance.devices'),
+        format: (n) => tx('dashboard', 'tiles.online', { value: formatNumber(Math.round(n)) }),
       }}
       times={d.history.map((s) => s.t)}
     />
@@ -331,14 +353,21 @@ export function ResponsivenessTile({ live }: { live: Polled<Live> }): ReactEleme
       value={g.value}
       lines={[
         r.state.label,
-        r.now === undefined ? 'No ping yet' : r.now === null ? 'Latest ping lost' : `Latest ${ms(r.now)}`,
-        `Peak ${r.hour.peak === undefined ? '—' : ms(r.hour.peak)} · ${formatPercent(r.hour.loss)} lost`,
+        r.now === undefined
+          ? tx('dashboard', 'tile.responsiveness.noPing')
+          : r.now === null
+            ? tx('dashboard', 'tile.responsiveness.lost')
+            : tx('dashboard', 'tiles.latest', { value: ms(r.now) }),
+        tx('dashboard', 'tiles.peakLost', {
+          value: r.hour.peak === undefined ? '—' : ms(r.hour.peak),
+          value2: formatPercent(r.hour.loss),
+        }),
       ]}
       spark={{
         values,
         max: pingScale(values.filter((v) => v !== undefined)).top,
         color: 'var(--chart-1)',
-        label: 'Ping',
+        label: tx('dashboard', 'tile.responsiveness.spark'),
         format: ms,
       }}
       slots={Math.round(PING_SPAN_S / (status.interval ?? 5))}
@@ -357,7 +386,7 @@ export function CpuTile({ d }: { d: Dashboard }): ReactElement {
       route="system-overview"
       tone={undefined}
       value={d.cpu === undefined ? '—' : formatPercent(d.cpu)}
-      lines={[`Load ${load.join(' · ')}`]}
+      lines={[tx('dashboard', 'tiles.load', { value: load.join(' · ') })]}
       graphic={
         d.cores.length > 1 ? (
           // Above the tile's stretched link so the rings receive hover, with the same destination on click.
@@ -385,7 +414,9 @@ export function TemperatureTile({ d }: { d: Dashboard }): ReactElement {
   );
   if (hottest === undefined) {
     // Home leaves the widget out without sensors; the catalogue says why
-    return <Tile route="system-overview" tone="off" value="None" lines={['No sensors on this router']} times={[]} />;
+    return (
+      <Tile route="system-overview" tone="off" value="None" lines={[tx('dashboard', 'tile.temperature.noSensors')]} times={[]} />
+    );
   }
   const level = temperatureLevel(hottest.celsius);
   const name = sensorLabel(hottest, d);
@@ -405,10 +436,14 @@ export function TemperatureTile({ d }: { d: Dashboard }): ReactElement {
       value={`${hottest.celsius.toFixed(0)} °C`}
       lines={[
         // the figure is the hottest sensor's: its name first, said warm or hot in words too
-        `${name}${level === 'hot' ? ', hot' : level === 'warm' ? ', warm' : ''}`,
+        `${name}${level === 'hot' ? tx('dashboard', 'tiles.hot') : level === 'warm' ? tx('dashboard', 'tiles.warm') : ''}`,
         sensors.length === 1
-          ? 'The only sensor'
-          : `Hottest of ${formatNumber(sensors.length)} · ${Math.min(...readings).toFixed(0)}–${Math.max(...readings).toFixed(0)} °C`,
+          ? tx('dashboard', 'tile.temperature.only')
+          : tx('dashboard', 'tiles.hottestOfC', {
+              value: formatNumber(sensors.length),
+              value2: Math.min(...readings).toFixed(0),
+              value3: Math.max(...readings).toFixed(0),
+            }),
       ]}
       spark={
         values.every((v) => v === undefined)
@@ -432,20 +467,20 @@ export function TemperatureTile({ d }: { d: Dashboard }): ReactElement {
 /** One direction of Smart Queue on its tile: what's going through it now of its limit, and that share as a bar. */
 function Shaping({ c }: { c: CakeDirection }): ReactElement {
   const share = shapingShare(c);
-  const name = c.download ? 'Download' : 'Upload';
+  const name = c.download ? tx('dashboard', 'tile.internet.spark') : tx('dashboard', 'sqm.upload');
   return (
     <div className="flex flex-col gap-1">
       <span className="truncate text-sm text-muted-foreground tabular">
         <Way dir={c.download ? 'down' : 'up'} />{' '}
         {c.bandwidth === undefined
-          ? `${c.rate === undefined ? '—' : formatBitrate(c.rate)}, no limit`
+          ? tx('dashboard', 'tiles.noLimit', { value: c.rate === undefined ? '—' : formatBitrate(c.rate) })
           : c.rate === undefined
-            ? `${formatBitrate(c.bandwidth)} limit`
+            ? tx('dashboard', 'tiles.limit', { value: formatBitrate(c.bandwidth) })
             : formatBitrateOf(c.rate, c.bandwidth)}
       </span>
       <Progress
         value={share * 100}
-        aria-label={`${name}, share of its limit`}
+        aria-label={tx('dashboard', 'sqmCard.shareOfItsLimit', { name })}
         className="h-1.5"
         indicatorClassName={share >= SHAPING_BUSY ? 'bg-warning' : c.download ? 'bg-chart-2' : 'bg-chart-1'}
       />
@@ -464,19 +499,19 @@ export function SqmTile({ d, ap }: { d: Dashboard; ap: boolean }): ReactElement 
     <Tile
       route={ap ? 'mode' : 'sqm'}
       tone={on ? 'success' : 'off'}
-      value={unknown ? 'Unknown' : on ? 'On' : 'Off'}
+      value={unknown ? tx('dashboard', 'state.unknown') : on ? tx('dashboard', 'state.on') : tx('dashboard', 'state.off')}
       lines={
         ap
-          ? ['Your main router shapes the internet']
+          ? [tx('dashboard', 'tile.sqm.ap')]
           : on
             ? [
-                `Delay ${delayMs(down?.avgDelayUs)} · ${delayMs(up?.avgDelayUs)}`,
+                tx('dashboard', 'tiles.delay', { value: delayMs(down?.avgDelayUs), value2: delayMs(up?.avgDelayUs) }),
                 // goes first when a theme's larger text leaves less room
-                `Peak ${delayMs(down?.peakDelayUs)} · ${delayMs(up?.peakDelayUs)}`,
+                tx('dashboard', 'tiles.peak', { value: delayMs(down?.peakDelayUs), value2: delayMs(up?.peakDelayUs) }),
                 // before that: devices' and networks' speed limits, also CAKE
                 ...(others === undefined ? [] : [others]),
               ]
-            : [unknown ? 'Unable to confirm queue state' : 'Keeps latency low on a busy line']
+            : [unknown ? tx('dashboard', 'internetDetailsCard.unableToConfirmQueueState') : tx('dashboard', 'tile.sqm.off')]
       }
       graphic={
         on ? (
@@ -505,7 +540,7 @@ export function BusiestTile({ d }: { d: Dashboard }): ReactElement {
         <span className="flex min-w-0 items-center gap-2">
           {icons && <Icon className="size-4 shrink-0" aria-hidden="true" />}
           {/* the widget's title, short enough for one column */}
-          <span className="truncate">Busiest devices</span>
+          <span className="truncate">{tx('dashboard', 'tile.busiest.title')}</span>
         </span>
         <ChevronRightIcon
           className="size-4 shrink-0 transition-transform duration-fast group-hover:translate-x-0.5"
@@ -513,9 +548,15 @@ export function BusiestTile({ d }: { d: Dashboard }): ReactElement {
         />
       </h2>
       {shown.length === 0 ? (
-        <p className="flex flex-1 items-center px-5 pb-4 text-sm text-muted-foreground">No busy devices now</p>
+        <p className="flex flex-1 items-center px-5 pb-4 text-sm text-muted-foreground">
+          {tx('dashboard', 'tiles.noBusyDevicesNow')}
+        </p>
       ) : (
-        <ul {...list} aria-label="Busiest first" className="flex min-h-0 flex-1 flex-col gap-1.5 px-5 pt-3 pb-4 text-sm">
+        <ul
+          {...list}
+          aria-label={tx('dashboard', 'tile.busiest.list')}
+          className="flex min-h-0 flex-1 flex-col gap-1.5 px-5 pt-3 pb-4 text-sm"
+        >
           {shown.map((c) => (
             <li key={c.key} data-fit className="flex items-baseline justify-between gap-3">
               <span className={cn('min-w-0 truncate', c.name === undefined && 'text-muted-foreground')}>

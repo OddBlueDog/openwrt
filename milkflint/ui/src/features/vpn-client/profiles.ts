@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // VPN profiles: named presets ("USA", "France") of a WireGuard tunnel's
 // settings (its server and keys, who uses it, its protection), kept as
 // milkflint vpn_profile sections. Any WireGuard tunnel can run one; the
@@ -5,11 +6,13 @@
 // others) says which one each runs, and a profile runs in one tunnel at most.
 // A tunnel's sheet switches to another profile; saving a tunnel that runs one
 // writes that profile too, so it never differs from what runs.
+import { awgOptions, readAwg } from '@/lib/api/amneziawg';
 import { type Change, list, type Section, str } from '@/lib/api/uci';
 import { blankTunnel, type ClientData, serverText, toChanges, type TunnelForm, whoSummary, type Who, withTunnel } from './model';
 import { pointerOption, PROFILE_PREFIX, PROFILE_TYPE, PROFILES_POINTER, PROFILES_POINTER_TYPE } from './sections';
 
 const PROFILE_KEYS = [
+  'awg',
   'privateKey',
   'addresses',
   'mtu',
@@ -57,6 +60,7 @@ export function withProfile(t: TunnelForm, p: Profile): TunnelForm {
 export function profileToSection(name: string, f: ProfileForm): Values {
   const all: Record<string, string | string[]> = {
     name,
+    ...(f.awg !== undefined ? { proto: 'amneziawg', ...awgOptions(f.awg) } : {}),
     private_key: f.privateKey,
     addresses: f.addresses.map((a) => a.trim()).filter((a) => a !== ''),
     mtu: f.mtu,
@@ -87,6 +91,7 @@ export function sectionToProfile(s: Section, d: Pick<ClientData, 'guestZones' | 
     id: s['.name'],
     name: str(s, 'name') ?? s['.name'],
     form: {
+      awg: readAwg(s),
       privateKey: str(s, 'private_key') ?? b.privateKey,
       addresses: list(s, 'addresses'),
       mtu: str(s, 'mtu') ?? b.mtu,
@@ -111,12 +116,12 @@ export function sectionToProfile(s: Section, d: Pick<ClientData, 'guestZones' | 
 /** Why a name can't be used, or undefined. `self` is the profile being renamed (its own name stays allowed). */
 export function nameError(name: string, others: readonly Profile[], self?: string): string | undefined {
   const n = name.trim();
-  if (n === '') return 'Give the profile a name.';
-  if (n.length > 32) return 'Use 32 characters or fewer.';
+  if (n === '') return tx('vpn-client', 'profiles.giveTheProfileAName');
+  if (n.length > 32) return tx('vpn-client', 'profiles.use32CharactersOrFewer');
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(n)) return 'Use letters, numbers and punctuation only.';
+  if (/[\u0000-\u001f\u007f]/.test(n)) return tx('vpn-client', 'profiles.useLettersNumbersAndPunctuationOnly');
   if (others.some((p) => p.id !== self && p.name.trim().toLowerCase() === n.toLowerCase()))
-    return 'Another profile already has this name.';
+    return tx('vpn-client', 'profiles.anotherProfileAlreadyHasThisName');
   return undefined;
 }
 
@@ -253,7 +258,11 @@ export function needsServer(p: Profile): boolean {
 
 /** "vpn.example.com:51820 · Every home device · Kill switch on", or "Needs a server". */
 export function profileSummary(p: Profile, d: Pick<ClientData, 'guestZones' | 'wanRates' | 'sqm'>): string {
-  if (needsServer(p)) return 'Needs a server';
+  if (needsServer(p)) return tx('vpn-client', 'profiles.needsAServer');
   const t = withProfile(blankTunnel('wireguard', 'wg_out', 1, d), p);
-  return [serverText(t), whoSummary(t, d), t.killSwitch ? 'Kill switch on' : 'Kill switch off'].join(' · ');
+  return [
+    serverText(t),
+    whoSummary(t, d),
+    t.killSwitch ? tx('vpn-client', 'profiles.killSwitchOn') : tx('vpn-client', 'profiles.killSwitchOff'),
+  ].join(' · ');
 }

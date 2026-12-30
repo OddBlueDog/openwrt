@@ -4,7 +4,7 @@
 // feature's ACL allows those.
 import { z } from 'zod';
 import { readText, writeText } from '@/lib/api/files';
-import { call, exec } from '@/lib/ubus';
+import { call, type CallOptions, exec } from '@/lib/ubus';
 import { type Service, servicesOf } from './model';
 
 export const RC_LOCAL = '/etc/rc.local';
@@ -19,8 +19,8 @@ const rcList = z.record(
   }),
 );
 
-export async function getServices(): Promise<Service[]> {
-  return servicesOf(await call('rc', 'list', {}, rcList));
+export async function getServices(options: CallOptions = {}): Promise<Service[]> {
+  return servicesOf(await call('rc', 'list', {}, rcList, options));
 }
 
 export type InitAction = 'start' | 'restart' | 'reload' | 'stop' | 'enable' | 'disable';

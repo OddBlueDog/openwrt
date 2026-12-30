@@ -16,20 +16,17 @@ import {
   type AdvancedErrors,
 } from '../src/features/sqm/advanced.ts';
 import {
-  type CakeExtrasLive,
   cakeExtrasDefaults,
   cakeExtrasOf,
   cakeExtrasOptions,
   cakeParamMissing,
-  dropOneSegmentIdle,
-  dropOneSegmentNow,
-  fraglistNow,
-  ifbDirectNow,
-  ifbParamMissing,
-  oneSegmentDropsNow,
   sparseAheadChoices,
   sparseAheadLabel,
   sparseAheadNow,
+  wakeSlackChoices,
+  wakeSlackLabel,
+  wakeSlackNow,
+  ifbDirectNow,
 } from '../src/features/sqm/cake-extras.ts';
 import { formErrors } from '../src/lib/form/errors.ts';
 import type { Change, Section } from '../src/lib/api/uci.ts';
@@ -48,6 +45,9 @@ const queue = (values: Record<string, string> = {}): Section =>
     use_mq: '1',
     ...values,
   });
+
+/** Performance Tuning's priority set to Wi-Fi */
+const ethernetFirst = section('steering', 'steering', { priority: 'ethernet' });
 
 const save = (data: AdvancedData, over: (f: AdvancedForm) => AdvancedForm): Change[] => advancedChanges(over(data.form), data);
 
@@ -99,7 +99,7 @@ test('a changed group goes to the end; the others keep their places', () => {
 });
 
 test('a change writes its own option and nothing else', () => {
-  // no-split-gso taken out in LuCI at 800 Mbit/s
+  // no-split-gso taken out in LuCI at 800 Mbit/s (whole from 500 Mbit/s)
   const data = advancedData(
     queue({ iqdisc_opts: 'nat dual-dsthost ingress', eqdisc_opts: 'nat dual-srchost' }),
     [],
@@ -133,8 +133,8 @@ test('a change writes its own option and nothing else', () => {
 });
 
 test('the GRO choice writes the download’s keyword when CAKE doesn’t already do it', () => {
-  // taken out in LuCI, back to Automatic: whole at 800 Mbit/s, the setting already unset
-  const luci = advancedData(queue({ iqdisc_opts: 'nat' }), [], false, 'eth1');
+  // taken out in LuCI, back to Automatic: whole at 1.2 Gbit/s, the setting already unset
+  const luci = advancedData(queue({ download: '1200000', iqdisc_opts: 'nat' }), [], false, 'eth1');
   assert.deepEqual(
     save(luci, (f) => ({ ...f, whole: 'auto' })),
     [
@@ -147,7 +147,7 @@ test('the GRO choice writes the download’s keyword when CAKE doesn’t already
     ],
   );
   // Never: the keyword goes and the setting is saved
-  const auto = advancedData(queue({ iqdisc_opts: 'nat no-split-gso' }), [], false, 'eth1');
+  const auto = advancedData(queue({ download: '1200000', iqdisc_opts: 'nat no-split-gso' }), [], false, 'eth1');
   assert.equal(auto.form.whole, 'auto');
   const never = after(
     auto,
@@ -329,9 +329,9 @@ test('a save loads back as the sheet that made it', () => {
     llam: 'tc_stab',
     tsize: '128',
     verbosity: '8',
-    dropOneSegment: true,
     sparseAhead: '250',
-    ifbDirect: true,
+    wakeSlack: '300',
+    ifbDirect: false,
   };
   assert.deepEqual(validateAdvanced(form, data), {});
   const out = after(data, advancedChanges(form, data));
@@ -384,11 +384,15 @@ test('DSCP options from the sheet keep LuCI’s advanced mode on, and don’t wr
 });
 
 test('Multi-queue in the sheet writes use_mq for the speed and the choice in milkflint, as the page did', () => {
-  // 800 Mbit/s on an Ethernet line: Automatic gives one CAKE (from 1 Gbit/s there)
+  // 800 Mbit/s on an Ethernet line: Automatic gives one CAKE (multi-queue from 1 Gbit/s there)
   const eth = advancedData(queue({ use_mq: '0' }), [], false, 'eth1');
   assert.equal(eth.form.multiQueue, 'auto');
   assert.equal(downloadMq(eth.form, eth), false);
   assert.equal(eth.pppoe, false);
+  assert.equal(eth.priority, 'wifi');
+  // ... and multi-queue with Ethernet first (from 600 Mbit/s then)
+  const first = advancedData(queue({ use_mq: '1' }), [ethernetFirst], false, 'eth1');
+  assert.deepEqual([first.form.multiQueue, first.priority, downloadMq(first.form, first)], ['auto', 'ethernet', true]);
   // ... and on a PPPoE line multi-queue (from 500 Mbit/s there)
   const data = advancedData(queue({ use_mq: '1' }), [], true, 'eth1');
   assert.equal(data.form.multiQueue, 'auto');
@@ -428,53 +432,41 @@ test('Multi-queue in the sheet writes use_mq for the speed and the choice in mil
 });
 
 test('the experimental settings: unset is off, and only what cake-shaper takes reads as set', () => {
-  assert.deepEqual(cakeExtrasOf(undefined, undefined), cakeExtrasDefaults);
-  assert.deepEqual(cakeExtrasDefaults, { dropOneSegment: false, sparseAhead: '', ifbDirect: false });
-  assert.deepEqual(cakeExtrasOf('1', '250'), { dropOneSegment: true, sparseAhead: '250', ifbDirect: false });
-  assert.deepEqual(cakeExtrasOf(undefined, undefined, '1'), { ...cakeExtrasDefaults, ifbDirect: true });
-  for (const v of ['0', 'Y', 'yes', 'on', '01', '']) assert.equal(cakeExtrasOf(v, undefined).dropOneSegment, false, v);
+  assert.deepEqual(cakeExtrasOf(undefined), cakeExtrasDefaults);
+  assert.deepEqual(cakeExtrasDefaults, { sparseAhead: '', wakeSlack: '', ifbDirect: true });
+  assert.deepEqual(cakeExtrasOf('250'), { ...cakeExtrasDefaults, sparseAhead: '250' });
+  assert.deepEqual(cakeExtrasOf(undefined, '0300'), { ...cakeExtrasDefaults, wakeSlack: '300' });
+  assert.deepEqual(cakeExtrasOf(undefined, undefined, '0'), { ...cakeExtrasDefaults, ifbDirect: false });
   // µs, 1 to 1000, without leading zeros once read
-  assert.equal(cakeExtrasOf(undefined, '0500').sparseAhead, '500');
-  assert.equal(cakeExtrasOf(undefined, '1000').sparseAhead, '1000');
-  assert.equal(cakeExtrasOf(undefined, '1').sparseAhead, '1');
+  assert.equal(cakeExtrasOf('0500').sparseAhead, '500');
+  assert.equal(cakeExtrasOf('1000').sparseAhead, '1000');
+  assert.equal(cakeExtrasOf('1').sparseAhead, '1');
   for (const v of ['0', '00', '1001', '01000', '-1', '2.5', '250us', 'off', '']) {
-    assert.equal(cakeExtrasOf(undefined, v).sparseAhead, '', v);
+    assert.deepEqual(cakeExtrasOf(v, v), cakeExtrasDefaults, v);
   }
   assert.deepEqual(cakeExtrasOptions(cakeExtrasDefaults), {
-    drop_one_segment: undefined,
     sparse_ahead: undefined,
+    wake_slack: undefined,
     ifb_direct: undefined,
   });
-  assert.deepEqual(cakeExtrasOptions({ dropOneSegment: true, sparseAhead: '100', ifbDirect: true }), {
-    drop_one_segment: '1',
+  assert.deepEqual(cakeExtrasOptions({ sparseAhead: '100', wakeSlack: '300', ifbDirect: false }), {
     sparse_ahead: '100',
-    ifb_direct: '1',
+    wake_slack: '300',
+    ifb_direct: '0',
   });
 });
 
 test('the experimental settings read into the sheet from milkflint.cake, junk as off', () => {
-  const set = advancedData(queue(), [section('cake', 'cake', { drop_one_segment: '1', sparse_ahead: '500' })], false, 'eth1');
-  assert.equal(set.form.dropOneSegment, true);
+  const set = advancedData(queue(), [section('cake', 'cake', { sparse_ahead: '500' })], false, 'eth1');
   assert.equal(set.form.sparseAhead, '500');
-  const junk = advancedData(
-    queue(),
-    [section('cake', 'cake', { drop_one_segment: 'yes', sparse_ahead: '99999' })],
-    false,
-    'eth1',
-  );
-  assert.equal(junk.form.dropOneSegment, false);
+  const junk = advancedData(queue(), [section('cake', 'cake', { sparse_ahead: '99999' })], false, 'eth1');
   assert.equal(junk.form.sparseAhead, '');
   const none = advancedData(queue(), [], false, 'eth1');
-  assert.equal(none.form.dropOneSegment, false);
   assert.equal(none.form.sparseAhead, '');
 });
 
 test('the experimental settings write milkflint.cake only, and only what changed', () => {
   const data = advancedData(queue(), [], false, 'eth1');
-  assert.deepEqual(
-    save(data, (f) => ({ ...f, dropOneSegment: true })),
-    [{ op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { drop_one_segment: '1' } }],
-  );
   assert.deepEqual(
     save(data, (f) => ({ ...f, sparseAhead: '100' })),
     [{ op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { sparse_ahead: '100' } }],
@@ -482,7 +474,7 @@ test('the experimental settings write milkflint.cake only, and only what changed
   // beside other milkflint.cake options, which are left as they are
   const other = advancedData(
     queue(),
-    [section('cake', 'cake', { ecn_drop: '16', sparse_ahead: '250', drop_one_segment: '1', multi_queue: '1' })],
+    [section('cake', 'cake', { ecn_drop: '16', sparse_ahead: '250', multi_queue: '1' })],
     false,
     'eth1',
   );
@@ -491,13 +483,13 @@ test('the experimental settings write milkflint.cake only, and only what changed
     [{ op: 'set', config: 'milkflint', section: 'cake', values: { sparse_ahead: '500' } }],
   );
   assert.deepEqual(
-    save(other, (f) => ({ ...f, sparseAhead: '', dropOneSegment: false })),
-    [{ op: 'unset', config: 'milkflint', section: 'cake', options: ['drop_one_segment', 'sparse_ahead'] }],
+    save(other, (f) => ({ ...f, sparseAhead: '' })),
+    [{ op: 'unset', config: 'milkflint', section: 'cake', options: ['sparse_ahead'] }],
   );
   // one that's all the section has: off deletes it
-  const alone = advancedData(queue(), [section('cake', 'cake', { drop_one_segment: '1' })], false, 'eth1');
+  const alone = advancedData(queue(), [section('cake', 'cake', { sparse_ahead: '250' })], false, 'eth1');
   assert.deepEqual(
-    save(alone, (f) => ({ ...f, dropOneSegment: false })),
+    save(alone, (f) => ({ ...f, sparseAhead: '' })),
     [{ op: 'delete', config: 'milkflint', section: 'cake' }],
   );
   // a junk value read as off isn't rewritten by a save that didn't touch it
@@ -509,14 +501,14 @@ test('the experimental settings write milkflint.cake only, and only what changed
   // with Multi-queue in the same save: one change to the section
   const mq = advancedData(queue({ use_mq: '1' }), [], true, 'eth1');
   assert.deepEqual(
-    save(mq, (f) => ({ ...f, multiQueue: 'off', dropOneSegment: true })),
+    save(mq, (f) => ({ ...f, multiQueue: 'off', sparseAhead: '250' })),
     [
       { op: 'set', config: 'sqm', section: 'wan', values: { use_mq: '0' } },
-      { op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { multi_queue: '0', drop_one_segment: '1' } },
+      { op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { multi_queue: '0', sparse_ahead: '250' } },
     ],
   );
   // CAKE's command doesn't change: they're module parameters, not keywords
-  const on = { ...data.form, dropOneSegment: true, sparseAhead: '500' };
+  const on = { ...data.form, sparseAhead: '500' };
   assert.deepEqual(cakeArgs(on, data, 'down'), cakeArgs(data.form, data, 'down'));
 });
 
@@ -546,21 +538,13 @@ test('a custom sparse_ahead: 1 to 1000 µs as typed, saved as it is', () => {
 });
 
 test('the experimental settings against what sch_cake has now', () => {
-  const loaded = { dropOneSegment: false, sparseAhead: 0, oneSegmentDrops: 0, loaded: true, ifbDirect: false, ifbLoaded: true };
+  const loaded = { sparseAhead: 0, wakeSlack: 0, ifbDirect: true, loaded: true };
   // a parameter is missing only when sch_cake is loaded without it
-  assert.equal(cakeParamMissing(null, { ...loaded, dropOneSegment: null }), true);
-  assert.equal(
-    cakeParamMissing(null, { ...loaded, dropOneSegment: null, sparseAhead: null, oneSegmentDrops: null, loaded: false }),
-    false,
-  );
-  assert.equal(cakeParamMissing(false, loaded), false);
+  assert.equal(cakeParamMissing(null, { ...loaded, sparseAhead: null }), true);
+  assert.equal(cakeParamMissing(null, { ...loaded, sparseAhead: null, loaded: false }), false);
+  assert.equal(cakeParamMissing(0, loaded), false);
   assert.equal(cakeParamMissing(undefined, undefined), false);
   // said only where they differ
-  assert.equal(dropOneSegmentNow(false, loaded), undefined);
-  assert.equal(dropOneSegmentNow(true, loaded), 'In use now: off.');
-  assert.equal(dropOneSegmentNow(false, { ...loaded, dropOneSegment: true }), 'In use now: on.');
-  assert.equal(dropOneSegmentNow(true, { ...loaded, dropOneSegment: null }), undefined);
-  assert.equal(dropOneSegmentNow(true, undefined), undefined);
   assert.equal(sparseAheadNow('', loaded), undefined);
   assert.equal(sparseAheadNow('250', { ...loaded, sparseAhead: 250 }), undefined);
   assert.equal(sparseAheadNow('250', loaded), 'In use now: off.');
@@ -568,139 +552,109 @@ test('the experimental settings against what sch_cake has now', () => {
   assert.equal(sparseAheadNow('250', { ...loaded, sparseAhead: null }), undefined);
 });
 
-test('fraglist GRO on the internet port now, from Performance Tuning’s status', () => {
-  const port = (list: boolean | null): { now: { list: boolean | null } } => ({ now: { list } });
-  assert.equal(fraglistNow(undefined), undefined);
-  assert.equal(fraglistNow([]), false);
-  assert.equal(fraglistNow([port(true)]), true);
-  assert.equal(fraglistNow([port(false)]), false);
-  assert.equal(fraglistNow([port(false), port(true)]), true);
-  // ethtool didn't say: not known, so nothing is claimed
-  assert.equal(fraglistNow([port(null)]), undefined);
-  assert.equal(fraglistNow([port(false), port(null)]), undefined);
-});
-
-test('why dropping one packet of a group does nothing now: each reason its own line, both at once', () => {
-  const split =
-    'CAKE splits grouped packets up at this setting and speed, so there are no groups to drop from (Grouped packets, above).';
-  const plain =
-    'The internet port isn’t grouping with fraglist now, so this does nothing: change Receive grouping on Performance Tuning.';
-  assert.deepEqual(dropOneSegmentIdle(true, true), []);
-  assert.deepEqual(dropOneSegmentIdle(true, undefined), []);
-  assert.deepEqual(dropOneSegmentIdle(false, true), [split]);
-  assert.deepEqual(dropOneSegmentIdle(true, false), [plain]);
-  assert.deepEqual(dropOneSegmentIdle(false, false), [split, plain]);
-  assert.deepEqual(dropOneSegmentIdle(false, undefined), [split]);
-});
-
-test('what dropping one packet of a group has done: while on, or once it has dropped any', () => {
-  const live = (n: number | null): CakeExtrasLive => ({
-    dropOneSegment: true,
-    sparseAhead: 0,
-    oneSegmentDrops: n,
-    loaded: true,
-    ifbDirect: false,
-    ifbLoaded: true,
-  });
-  assert.equal(oneSegmentDropsNow(true, live(0)), 'Dropped this way since Smart Queue started: 0 packets.');
-  assert.equal(oneSegmentDropsNow(true, live(1)), 'Dropped this way since Smart Queue started: 1 packet.');
-  assert.equal(oneSegmentDropsNow(true, live(12345)), 'Dropped this way since Smart Queue started: 12,345 packets.');
-  // off: only once it has dropped some (turned off since)
-  assert.equal(oneSegmentDropsNow(false, live(0)), undefined);
-  assert.equal(oneSegmentDropsNow(false, live(7)), 'Dropped this way since Smart Queue started: 7 packets.');
-  // without the counter, or before the router said
-  assert.equal(oneSegmentDropsNow(true, live(null)), undefined);
-  assert.equal(oneSegmentDropsNow(true, undefined), undefined);
-});
-
-test('ifb’s hand-back: unset is off, only "1" (as ifb-direct takes it) is on, and on writes "1"', () => {
-  for (const v of ['0', 'Y', 'yes', 'on', '01', '1 ', ''])
-    assert.equal(cakeExtrasOf(undefined, undefined, v).ifbDirect, false, v);
-  assert.equal(cakeExtrasOf(undefined, undefined, undefined).ifbDirect, false);
-  assert.equal(cakeExtrasOf(undefined, undefined).ifbDirect, false);
-  assert.equal(cakeExtrasOf(undefined, undefined, '1').ifbDirect, true);
-  assert.equal(cakeExtrasOptions({ ...cakeExtrasDefaults, ifbDirect: true }).ifb_direct, '1');
-  // off is unset, not "0"
-  assert.equal(cakeExtrasOptions(cakeExtrasDefaults).ifb_direct, undefined);
-  // read into the sheet from milkflint.cake, junk as off
-  assert.equal(advancedData(queue(), [section('cake', 'cake', { ifb_direct: '1' })], false, 'eth1').form.ifbDirect, true);
-  assert.equal(advancedData(queue(), [section('cake', 'cake', { ifb_direct: 'yes' })], false, 'eth1').form.ifbDirect, false);
-  assert.equal(advancedData(queue(), [], false, 'eth1').form.ifbDirect, false);
-});
-
-test('ifb’s hand-back writes milkflint.cake only, and only when it changed', () => {
-  const data = advancedData(queue(), [], false, 'eth1');
+test('the batching delay: 0 µs unless set, 300 µs or 1 to 1000, in milkflint.cake alone', () => {
   assert.deepEqual(
-    save(data, (f) => ({ ...f, ifbDirect: true })),
-    [{ op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { ifb_direct: '1' } }],
+    wakeSlackChoices.map((v) => wakeSlackLabel(v)),
+    ['0 µs (default)', '300 µs'],
   );
-  // beside the other experimental settings, which are left as they are
-  const other = advancedData(
-    queue(),
-    [section('cake', 'cake', { drop_one_segment: '1', sparse_ahead: '250', ifb_direct: '1' })],
+  const data = advancedData(queue(), [], false, 'eth1');
+  assert.equal(data.form.wakeSlack, '');
+  // CAKE's module takes it as it runs: nothing of sqm's changes, which would restart Smart Queue
+  assert.deepEqual(
+    save(data, (f) => ({ ...f, wakeSlack: '300' })),
+    [{ op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { wake_slack: '300' } }],
+  );
+  const set = advancedData(queue(), [section('cake', 'cake', { wake_slack: '300', ecn_drop: '16' })], false, 'eth1');
+  assert.equal(set.form.wakeSlack, '300');
+  assert.deepEqual(
+    save(set, (f) => ({ ...f, wakeSlack: '' })),
+    [{ op: 'unset', config: 'milkflint', section: 'cake', options: ['wake_slack'] }],
+  );
+  for (const v of ['', '1', '300', '1000'])
+    assert.equal(validateAdvanced({ ...data.form, wakeSlack: v }, data)['wakeSlack'], undefined, v);
+  for (const v of ['0', '1001', '0300', '-5', '0.3', '300us'])
+    assert.equal(validateAdvanced({ ...data.form, wakeSlack: v }, data)['wakeSlack'], 'Microseconds, 1 to 1000.', v);
+  // what sch_cake has, said only where it isn't what's saved
+  const live = { sparseAhead: 0, wakeSlack: 300, ifbDirect: true, loaded: true };
+  assert.equal(wakeSlackNow('300', live), undefined);
+  assert.equal(wakeSlackNow('', live), 'In use now: 300 µs.');
+  assert.equal(wakeSlackNow('300', { ...live, wakeSlack: 0 }), 'In use now: 0 µs.');
+  assert.equal(wakeSlackNow('300', { ...live, wakeSlack: null }), undefined);
+  assert.equal(wakeSlackNow('300', undefined), undefined);
+});
+
+test('ifb’s hand-back: on unless switched off, in milkflint.cake alone', () => {
+  const data = advancedData(queue(), [], false, 'eth1');
+  assert.equal(data.form.ifbDirect, true);
+  assert.deepEqual(
+    save(data, (f) => ({ ...f, ifbDirect: false })),
+    [{ op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { ifb_direct: '0' } }],
+  );
+  const off = advancedData(queue(), [section('cake', 'cake', { ifb_direct: '0', ecn_drop: '16' })], false, 'eth1');
+  assert.equal(off.form.ifbDirect, false);
+  assert.deepEqual(
+    save(off, (f) => ({ ...f, ifbDirect: true })),
+    [{ op: 'unset', config: 'milkflint', section: 'cake', options: ['ifb_direct'] }],
+  );
+  // what ifb has, said only where it isn't what's saved, or isn't known
+  const live = { sparseAhead: 0, wakeSlack: 0, ifbDirect: true, loaded: true };
+  assert.equal(ifbDirectNow(true, live), undefined);
+  assert.equal(ifbDirectNow(false, live), 'In use now: on.');
+  assert.equal(ifbDirectNow(true, { ...live, ifbDirect: false }), 'In use now: off.');
+  assert.equal(ifbDirectNow(false, { ...live, ifbDirect: null }), undefined);
+  assert.equal(ifbDirectNow(false, undefined), undefined);
+});
+
+test('the priority moves Automatic’s thresholds in the sheet, for the GRO choice and multi-queue alike', () => {
+  const at = (download: string, wifi: boolean, opts: Record<string, string>): AdvancedData =>
+    advancedData(queue({ download, ...opts }), wifi ? [] : [ethernetFirst], false, 'eth1');
+  // 800 Mbit/s: split and multi-queue with Ethernet first, whole and one CAKE with Wi-Fi first
+  const eth = at('800000', false, { iqdisc_opts: 'nat', use_mq: '1' });
+  const wifi = at('800000', true, { iqdisc_opts: 'nat no-split-gso', use_mq: '0' });
+  assert.deepEqual([eth.form.whole, eth.form.multiQueue], ['auto', 'auto']);
+  assert.deepEqual([wifi.form.whole, wifi.form.multiQueue], ['auto', 'auto']);
+  assert.ok(cakeArgs(eth.form, eth, 'down').includes('cake_mq'));
+  assert.ok(!cakeArgs(eth.form, eth, 'down').includes('no-split-gso'));
+  assert.ok(cakeArgs(wifi.form, wifi, 'down').includes('cake'));
+  assert.ok(cakeArgs(wifi.form, wifi, 'down').includes('no-split-gso'));
+  // each read with the other's priority is a choice of its own
+  assert.deepEqual(
+    [at('800000', true, { iqdisc_opts: 'nat', use_mq: '1' }).form].map((f) => [f.whole, f.multiQueue]),
+    [['off', 'on']],
+  );
+  // a save elsewhere on the sheet leaves both as they are
+  for (const data of [eth, wifi]) {
+    assert.deepEqual(
+      save(data, (f) => ({ ...f, overhead: '18' })),
+      [{ op: 'set', config: 'sqm', section: 'wan', values: { overhead: '18' } }],
+    );
+  }
+});
+
+test('CAKE’s ingress mode is this sheet’s own setting: on, off, and kept by other saves', () => {
+  const data = advancedData(
+    queue({
+      iqdisc_opts: 'nat dual-dsthost',
+      eqdisc_opts: 'nat dual-srchost',
+      qdisc_advanced: '1',
+      qdisc_really_really_advanced: '1',
+    }),
+    [],
     false,
     'eth1',
   );
-  assert.deepEqual(
-    save(other, (f) => ({ ...f, ifbDirect: false })),
-    [{ op: 'unset', config: 'milkflint', section: 'cake', options: ['ifb_direct'] }],
+  assert.equal(data.form.down.ingress, '');
+  const on = after(
+    data,
+    save(data, (f) => ({ ...f, down: { ...f.down, ingress: 'ingress' } })),
   );
-  assert.deepEqual(
-    save(other, (f) => ({ ...f, sparseAhead: '100' })),
-    [{ op: 'set', config: 'milkflint', section: 'cake', values: { sparse_ahead: '100' } }],
+  assert.equal(on.queue['iqdisc_opts'], 'nat dual-dsthost ingress');
+  const back = advancedData(on.queue, on.milkflint, false, 'eth1');
+  assert.equal(back.form.down.ingress, 'ingress');
+  assert.ok(save(back, (f) => ({ ...f, debug: true })).every((c) => !(c.op === 'set' && 'iqdisc_opts' in c.values)));
+  const off = after(
+    back,
+    save(back, (f) => ({ ...f, down: { ...f.down, ingress: '' } })),
   );
-  // all three at once: one change to the section
-  assert.deepEqual(
-    save(data, (f) => ({ ...f, dropOneSegment: true, sparseAhead: '500', ifbDirect: true })),
-    [
-      {
-        op: 'add',
-        config: 'milkflint',
-        type: 'cake',
-        name: 'cake',
-        values: { drop_one_segment: '1', sparse_ahead: '500', ifb_direct: '1' },
-      },
-    ],
-  );
-  // the only option in the section: off deletes it
-  const alone = advancedData(queue(), [section('cake', 'cake', { ifb_direct: '1' })], false, 'eth1');
-  assert.deepEqual(
-    save(alone, (f) => ({ ...f, ifbDirect: false })),
-    [{ op: 'delete', config: 'milkflint', section: 'cake' }],
-  );
-  // a junk value read as off isn't rewritten by a save that didn't touch it
-  const junk = advancedData(queue(), [section('cake', 'cake', { ifb_direct: 'on' })], false, 'eth1');
-  assert.deepEqual(
-    save(junk, (f) => ({ ...f, overhead: '18' })),
-    [{ op: 'set', config: 'sqm', section: 'wan', values: { overhead: '18' } }],
-  );
-  // no sqm option, so nothing restarts Smart Queue, and CAKE's command is the same
-  assert.ok(save(data, (f) => ({ ...f, ifbDirect: true })).every((c) => c.config === 'milkflint'));
-  assert.deepEqual(cakeArgs({ ...data.form, ifbDirect: true }, data, 'down'), cakeArgs(data.form, data, 'down'));
-});
-
-test('ifb’s hand-back against what ifb has now', () => {
-  const live: CakeExtrasLive = {
-    dropOneSegment: false,
-    sparseAhead: 0,
-    oneSegmentDrops: 0,
-    loaded: true,
-    ifbDirect: false,
-    ifbLoaded: true,
-  };
-  // missing only when ifb is loaded without it
-  assert.equal(ifbParamMissing({ ...live, ifbDirect: null }), true);
-  assert.equal(ifbParamMissing({ ...live, ifbDirect: null, ifbLoaded: false }), false);
-  assert.equal(ifbParamMissing(live), false);
-  assert.equal(ifbParamMissing(undefined), false);
-  // sch_cake's parameters say nothing of ifb's, nor ifb's of sch_cake's
-  assert.equal(ifbParamMissing({ ...live, loaded: false, ifbDirect: null }), true);
-  assert.equal(cakeParamMissing(live.dropOneSegment, { ...live, ifbDirect: null }), false);
-  // said only where it differs from what's saved
-  assert.equal(ifbDirectNow(false, live), undefined);
-  assert.equal(ifbDirectNow(true, live), 'In use now: off.');
-  assert.equal(ifbDirectNow(false, { ...live, ifbDirect: true }), 'In use now: on.');
-  assert.equal(ifbDirectNow(true, { ...live, ifbDirect: true }), undefined);
-  assert.equal(ifbDirectNow(true, { ...live, ifbDirect: null }), undefined);
-  assert.equal(ifbDirectNow(true, undefined), undefined);
+  assert.equal(off.queue['iqdisc_opts'], 'nat dual-dsthost');
 });

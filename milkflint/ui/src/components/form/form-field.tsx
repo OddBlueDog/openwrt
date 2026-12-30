@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // One field of a settings form: its label, hint, "Why?", status and error,
 // with the id, aria-invalid and aria-describedby wired to its control. In a
 // row (a settings card) it is Field; stacked (a sheet), label above the
@@ -78,7 +79,7 @@ function Stacked({
                   }}
                   className="inline-flex cursor-pointer items-center gap-0.5 rounded-sm font-medium link"
                 >
-                  Why?
+                  {tx('components', 'field.why')}
                   <ChevronDownIcon className={cn('size-3 transition-transform duration-fast', open && 'rotate-180')} />
                 </button>
               </>

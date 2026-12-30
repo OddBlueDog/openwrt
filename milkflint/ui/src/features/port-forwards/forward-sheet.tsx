@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { formatLocale } from '@/i18n/intl';
 // Opening a port: a port forward (fw4 redirect, DNAT from the internet zone)
 // edited in a side sheet. It starts from the device, offers common
 // services, reserves the device's address so the forward keeps working, and
@@ -19,6 +22,7 @@ import { type FirewallData, forwardTargets, homeNetworksOf, reservedOther, unres
 import { isInternetZone, isIpv4, type Redirect, wanZone, zonePhrase, zoneTitle } from '../firewall/model';
 import { DeviceSelect, SwitchRow } from '../firewall/parts';
 import { UciPreview } from '../firewall/sheet-parts';
+import { useOpenedSection } from '../firewall/use-opened-section';
 import { formOf, forwardChanges, forwardFormSchema, presets, protoLabels, protos, ROUTER, servicesReached } from './forward-form';
 
 /** "I understand", for a choice that opens more than it seems to. */
@@ -33,7 +37,7 @@ function Understood({ checked, onChange }: { checked: boolean; onChange: (v: boo
           onChange(e.target.checked);
         }}
       />
-      I understand
+      {tx('port-forwards', 'sheet.understood')}
     </label>
   );
 }
@@ -80,41 +84,48 @@ export function ForwardSheet({
   // its fixed address on that network, which keeping this one replaces (one per network)
   const replaces = device === undefined ? undefined : fixedOnNetworkOf(f.ip, device.hosts, homeNetworksOf(data));
   const fromInternet = data.cfg.zones.some((z) => z.name === f.src && isInternetZone(z));
-  const from = fromInternet ? 'the internet' : zonePhrase(f.src, 'src', data.cfg);
+  const from = fromInternet ? tx('port-forwards', 'sheet.from.internet') : zonePhrase(f.src, 'src', data.cfg);
   const services = servicesReached(f);
-  const section = forward === undefined ? undefined : data.sections.find((s) => s['.name'] === forward.section);
+  const { last, gone } = useOpenedSection(forward?.section, data.sections);
+  const problem = gone ?? failed;
   const valid = Object.keys(errors).length === 0;
   const missing = [
-    f.ip === '' ? 'the device' : undefined,
-    f.name.trim() === '' ? 'a name' : undefined,
-    !f.dmz && f.extPort === '' ? 'the internet port' : undefined,
+    f.ip === '' ? tx('port-forwards', 'sheet.missing.device') : undefined,
+    f.name.trim() === '' ? tx('port-forwards', 'sheet.missing.name') : undefined,
+    !f.dmz && f.extPort === '' ? tx('port-forwards', 'sheet.missing.port') : undefined,
   ].filter((x) => x !== undefined);
   const changes = forwardChanges(f, forward, data);
+  // "Keep" starts on for a device just chosen, not for the one the forward has
+  const keepNew = (ip: string): void => {
+    if (forward !== undefined) form.setFieldValue('reserve', ip !== saved.ip);
+  };
   // a field nobody has typed in yet isn't wrong yet: Save just stays off until it's filled
   const filled = (value: string): boolean => value !== '';
 
   return (
     <EditorSheet
-      title={forward === undefined ? 'Open a port' : (forward.name ?? 'Edit port forward')}
+      title={
+        forward === undefined ? tx('port-forwards', 'answer.openPort') : (forward.name ?? tx('port-forwards', 'sheet.title.edit'))
+      }
       description={
         fromInternet
-          ? 'Connections from the internet to your router on this port go on to the device you choose.'
-          : `Connections from ${zonePhrase(f.src, 'src', data.cfg)} to the router on this port go on to the device you choose.`
+          ? tx('port-forwards', 'sheet.description.internet')
+          : tx('port-forwards', 'forwardSheet.connectionsFromToTheRouterOnThis', { value: zonePhrase(f.src, 'src', data.cfg) })
       }
       onClose={onClose}
       status={
         <>
           {forward !== undefined && onDelete !== undefined && (
             <Button variant="ghost" className="-ml-2 text-destructive hover:text-destructive" onClick={onDelete}>
-              <Trash2Icon /> Delete
+              <Trash2Icon /> {tx('port-forwards', 'table.confirm.action')}
             </Button>
           )}
-          {failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
-          {failed === undefined && !valid && (
+          {problem !== undefined && <p className="text-xs font-medium text-destructive">{problem}</p>}
+          {problem === undefined && !valid && (
             <p className="text-xs text-muted-foreground">
               {missing.length > 0
-                ? `Still needed: ${new Intl.ListFormat('en-GB').format(missing)}.`
-                : 'Fix what’s marked to save.'}
+                ? tx('port-forwards', 'forwardSheet.stillNeeded', { value: new Intl.ListFormat(formatLocale()).format(missing) })
+                : tx('port-forwards', 'sheet.fix')}
             </p>
           )}
         </>
@@ -122,14 +133,14 @@ export function ForwardSheet({
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('port-forwards', 'sheet.cancel')}
           </Button>
           <Button
             variant={f.dmz ? 'destructive' : 'default'}
             disabled={!valid || submitting || (forward !== undefined && changes.length === 0)}
             onClick={settings.save}
           >
-            {forward === undefined ? 'Open the port' : 'Save'}
+            {forward === undefined ? tx('port-forwards', 'sheet.save.new') : tx('port-forwards', 'sheet.save.edit')}
           </Button>
         </>
       }
@@ -138,7 +149,7 @@ export function ForwardSheet({
         {forward === undefined && (
           <div className="grid gap-2">
             <span id={`${id}-presets`} className="text-sm font-medium">
-              Common services
+              {tx('port-forwards', 'sheet.presets')}
             </span>
             <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby={`${id}-presets`}>
               {presets.map((p) => {
@@ -169,7 +180,13 @@ export function ForwardSheet({
         )}
         <form.Field name="ip">
           {(field) => (
-            <FormField field={field} id={`${id}-device`} label="Device" layout="stacked" showError={filled(f.ip)}>
+            <FormField
+              field={field}
+              id={`${id}-device`}
+              label={tx('port-forwards', 'sheet.device.label')}
+              layout="stacked"
+              showError={filled(f.ip)}
+            >
               {(control) => (
                 <>
                   {f.manual ? (
@@ -179,7 +196,9 @@ export function ForwardSheet({
                       value={field.state.value}
                       placeholder="192.168.1.20"
                       onChange={(e) => {
-                        field.handleChange(e.target.value.trim());
+                        const ip = e.target.value.trim();
+                        field.handleChange(ip);
+                        keepNew(ip);
                       }}
                       onBlur={field.handleBlur}
                     />
@@ -189,9 +208,10 @@ export function ForwardSheet({
                       devices={forwardTargets(data).filter((d) => d.ip !== undefined && isIpv4(d.ip) && d.ip !== data.routerIp)}
                       value={field.state.value}
                       by="ip"
-                      extra={[{ value: ROUTER, label: 'This router' }]}
+                      extra={[{ value: ROUTER, label: tx('port-forwards', 'answer.thisRouter') }]}
                       onChange={(v) => {
                         field.handleChange(v);
+                        keepNew(v);
                       }}
                     />
                   )}
@@ -205,7 +225,7 @@ export function ForwardSheet({
                       form.setFieldValue('ip', manual ? '' : ip === ROUTER ? '' : ip);
                     }}
                   >
-                    {f.manual ? 'Choose from your devices' : 'Type an address instead'}
+                    {f.manual ? tx('port-forwards', 'sheet.device.pick') : tx('port-forwards', 'sheet.device.type')}
                   </button>
                 </>
               )}
@@ -220,18 +240,23 @@ export function ForwardSheet({
             onChange={(v) => {
               form.setFieldValue('reserve', v);
             }}
-            title={`Keep ${f.ip} for ${device.name ?? 'this device'}`}
+            title={tx('port-forwards', 'forwardSheet.keepFor', {
+              ip: f.ip,
+              value: device.name ?? tx('port-forwards', 'forwardSheet.thisDevice'),
+            })}
             hint={
               replaces === undefined
-                ? 'So the device gets the same address every time and the forward keeps working.'
-                : `So the device gets the same address every time and the forward keeps working. It takes the place of its fixed address on that network, ${replaces}.`
+                ? tx('port-forwards', 'sheet.reserve.hint')
+                : tx('port-forwards', 'forwardSheet.soTheDeviceGetsTheSameAddress', { replaces })
             }
-            why="Reserves the address as All devices does: a host entry in /etc/config/dhcp with the device’s MAC address, one for each network it has a fixed address on. Without it, the device can get another address and the forward then goes nowhere."
+            why={tx('port-forwards', 'forward-sheet.why')}
           />
         )}
         {heldBy !== undefined && errors['ip'] === undefined && (
           <p className="text-xs text-muted-foreground">
-            {f.ip} is the fixed address of {heldBy}, so it can’t be kept for {using?.name ?? 'the device using it now'}.
+            {f.ip} {tx('port-forwards', 'forwardSheet.isTheFixedAddressOf')} {heldBy}
+            {tx('port-forwards', 'forwardSheet.soItCantBeKeptFor')}{' '}
+            {using?.name ?? tx('port-forwards', 'forwardSheet.theDeviceUsingItNow')}.
           </p>
         )}
         <form.Field name="name">
@@ -239,10 +264,10 @@ export function ForwardSheet({
             <TextField
               field={field}
               id={`${id}-name`}
-              label="Name"
+              label={tx('port-forwards', 'table.column.name')}
               layout="stacked"
               showError={filled(f.name)}
-              placeholder="Minecraft server"
+              placeholder={tx('port-forwards', 'sheet.name.placeholder')}
             />
           )}
         </form.Field>
@@ -254,7 +279,7 @@ export function ForwardSheet({
                   <SelectField
                     field={field}
                     id={`${id}-proto`}
-                    label="Protocol"
+                    label={tx('port-forwards', 'sheet.proto.label')}
                     layout="stacked"
                     options={protos.map((k) => ({ value: k, label: protoLabels[k] }))}
                   />
@@ -262,7 +287,13 @@ export function ForwardSheet({
               </form.Field>
               <form.Field name="extPort">
                 {(field) => (
-                  <FormField field={field} id={`${id}-ext`} label="Internet port" layout="stacked" showError={filled(f.extPort)}>
+                  <FormField
+                    field={field}
+                    id={`${id}-ext`}
+                    label={tx('port-forwards', 'table.column.internetPort')}
+                    layout="stacked"
+                    showError={filled(f.extPort)}
+                  >
                     {(control) => (
                       <Input
                         {...control}
@@ -288,33 +319,33 @@ export function ForwardSheet({
                   <TextField
                     field={field}
                     id={`${id}-int`}
-                    label="Device port"
+                    label={tx('port-forwards', 'sheet.intPort.label')}
                     layout="stacked"
                     showError={filled(f.intPort)}
                     inputMode="numeric"
                     className="tabular"
-                    placeholder={f.extPort === '' ? 'same' : f.extPort}
+                    placeholder={f.extPort === '' ? tx('port-forwards', 'sheet.intPort.same') : f.extPort}
                     trim
                   />
                 )}
               </form.Field>
             </div>
-            <p className="text-xs text-muted-foreground">
-              The app’s or game’s help lists them. A range like 27015-27030 works too.
-            </p>
-            <p className="text-xs text-muted-foreground">
-              Open only what it needs: anyone on the internet can reach each open port.
-            </p>
+            <p className="text-xs text-muted-foreground">{tx('port-forwards', 'sheet.ports.help')}</p>
+            <p className="text-xs text-muted-foreground">{tx('port-forwards', 'sheet.ports.warning')}</p>
           </div>
         )}
         {services.length > 0 && (
           <Alert variant="destructive">
             <TriangleAlertIcon />
             <AlertTitle>
-              This opens the router’s {new Intl.ListFormat('en-GB').format(services)} to {from}
+              <T
+                ns="port-forwards"
+                k="forwardSheet.thisOpensTheRoutersTo"
+                values={{ value: new Intl.ListFormat(formatLocale()).format(services), from }}
+              />
             </AlertTitle>
             <AlertDescription>
-              Anyone there can reach it and try its login. To reach the router from outside, a VPN such as WireGuard is safer.
+              {tx('port-forwards', 'sheet.router.description')}
               <Understood
                 checked={f.routerConfirmed}
                 onChange={(v) => {
@@ -339,7 +370,7 @@ export function ForwardSheet({
                 more ? 'size-4 rotate-90 transition-transform duration-fast' : 'size-4 transition-transform duration-fast'
               }
             />{' '}
-            More settings
+            {tx('port-forwards', 'sheet.more')}
           </button>
           <div id={`${id}-more`} hidden={!more} className="grid gap-5 border-l-2 pl-4">
             <form.Field name="srcIp">
@@ -347,13 +378,13 @@ export function ForwardSheet({
                 <TextField
                   field={field}
                   id={`${id}-src-ip`}
-                  label="Only from"
+                  label={tx('port-forwards', 'table.column.onlyFrom')}
                   layout="stacked"
-                  hint="The one address or network allowed to connect, e.g. a friend’s. Empty: anyone."
-                  why="Writes src_ip. fw4 takes one address or network here; for several, add a traffic rule on the Firewall page instead."
+                  hint={tx('port-forwards', 'sheet.srcIp.hint')}
+                  why={tx('port-forwards', 'forward-sheet.why.WritesSrcIpFw4Takes')}
                   showError={filled(f.srcIp)}
                   className="font-mono"
-                  placeholder="Anyone"
+                  placeholder={tx('port-forwards', 'sheet.srcIp.placeholder')}
                 />
               )}
             </form.Field>
@@ -363,19 +394,19 @@ export function ForwardSheet({
               onChange={(v) => {
                 form.setFieldValue('reflection', v);
               }}
-              title="Works from home too (NAT loopback)"
-              hint="Devices at home can use your internet address and this port, as friends outside do."
-              why="Off, it works from outside only. Writes reflection '0' when off; on is fw4’s default, so the option is left unset."
+              title={tx('port-forwards', 'sheet.reflection.title')}
+              hint={tx('port-forwards', 'sheet.reflection.hint')}
+              why={tx('port-forwards', 'forward-sheet.why.OffItWorksFromOutside')}
             />
             <form.Field name="src">
               {(field) => (
                 <SelectField
                   field={field}
                   id={`${id}-src`}
-                  label="Comes from"
+                  label={tx('port-forwards', 'sheet.src.label')}
                   layout="stacked"
-                  hint="The zone the connections arrive from: the internet, usually."
-                  why="Writes src, the firewall zone; the internet zone is OpenWrt’s wan."
+                  hint={tx('port-forwards', 'sheet.src.hint')}
+                  why={tx('port-forwards', 'forward-sheet.why.WritesSrcTheFirewallZone')}
                   options={[
                     ...data.cfg.zones.map((z) => ({ value: z.name, label: zoneTitle(z.name, data.cfg) })),
                     ...(data.cfg.zones.some((z) => z.name === f.src) ? [] : [{ value: f.src, label: f.src }]),
@@ -390,27 +421,27 @@ export function ForwardSheet({
                 form.setFieldValue('dmz', v);
                 form.setFieldValue('dmzConfirmed', false);
               }}
-              title="Every port (DMZ)"
-              hint="Forwards all traffic the router doesn’t handle itself to this device."
-              why="Writes proto 'all' with no ports: every connection from the internet that isn’t a reply or another forward goes to the device."
+              title={tx('port-forwards', 'sheet.dmz.title')}
+              hint={tx('port-forwards', 'sheet.dmz.hint')}
+              why={tx('port-forwards', 'forward-sheet.why.WritesProtoAllWithNo')}
             />
             {f.dmz && f.ip === ROUTER && (
               <Alert variant="destructive">
                 <TriangleAlertIcon />
-                <AlertTitle>The router can’t be the DMZ</AlertTitle>
+                <AlertTitle>{tx('port-forwards', 'sheet.dmz.router.title')}</AlertTitle>
                 <AlertDescription>
-                  That would open its login and every service on it to {from}. Choose a device, or forward just the ports a
-                  service on the router needs.
+                  <T ns="port-forwards" k="sheet.dmz.router.description" values={{ from }} />
                 </AlertDescription>
               </Alert>
             )}
             {f.dmz && f.ip !== ROUTER && (
               <Alert variant="destructive">
                 <TriangleAlertIcon />
-                <AlertTitle>The whole device is open to {from}</AlertTitle>
+                <AlertTitle>
+                  <T ns="port-forwards" k="sheet.dmz.device.title" values={{ from }} />
+                </AlertTitle>
                 <AlertDescription>
-                  Every service on it can be reached and attacked by anyone there. Forward just the ports it needs instead if you
-                  can.
+                  {tx('port-forwards', 'sheet.dmz.device.description')}
                   <Understood
                     checked={f.dmzConfirmed}
                     onChange={(v) => {
@@ -422,14 +453,10 @@ export function ForwardSheet({
             )}
           </div>
         </div>
-        {fromInternet && (
-          <p className="text-xs text-muted-foreground">
-            To test it, connect from outside, e.g. a phone on mobile data: from home it only works with NAT loopback.
-          </p>
-        )}
+        {fromInternet && <p className="text-xs text-muted-foreground">{tx('port-forwards', 'sheet.test')}</p>}
       </div>
       <div className="border-t px-6 py-5">
-        <UciPreview type="redirect" original={section} changes={changes} />
+        <UciPreview type="redirect" original={last} changes={changes} />
       </div>
     </EditorSheet>
   );

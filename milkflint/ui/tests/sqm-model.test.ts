@@ -51,10 +51,16 @@ const after = (data: SqmData, sqm: Section[], changes: Change[]): Section => {
   return s;
 };
 
+/** Performance Tuning's priority set to Ethernet */
+const ethernetFirst = section('steering', 'steering', { priority: 'ethernet' });
+
 test('a new speed leaves no-split-gso out when it was taken out in LuCI', () => {
   // no-split-gso taken out of the download's options in LuCI, then a speed change
-  const sqm = [queue({ iqdisc_opts: 'nat dual-dsthost ingress', eqdisc_opts: 'nat dual-srchost', qdisc_advanced: '1' })];
+  const sqm = [
+    queue({ iqdisc_opts: 'nat dual-dsthost ingress', eqdisc_opts: 'nat dual-srchost', qdisc_advanced: '1', use_mq: '0' }),
+  ];
   const data = load(sqm);
+  assert.equal(data.whole, 'off');
   const changes = save(data, { downloadMbit: '640' });
   assert.deepEqual(changes, [{ op: 'set', config: 'sqm', section: 'wan', values: { download: '640000' } }]);
 });
@@ -82,24 +88,28 @@ test('a speed change writes only the speed', () => {
   assert.deepEqual(changes, [{ op: 'set', config: 'sqm', section: 'wan', values: { download: '400000', upload: '40000' } }]);
 });
 
-test('the automatic GRO choice follows the speed across 500 Mbit/s, and only then', () => {
-  const sqm = [queue({ download: '400000', iqdisc_opts: 'nat dual-dsthost ingress' })];
-  const up = save(load(sqm), { downloadMbit: '600' });
-  assert.equal(after(load(sqm), sqm, up)['iqdisc_opts'], 'nat dual-dsthost ingress no-split-gso');
-
-  const fast = [queue({ download: '800000', iqdisc_opts: 'nat no-split-gso dual-dsthost' })];
-  const down = save(load(fast), { downloadMbit: '300' });
-  assert.equal(after(load(fast), fast, down)['iqdisc_opts'], 'nat dual-dsthost');
-
-  // already what it gives: the opts aren't rewritten
-  const already = [queue({ download: '400000', iqdisc_opts: 'no-split-gso nat' })];
-  const same = save(load(already), { downloadMbit: '600' });
-  assert.equal(after(load(already), already, same)['iqdisc_opts'], 'no-split-gso nat');
-
-  // the last keyword going takes the option with it
-  const only = [queue({ download: '800000', iqdisc_opts: 'no-split-gso' })];
-  const gone = save(load(only), { downloadMbit: '300' });
-  assert.equal(after(load(only), only, gone)['iqdisc_opts'], undefined);
+test('the automatic GRO choice follows the speed across the priority’s threshold, and only then', () => {
+  // [the milkflint config, a speed below its threshold and one from it, Mbit/s]
+  for (const [milkflint, slow, quick] of [
+    [[], '400', '600'],
+    [[ethernetFirst], '800', '1200'],
+  ] as const) {
+    const kbit = (mbit: string): string => String(Number(mbit) * 1000);
+    const at = (mbit: string, iqdisc_opts: string): { sqm: Section[]; data: SqmData } => {
+      const sqm = [queue({ download: kbit(mbit), iqdisc_opts })];
+      return { sqm, data: load(sqm, [...milkflint]) };
+    };
+    const opts = (q: { sqm: Section[]; data: SqmData }, mbit: string): string | string[] | undefined =>
+      after(q.data, q.sqm, save(q.data, { downloadMbit: mbit }))['iqdisc_opts'];
+    assert.equal(opts(at(slow, 'nat dual-dsthost'), quick), 'nat dual-dsthost no-split-gso', quick);
+    assert.equal(opts(at(quick, 'nat no-split-gso dual-dsthost'), slow), 'nat dual-dsthost', slow);
+    // on the same side of it: as it was
+    assert.equal(opts(at(slow, 'nat dual-dsthost'), String(Number(slow) - 50)), 'nat dual-dsthost');
+    // already what it gives: the opts aren't rewritten
+    assert.equal(opts(at(slow, 'no-split-gso nat'), quick), 'no-split-gso nat');
+    // the last keyword going takes the option with it
+    assert.equal(opts(at(quick, 'no-split-gso'), slow), undefined);
+  }
 });
 
 test('Performance Tuning’s GRO choice isn’t touched by a speed change', () => {
@@ -112,39 +122,42 @@ test('Performance Tuning’s GRO choice isn’t touched by a speed change', () =
   }
 });
 
-test('automatic multi-queue follows the speed across its line’s threshold (1 Gbit/s on Ethernet, 500 Mbit/s on PPPoE); a LuCI use_mq stays', () => {
-  // Ethernet: on from 1 Gbit/s, off again below it
-  const eth = [queue({ download: '900000', use_mq: '0' })];
-  const data = load(eth);
-  assert.equal(data.form.multiQueue, 'auto');
-  assert.equal(after(data, eth, save(data, { downloadMbit: '950' }))['use_mq'], '0', 'still one CAKE at 950');
-  assert.equal(after(data, eth, save(data, { downloadMbit: '1000' }))['use_mq'], '1');
-  const fast = [queue({ download: '1100000', use_mq: '1' })];
-  const fastData = load(fast);
-  assert.equal(fastData.form.multiQueue, 'auto');
-  assert.equal(after(fastData, fast, save(fastData, { downloadMbit: '950' }))['use_mq'], '0');
-  // PPPoE: on from 500 Mbit/s
-  const ppp = [queue({ interface: 'pppoe-wan', download: '450000', use_mq: '0' })];
-  const pppData = load(ppp, [], 'pppoe');
-  assert.equal(pppData.form.multiQueue, 'auto');
-  assert.equal(after(pppData, ppp, save(pppData, { downloadMbit: '500' }))['use_mq'], '1');
-  assert.equal(after(pppData, ppp, save(pppData, { downloadMbit: '950' }))['use_mq'], '1');
-  // an Ethernet queue at 800 Mbit/s with use_mq as the old 500 Mbit/s rule left it: shown on, and left so
-  const old = [queue({ download: '800000', use_mq: '1' })];
-  const oldData = load(old);
-  assert.equal(oldData.form.multiQueue, 'on');
-  assert.equal(after(oldData, old, save(oldData, { downloadMbit: '820' }))['use_mq'], '1');
+test('automatic multi-queue follows the speed across its line’s threshold; a LuCI use_mq stays', () => {
+  /** use_mq after changing the queue's speed from one to the other, Mbit/s, and that it was read as Automatic */
+  const mq = (from: number, to: number, line: 'dhcp' | 'pppoe', milkflint: Section[], was: '0' | '1'): string | undefined => {
+    const sqm = [queue({ interface: line === 'pppoe' ? 'pppoe-wan' : 'eth1', download: String(from * 1000), use_mq: was })];
+    const data = load(sqm, milkflint, line);
+    assert.equal(data.form.multiQueue, 'auto', `${String(from)} ${line}`);
+    return after(data, sqm, save(data, { downloadMbit: String(to) }))['use_mq'] as string | undefined;
+  };
+  // an Ethernet line: on from 1 Gbit/s, off again below it
+  assert.equal(mq(500, 950, 'dhcp', [], '0'), '0', 'still one CAKE at 950');
+  assert.equal(mq(900, 1000, 'dhcp', [], '0'), '1');
+  assert.equal(mq(1100, 950, 'dhcp', [], '1'), '0');
+  // with Ethernet first: from 600 Mbit/s
+  assert.equal(mq(500, 590, 'dhcp', [ethernetFirst], '0'), '0', 'still one CAKE at 590');
+  assert.equal(mq(500, 600, 'dhcp', [ethernetFirst], '0'), '1');
+  assert.equal(mq(900, 590, 'dhcp', [ethernetFirst], '1'), '0');
+  // PPPoE: on from 500 Mbit/s, with either
+  for (const milkflint of [[], [ethernetFirst]]) {
+    assert.equal(mq(450, 500, 'pppoe', milkflint, '0'), '1');
+    assert.equal(mq(450, 950, 'pppoe', milkflint, '0'), '1');
+    assert.equal(mq(950, 450, 'pppoe', milkflint, '1'), '0');
+  }
 
-  const luci = [queue({ download: '1200000', use_mq: '0' })];
-  const off = load(luci);
-  assert.equal(off.form.multiQueue, 'off');
-  const changes = save(off, { downloadMbit: '1300' });
-  assert.equal(after(off, luci, changes)['use_mq'], '0');
-  // the shown choice isn't saved as Performance Tuning's either
-  assert.equal(
-    changes.some((c) => c.config === 'milkflint'),
-    false,
-  );
+  // turned off, or on, by hand on the other side of the threshold: shown so, and left so
+  for (const [download, use_mq, shown] of [
+    ['1200000', '0', 'off'],
+    ['400000', '1', 'on'],
+  ] as const) {
+    const sqm = [queue({ download, use_mq })];
+    const data = load(sqm);
+    assert.equal(data.form.multiQueue, shown);
+    const changes = save(data, { downloadMbit: String(Number(download) / 1000 + 50) });
+    assert.equal(after(data, sqm, changes)['use_mq'], use_mq);
+    // the shown choice isn't saved as Performance Tuning's either
+    assert.ok(changes.every((c) => c.config !== 'milkflint'));
+  }
 });
 
 test('each setting writes only its own keywords', () => {
@@ -171,7 +184,7 @@ test('each setting writes only its own keywords', () => {
 
   // fairness: its keywords, the rest stay
   const fair = s({ perDevice: true });
-  assert.equal(fair['iqdisc_opts'], 'split-gso wash nat dual-dsthost ingress');
+  assert.equal(fair['iqdisc_opts'], 'split-gso wash nat dual-dsthost');
   assert.equal(fair['eqdisc_opts'], 'ack-filter nat dual-srchost');
 
   // the mode: the script, and CAKE with it
@@ -259,7 +272,7 @@ test('restored DSCP: its sqm options with it, and with the mode while it’s on'
 });
 
 test('nothing changed, nothing written', () => {
-  const data = load([queue({ iqdisc_opts: 'nat dual-dsthost ingress no-split-gso', eqdisc_opts: 'nat dual-srchost' })]);
+  const data = load([queue({ iqdisc_opts: 'nat dual-dsthost no-split-gso', eqdisc_opts: 'nat dual-srchost' })]);
   assert.deepEqual(save(data, { downloadMbit: '800.0' }), []);
   assert.deepEqual(save(data, {}), []);
 });
@@ -296,13 +309,26 @@ test('a new queue gets everything, and loads back as saved', () => {
     overhead: '44',
     tcMPU: '84',
     linklayer_advanced: '1',
-    iqdisc_opts: 'nat dual-dsthost ingress no-split-gso',
+    iqdisc_opts: 'nat dual-dsthost no-split-gso',
     eqdisc_opts: 'nat dual-srchost ack-filter',
     qdisc_advanced: '1',
     qdisc_really_really_advanced: '1',
   });
   const back = load(sqm).form;
   assert.deepEqual({ ...back, section: undefined }, form);
+});
+
+test('a new queue with Ethernet first: multi-queue that splits grouped packets at the same speed', () => {
+  const data = load([], [ethernetFirst]);
+  const form = { ...data.form, enabled: true, downloadMbit: '800', uploadMbit: '60' };
+  const sqm = applied({ sqm: [] }, toChanges(form, data))['sqm'] ?? [];
+  const wan = sqm[0];
+  assert.ok(wan !== undefined);
+  assert.equal(wan['use_mq'], '1');
+  assert.equal(wan['iqdisc_opts'], 'nat dual-dsthost');
+  const back = load(sqm, [ethernetFirst]);
+  assert.deepEqual({ ...back.form, section: undefined }, { ...form, section: undefined });
+  assert.equal(back.whole, 'auto');
 });
 
 test('a save loads back as the form that made it', () => {
@@ -380,6 +406,9 @@ test('multi-queue CAKE can’t estimate the speed: the kernel refuses it and dow
   // either one off
   assert.deepEqual(validate({ ...data.form, multiQueue: 'off' }, data), {});
   assert.deepEqual(validate({ ...data.form, downloadMbit: '900' }, data), {}, 'one CAKE below 1 Gbit/s on Ethernet');
+  const eth = load(sqm, [ethernetFirst]);
+  assert.notEqual(validate({ ...eth.form, downloadMbit: '900' }, eth).multiQueue, undefined);
+  assert.deepEqual(validate({ ...eth.form, downloadMbit: '590' }, eth), {}, 'below 600 Mbit/s with Ethernet first');
   // on PPPoE, from 500 Mbit/s
   const ppp = load([queue({ interface: 'pppoe-wan', download: '600000', iqdisc_opts: 'nat autorate-ingress' })], [], 'pppoe');
   assert.notEqual(validate(ppp.form, ppp).multiQueue, undefined);
@@ -417,7 +446,8 @@ test('a new queue’s upload stays one CAKE; an existing queue’s choice isn’
 });
 
 test('Fair share per device off takes out what on put in, and on puts it in once', () => {
-  // the download's ingress mode goes with it: left behind, it would charge drops to the shaper for nothing
+  // the download's ingress mode, which older versions put in, goes with it: left behind, it would charge drops
+  // to the shaper for nothing. On doesn't bring it back: it's the Advanced sheet's
   const sqm = [queue({ iqdisc_opts: 'nat dual-dsthost ingress no-split-gso', eqdisc_opts: 'nat dual-srchost ack-filter' })];
   const data = load(sqm);
   assert.equal(data.form.perDevice, true);
@@ -428,8 +458,15 @@ test('Fair share per device off takes out what on put in, and on puts it in once
   // and back on: the recipe once, other words kept
   const back = load([off]);
   const on = after(back, [off], save(back, { perDevice: true }));
-  assert.equal(on['iqdisc_opts'], 'no-split-gso nat dual-dsthost ingress');
+  assert.equal(on['iqdisc_opts'], 'no-split-gso nat dual-dsthost');
   assert.equal(on['eqdisc_opts'], 'ack-filter nat dual-srchost');
+  // ... nor does it take out one that's there
+  const kept = [queue({ iqdisc_opts: 'ingress', eqdisc_opts: 'nat' })];
+  const keep = load(kept);
+  assert.equal(keep.form.perDevice, false);
+  assert.equal(after(keep, kept, save(keep, { perDevice: true }))['iqdisc_opts'], 'ingress nat dual-dsthost');
+  // a queue whose recipe is an older version's reads as on, and an unrelated save leaves its words alone
+  assert.equal(after(data, sqm, save(data, { uploadMbit: '50' }))['iqdisc_opts'], 'nat dual-dsthost ingress no-split-gso');
   // one direction's isolation set in LuCI: on completes it, off takes the recipe out, the rest stays
   const oneSided = [queue({ iqdisc_opts: 'dual-dsthost', eqdisc_opts: 'triple-isolate' })];
   const one = load(oneSided);

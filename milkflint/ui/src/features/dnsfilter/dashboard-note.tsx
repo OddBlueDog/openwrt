@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { midSentence } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 import { Link } from '@tanstack/react-router';
 import { ShieldAlertIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
@@ -23,12 +26,14 @@ export function DnsFilterNote(): ReactElement | null {
   return (
     <Alert variant="warning">
       <ShieldAlertIcon />
-      <AlertTitle>Filtered Milk: {d.title.toLowerCase()}</AlertTitle>
+      <AlertTitle>
+        <T ns="dnsfilter" k="dashboardNote.filteredMilk" values={{ value: midSentence(d.title) }} />
+      </AlertTitle>
       <AlertDescription>
         {d.sentence}
         <div className="mt-2">
           <Button size="sm" variant="outline" asChild>
-            <Link {...pageLink('dnsfilter')}>Filtered Milk page</Link>
+            <Link {...pageLink('dnsfilter')}>{tx('dnsfilter', 'dashboardNote.filteredMilkPage')}</Link>
           </Button>
         </div>
       </AlertDescription>

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Home's grid of widgets (layout.ts places them), and its edit mode: a bar
 // along each widget's foot with a drag handle, its size, move earlier and
 // later, and Remove, while its content stays live but inert (and the size it
@@ -28,6 +29,7 @@ import {
 } from 'react';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { easing, motionMs } from '@/lib/motion';
 import { cn } from '@/lib/utils';
 import {
   type Columns,
@@ -61,18 +63,6 @@ const DRAG_SLOP_PX = 4;
 /** How near the window's top or bottom edge the page scrolls while dragging. */
 const EDGE_PX = 56;
 
-/** A motion token's length in ms (0 under reduced motion, where the theme's CSS sets them to 0). */
-function motionMs(name: 'fast' | 'base' | 'slow'): number {
-  const v = getComputedStyle(document.documentElement).getPropertyValue(`--mf-duration-${name}`).trim();
-  const n = Number.parseFloat(v);
-  if (!Number.isFinite(n)) return 0;
-  return v.endsWith('ms') ? n : v.endsWith('s') ? n * 1000 : n;
-}
-function easing(): string {
-  const v = getComputedStyle(document.documentElement).getPropertyValue('--mf-ease-standard').trim();
-  return v === '' ? 'ease' : v;
-}
-
 /** A cell, and what's in it: exactly the cell's size, however much its widget has to show (it fits that to the cell). */
 const FILL = 'grid min-w-0 grid-rows-[minmax(0,1fr)]';
 
@@ -91,7 +81,8 @@ function namesOf(layout: Layout<WidgetId>): Map<string, string> {
   return out;
 }
 
-const position = (title: string, i: number, n: number): string => `${title}, position ${String(i + 1)} of ${String(n)}`;
+const position = (title: string, i: number, n: number): string =>
+  tx('dashboard', 'homeGrid.positionOf', { title, value: String(i + 1), n: String(n) });
 
 /** Which of a grid's tracks an offset from its start is in (undefined in a gap between them, or past the last). */
 function track(sizes: readonly number[], gap: number, offset: number): number | undefined {
@@ -290,7 +281,7 @@ export function HomeGrid({
       const n = order.current.length;
       if (cancel) {
         move(order.current.indexOf(d.key), d.from);
-        announce(`Move cancelled. ${position(d.title, d.from, n)}.`);
+        announce(tx('dashboard', 'homeGrid.moveCancelled', { value: position(d.title, d.from, n) }));
       } else announce(`${position(d.title, order.current.indexOf(d.key), n)}.`);
       setDragging(undefined);
       settle(d.key);
@@ -400,7 +391,7 @@ export function HomeGrid({
             if (Math.hypot(d.x - (box.left + d.dx), d.y - (box.top + d.dy)) < DRAG_SLOP_PX) return;
             d.moved = true;
             setDragging(d.key);
-            announce(`${position(title, d.from, n)}, picked up.`);
+            announce(tx('dashboard', 'homeGrid.pickedUp', { value: position(title, d.from, n) }));
           }
           follow();
           retarget();
@@ -439,9 +430,7 @@ export function HomeGrid({
           if (!pick) return;
           e.preventDefault();
           setLifted({ key, from: i });
-          announce(
-            `${position(title, i, n)}, picked up. The arrow keys move it, Space drops it, Escape puts it back where it was.`,
-          );
+          announce(tx('dashboard', 'homeGrid.pickedUpTheArrowKeysMoveIt', { value: position(title, i, n) }));
           return;
         }
         const earlier = e.key === 'ArrowLeft' || e.key === 'ArrowUp';
@@ -450,7 +439,9 @@ export function HomeGrid({
           e.preventDefault();
           const to = Math.max(0, Math.min(n - 1, i + (earlier ? -1 : 1)));
           if (to === i) {
-            announce(`${position(title, i, n)}: ${earlier ? 'already first' : 'already last'}.`);
+            announce(
+              `${position(title, i, n)}: ${earlier ? tx('dashboard', 'homeGrid.alreadyFirst') : tx('dashboard', 'homeGrid.alreadyLast')}.`,
+            );
             return;
           }
           refocus.current = { key, control: 'handle' };
@@ -459,13 +450,13 @@ export function HomeGrid({
         } else if (pick) {
           e.preventDefault();
           setLifted(undefined);
-          announce(`${position(title, i, n)}, dropped.`);
+          announce(tx('dashboard', 'homeGrid.dropped', { value: position(title, i, n) }));
         } else if (e.key === 'Escape') {
           e.preventDefault();
           refocus.current = { key, control: 'handle' };
           move(i, lifted.from);
           setLifted(undefined);
-          announce(`Move cancelled. ${position(title, lifted.from, n)}.`);
+          announce(tx('dashboard', 'homeGrid.moveCancelled', { value: position(title, lifted.from, n) }));
         }
       },
       onBlur: () => {
@@ -478,7 +469,7 @@ export function HomeGrid({
   return (
     <div className={GRID_CONTAINER_CLASS}>
       <p id={hint} className="sr-only">
-        Space or Enter picks the widget up, the arrow keys move it, Space drops it, Escape puts it back.
+        {tx('dashboard', 'grid.hint')}
       </p>
       <div ref={grid} className={cn(GRID_CLASS, 'relative')}>
         {shown.map((w, i) => {
@@ -524,7 +515,7 @@ export function HomeGrid({
                     const next = shown[i + 1] ?? shown[i - 1];
                     if (next !== undefined) refocus.current = { key: next.key, control: 'handle' };
                     editing.remove(w.key);
-                    announce(`${name} removed.`);
+                    announce(tx('dashboard', 'homeGrid.removed', { name }));
                     if (next === undefined) document.querySelector<HTMLButtonElement>('[data-home-add]')?.focus();
                   }}
                 />
@@ -572,7 +563,7 @@ const Drawn = memo(function Drawn({ id, size, data, nothing = false }: SlotProps
     <WidgetInfoContext.Provider value={info}>
       {nothing ? (
         <Widget>
-          <p className="px-5 text-sm text-muted-foreground">Nothing to show on this router.</p>
+          <p className="px-5 text-sm text-muted-foreground">{tx('dashboard', 'grid.nothing')}</p>
         </Widget>
       ) : (
         <Render {...data} size={size} />
@@ -619,10 +610,10 @@ function EditBar({
       <button
         type="button"
         data-control="handle"
-        aria-label={`Move ${title}`}
+        aria-label={tx('dashboard', 'editBar.move', { title })}
         aria-describedby={hint}
         aria-pressed={lifted}
-        title="Drag to move, or press Space and use the arrow keys"
+        title={tx('dashboard', 'editBar.moveHint')}
         className="flex size-7 shrink-0 cursor-grab touch-none items-center justify-center rounded-md text-muted-foreground transition-colors duration-fast hover:bg-accent hover:text-foreground active:cursor-grabbing aria-pressed:bg-primary-subtle aria-pressed:text-primary-subtle-foreground"
         {...handle}
       >
@@ -637,8 +628,8 @@ function EditBar({
           }}
         >
           <SelectTrigger
-            aria-label={`${title}’s size, columns by rows`}
-            title="Size: columns by rows"
+            aria-label={tx('dashboard', 'editBar.size', { title })}
+            title={tx('dashboard', 'editBar.sizeHint')}
             className="h-7 w-auto shrink-0 gap-1 px-2 text-xs tabular"
           >
             <SelectValue />
@@ -648,7 +639,10 @@ function EditBar({
               <SelectItem
                 key={sizeLabel(s)}
                 value={sizeLabel(s)}
-                title={`${String(s.w)} column${s.w === 1 ? '' : 's'} wide, ${String(s.h)} row${s.h === 1 ? '' : 's'} tall`}
+                title={tx('dashboard', 'homeGrid.columnWideRowTall', {
+                  w: s.w,
+                  h: s.h,
+                })}
                 className="tabular"
               >
                 {sizeLabel(s)}
@@ -657,7 +651,7 @@ function EditBar({
           </SelectContent>
         </Select>
       ) : (
-        <span className="px-2 text-xs text-muted-foreground tabular" title="Its one size: columns by rows">
+        <span className="px-2 text-xs text-muted-foreground tabular" title={tx('dashboard', 'editBar.oneSize')}>
           {sizeLabel(size)}
         </span>
       )}
@@ -667,8 +661,8 @@ function EditBar({
         size="icon"
         className="size-7"
         data-control="earlier"
-        aria-label={`Move ${title} earlier`}
-        title="Earlier"
+        aria-label={tx('dashboard', 'editBar.earlier', { title })}
+        title={tx('dashboard', 'editBar.earlierHint')}
         disabled={first}
         onClick={() => {
           onMove('earlier');
@@ -681,8 +675,8 @@ function EditBar({
         size="icon"
         className="size-7"
         data-control="later"
-        aria-label={`Move ${title} later`}
-        title="Later"
+        aria-label={tx('dashboard', 'editBar.later', { title })}
+        title={tx('dashboard', 'editBar.laterHint')}
         disabled={last}
         onClick={() => {
           onMove('later');
@@ -690,7 +684,14 @@ function EditBar({
       >
         <ArrowRightIcon />
       </Button>
-      <Button variant="ghost" size="icon" className="size-7" aria-label={`Remove ${title}`} title="Remove" onClick={onRemove}>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="size-7"
+        aria-label={tx('dashboard', 'editBar.remove', { title })}
+        title={tx('dashboard', 'editBar.removeHint')}
+        onClick={onRemove}
+      >
         <XIcon />
       </Button>
     </div>

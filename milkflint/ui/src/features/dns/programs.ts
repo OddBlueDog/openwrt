@@ -3,7 +3,8 @@
 // names as people know them, by the process name the router's DNS check
 // finds them by (rust/crates/milkflint-sys/src/dns_path.rs),
 // and whether they keep a cache of their own as installed.
-// No imports from the app, so the tests (ui/tests) load it as it is.
+// Plain functions (and their texts), so the tests (ui/tests) load it as it is.
+import { tx } from '@/i18n';
 
 /** A DNS program on the router that MilkFlint didn't set up, which devices' lookups reach (milkflint.dns status). */
 export interface OutsideDns {
@@ -27,7 +28,12 @@ const known: Readonly<Record<string, { name: string; caches: boolean }>> = {
   'dnscrypt-proxy': { name: 'dnscrypt-proxy', caches: true },
   smartdns: { name: 'SmartDNS', caches: true },
   'pihole-FTL': { name: 'Pi-hole', caches: true },
-  kresd: { name: 'Knot Resolver', caches: true },
+  kresd: {
+    get name(): string {
+      return tx('dns', 'programs.knotResolver');
+    },
+    caches: true,
+  },
   named: { name: 'BIND', caches: true },
   dnsmasq: { name: 'dnsmasq', caches: true },
 };
@@ -45,7 +51,7 @@ export function programCaches(program: string): boolean {
 /** Who handles DNS: the program's name, or "A DNS program on port N" when none was found there. */
 export function outsideName(o: OutsideDns): string {
   return o.program === undefined || o.program === null || o.program === ''
-    ? `A DNS program on port ${String(o.port)}`
+    ? tx('dns', 'program.onPort', { port: String(o.port) })
     : programName(o.program);
 }
 

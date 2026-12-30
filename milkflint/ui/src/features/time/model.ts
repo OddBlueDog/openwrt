@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Name & time's form: the router's name, its time zone and internet time
 // (NTP), with the UCI changes that save them.
 import { z } from 'zod';
@@ -14,7 +15,7 @@ export function serversOf(text: string): string[] {
 export const timeFormSchema = z
   .object({
     section: z.string(),
-    hostname: z.string().regex(HOSTNAME, 'Letters, digits and hyphens, not starting or ending with a hyphen.'),
+    hostname: z.string().regex(HOSTNAME, { error: () => tx('time', 'error.hostname') }),
     /** '' until a time zone is picked (./zone.ts): the router stays on UTC */
     zonename: z.string(),
     ntp: z.boolean(),
@@ -23,7 +24,7 @@ export const timeFormSchema = z
   .superRefine((f, ctx) => {
     if (!f.ntp) return;
     const servers = serversOf(f.servers);
-    const message = 'One server name per line, e.g. 0.openwrt.pool.ntp.org.';
+    const message = tx('time', 'error.servers');
     // four numbers are an address, never a name: ntpd would read 192.168.1.010 as octal
     const ok = (s: string): boolean => SERVER.test(s) && (!looksLikeIpv4(s) || isIpv4(s));
     const error = servers.length === 0 ? message : addressListError(servers, ok, message);

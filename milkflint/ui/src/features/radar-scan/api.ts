@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { LocalizedError, msg } from '@/i18n';
 import { z } from 'zod';
 import { getRadar, getWirelessStatus, type Radar } from '@/lib/api/wireless';
 import { call } from '@/lib/ubus';
@@ -96,13 +98,15 @@ export async function startScan(radio: string, phy: string, blocks: readonly Blo
     z.object({ started: z.boolean().optional(), error: z.string().optional() }),
   );
   if (res.error !== undefined)
-    throw new Error(res.error === 'busy' ? 'A radar scan is already running.' : `The router refused the scan (${res.error}).`);
+    throw new LocalizedError(
+      res.error === 'busy' ? msg('radar-scan', 'error.busy') : msg('radar-scan', 'error.refused', { error: res.error }),
+    );
 }
 
 export async function stopScan(): Promise<void> {
   // `stopping` false alone is a scan that had already ended: nothing went wrong
   const res = await call('milkflint.radarscan', 'stop', {}, z.object({ stopping: z.boolean(), error: z.string().optional() }));
-  if (res.error !== undefined) throw new Error('The router couldn’t pass the stop on to the scan.');
+  if (res.error !== undefined) throw new Error(tx('radar-scan', 'api.theRouterCouldntPassTheStopOn'));
 }
 
 /** The chip's last radar reports, newest last; null when the Wi-Fi driver doesn't keep them. */

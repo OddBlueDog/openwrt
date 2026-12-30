@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The DNS pages' top lists (AdGuard Home's figures, Filtered Milk's on
 // Home): each name and its count over a bar against the first's, side by
 // side where there's room. On a page the first five until asked for the
@@ -68,7 +69,7 @@ export function Ranked({
                   )}
                   <span className="shrink-0 text-muted-foreground tabular">
                     {formatNumber(r.count)}
-                    <span className="sr-only"> lookups</span>
+                    <span className="sr-only"> {tx('components', 'rankedList.lookups')}</span>
                   </span>
                 </span>
                 <span className="h-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
@@ -92,7 +93,9 @@ export function Ranked({
             setAll((x) => !x);
           }}
         >
-          {all ? 'Show the first five' : `Show all ${String(rows.length)}`}
+          {all
+            ? tx('components', 'rankedList.showTheFirstFive')
+            : tx('components', 'rankedList.showAll', { length: String(rows.length) })}
         </Button>
       )}
     </section>

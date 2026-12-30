@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The drives plugged in, live: each one's name, format, size and how full it
 // is, whether it's read-only and why, and Safely remove (unmounted and
 // powered down, then it can be unplugged). A drive in a format the router
@@ -18,13 +20,13 @@ import { useEjectDrive } from './queries';
 function why(d: Drive): string | undefined {
   switch (d.reason) {
     case 'windows':
-      return 'Read-only: Windows didn’t finish with it (it wasn’t removed safely, or Windows was shut down with fast startup on). Plug it into Windows and let it check the drive.';
+      return tx('storage', 'drives.readOnlyWindowsDidntFinishWithIt');
     case 'errors':
-      return 'Read-only: the router found errors on it. Check it on a computer.';
+      return tx('storage', 'drives.readOnlyTheRouterFoundErrorsOn');
     case 'unknown':
-      return 'The router can’t read this format (it reads exFAT, NTFS, FAT32 and ext4). To use it here, copy off what you want to keep and format it on a computer as exFAT, which works with Windows, Mac, Linux and TVs.';
+      return tx('storage', 'drives.theRouterCantReadThisFormatIt');
     case null:
-      return d.readonly ? 'Read-only.' : undefined;
+      return d.readonly ? tx('storage', 'drives.readOnlySentence') : undefined;
   }
 }
 
@@ -41,14 +43,17 @@ function DriveRow({ drive, busy, onEject }: { drive: Drive; busy: boolean; onEje
           <span className="text-sm text-muted-foreground">
             {formatName(drive.fs)} · {formatBytes(drive.size)}
           </span>
-          {drive.readonly && <Badge variant="warning">Read-only</Badge>}
-          {drive.reason === 'unknown' && <Badge variant="secondary">Not readable</Badge>}
+          {drive.readonly && <Badge variant="warning">{tx('storage', 'drives.readOnly')}</Badge>}
+          {drive.reason === 'unknown' && <Badge variant="secondary">{tx('storage', 'drives.notReadable')}</Badge>}
         </div>
         {total !== null && used !== null && free !== null && (
           <div className="flex max-w-md flex-col gap-1">
-            <Progress value={total === 0 ? 0 : (used / total) * 100} aria-label={`${drive.name}: space used`} />
+            <Progress
+              value={total === 0 ? 0 : (used / total) * 100}
+              aria-label={tx('storage', 'drives.spaceUsed', { name: drive.name })}
+            />
             <span className="text-xs text-muted-foreground tabular">
-              {formatBytes(used)} used · {formatBytes(free)} free
+              <T ns="storage" k="drives.usedFree" values={{ value: formatBytes(used), value2: formatBytes(free) }} />
             </span>
           </div>
         )}
@@ -60,7 +65,7 @@ function DriveRow({ drive, busy, onEject }: { drive: Drive; busy: boolean; onEje
       </div>
       <div className="flex shrink-0 gap-2">
         <Button variant="outline" size="sm" disabled={busy} onClick={onEject}>
-          Safely remove
+          {tx('storage', 'drives.safelyRemove')}
         </Button>
       </div>
     </li>
@@ -74,11 +79,14 @@ export function Drives({ drives, loading }: { drives: readonly Drive[] | undefin
   const error = eject.error;
   return (
     <Card>
-      <CardHeading title="Drives" description="Plugged into the router’s USB port. Each one is ready to use by itself." />
+      <CardHeading
+        title={tx('storage', 'drives.drives')}
+        description={tx('storage', 'drives.pluggedIntoTheRoutersUSBPortEach')}
+      />
       <CardContent className="flex flex-col gap-3">
         {removed !== undefined && (
           <Note tone="success" icon={<CircleCheckIcon />}>
-            You can unplug {removed} now.
+            <T ns="storage" k="drives.youCanUnplugNow" values={{ removed }} />
           </Note>
         )}
         {error !== null && (
@@ -87,11 +95,13 @@ export function Drives({ drives, loading }: { drives: readonly Drive[] | undefin
           </Note>
         )}
         {drives === undefined ? (
-          <p className="text-sm text-muted-foreground">{loading ? 'Asking the router…' : 'Couldn’t ask the router.'}</p>
+          <p className="text-sm text-muted-foreground">
+            {loading ? tx('storage', 'drives.askingTheRouter') : tx('storage', 'drives.couldntAskTheRouter')}
+          </p>
         ) : drives.length === 0 ? (
           <div className="flex flex-col items-center gap-2 py-6 text-center">
             <UsbIcon className="size-6 text-muted-foreground" aria-hidden="true" />
-            <p className="text-sm text-muted-foreground">Plug a USB drive into the router’s USB port.</p>
+            <p className="text-sm text-muted-foreground">{tx('storage', 'drives.plugAUSBDriveIntoTheRouters')}</p>
           </div>
         ) : (
           <ul className="flex flex-col divide-y">

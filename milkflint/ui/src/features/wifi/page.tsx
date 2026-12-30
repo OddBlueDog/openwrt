@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // Networks & radios: the country first (it decides what every band may do),
 // then one card per band with its network (on air now, name, password,
 // security, QR code) and its radio together, and the radar log that explains
@@ -7,6 +9,7 @@
 import { GlobeIcon, WifiIcon, WifiOffIcon } from 'lucide-react';
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { type ReactElement, useMemo } from 'react';
+import { PasswordsCard } from '../ppsk/passwords-card';
 import { ApplyStatus } from '@/components/apply-status';
 import { PageHeader } from '@/components/layout/page-header';
 import { PageBoundary } from '@/components/page-boundary';
@@ -62,9 +65,9 @@ function WifiOffNotice({
     return (
       <Alert variant="info">
         <WifiOffIcon />
-        <AlertTitle>Wi-Fi is off</AlertTitle>
+        <AlertTitle>{tx('wifi', 'off.title')}</AlertTitle>
         <AlertDescription className="gap-3">
-          <p>Choose the country the router is in, below: it sets the channels and power each band may use. Then turn on Wi-Fi.</p>
+          <p>{tx('wifi', 'page.chooseTheCountryTheRouterIsIn')}</p>
           <Button
             size="sm"
             onClick={() => {
@@ -72,7 +75,7 @@ function WifiOffNotice({
             }}
           >
             <GlobeIcon />
-            Choose a country
+            {tx('wifi', 'page.chooseACountry')}
           </Button>
         </AlertDescription>
       </Alert>
@@ -80,16 +83,16 @@ function WifiOffNotice({
   return (
     <Alert variant="info">
       <WifiOffIcon />
-      <AlertTitle>{turningOn ? 'Wi-Fi turns on when you save' : 'Wi-Fi is off'}</AlertTitle>
+      <AlertTitle>{turningOn ? tx('wifi', 'off.titleTurningOn') : tx('wifi', 'off.title')}</AlertTitle>
       <AlertDescription className="gap-3">
         {turningOn ? (
-          <p>Every band is on below: check each one’s network name and password, then save.</p>
+          <p>{tx('wifi', 'off.turningOn')}</p>
         ) : (
           <>
-            <p>Your Wi-Fi network is off on every band. Turn it on, give it a name and a password, and save.</p>
+            <p>{tx('wifi', 'off.body')}</p>
             <Button size="sm" onClick={onTurnOn}>
               <WifiIcon />
-              Turn on Wi-Fi
+              {tx('wifi', 'off.turnOn')}
             </Button>
           </>
         )}
@@ -101,7 +104,7 @@ function WifiOffNotice({
 export function WifiPage(): ReactElement {
   return (
     <>
-      <PageHeader title="Networks & radios" description="Your Wi-Fi network on each band: its name, password and radio." />
+      <PageHeader title={tx('wifi', 'page.title')} description={tx('wifi', 'page.description')} />
       <PageBoundary>
         <WifiSettings />
       </PageBoundary>
@@ -155,15 +158,14 @@ function WifiSettings(): ReactElement {
       ? undefined
       : allOff
         ? {
-            title: 'Turn off Wi-Fi?',
-            description:
-              'Every band turns off when you save. Devices on Wi-Fi lose their connection, this one too if it’s on Wi-Fi: then only a cable reaches the router.',
-            action: 'Turn off Wi-Fi',
+            title: tx('wifi', 'confirm.allOff.title'),
+            description: tx('wifi', 'confirm.allOff.description'),
+            action: tx('wifi', 'confirm.allOff.action'),
           }
         : {
-            title: `Turn off ${turningOff.join(' and ')}?`,
-            description: `Devices on ${turningOff.join(' and ')} lose Wi-Fi when you save, this one too if it’s connected there: then it reaches the router over another band or a cable.`,
-            action: `Turn off ${turningOff.join(' and ')}`,
+            title: tx('wifi', 'page.turnOff', { value: listFormat().format(turningOff) }),
+            description: tx('wifi', 'page.devicesOnLoseWiFiWhenYou', { value: listFormat().format(turningOff) }),
+            action: tx('wifi', 'page.turnOff2', { value: listFormat().format(turningOff) }),
           };
 
   const save = async ({ radios, country }: WifiForm): Promise<void> => {
@@ -242,6 +244,7 @@ function WifiSettings(): ReactElement {
               />
             ))}
           </div>
+          <PasswordsCard unsaved={dirty} />
           <RadarCard id={RADAR_CARD} />
         </>
       </div>
@@ -249,8 +252,8 @@ function WifiSettings(): ReactElement {
         visible={dirty}
         busy={state.phase === 'applying'}
         invalid={invalid}
-        warnings={countryNeeded ? ['Choose the country the router is in first, at the top of this page.'] : warnings}
-        {...(countryNeeded ? { warningTitle: 'Wi-Fi needs a country to turn on' } : {})}
+        warnings={countryNeeded ? [tx('wifi', 'page.chooseTheCountryTheRouterIsIn2')] : warnings}
+        {...(countryNeeded ? { warningTitle: tx('wifi', 'page.wiFiNeedsACountryToTurn') } : {})}
         confirm={confirm}
         onSave={settings.save}
         onRevert={() => {

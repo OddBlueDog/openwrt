@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What's shared with the tailnet: the router's networks, and other ranges it
 // reaches.
 import { PlusIcon, XIcon } from 'lucide-react';
@@ -17,7 +18,7 @@ function Ranges({ value, onChange }: { value: readonly string[]; onChange: (v: s
   const add = (): void => {
     const range = draft.trim();
     if (range === '') return;
-    const wrong = value.includes(range) ? 'It’s in the list already.' : rangeError(range);
+    const wrong = value.includes(range) ? tx('tailscale', 'share.itsInTheListAlready') : rangeError(range);
     setError(wrong);
     if (wrong !== undefined) return;
     onChange([...value, range]);
@@ -26,13 +27,13 @@ function Ranges({ value, onChange }: { value: readonly string[]; onChange: (v: s
   return (
     <div className="flex flex-col gap-2">
       {value.length > 0 && (
-        <ul aria-label="Other addresses shared" className="flex flex-wrap gap-2">
+        <ul aria-label={tx('tailscale', 'share.otherAddressesShared')} className="flex flex-wrap gap-2">
           {value.map((r) => (
             <li key={r} className="inline-flex items-center gap-1 rounded-md border py-0.5 pr-0.5 pl-2 font-mono text-xs">
               {r}
               <button
                 type="button"
-                aria-label={`Stop sharing ${r}`}
+                aria-label={tx('tailscale', 'share.stopSharing', { r })}
                 className="flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
                 onClick={() => {
                   onChange(value.filter((x) => x !== r));
@@ -54,8 +55,8 @@ function Ranges({ value, onChange }: { value: readonly string[]; onChange: (v: s
         <Input
           id={id}
           value={draft}
-          placeholder="192.168.100.1 or 10.0.5.0/24"
-          aria-label="Address or range to share"
+          placeholder={tx('tailscale', 'share.1921681001Or100')}
+          aria-label={tx('tailscale', 'share.addressOrRangeToShare')}
           aria-invalid={error === undefined ? undefined : true}
           aria-describedby={`${id}-say`}
           autoComplete="off"
@@ -67,7 +68,7 @@ function Ranges({ value, onChange }: { value: readonly string[]; onChange: (v: s
         />
         <Button type="submit" variant="outline" disabled={draft.trim() === ''}>
           <PlusIcon />
-          Add
+          {tx('tailscale', 'share.add')}
         </Button>
       </form>
       <p
@@ -75,7 +76,7 @@ function Ranges({ value, onChange }: { value: readonly string[]; onChange: (v: s
         role={error === undefined ? undefined : 'alert'}
         className={error === undefined ? 'text-xs text-muted-foreground' : 'text-xs font-medium text-destructive'}
       >
-        {error ?? 'Anything else the router reaches, such as a modem’s own page.'}
+        {error ?? tx('tailscale', 'share.anythingElseTheRouterReachesSuchAs')}
       </p>
     </div>
   );
@@ -86,7 +87,7 @@ export function ShareSettings({ form, data, errors, set }: PartProps): ReactElem
   return (
     <>
       <NetworkPicks
-        label="Networks to share"
+        label={tx('tailscale', 'share.networksToShare')}
         networks={data.networks}
         value={form.shareNets}
         error={errors['shareNets']}
@@ -95,9 +96,9 @@ export function ShareSettings({ form, data, errors, set }: PartProps): ReactElem
         }}
       />
       <MoreSettings
-        title="Other addresses"
+        title={tx('tailscale', 'share.otherAddresses')}
         layout="stacked"
-        summary={count === 0 ? undefined : `${String(count)} shared`}
+        summary={count === 0 ? undefined : tx('tailscale', 'share.shared', { count: String(count) })}
         forceOpen={errors['shareRanges'] !== undefined}
       >
         <Ranges

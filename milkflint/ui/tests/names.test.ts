@@ -68,6 +68,19 @@ test('namesFrom: MACs match case-insensitively', () => {
 const mac = 'aa:bb:cc:00:00:09';
 const none: Neighbor[] = [];
 
+test('an imported hyphenated MAC, a Wi-Fi lease and an Ethernet neighbour resolve to one saved name', () => {
+  const v4 = [{ macaddr: mac, hostname: 'old-name', ipaddr: '192.168.1.10' }];
+  const hosts = [{ '.type': 'host', '.name': 'work', mac: 'AA-BB-CC-00-00-09', name: 'desktop' }];
+  const names = namesFromRouter({ v4, v6: [] }, {}, hosts);
+  assert.deepEqual([...names], [[mac, 'desktop']]);
+  const neighbors = [{ mac: 'AA-BB-CC-00-00-09', dev: 'br-lan', ip: '192.168.1.35', state: 2 }];
+  for (const resolve of [addressNamesFrom, frameAddressNamesFrom]) {
+    const map = resolve({}, v4, [], neighbors, names);
+    assert.deepEqual(map.get('192.168.1.35'), { mac, name: 'desktop' });
+    assert.deepEqual(map.get('192.168.1.10'), map.get('192.168.1.35'));
+  }
+});
+
 test('addressNamesFrom: a hint maps its IPv4 and IPv6 addresses to one device', () => {
   const m = addressNamesFrom(
     { [mac.toUpperCase()]: { name: 'Phone.lan', ipaddrs: ['192.168.1.37'], ip6addrs: ['fd12::1a2b', '2001:db8::5'] } },

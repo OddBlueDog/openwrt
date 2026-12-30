@@ -111,6 +111,25 @@ test('a new address keeps the config’s style: netmask, or address/prefix', () 
   });
 });
 
+test('a LAN alias keeps only the targets still reachable through its actual netmask', () => {
+  const before = form({
+    otherIps: ['192.168.1.2'],
+    targets: [
+      { config: 'firewall', section: 'printer', ip: '192.168.1.50' },
+      { config: 'network', section: 'next_hop', ip: '192.168.1.254' },
+    ],
+  });
+  const disabled = (next: Partial<LanForm>) =>
+    toChanges({ ...before, ipaddr: '192.168.8.1', prefix: '25', ...next }, before).flatMap((c) =>
+      c.op === 'set' && (c.values['enabled'] === '0' || c.values['disabled'] === '1') ? [c.section] : [],
+    );
+  assert.deepEqual(disabled({}), ['next_hop']);
+  assert.deepEqual(disabled({ otherIps: ['192.168.1.2/24'] }), []);
+  assert.deepEqual(disabled({ cidrStyle: true, aliasMask: '32' }), ['printer', 'next_hop']);
+  assert.deepEqual(disabled({ cidrStyle: true, aliasMask: '255.255.255.0' }), []);
+  assert.deepEqual(disabled({ ipaddr: '192.168.1.50' }), ['printer', 'next_hop']);
+});
+
 test('only the DHCP pool is written when the address stays', () => {
   const before = form();
   assert.deepEqual(toChanges(form({ dhcp: false }), before), [

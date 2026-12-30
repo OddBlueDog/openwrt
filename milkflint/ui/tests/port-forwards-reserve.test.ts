@@ -164,3 +164,52 @@ test('A port forward cannot create a local reservation on a relayed network', ()
   assert.equal(unreservedDevice(d, '192.168.1.50'), undefined);
   assert.deepEqual(kept(d, '192.168.1.50', []), []);
 });
+
+test('port forward reflection includes lan only when forwarding to a subnet that lan may reach', () => {
+  // guest is isolated (no lan -> guest forwarding): reflection_zone stays unset
+  const isolated = data([], []);
+  const fGuest = { ...formOf(undefined, isolated), name: 'cam', extPort: '8443', ip: '192.168.9.50', reserve: false };
+  const isoRedirect = applied({ firewall: isolated.sections }, forwardChanges(fGuest, undefined, isolated))['firewall']?.at(-1);
+  assert.equal(isoRedirect?.['dest'], 'guest');
+  assert.equal(isoRedirect['reflection_zone'], undefined);
+
+  // with lan -> guest forwarding enabled, reflection_zone covers both guest and lan
+  const allowedSections = [...firewall, section('forwarding', 'lan_to_guest', { src: 'lan', dest: 'guest' })];
+  const allowed: FirewallData = { ...isolated, sections: allowedSections, cfg: parseFirewall(allowedSections, []) };
+  const allowRedirect = applied({ firewall: allowed.sections }, forwardChanges(fGuest, undefined, allowed))['firewall']?.at(-1);
+  assert.deepEqual(allowRedirect?.['reflection_zone'], ['guest', 'lan']);
+
+  // turning reflection off unsets reflection_zone; forwarding to lan keeps it unset
+  const offRedirect = applied(
+    { firewall: allowed.sections },
+    forwardChanges({ ...fGuest, reflection: false }, undefined, allowed),
+  )['firewall']?.at(-1);
+  assert.equal(offRedirect?.['reflection_zone'], undefined);
+  const lanRedirect = applied(
+    { firewall: allowed.sections },
+    forwardChanges({ ...fGuest, ip: '192.168.1.50' }, undefined, allowed),
+  )['firewall']?.at(-1);
+  assert.equal(lanRedirect?.['reflection_zone'], undefined);
+
+  // editing an existing forward without changing dest or reflection keeps LuCI's custom reflection_zone
+  const luciSection = section('redirect', 'luci_fwd', {
+    name: 'nas',
+    src: 'wan',
+    dest: 'lan',
+    src_dport: '8080',
+    dest_ip: '192.168.1.50',
+    dest_port: '8080',
+    proto: 'tcp',
+    reflection_zone: ['lan', 'guest'],
+  });
+  const luciSections = [...firewall, luciSection];
+  const luciCfg = parseFirewall(luciSections, []);
+  const luciData: FirewallData = { ...isolated, sections: luciSections, cfg: luciCfg };
+  const orig = luciCfg.redirects[0];
+  assert.ok(orig !== undefined);
+  const renamed = applied(
+    { firewall: luciSections },
+    forwardChanges({ ...formOf(orig, luciData), name: 'nas-web', reserve: false }, orig, luciData),
+  )['firewall']?.find((s) => s['.name'] === 'luci_fwd');
+  assert.deepEqual(renamed?.['reflection_zone'], ['lan', 'guest']);
+});

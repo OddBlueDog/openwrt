@@ -1,3 +1,6 @@
+import { priorityLabel } from './priority-labels';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -7,7 +10,6 @@ import {
   Trash2Icon,
   TriangleAlertIcon,
 } from 'lucide-react';
-import { Link } from '@tanstack/react-router';
 import { memo, type ReactElement, useCallback } from 'react';
 import { Note } from '@/components/note';
 import { Badge } from '@/components/ui/badge';
@@ -15,17 +17,15 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { formatBytes, formatNumber } from '@/lib/format';
-import { pageLink } from '@/lib/router';
 import type { RuleActivity } from './priority-history';
-import type { ReadState } from '../sqm/priority-readings';
+import { readStateLabel, type ReadState } from '../sqm/priority-readings';
 import { cn } from '@/lib/utils';
 import { anyDevice, deviceKey, isSubnet, type PriorityDevice } from './priority-devices';
 import { markingLabel, priorityMap, ruleSummary } from './priority-match';
 import { portSummary, type PriorityRule } from './priority-presets';
 import type { SilentReason } from './priority-reasons';
-import { MarkFields, SourceChoice, TrafficFields } from './priority-service';
+import { MarkFields, SourceChoice, PolicyLink, TrafficFields } from './priority-service';
 
-const title = (s: string): string => s.slice(0, 1).toUpperCase() + s.slice(1);
 export const ruleColumns =
   '@min-[45rem]/rules:grid-cols-[1rem_1.5rem_minmax(0,1.25fr)_minmax(0,1.2fr)_minmax(0,1.15fr)_7.25rem_7.5rem] @min-[45rem]/rules:gap-x-3';
 
@@ -42,10 +42,10 @@ const RuleFields = memo(function RuleFields({ id, list, rule, device, change }: 
     <div className="grid min-w-0 gap-4 @min-[45rem]/rules:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] @min-[45rem]/rules:gap-6">
       <div className="grid min-w-0 content-start gap-3 sm:grid-cols-2">
         <label className="grid min-w-0 gap-1" htmlFor={id + '-name'}>
-          Rule name
+          {tx('priorities', 'priorityRuleReview.ruleName')}
           <Input
             id={id + '-name'}
-            placeholder="Optional"
+            placeholder={tx('priorities', 'priorityRuleRow.optional')}
             maxLength={64}
             value={rule.name ?? ''}
             onChange={(e) => {
@@ -62,19 +62,19 @@ const RuleFields = memo(function RuleFields({ id, list, rule, device, change }: 
         {rule.device === anyDevice ? (
           <p className="text-xs text-muted-foreground sm:col-span-2">
             {rule.preset === true
-              ? 'Matches unmarked traffic from any device on the main LAN.'
-              : 'Matches all eligible LAN devices, including guests. Place specific exceptions first.'}
+              ? tx('priorities', 'priorityRuleRow.matchesUnmarkedTrafficFromAnyDeviceOn')
+              : tx('priorities', 'priorityRuleRow.matchesAllEligibleLANDevicesIncludingGuests')}
           </p>
         ) : (
           <label htmlFor={id + '-device'} className="grid min-w-0 gap-1 sm:col-span-2">
             <span className="wrap-anywhere">
-              Source IP, MAC or subnet
+              {tx('priorities', 'priorityRuleRow.sourceIPMACOrSubnet')}
               {device?.name !== undefined && <span className="text-muted-foreground"> · {device.name}</span>}
             </span>
             <Input
               id={id + '-device'}
               list={list}
-              placeholder="IP or MAC address"
+              placeholder={tx('priorities', 'priorityRuleRow.iPOrMACAddress')}
               value={rule.device}
               onChange={(e) => {
                 change({ device: e.target.value.trim() });
@@ -87,7 +87,7 @@ const RuleFields = memo(function RuleFields({ id, list, rule, device, change }: 
         )}
         <TrafficFields idPrefix={id} service={rule} change={change} />
         <p className="text-xs text-muted-foreground sm:col-span-2">
-          Source is the LAN client. Destination is the remote service. Leave a port blank to match any port.
+          {tx('priorities', 'priorityRuleRow.sourceIsTheLANClientDestinationIs')}
         </p>
       </div>
       <div className="min-w-0 border-t pt-4 @min-[45rem]/rules:border-t-0 @min-[45rem]/rules:border-l @min-[45rem]/rules:pt-0 @min-[45rem]/rules:pl-6">
@@ -160,12 +160,18 @@ function sameRow(a: RuleRowProps, b: RuleRowProps): boolean {
 }
 
 function matchText(state: ReadState, a: RuleActivity | undefined): string {
-  if (state !== 'Ready') return state;
-  if (!a) return 'Unavailable';
-  if (a.rate !== undefined && a.rate > 0) return 'Active · ' + formatNumber(a.rate, 1) + ' packets/s';
-  if (a.age !== undefined) return 'Seen ' + String(Math.round(a.age)) + ' s ago';
-  if (a.hits > 0) return 'Previously matched';
-  return a.rate === undefined ? 'Waiting for readings' : 'No matches seen';
+  if (state !== 'Ready') return readStateLabel(state);
+  if (!a) return tx('priorities', 'priorityActivity.unavailable');
+  if (a.rate !== undefined && a.rate > 0)
+    return (
+      tx('priorities', 'priorityRuleRow.active') + tx('priorities', 'priorityWatch.packetRate', { rate: formatNumber(a.rate, 1) })
+    );
+  if (a.age !== undefined)
+    return tx('priorities', 'priorityRuleRow.seen') + String(Math.round(a.age)) + tx('priorities', 'priorityRuleRow.sAgo');
+  if (a.hits > 0) return tx('priorities', 'priorityRuleRow.previouslyMatched');
+  return a.rate === undefined
+    ? tx('priorities', 'priorityActivity.waitingForReadings')
+    : tx('priorities', 'priorityRuleRow.noMatchesSeen');
 }
 
 export const RuleRow = memo(function RuleRow({
@@ -190,23 +196,27 @@ export const RuleRow = memo(function RuleRow({
   const silent = reason !== undefined && blockers === undefined && (activity?.hits ?? 0) === 0 ? reason : undefined;
   const matched = matchText(state, activity);
   const text = !r.enabled
-    ? 'Disabled'
+    ? tx('priorities', 'priorityDiagnostics.disabled')
     : blockers !== undefined
-      ? 'Covered by rule ' + blockers.map((n) => '#' + String(n + 1)).join(', ')
+      ? tx('priorities', 'priorityRuleRow.coveredByRule') + blockers.map((n) => '#' + String(n + 1)).join(', ')
       : // a device that is off is ordinary: said where the matches are, without a note under each of its rules
-        silent?.kind === 'absent' && matched === 'No matches seen'
-        ? 'Device not seen now'
+        silent?.kind === 'absent' && state === 'Ready' && activity?.rate === 0 && activity.age === undefined
+        ? tx('priorities', 'priorityRuleRow.deviceNotSeenNow')
         : matched;
   const rowId = id + '-' + String(i);
   const name = r.name?.trim() ?? '';
-  const label = title(r.priority) + ' · ' + priorityMap[r.priority].code;
+  const label = priorityLabel(r.priority) + ' · ' + priorityMap[r.priority].code;
   const mark =
-    r.preset === true ? 'Main LAN · unmarked' : r.matchDscp === undefined ? 'Override' : 'Match ' + markingLabel(r.matchDscp);
+    r.preset === true
+      ? tx('priorities', 'priorityRuleRow.mainLANUnmarked')
+      : r.matchDscp === undefined
+        ? tx('priorities', 'priorityMatch.override')
+        : `${tx('priorities', 'priorityCheck.match')} ${markingLabel(r.matchDscp)}`;
   return (
     <li className="min-w-0">
       <fieldset className="min-w-0">
         <legend className="sr-only">
-          Rule {i + 1}
+          {tx('priorities', 'priorityRuleRow.ruleNumber', { number: i + 1 })}
           {name !== '' ? ' · ' + name : ''}
         </legend>
         <div
@@ -224,11 +234,11 @@ export const RuleRow = memo(function RuleRow({
               actions.toggle(i, !open);
             }}
             aria-label={[
-              'Rule ' + String(i + 1),
-              name === '' ? 'Untitled rule' : name,
+              tx('priorities', 'priorityRuleRow.ruleNumber', { number: i + 1 }),
+              name === '' ? tx('priorities', 'priorityRuleRow.untitledRule') : name,
               ruleSummary(r, device === undefined ? [] : [device]),
               label,
-              r.enabled ? 'Enabled' : 'Disabled',
+              r.enabled ? tx('priorities', 'priorityMatch.enabled') : tx('priorities', 'priorityDiagnostics.disabled'),
               text,
             ]
               .filter(Boolean)
@@ -250,7 +260,7 @@ export const RuleRow = memo(function RuleRow({
             <span className="col-span-2 min-w-0 pr-14 @min-[45rem]/rules:col-span-1 @min-[45rem]/rules:pr-0">
               <span className={cn('block font-medium', open && 'text-primary-subtle-foreground')}>
                 <span className="mr-2 text-xs text-muted-foreground @min-[45rem]/rules:hidden">#{i + 1}</span>
-                {name === '' ? 'Untitled rule' : name}
+                {name === '' ? tx('priorities', 'priorityRuleRow.untitledRule') : name}
               </span>
               <span className="block text-xs text-muted-foreground">{mark}</span>
             </span>
@@ -263,11 +273,17 @@ export const RuleRow = memo(function RuleRow({
                   r.device !== anyDevice && r.device !== '' && 'font-mono',
                 )}
               >
-                {r.device === anyDevice ? 'Any device' : r.device === '' ? 'Choose a source' : r.device}
+                {r.device === anyDevice
+                  ? tx('priorities', 'priorityMatch.anyDevice')
+                  : r.device === ''
+                    ? tx('priorities', 'priorityRuleRow.chooseASource')
+                    : r.device}
               </span>
             </span>
             <span className="col-span-2 col-start-2 min-w-0 text-xs @min-[45rem]/rules:col-auto">
-              <span className="font-medium">{r.protocol === 'any' ? 'Any protocol' : r.protocol.toUpperCase()}</span>{' '}
+              <span className="font-medium">
+                {r.protocol === 'any' ? tx('priorities', 'presetDialog.anyProtocol') : r.protocol.toUpperCase()}
+              </span>{' '}
               <span className="tabular">{portSummary(r)}</span>
               {r.subnet !== '' && <span className="block font-mono text-muted-foreground">{r.subnet}</span>}
             </span>
@@ -277,13 +293,15 @@ export const RuleRow = memo(function RuleRow({
               </Badge>
             </span>
             <span className="col-span-2 col-start-2 text-xs tabular @min-[45rem]/rules:col-auto @min-[45rem]/rules:text-right">
-              <span className="text-muted-foreground @min-[45rem]/rules:hidden">Outgoing matches · </span>
+              <span className="text-muted-foreground @min-[45rem]/rules:hidden">
+                {tx('priorities', 'priorityRuleRow.outgoingMatches')}{' '}
+              </span>
               <span className={(activity?.rate ?? 0) > 0 ? 'font-medium text-primary' : undefined}>{text}</span>
             </span>
           </button>
           <div className="absolute top-3 right-3 flex w-12 justify-center @min-[45rem]/rules:static">
             <Switch
-              aria-label={'Enable rule ' + String(i + 1)}
+              aria-label={tx('priorities', 'priorityRuleRow.enableRule') + String(i + 1)}
               checked={r.enabled}
               onCheckedChange={(enabled) => {
                 change({ enabled });
@@ -293,25 +311,35 @@ export const RuleRow = memo(function RuleRow({
         </div>
         {error !== undefined && <p className="px-3 py-2 text-xs text-destructive">{error}</p>}
         {blockers !== undefined && (
-          <Note tone="warning" icon={<TriangleAlertIcon />} title="This rule can’t match">
-            {blockers.length === 1 ? 'Rule ' : 'Rules '}
-            {blockers.map((n) => (
-              <Button
-                key={n}
-                type="button"
-                variant="link"
-                className="mx-1"
-                onClick={() => {
-                  actions.showBlocker(n);
-                }}
-              >
-                #{n + 1}
-              </Button>
-            ))}
-            {blockers.length === 1 ? ' already covers' : ' already cover'} all of this traffic.
-            {presetBlocked
-              ? ' Overrides run before main LAN presets. Narrow the override or change Existing DSCP.'
-              : ' Move this rule above the broader match or narrow the earlier rule.'}
+          <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('priorities', 'priorityRuleRow.thisRuleCantMatch')}>
+            <T
+              ns="priorities"
+              k="priorityRuleRow.allOfThisTraffic"
+              values={{
+                value:
+                  blockers.length === 1 ? tx('priorities', 'priorityActivity.rule') : tx('priorities', 'priorityRuleRow.rules'),
+                value2: blockers.map((n) => (
+                  <Button
+                    key={n}
+                    type="button"
+                    variant="link"
+                    className="mx-1"
+                    onClick={() => {
+                      actions.showBlocker(n);
+                    }}
+                  >
+                    #{n + 1}
+                  </Button>
+                )),
+                value3:
+                  blockers.length === 1
+                    ? tx('priorities', 'priorityRuleRow.alreadyCovers')
+                    : tx('priorities', 'priorityRuleRow.alreadyCover'),
+                value4: presetBlocked
+                  ? tx('priorities', 'priorityRuleRow.overridesRunBeforeMainLANPresetsNarrow')
+                  : tx('priorities', 'priorityRuleRow.moveThisRuleAboveTheBroaderMatch'),
+              }}
+            />
           </Note>
         )}
         {silent !== undefined && silent.kind !== 'absent' && (
@@ -319,11 +347,7 @@ export const RuleRow = memo(function RuleRow({
             {silent.text}{' '}
             {silent.kind === 'route' && (
               <>
-                See{' '}
-                <Link className="link" {...pageLink('vpn-client')}>
-                  Send through a VPN
-                </Link>
-                .
+                {tx('priorities', 'priorityRuleRow.see')} <PolicyLink page={silent.policy} />.
               </>
             )}
             {silent.kind === 'guest' && (
@@ -334,7 +358,7 @@ export const RuleRow = memo(function RuleRow({
                   change({ preset: false, matchDscp: 0 });
                 }}
               >
-                Make it an explicit rule
+                {tx('priorities', 'priorityRuleRow.makeItAnExplicitRule')}
               </Button>
             )}
             {silent.kind === 'mark' && (
@@ -345,7 +369,7 @@ export const RuleRow = memo(function RuleRow({
                   change({ matchDscp: undefined });
                 }}
               >
-                Match any marking
+                {tx('priorities', 'priorityRuleRow.matchAnyMarking')}
               </Button>
             )}
           </Note>
@@ -357,20 +381,26 @@ export const RuleRow = memo(function RuleRow({
           >
             {!matches && (
               <p className="text-xs text-muted-foreground">
-                This edit no longer matches your filters. Collapse the rule to hide it.
+                {tx('priorities', 'priorityRuleRow.thisEditNoLongerMatchesYourFilters')}
               </p>
             )}
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs tabular">
               {r.enabled && activity !== undefined && (
                 <span>
-                  Since rules loaded · {formatNumber(activity.hits)} packets ·{' '}
-                  {activity.bytes === undefined ? '—' : formatBytes(activity.bytes)}
+                  <T
+                    ns="priorities"
+                    k="priorityRuleRow.sinceRulesLoadedPackets"
+                    values={{
+                      value: formatNumber(activity.hits),
+                      value2: activity.bytes === undefined ? '—' : formatBytes(activity.bytes),
+                    }}
+                  />
                 </span>
               )}
               {!r.enabled ? (
-                <span>Enable this rule and save to check it.</span>
+                <span>{tx('priorities', 'priorityRuleRow.enableThisRuleAndSaveToCheck')}</span>
               ) : state === 'Unsaved changes' ? (
-                <span>Save or Revert to check this rule.</span>
+                <span>{tx('priorities', 'priorityRuleRow.saveOrRevertToCheckThisRule')}</span>
               ) : (
                 <>
                   <Button
@@ -382,7 +412,7 @@ export const RuleRow = memo(function RuleRow({
                       actions.check(i, e.currentTarget, blockers !== undefined);
                     }}
                   >
-                    Check rule
+                    {tx('priorities', 'priorityRuleRow.checkRule')}
                   </Button>
                   {activity !== undefined && (
                     <Button
@@ -392,7 +422,7 @@ export const RuleRow = memo(function RuleRow({
                         actions.inspect(i);
                       }}
                     >
-                      View matches
+                      {tx('priorities', 'priorityRuleRow.viewMatches')}
                     </Button>
                   )}
                 </>
@@ -410,7 +440,7 @@ export const RuleRow = memo(function RuleRow({
                     actions.reveal(i);
                   }}
                 >
-                  Clear filters to reorder
+                  {tx('priorities', 'priorityRuleRow.clearFiltersToReorder')}
                 </Button>
               ) : (
                 <div className="mr-auto grid w-full grid-cols-2 gap-2 @min-[38rem]/rules:w-auto">
@@ -425,7 +455,7 @@ export const RuleRow = memo(function RuleRow({
                     }}
                   >
                     <ArrowUpIcon aria-hidden />
-                    Move up
+                    {tx('priorities', 'priorityRuleRow.moveUp')}
                   </Button>
                   <Button
                     type="button"
@@ -438,7 +468,7 @@ export const RuleRow = memo(function RuleRow({
                     }}
                   >
                     <ArrowDownIcon aria-hidden />
-                    Move down
+                    {tx('priorities', 'priorityRuleRow.moveDown')}
                   </Button>
                 </div>
               )}
@@ -451,7 +481,7 @@ export const RuleRow = memo(function RuleRow({
                 }}
               >
                 <BookmarkPlusIcon aria-hidden />
-                Save as preset
+                {tx('priorities', 'priorityRuleRow.saveAsPreset')}
               </Button>
               <Button
                 type="button"
@@ -463,7 +493,7 @@ export const RuleRow = memo(function RuleRow({
                 }}
               >
                 <Trash2Icon aria-hidden />
-                Delete
+                {tx('priorities', 'presetDialog.delete')}
               </Button>
               <Button
                 type="button"
@@ -475,7 +505,7 @@ export const RuleRow = memo(function RuleRow({
                 }}
               >
                 <ChevronUpIcon aria-hidden />
-                Collapse
+                {tx('priorities', 'priorityRuleRow.collapse')}
               </Button>
             </div>
           </div>

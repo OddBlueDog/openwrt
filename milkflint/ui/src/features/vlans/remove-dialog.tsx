@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Remove a subnet, guest network or not: everything it's made of goes, here
 // and in LuCI (its VLAN, address, DHCP, firewall zone and rules, Wi-Fi and
 // speed limit), and ports it was the only subnet of go back to the main
@@ -28,7 +30,8 @@ export function RemoveDialog({
   onRemove: () => void;
 }): ReactElement {
   const net = data.nets.find((n) => n.id === id);
-  const label = net === undefined ? 'this subnet' : net.form.label.trim() === '' ? net.id : net.form.label.trim();
+  const label =
+    net === undefined ? tx('vlans', 'removeDialog.thisSubnet') : net.form.label.trim() === '' ? net.id : net.form.label.trim();
   const saved = toForm(data);
   const risks =
     id === undefined
@@ -43,19 +46,18 @@ export function RemoveDialog({
     >
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Remove {label}?</DialogTitle>
-          <DialogDescription>
-            Its VLAN, address, DHCP, firewall zone and rules, Wi-Fi and speed limit all go, here and in LuCI. Ports it was the
-            only subnet of go back to your main network. To only pause it, turn its Wi-Fi off instead.
-          </DialogDescription>
+          <DialogTitle>
+            <T ns="vlans" k="removeDialog.remove" values={{ label }} />
+          </DialogTitle>
+          <DialogDescription>{tx('vlans', 'removeDialog.itsVLANAddressDHCPFirewallZoneAnd')}</DialogDescription>
         </DialogHeader>
-        <SaveNote title="When it’s removed" warnings={risks.warnings} lockouts={risks.lockouts} />
+        <SaveNote title={tx('vlans', 'removeDialog.whenItsRemoved')} warnings={risks.warnings} lockouts={risks.lockouts} />
         <DialogFooter>
           <Button variant="ghost" onClick={onCancel}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button variant="destructive" onClick={onRemove}>
-            Remove
+            {tx('vlans', 'removeDialog.remove2')}
           </Button>
         </DialogFooter>
       </DialogContent>

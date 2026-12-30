@@ -1,14 +1,16 @@
-// The main network's sheet: the router's
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+// The main network's editor: the router's
 // address and the addresses it hands out (the same settings LAN & DHCP
 // edits, saved the same way), its VLAN ID shown fixed (1, unless the VLANs
 // tab changed it for a switch that expects another), its Wi-Fi names and
 // the ports devices plug into. One save writes the address and the ports
 // together. A new address moves the router, after asking, and this page goes
-// with it; the sheet stays open until the move went through.
+// with it; the editor stays open until the move went through.
 import { evaluate } from '@tanstack/react-form';
 import { LockIcon, TriangleAlertIcon, WifiIcon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
-import { EditorSheet } from '@/components/editor-sheet';
+import { EditorDialog } from '@/components/editor-sheet';
 import { explain } from '@/components/explain';
 import { Field } from '@/components/field';
 import { MoreSettings } from '@/components/more-settings';
@@ -35,6 +37,7 @@ import {
   range,
   toChanges,
 } from '../lan/model';
+import { lostTargets } from '../subnet-targets';
 import type { PortLink } from './api';
 import { mainVlan } from './bridge';
 import { type VlanData, vlanName } from './model';
@@ -90,11 +93,8 @@ export function MainSheet({
   // the ports' lockouts, and what turning the DHCP server off leaves devices without
   const lockouts = sheet.lockouts;
   const warnings = [
-    ...(saved.dhcp && !lan.dhcp
-      ? [
-          'Devices that join your main network get no address unless another DHCP server is on it; ones with an address keep it until it runs out.',
-        ]
-      : []),
+    ...(saved.dhcp && !lan.dhcp ? [tx('vlans', 'mainSheet.devicesThatJoinYourMainNetworkGet')] : []),
+    ...(lostTargets(saved.targets ?? [], saved, lan).length > 0 ? [tx('lan', 'move.targets')] : []),
     ...sheet.warnings,
   ];
   const save = async (): Promise<void> => {
@@ -114,7 +114,7 @@ export function MainSheet({
   const prefixOptions = [
     ...prefixes.map((p) => ({
       value: p,
-      label: `/${p} · ${netmaskOf(Number(p))} · ${hostCount(Number(p)).toLocaleString('en-GB')} addresses`,
+      label: tx('vlans', 'mainSheet.prefixSize', { prefix: p, mask: netmaskOf(Number(p)), size: hostCount(Number(p)) }),
     })),
     ...((prefixes as readonly string[]).includes(lan.prefix) ? [] : [{ value: lan.prefix, label: `/${lan.prefix}` }]),
   ];
@@ -124,15 +124,16 @@ export function MainSheet({
   ];
 
   return (
-    <EditorSheet
-      title="Main network"
-      description={`Your own devices’ network. This page answers at ${routerUrl(saved.ipaddr)}`}
+    <EditorDialog
+      edited={sheet.changes.length > 0 || lanChanged}
+      title={tx('vlans', 'mainSheet.mainNetwork')}
+      description={tx('vlans', 'mainSheet.yourOwnDevicesNetworkThisPageAnswers', { value: routerUrl(saved.ipaddr) })}
       onClose={onClose}
       status={<SheetStatus sheet={{ ...sheet, failed, firstError }} />}
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button
             disabled={firstError !== undefined || busy || (sheet.changes.length === 0 && !lanChanged)}
@@ -142,24 +143,52 @@ export function MainSheet({
               else void save();
             }}
           >
-            {moving ? 'Save and move' : 'Save'}
+            {moving ? tx('vlans', 'mainSheet.saveAndMove') : tx('common', 'save')}
           </Button>
         </>
       }
     >
-      <div className="flex flex-col gap-7 px-6 py-5">
+      <div className="grid grid-cols-1 gap-x-10 gap-y-7 px-6 py-5 lg:grid-cols-2">
+        <section className="flex flex-col gap-3 lg:col-span-2" aria-labelledby="main-join">
+          <div>
+            <h3 id="main-join" className="text-base font-semibold">
+              {tx('vlans', 'mainSheet.howDevicesJoin')}
+            </h3>
+            <p className="text-xs text-muted-foreground">{tx('vlans', 'mainSheet.yourWiFiAndEveryPortNo')}</p>
+          </div>
+          {data.l2.bridge !== undefined && main !== undefined && (
+            <div className="flex flex-col gap-2 border-t pt-3.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                <span className="text-sm font-medium">{tx('vlans', 'luciSheet.ports')}</span>
+                <span className="text-xs text-muted-foreground">{tx('vlans', 'mainSheet.devicesPluggedIntoAChosenPortAre')}</span>
+              </div>
+              <PortPicker
+                label={tx('vlans', 'mainSheet.portsForTheMainNetwork')}
+                ports={data.l2.ports}
+                vlans={values.vlans}
+                vkey={main.key}
+                name={name}
+                links={links}
+                elsewhere={data.elsewhere}
+                onChange={(vlans) => {
+                  sheet.set({ ...values, vlans });
+                }}
+              />
+              <p className="text-xs text-muted-foreground">{tx('vlans', 'mainSheet.aPortTakenOffIsLeftUnused')}</p>
+            </div>
+          )}
+        </section>
+
         <section className="flex flex-col" aria-labelledby="main-addresses">
           <h3 id="main-addresses" className="pb-1 text-base font-semibold">
-            Addresses
+            {tx('vlans', 'luciSheet.addresses')}
           </h3>
           <div className="divide-y border-t">
             <Field
               id="main-ip"
-              label="Router address"
+              label={tx('vlans', 'luciSheet.routerAddress')}
               error={errors['ipaddr']}
-              {...explain('Where you open these pages, and your devices’ gateway. A new one moves the router.', [
-                'network.lan.ipaddr',
-              ])}
+              {...explain(tx('vlans', 'mainSheet.whereYouOpenThesePagesAndYour'), ['network.lan.ipaddr'])}
             >
               <Input
                 id="main-ip"
@@ -174,8 +203,8 @@ export function MainSheet({
             </Field>
             <Field
               id="main-prefix"
-              label="Size"
-              {...explain('How many addresses it has. A larger one fits more devices; changing it moves the router too.', [
+              label={tx('vlans', 'mainSheet.size')}
+              {...explain(tx('vlans', 'mainSheet.howManyAddressesItHasALarger'), [
                 lan.cidrStyle ? 'network.lan.ipaddr (as address/prefix)' : 'network.lan.netmask',
               ])}
             >
@@ -200,16 +229,14 @@ export function MainSheet({
             </Field>
             <Field
               id="main-dhcp"
-              label="Hand out addresses"
+              trailing
+              label={tx('vlans', 'mainSheet.handOutAddresses')}
               status={
                 lan.relay === true || lan.customRelay === true ? (
-                  <GoLink to={pageLink('lan')}>DHCP relay settings</GoLink>
+                  <GoLink to={pageLink('lan')}>{tx('vlans', 'mainSheet.dHCPRelaySettings')}</GoLink>
                 ) : undefined
               }
-              {...explain(
-                'The router gives your devices their addresses (DHCP). Off, each needs a fixed one, or another DHCP server.',
-                ['dhcp.lan.ignore'],
-              )}
+              {...explain(tx('vlans', 'mainSheet.theRouterGivesYourDevicesTheirAddresses'), ['dhcp.lan.ignore'])}
             >
               <Switch
                 id="main-dhcp"
@@ -222,12 +249,10 @@ export function MainSheet({
             </Field>
             <Field
               id="main-vid"
-              label="VLAN ID"
-              status="Changed only on the VLANs tab"
-              {...explain(
-                'Fixed here, so nothing on this page can move it by mistake. A managed switch that expects another number for it: change it on the VLANs tab.',
-                ['network.lan.device'],
-              )}
+              trailing
+              label={tx('vlans', 'mainSheet.vLANID')}
+              status={tx('vlans', 'mainSheet.statusChangedOnlyOn')}
+              {...explain(tx('vlans', 'mainSheet.fixedHereSoNothingOnThisPage'), ['network.lan.device'])}
             >
               <span className="inline-flex h-9 items-center gap-1.5 text-sm font-medium tabular">
                 <LockIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -237,15 +262,15 @@ export function MainSheet({
           </div>
           {lan.dhcp && lan.customRelay !== true && (
             <MoreSettings
-              title="Addresses it hands out"
+              title={tx('vlans', 'mainSheet.addressesItHandsOut')}
               summary={moreSummary(lan)}
               forceOpen={errors['start'] !== undefined || errors['limit'] !== undefined}
             >
               <Field
                 id="main-start"
-                label="First address"
+                label={tx('vlans', 'mainSheet.firstAddress')}
                 error={errors['start']}
-                {...explain('Counted from the network’s start: 100 is .100 on a /24.', ['dhcp.lan.start'])}
+                {...explain(tx('vlans', 'mainSheet.countedFromTheNetworksStart100Is'), ['dhcp.lan.start'])}
               >
                 <Input
                   id="main-start"
@@ -260,12 +285,12 @@ export function MainSheet({
               </Field>
               <Field
                 id="main-limit"
-                label="How many"
+                label={tx('vlans', 'mainSheet.howMany')}
                 error={errors['limit']}
                 {...explain(
                   r !== undefined && errors['start'] === undefined && errors['limit'] === undefined
-                    ? `Devices get ${r.first} to ${r.last}.`
-                    : 'How many addresses the router hands out.',
+                    ? tx('vlans', 'mainSheet.devicesGetTo', { first: r.first, last: r.last })
+                    : tx('vlans', 'mainSheet.howManyAddressesTheRouterHandsOut'),
                   ['dhcp.lan.limit'],
                 )}
               >
@@ -282,8 +307,8 @@ export function MainSheet({
               </Field>
               <Field
                 id="main-lease"
-                label="Address lease"
-                {...explain('How long a device keeps its address without checking in.', ['dhcp.lan.leasetime'])}
+                label={tx('vlans', 'mainSheet.addressLease')}
+                {...explain(tx('vlans', 'mainSheet.howLongADeviceKeepsItsAddress'), ['dhcp.lan.leasetime'])}
               >
                 <Select
                   value={lan.leasetime}
@@ -306,22 +331,24 @@ export function MainSheet({
             </MoreSettings>
           )}
           <GoLink to={pageLink('clients')} className="mt-3">
-            Reserve an address for a device
+            {tx('vlans', 'mainSheet.reserveAnAddressForADevice')}
           </GoLink>
         </section>
 
-        <section className="flex flex-col gap-3" aria-labelledby="main-join">
-          <div>
-            <h3 id="main-join" className="text-base font-semibold">
-              How devices join
-            </h3>
-            <p className="text-xs text-muted-foreground">Your Wi-Fi, and every port no other subnet has.</p>
-          </div>
+        <section className="flex flex-col" aria-labelledby="main-wifi-title">
+          <h3 id="main-wifi-title" className="pb-1 text-base font-semibold">
+            {tx('menu', 'group.wifi')}
+          </h3>
           <div className="divide-y border-t">
-            <Field id="main-wifi" label="Wi-Fi" {...explain('Its Wi-Fi names, set on the Wi-Fi page.', [])}>
+            <Field
+              id="main-wifi"
+              labelHidden
+              label={tx('menu', 'group.wifi')}
+              {...explain(tx('vlans', 'mainSheet.itsWiFiNamesSetOnThe'), [])}
+            >
               <div className="flex min-h-9 flex-wrap items-center gap-1.5">
                 {data.main.ssids.length === 0 ? (
-                  <span className="text-sm text-muted-foreground">No Wi-Fi on it</span>
+                  <span className="text-sm text-muted-foreground">{tx('vlans', 'mainSheet.noWiFiOnIt')}</span>
                 ) : (
                   data.main.ssids.map((s) => (
                     <Badge key={s} variant="secondary">
@@ -331,45 +358,28 @@ export function MainSheet({
                   ))
                 )}
                 <GoLink to={pageLink('wifi')} className="ml-1 text-xs">
-                  Names and passwords
+                  {tx('vlans', 'mainSheet.namesAndPasswords')}
                 </GoLink>
               </div>
             </Field>
           </div>
-          {data.l2.bridge !== undefined && main !== undefined && (
-            <div className="flex flex-col gap-2 border-t pt-3.5">
-              <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-                <span className="text-sm font-medium">Ports</span>
-                <span className="text-xs text-muted-foreground">Devices plugged into a chosen port are on it.</span>
-              </div>
-              <PortPicker
-                label="Ports for the main network"
-                ports={data.l2.ports}
-                vlans={values.vlans}
-                vkey={main.key}
-                name={name}
-                links={links}
-                elsewhere={data.elsewhere}
-                onChange={(vlans) => {
-                  sheet.set({ ...values, vlans });
-                }}
-              />
-              <p className="text-xs text-muted-foreground">
-                A port taken off is left unused. To give one to another subnet, choose it in that subnet’s sheet.
-              </p>
-            </div>
-          )}
         </section>
 
         {moving && (
-          <Note tone="warning" icon={<TriangleAlertIcon />} title="This moves the router">
+          <Note
+            tone="warning"
+            icon={<TriangleAlertIcon />}
+            title={tx('vlans', 'mainSheet.thisMovesTheRouter')}
+            className="lg:col-span-2"
+          >
             <p>
-              Afterwards it answers at {routerUrl(lan.ipaddr)}, and this page continues there. Every device on the main network
-              reconnects and gets a new address.
+              <T ns="vlans" k="mainSheet.afterwardsItAnswersAtAndThisPage" values={{ value: routerUrl(lan.ipaddr) }} />
             </p>
           </Note>
         )}
-        <SaveNote warnings={warnings} lockouts={lockouts} />
+        <div className="empty:hidden lg:col-span-2">
+          <SaveNote warnings={warnings} lockouts={lockouts} />
+        </div>
       </div>
       <LockoutDialog
         lockouts={lockouts}
@@ -385,12 +395,10 @@ export function MainSheet({
       <Dialog open={asking} onOpenChange={setAsking}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Move the router to {lan.ipaddr}?</DialogTitle>
-            <DialogDescription>
-              Every device loses its connection for a moment and gets a new address. This page continues at the new address. If
-              your device can’t reach it there, unplug and replug its cable or rejoin the Wi-Fi, or restart the router: there’s no
-              need to reset it.
-            </DialogDescription>
+            <DialogTitle>
+              <T ns="vlans" k="mainSheet.moveTheRouterTo" values={{ ipaddr: lan.ipaddr }} />
+            </DialogTitle>
+            <DialogDescription>{tx('vlans', 'mainSheet.everyDeviceLosesItsConnectionForA')}</DialogDescription>
           </DialogHeader>
           {lockouts.length > 0 && (
             <ul className="flex list-disc flex-col gap-1.5 pl-5 text-sm">
@@ -406,18 +414,18 @@ export function MainSheet({
                 setAsking(false);
               }}
             >
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
             <Button
               onClick={() => {
                 void save();
               }}
             >
-              Move the router
+              {tx('vlans', 'mainSheet.moveTheRouter')}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </EditorSheet>
+    </EditorDialog>
   );
 }

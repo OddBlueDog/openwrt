@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 // Nearby networks' first tab: the answer for each band (how crowded its
 // channel is, where it's quietest) with the scan and its cost, then the radar
 // of what the router hears, each band's channels by how crowded they are, and
@@ -82,7 +85,8 @@ export function NearbyNetworks(): ReactElement {
     [networks, radios],
   );
   const own = useMemo(
-    (): OwnChannel[] => radios.flatMap((r) => (r.span === undefined ? [] : [{ band: r.band, span: r.span, label: 'YOU' }])),
+    (): OwnChannel[] =>
+      radios.flatMap((r) => (r.span === undefined ? [] : [{ band: r.band, span: r.span, label: tx('wifi-scan', 'radar.you') }])),
     [radios],
   );
 
@@ -104,22 +108,26 @@ export function NearbyNetworks(): ReactElement {
 
   const elapsed = running ? Math.max(0, state.now - (state.started ?? state.now)) : undefined;
   const status = scanning
-    ? `Listening…${elapsed === undefined ? '' : ` ${String(elapsed)} s`}`
+    ? tx('wifi-scan', 'networks.listening', { value: elapsed === undefined ? '' : ` ${String(elapsed)} s` })
     : finishedAgo === undefined
       ? state === undefined
-        ? 'Reading the last scan…'
-        : 'Not scanned yet.'
-      : `Last scan ${ago(finishedAgo)}${longest > 0 ? ` (took ${(longest / 1000).toFixed(1)} s)` : ''}: ${String(networks.length)} network${networks.length === 1 ? '' : 's'} heard.`;
+        ? tx('wifi-scan', 'status.reading')
+        : tx('wifi-scan', 'status.notScanned')
+      : tx('wifi-scan', 'networks.lastScanNetworkHeard', {
+          value: ago(finishedAgo),
+          value2: longest > 0 ? tx('wifi-scan', 'networks.tookS', { value: (longest / 1000).toFixed(1) }) : '',
+          count: networks.length,
+        });
   const radarStatus = running
-    ? `Listening… ${String(elapsed ?? 0)} s`
+    ? tx('wifi-scan', 'networks.listeningS', { value: String(elapsed ?? 0) })
     : start.isPending
-      ? 'Listening…'
+      ? tx('wifi-scan', 'status.listening')
       : state === undefined
         ? undefined
         : state.state === 'none'
-          ? 'Not scanned yet'
+          ? tx('wifi-scan', 'radar.notScanned')
           : networks.length === 0 && state.state === 'done'
-            ? 'Nothing heard'
+            ? tx('wifi-scan', 'radar.nothing')
             : undefined;
 
   return (
@@ -127,21 +135,21 @@ export function NearbyNetworks(): ReactElement {
       {startError !== undefined && (
         <Alert variant="destructive" role="alert">
           <TriangleAlertIcon />
-          <AlertTitle>The scan didn’t start</AlertTitle>
+          <AlertTitle>{tx('wifi-scan', 'alert.notStarted')}</AlertTitle>
           <AlertDescription>{startError}</AlertDescription>
         </Alert>
       )}
       {state?.state === 'failed' && (
         <Alert variant="destructive">
           <TriangleAlertIcon />
-          <AlertTitle>The scan didn’t finish</AlertTitle>
-          <AlertDescription>The router gave up on it. Try again in a moment.</AlertDescription>
+          <AlertTitle>{tx('wifi-scan', 'alert.notFinished')}</AlertTitle>
+          <AlertDescription>{tx('wifi-scan', 'alert.gaveUp')}</AlertDescription>
         </Alert>
       )}
       {!scanning && failed.length > 0 && (
         <Alert variant="warning">
           <TriangleAlertIcon />
-          <AlertTitle>Not every band scanned</AlertTitle>
+          <AlertTitle>{tx('wifi-scan', 'alert.someFailed')}</AlertTitle>
           <AlertDescription>
             {failed.map((r) => (
               <p key={r.phy}>{scanFailure(r, reg)}</p>
@@ -152,14 +160,14 @@ export function NearbyNetworks(): ReactElement {
       {radiosPoll.data !== undefined && scannable.length === 0 && (
         <Alert variant="info">
           <InfoIcon />
-          <AlertTitle>No band is on air</AlertTitle>
+          <AlertTitle>{tx('wifi-scan', 'alert.noBand')}</AlertTitle>
           <AlertDescription>
             <p>
-              A band scans from its own network, so turn one on in{' '}
+              {tx('wifi-scan', 'networks.aBandScansFromItsOwnNetwork')}{' '}
               <Link {...pageLink('wifi')} className="font-medium text-primary underline underline-offset-4">
-                Networks &amp; radios
-              </Link>{' '}
-              first.
+                {tx('wifi-scan', 'answer.networksRadios')}
+              </Link>
+              {carryOn(tx('wifi-scan', 'networks.first'))}
             </p>
           </AlertDescription>
         </Alert>
@@ -183,14 +191,15 @@ export function NearbyNetworks(): ReactElement {
 
         <Card className="lg:col-span-3">
           <CardHeading
-            title="Around the router"
-            description={
-              finishedAgo === undefined || scanning ? 'This router in the middle, the Wi-Fi it hears around it.' : undefined
-            }
+            title={tx('wifi-scan', 'around.title')}
+            description={finishedAgo === undefined || scanning ? tx('wifi-scan', 'around.description') : undefined}
             status={
               finishedAgo === undefined || scanning
                 ? undefined
-                : `${String(networks.length)} network${networks.length === 1 ? '' : 's'}, scanned ${ago(finishedAgo)}. Pick one for its details.`
+                : tx('wifi-scan', 'networks.networkScannedPickOneForItsDetails', {
+                    count: networks.length,
+                    value2: ago(finishedAgo),
+                  })
             }
           />
           <CardContent className="flex flex-col gap-4">
@@ -212,25 +221,28 @@ export function NearbyNetworks(): ReactElement {
               />
             )}
             <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
-              <Legend swatch="size-2.5 rounded-full bg-primary">On your channels</Legend>
-              <Legend swatch="size-2.5 rounded-full bg-foreground/50">Elsewhere</Legend>
-              <Legend swatch="size-2.5 rounded-full border-[1.5px] border-muted-foreground">Hidden name</Legend>
-              <Legend swatch="h-2.5 w-4 rounded-sm border-t-2 border-primary bg-primary/10">Your channels</Legend>
+              <Legend swatch="size-2.5 rounded-full bg-primary">{tx('wifi-scan', 'legend.sharing')}</Legend>
+              <Legend swatch="size-2.5 rounded-full bg-foreground/50">{tx('wifi-scan', 'legend.elsewhere')}</Legend>
+              <Legend swatch="size-2.5 rounded-full border-[1.5px] border-muted-foreground">
+                {tx('wifi-scan', 'legend.hidden')}
+              </Legend>
+              <Legend swatch="h-2.5 w-4 rounded-sm border-t-2 border-primary bg-primary/10">
+                {tx('wifi-scan', 'legend.yourChannels')}
+              </Legend>
             </div>
             <p className="mx-auto max-w-md text-center text-xs text-balance text-muted-foreground">
-              The nearer the middle, the stronger a network is here (the rings are dBm). Its place on the rim is its channel, and
-              its arc the channels it covers.
+              {tx('wifi-scan', 'around.howToRead')}
             </p>
           </CardContent>
         </Card>
       </div>
 
       <Card>
-        <CardHeading title="Channel crowding" description="Each channel by the networks on it, loud ones counting most." />
+        <CardHeading title={tx('wifi-scan', 'crowding.title')} description={tx('wifi-scan', 'crowding.description')} />
         <CardContent>
           {shown === undefined ? (
             <p className="text-sm text-muted-foreground">
-              {state === undefined ? 'Reading the last scan…' : 'Scan to see how crowded each channel is.'}
+              {state === undefined ? tx('wifi-scan', 'status.reading') : tx('wifi-scan', 'crowding.scanFirst')}
             </p>
           ) : (
             <div
@@ -251,13 +263,17 @@ export function NearbyNetworks(): ReactElement {
                     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs">
                       <h3 className="shrink-0 text-sm font-semibold whitespace-nowrap">{bandLabel(b)}</h3>
                       <span className="flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
-                        <Legend swatch="size-2 rounded-sm bg-primary">Yours</Legend>
+                        <Legend swatch="size-2 rounded-sm bg-primary">{tx('wifi-scan', 'crowding.yours')}</Legend>
                         {best !== undefined && radio !== undefined && (
                           <Legend swatch="size-2 rounded-sm bg-success">{quietestLabel(b, radio.width, best.channels)}</Legend>
                         )}
                         {free !== undefined && (
                           <Legend swatch="size-2 rounded-sm bg-success/40">
-                            Empty at {free.width} MHz: {free.blocks.map(blockLabel).join(', ')}
+                            <T
+                              ns="wifi-scan"
+                              k="networks.emptyAtMHz"
+                              values={{ width: free.width, value: free.blocks.map(blockLabel).join(', ') }}
+                            />
                           </Legend>
                         )}
                       </span>
@@ -272,7 +288,9 @@ export function NearbyNetworks(): ReactElement {
                         marks={b === '5g' ? [36, 64, 100, 120, 144, 165] : [1, 61, 121, 181, 233]}
                       />
                     ) : (
-                      <p className="text-sm text-muted-foreground">The last scan didn’t listen on {bandLabel(b)}.</p>
+                      <p className="text-sm text-muted-foreground">
+                        <T ns="wifi-scan" k="networks.theLastScanDidntListenOn" values={{ value: bandLabel(b) }} />
+                      </p>
                     )}
                   </section>
                 );
@@ -284,11 +302,11 @@ export function NearbyNetworks(): ReactElement {
 
       <Card className="gap-0 pb-0">
         <CardHeading
-          title="Networks"
+          title={tx('wifi-scan', 'tab.networks')}
           status={
             networks.length === 0
-              ? 'What the scan hears shows here.'
-              : `${String(networks.length)} heard. Pick one for its details.`
+              ? tx('wifi-scan', 'list.empty')
+              : tx('wifi-scan', 'networks.heardPickOneForItsDetails', { length: String(networks.length) })
           }
         />
         <div className="pt-4">

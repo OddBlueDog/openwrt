@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The router's Ethernet ports, for Home's widget: which have a link and at
 // what speed, the networks each carries, and its traffic now. The ports are
 // the board's own list (as LuCI's port status reads it), else the switch's
@@ -63,7 +64,21 @@ export function portLabel(p: BuiltinPort): string {
   return lan === null ? p.device : `LAN ${lan[1] ?? ''}`;
 }
 
-const NETWORK_NAMES: Record<string, string> = { wan: 'Internet', wan6: 'Internet', wan_6: 'Internet', lan: 'LAN' };
+const NETWORK_NAMES: Record<string, string> = {
+  get wan(): string {
+    return tx('dashboard', 'glance.internet');
+  },
+  get wan6(): string {
+    return tx('dashboard', 'glance.internet');
+  },
+  get wan_6(): string {
+    return tx('dashboard', 'glance.internet');
+  },
+  lan: 'LAN',
+};
+
+/** Whether `dev` is the port itself or one of its VLANs (eth1.911). */
+const isOnPort = (dev: string | undefined, port: string): boolean => dev === port || dev?.startsWith(`${port}.`) === true;
 
 /**
  * The networks a port carries: an interface on the port itself, on one of its
@@ -76,10 +91,11 @@ export function portNetworks(
   device: string,
   interfaces: readonly NetworkInterface[],
   devices: Readonly<Record<string, NetworkDevice>>,
+  wanIfaces?: readonly string[],
 ): string[] {
   const carries = (dev: string | undefined, seen: ReadonlySet<string>): boolean => {
     if (dev === undefined || seen.has(dev)) return false;
-    if (dev === device || dev.startsWith(`${device}.`)) return true;
+    if (isOnPort(dev, device)) return true;
     const next = new Set([...seen, dev]);
     if ((devices[dev]?.['bridge-members'] ?? []).some((m) => carries(m, next))) return true;
     // br-lan.30: VLAN 30 of a filtering bridge, as netifd runs it ("lan1:*", "lan2:t")
@@ -87,10 +103,11 @@ export function portNetworks(
     const vlan = m === null ? undefined : devices[m[1] ?? '']?.['bridge-vlans']?.find((v) => String(v.id) === m[2]);
     return vlan?.ports.some((p) => p.split(':')[0] === device) === true;
   };
+  const isInternet = (name: string): boolean => isWanPort(name) || wanIfaces?.includes(name) === true;
   const names = interfaces
     .filter((i) => i.interface !== 'loopback')
     .filter((i) => carries(i.device, new Set()))
-    .map((i) => (isWanPort(i.interface) ? 'Internet' : (NETWORK_NAMES[i.interface] ?? i.interface)));
+    .map((i) => (isInternet(i.interface) ? tx('dashboard', 'glance.internet') : (NETWORK_NAMES[i.interface] ?? i.interface)));
   return [...new Set(names)];
 }
 
@@ -126,12 +143,15 @@ export function portsOf(
   devices: Readonly<Record<string, NetworkDevice>>,
   interfaces: readonly NetworkInterface[],
   rate: (device: string, dir: 'rx' | 'tx') => number | undefined,
+  wanIfaces?: readonly string[],
 ): Port[] {
   return list.map((p): Port => {
     const d = devices[p.device];
     const link = d?.carrier === true;
     const speed = link ? linkSpeed(d.speed) : undefined;
-    const wan = p.role === 'wan' || interfaces.some((i) => i.interface === wanName(p.device) && i.device === p.device);
+    const isWanIface = (name: string): boolean =>
+      name === 'wan' || name === wanName(p.device) || isWanPort(name) || wanIfaces?.includes(name) === true;
+    const wan = p.role === 'wan' || interfaces.some((i) => isWanIface(i.interface) && isOnPort(i.device, p.device));
     const st = d?.statistics;
     return {
       device: p.device,
@@ -141,7 +161,7 @@ export function portsOf(
       mbit: speed?.mbit,
       half: speed?.half ?? false,
       maxMbit: fastest(d?.['link-supported']),
-      networks: portNetworks(p.device, interfaces, devices),
+      networks: portNetworks(p.device, interfaces, devices, wanIfaces),
       // the WAN port receives what the household downloads; a LAN port sends it to the devices
       down: rate(p.device, wan ? 'rx' : 'tx'),
       up: rate(p.device, wan ? 'tx' : 'rx'),
@@ -159,8 +179,7 @@ export function portsOf(
 export function speedNote(p: Pick<Port, 'link' | 'mbit' | 'maxMbit' | 'partnerMbit'>): string | undefined {
   if (!p.link || p.mbit === undefined || p.maxMbit === undefined || p.mbit >= p.maxMbit) return undefined;
   if (p.partnerMbit !== undefined && p.partnerMbit <= p.mbit)
-    return `Slower than the port: the device at the other end goes up to ${speedText(p.partnerMbit)}.`;
-  if (p.partnerMbit !== undefined)
-    return 'Both ends could go faster: the cable is often why (a damaged one, or an old one with only four wires).';
-  return 'Slower than the port: the device at the other end, or the cable.';
+    return tx('dashboard', 'ports.slowerThanThePortTheDeviceAt', { value: speedText(p.partnerMbit) });
+  if (p.partnerMbit !== undefined) return tx('dashboard', 'ports.bothEndsCouldGoFasterTheCable');
+  return tx('dashboard', 'ports.slowerThanThePortTheDeviceAt2');
 }

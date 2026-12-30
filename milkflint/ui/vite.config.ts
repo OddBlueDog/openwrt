@@ -3,6 +3,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
 import { stableEntry } from './scripts/stable-entry.ts';
+import { indexModule, localeModule, LOCALES_DIR, localeTags, namespaceFiles } from './scripts/locales.ts';
 import { themeCss } from './src/theme/css.ts';
 import { themes } from './src/theme/themes/index.ts';
 
@@ -38,6 +39,44 @@ export function themeStyles(): Plugin {
     name: 'milkflint-themes',
     resolveId: (source) => (source === id ? resolved : undefined),
     load: (loaded) => (loaded === resolved ? themeCss(themes) : undefined),
+  };
+}
+
+/**
+ * The interface's texts (src/locales/<tag>/<namespace>.json) as modules:
+ * virtual:milkflint-locales has English inline and a loader for each other
+ * language, virtual:milkflint-locale/<tag> one language's every namespace in
+ * one chunk (scripts/locales.ts). A change to a text file reloads the page in
+ * development. The browser tests use it too (vitest.config.ts).
+ */
+export function localeTexts(): Plugin {
+  const index = 'virtual:milkflint-locales';
+  const one = 'virtual:milkflint-locale/';
+  return {
+    name: 'milkflint-locales',
+    resolveId: (source) => (source === index || source.startsWith(one) ? `\0${source}` : undefined),
+    load(id) {
+      if (!id.startsWith('\0virtual:milkflint-locale')) return undefined;
+      for (const tag of localeTags()) for (const ns of namespaceFiles(tag)) this.addWatchFile(`${LOCALES_DIR}${tag}/${ns}.json`);
+      if (id === `\0${index}`) return indexModule({ inline: false });
+      const tag = id.slice(`\0${one}`.length);
+      if (!localeTags().includes(tag)) throw new Error(`no texts for ${tag} in src/locales`);
+      return localeModule(tag);
+    },
+    configureServer(server) {
+      server.watcher.add(LOCALES_DIR);
+      const changed = (file: string): void => {
+        if (!file.startsWith(LOCALES_DIR) || !file.endsWith('.json')) return;
+        for (const id of [`\0${index}`, ...localeTags().map((t) => `\0${one}${t}`)]) {
+          const mod = server.moduleGraph.getModuleById(id);
+          if (mod !== undefined) server.moduleGraph.invalidateModule(mod);
+        }
+        server.ws.send({ type: 'full-reload' });
+      };
+      server.watcher.on('add', changed);
+      server.watcher.on('change', changed);
+      server.watcher.on('unlink', changed);
+    },
   };
 }
 
@@ -133,6 +172,7 @@ export default defineConfig(({ mode }) => ({
   base: mode === 'demo' ? '/demo/' : '/milkflint/',
   plugins: [
     themeStyles(),
+    localeTexts(),
     react(),
     tailwindcss(),
     ...(mode === 'demo' ? [demoEntry()] : [stableEntryPage(), benchDevEndpoint()]),

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The steps an image goes through once the router has looked at it: the
 // review, the packages' download (and what to do when one fails) and the
 // last question. What the user sets belongs to that image: another one
@@ -124,7 +125,7 @@ export function useImageSteps({
         discard.mutate();
       }}
     >
-      Choose another image
+      {tx('upgrade', 'imageSteps.chooseAnotherImage')}
     </Button>
   );
   const errors = [installError, download.error, cancel.error, discard.error]
@@ -161,11 +162,11 @@ export function useImageSteps({
       dialog,
       screen: {
         at: 2,
-        title: 'Downloading your packages',
-        about: 'From the new firmware’s own software sources, each checked against its signature.',
+        title: tx('upgrade', 'imageSteps.downloadingYourPackages'),
+        about: tx('upgrade', 'imageSteps.fromTheNewFirmwaresOwnSoftwareSources'),
         body: <Downloading transfer={transfer} kernel={kernel} />,
         foot: (
-          <StepFoot safety="The router carries on if you leave this page. Nothing is installed yet.">
+          <StepFoot safety={tx('upgrade', 'image-steps.safety')}>
             <Button
               variant="outline"
               disabled={cancel.isPending}
@@ -181,7 +182,7 @@ export function useImageSteps({
                 cancel.mutate();
               }}
             >
-              Stop
+              {tx('upgrade', 'arrival.stop')}
             </Button>
           </StepFoot>
         ),
@@ -194,9 +195,11 @@ export function useImageSteps({
       dialog,
       screen: {
         at: 2,
-        title: `${count(failed.length, 'package')} couldn’t be downloaded`,
+        title: tx('upgrade', 'imageSteps.couldntBeDownloaded', { value: count(failed.length, 'package') }),
         about:
-          good.length > 0 ? 'The others are here. Try again, or go on without what’s missing.' : 'Try again, or go on without.',
+          good.length > 0
+            ? tx('upgrade', 'imageSteps.theOthersAreHereTryAgainOr')
+            : tx('upgrade', 'imageSteps.tryAgainOrGoOnWithout'),
         body: (
           <div className="flex flex-col gap-4">
             {alerts}
@@ -204,14 +207,14 @@ export function useImageSteps({
           </div>
         ),
         foot: (
-          <StepFoot safety="The router is just as it was: nothing has been installed or removed.">
+          <StepFoot safety={tx('upgrade', 'image-steps.safety.TheRouterIsJustAs')}>
             <Button
               variant="ghost"
               onClick={() => {
                 change({ back: true });
               }}
             >
-              Change packages
+              {tx('upgrade', 'imageSteps.changePackages')}
             </Button>
             <Button
               variant="outline"
@@ -225,7 +228,9 @@ export function useImageSteps({
                 get(good);
               }}
             >
-              {good.length > 0 ? `Go on without ${failed.length === 1 ? 'it' : 'them'}` : 'Install without packages…'}
+              {good.length > 0
+                ? tx('upgrade', 'imageSteps.skipMissing', { count: failed.length })
+                : tx('upgrade', 'imageSteps.installWithoutPackages')}
             </Button>
             <Button
               disabled={download.isPending}
@@ -233,7 +238,7 @@ export function useImageSteps({
                 get(chosen.map((p) => p.name));
               }}
             >
-              Try again
+              {tx('common', 'tryAgain')}
             </Button>
           </StepFoot>
         ),
@@ -249,7 +254,7 @@ export function useImageSteps({
         change({ back: true });
       }}
     >
-      Back to review
+      {tx('upgrade', 'imageSteps.backToReview')}
     </Button>
   );
   if (!mine.back && here && stale) {
@@ -257,10 +262,10 @@ export function useImageSteps({
       dialog,
       screen: {
         at: 2,
-        title: 'Your packages need downloading again',
+        title: tx('upgrade', 'imageSteps.yourPackagesNeedDownloadingAgain'),
         body: alerts,
         foot: (
-          <StepFoot safety="The router is just as it was: nothing has been installed or removed.">
+          <StepFoot safety={tx('upgrade', 'image-steps.safety.TheRouterIsJustAs')}>
             {review}
             <Button
               disabled={download.isPending}
@@ -269,7 +274,7 @@ export function useImageSteps({
               }}
             >
               {download.isPending && <Spinner />}
-              Download again
+              {tx('upgrade', 'imageSteps.downloadAgain')}
             </Button>
           </StepFoot>
         ),
@@ -281,8 +286,10 @@ export function useImageSteps({
       dialog,
       screen: {
         at: 3,
-        title: 'Ready to install',
-        about: `Your ${good.length === 1 ? 'package is' : `${String(good.length)} packages are`} on the router, checked and waiting.`,
+        title: tx('upgrade', 'imageSteps.readyToInstall'),
+        about: tx('upgrade', 'imageSteps.yourOnTheRouterCheckedAndWaiting', {
+          count: good.length,
+        }),
         body: (
           <div className="flex flex-col gap-4">
             {alerts}
@@ -290,14 +297,14 @@ export function useImageSteps({
           </div>
         ),
         foot: (
-          <StepFoot safety="Nothing has been installed yet. The next button asks you once more.">
+          <StepFoot safety={tx('upgrade', 'image-steps.safety.NothingHasBeenInstalledYet')}>
             {review}
             <Button
               onClick={() => {
                 ask(good);
               }}
             >
-              Install…
+              {tx('upgrade', 'install')}
             </Button>
           </StepFoot>
         ),
@@ -311,7 +318,7 @@ export function useImageSteps({
     dialog,
     screen: {
       at: 1,
-      title: 'Review the upgrade',
+      title: tx('upgrade', 'imageSteps.reviewTheUpgrade'),
       body: (
         <div className="flex flex-col gap-5">
           {alerts}
@@ -327,9 +334,9 @@ export function useImageSteps({
             {!image.valid && image.forceable && (
               <Field
                 id="up-force"
-                label="Install anyway"
+                label={tx('upgrade', 'force.label')}
                 // a warning, so it shows in every theme
-                status="Only if you know this image is right; a wrong image can stop the router from starting."
+                status={tx('upgrade', 'force.warning')}
               >
                 <Switch
                   id="up-force"
@@ -343,17 +350,17 @@ export function useImageSteps({
           </div>
           <section aria-labelledby="up-packages" className="flex flex-col gap-4 border-t pt-5">
             <h3 id="up-packages" className="text-sm font-semibold">
-              Packages you added
+              {tx('upgrade', 'imageSteps.packagesYouAdded')}
             </h3>
             {plan !== null && !carries && plan.packages.length > 0 ? (
               <Behind
                 plan={plan}
                 why={
                   !keep
-                    ? 'Erasing the settings leaves your packages behind too.'
+                    ? tx('upgrade', 'imageSteps.erasingTheSettingsLeavesYourPackagesBehind')
                     : !image.valid
-                      ? 'Packages only come along with an image that passes the router’s checks.'
-                      : 'This firmware can’t take packages along: older MilkFlint versions and other firmware don’t know how.'
+                      ? tx('upgrade', 'imageSteps.packagesOnlyComeAlongWithAnImage')
+                      : tx('upgrade', 'imageSteps.thisFirmwareCantTakePackagesAlongOlder')
                 }
               />
             ) : (
@@ -371,7 +378,7 @@ export function useImageSteps({
         </div>
       ),
       foot: (
-        <StepFoot safety="Nothing has been installed yet. You can leave this page and come back: the router keeps the image until it restarts.">
+        <StepFoot safety={tx('upgrade', 'image-steps.safety.NothingHasBeenInstalledYetMore')}>
           {another}
           {picks.size > 0 && (!here || stale) ? (
             <Button
@@ -381,7 +388,7 @@ export function useImageSteps({
               }}
             >
               {download.isPending && <Spinner />}
-              Download {count(picks.size, 'package')}
+              {tx('upgrade', 'imageSteps.downloadPackages', { packages: count(picks.size, 'package') })}
             </Button>
           ) : here && picks.size > 0 ? (
             <Button
@@ -389,7 +396,7 @@ export function useImageSteps({
                 change({ back: false });
               }}
             >
-              Continue
+              {tx('upgrade', 'imageSteps.continue')}
             </Button>
           ) : (
             <Button
@@ -400,7 +407,7 @@ export function useImageSteps({
                 ask([]);
               }}
             >
-              {leaves ? 'Install without packages…' : 'Install…'}
+              {leaves ? tx('upgrade', 'imageSteps.installWithoutPackages') : tx('upgrade', 'install')}
             </Button>
           )}
         </StepFoot>

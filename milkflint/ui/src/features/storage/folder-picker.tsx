@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Picks a drive, or a folder on one: the mounted drives to choose from, then
 // the folders in the one chosen (milkflint.storage folders), opened one at a
 // time with a way back up. The value is the folder's path (/mnt/sda1/Films).
@@ -26,7 +28,8 @@ export function FolderPicker({
   const mounted = mountedDrives(drives);
   const drive = driveOf(value, mounted);
   const folders = useQuery({ ...storageQueries.folders(value), enabled: drive !== undefined });
-  if (mounted.length === 0) return <p className="text-sm text-muted-foreground">No drive is plugged in.</p>;
+  if (mounted.length === 0)
+    return <p className="text-sm text-muted-foreground">{tx('storage', 'folderPicker.noDriveIsPluggedIn')}</p>;
   const mount = drive?.mount ?? null;
   const up = mount !== null && value !== mount ? value.slice(0, value.lastIndexOf('/')) : undefined;
   return (
@@ -40,7 +43,7 @@ export function FolderPicker({
         }}
       >
         <SelectTrigger id={id} aria-invalid={invalid === true ? true : undefined} className="w-full">
-          <SelectValue placeholder="Choose a drive" />
+          <SelectValue placeholder={tx('storage', 'folderPicker.chooseADrive')} />
         </SelectTrigger>
         <SelectContent>
           {mounted.map((d) => (
@@ -64,17 +67,23 @@ export function FolderPicker({
                   onChange(up);
                 }}
               >
-                <ArrowUpIcon /> Up
+                <ArrowUpIcon /> {tx('storage', 'folderPicker.up')}
               </Button>
             )}
           </div>
-          <ul className="max-h-56 overflow-y-auto py-1" aria-label="Folders in it">
-            {folders.isPending && <li className="px-3 py-1.5 text-sm text-muted-foreground">Asking the router…</li>}
+          <ul className="max-h-56 overflow-y-auto py-1" aria-label={tx('storage', 'folderPicker.foldersInIt')}>
+            {folders.isPending && (
+              <li className="px-3 py-1.5 text-sm text-muted-foreground">{tx('storage', 'drives.askingTheRouter')}</li>
+            )}
             {folders.isError && (
-              <li className="px-3 py-1.5 text-sm text-destructive">Couldn’t list its folders: {folders.error.message}</li>
+              <li className="px-3 py-1.5 text-sm text-destructive">
+                <T ns="storage" k="folderPicker.couldntListItsFolders" values={{ message: folders.error.message }} />
+              </li>
             )}
             {folders.data?.length === 0 && (
-              <li className="px-3 py-1.5 text-sm text-muted-foreground">No folders in it: the whole of it is chosen.</li>
+              <li className="px-3 py-1.5 text-sm text-muted-foreground">
+                {tx('storage', 'folderPicker.noFoldersInItTheWholeOf')}
+              </li>
             )}
             {folders.data?.map((name) => (
               <li key={name}>

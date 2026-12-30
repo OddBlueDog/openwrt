@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The Devices tab: the router's ports, bridges and VLANs with their link,
 // MAC address and MTU now. A row opens its side sheet, which gives it a MAC
 // address or MTU of its own.
@@ -17,11 +18,17 @@ import { DeviceSheet } from './device-sheet';
 import { type DeviceRow, deviceRows } from './model';
 
 function LinkState({ d }: { d: DeviceRow }): ReactElement {
-  if (d.live === undefined) return <Badge variant="secondary">Not there</Badge>;
-  if (d.live.up !== true) return <Badge variant="outline">Down</Badge>;
-  if (d.live.carrier !== true) return <Badge variant="outline">No link</Badge>;
+  if (d.live === undefined) return <Badge variant="secondary">{tx('interfaces', 'devicesTab.notThere')}</Badge>;
+  if (d.live.up !== true) return <Badge variant="outline">{tx('interfaces', 'devicesTab.down')}</Badge>;
+  if (d.live.carrier !== true) return <Badge variant="outline">{tx('interfaces', 'devicesTab.noLink')}</Badge>;
   const s = linkSpeed(d.live.speed);
-  return <Badge variant="success">{s === undefined ? 'Up' : `${speedText(s.mbit)}${s.half ? ', half duplex' : ''}`}</Badge>;
+  return (
+    <Badge variant="success">
+      {s === undefined
+        ? tx('interfaces', 'devicesTab.up')
+        : `${speedText(s.mbit)}${s.half ? tx('interfaces', 'devicesTab.halfDuplex') : ''}`}
+    </Badge>
+  );
 }
 
 /** A value now, marked when it's set here rather than the device's own. */
@@ -31,7 +38,7 @@ function Own({ set, now, mono = false }: { set: string | undefined; now: string 
       <span className={mono ? 'font-mono text-xs' : 'tabular'}>{set ?? now ?? '—'}</span>
       {set !== undefined && (
         <Badge variant="outline" className="h-5 px-2 font-normal">
-          set here
+          {tx('interfaces', 'devicesTab.setHere')}
         </Badge>
       )}
     </span>
@@ -50,14 +57,14 @@ export function DevicesTab({
   apply: (changes: readonly Change[]) => Promise<ApplyState>;
   applying: boolean;
 }): ReactElement {
-  const rows = useMemo(() => deviceRows(data.network, data.ports, live), [data, live]);
+  const rows = useMemo(() => deviceRows(data.network, data.ports, live, data.firewall), [data, live]);
   const [open, setOpen] = useState<string>();
   const editing = rows.find((r) => r.name === open);
 
   const columns = useMemo(
     (): Column<DeviceRow>[] => [
       {
-        label: 'Device',
+        label: tx('interfaces', 'devicesTab.device'),
         cell: (d) => (
           <span className="flex min-w-0 flex-col">
             <span className="font-mono text-sm font-medium">{d.name}</span>
@@ -69,20 +76,20 @@ export function DevicesTab({
         ),
         sort: (d) => d.name,
       },
-      { label: 'Link', cell: (d) => <LinkState d={d} /> },
-      { label: 'MAC address', cell: (d) => <Own set={d.macaddr} now={d.live?.macaddr} mono /> },
+      { label: tx('interfaces', 'devicesTab.link'), cell: (d) => <LinkState d={d} /> },
+      { label: tx('interfaces', 'deviceSheet.mACAddress'), cell: (d) => <Own set={d.macaddr} now={d.live?.macaddr} mono /> },
       {
         label: 'MTU',
         cell: (d) => <Own set={d.mtu} now={d.live?.mtu === undefined ? undefined : String(d.live.mtu)} />,
         sort: (d) => Number(d.mtu ?? d.live?.mtu ?? 0),
       },
       {
-        label: 'Edit',
+        label: tx('interfaces', 'devicesTab.edit'),
         hidden: true,
         className: 'w-12 text-right',
         cell: (d) => (
           <RowButton
-            label={`Edit ${d.name}`}
+            label={tx('interfaces', 'devicesTab.edit2', { name: d.name })}
             icon={SquarePenIcon}
             onClick={() => {
               setOpen(d.name);
@@ -97,15 +104,17 @@ export function DevicesTab({
   return (
     <Card className="pb-0">
       <CardHeading
-        title="Devices"
-        description="The router’s ports, bridges and VLANs. Give one a MAC address or MTU of its own."
+        title={tx('interfaces', 'devicesTab.devices')}
+        description={tx('interfaces', 'devicesTab.theRoutersPortsBridgesAndVLANsGive')}
       />
       <DataTable
-        label="Devices"
+        label={tx('interfaces', 'devicesTab.devices')}
         columns={columns}
         rows={rows}
         rowKey={(d) => d.name}
-        empty={<p className="py-6 text-center text-sm text-muted-foreground">No ports, bridges or VLANs.</p>}
+        empty={
+          <p className="py-6 text-center text-sm text-muted-foreground">{tx('interfaces', 'devicesTab.noPortsBridgesOrVLANs')}</p>
+        }
         framed={false}
         inset
         wide="md"

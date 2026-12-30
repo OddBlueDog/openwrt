@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A template describes services only. Applying it copies those services into
 // the ordinary ordered rule list. It never shares a device or a live counter.
 import { z } from 'zod';
@@ -21,9 +22,10 @@ export type Service = z.infer<typeof service>;
 
 export function portSummary(s: Service): string {
   const source = s.sourcePorts ?? '';
-  const dest = s.ports === '' ? 'any port' : s.ports;
-  const family = (s.ports6 ?? '') === '' ? dest : dest + ' (IPv4) · ' + (s.ports6 ?? '') + ' (IPv6)';
-  return source === '' ? family : 'from ' + source + ' to ' + family;
+  const dest = s.ports === '' ? tx('priorities', 'priorityPresets.anyPort') : s.ports;
+  const family =
+    (s.ports6 ?? '') === '' ? dest : tx('priorities', 'priorityPresets.family', { ipv4: dest, ipv6: s.ports6 ?? '' });
+  return source === '' ? family : tx('priorities', 'priorityPresets.portRange', { source, destination: family });
 }
 
 export const rule = service.extend({
@@ -53,13 +55,23 @@ const validPort = (s: string): boolean => {
   return lo !== undefined && hi !== undefined && lo >= 1 && lo <= hi && hi <= 65535;
 };
 
+interface RuleIssue {
+  field: 'name' | 'device' | 'subnet' | 'ports' | 'source-ports' | 'ports6';
+  message: string;
+}
+
 export function ruleProblem(r: PriorityRule): string | undefined {
-  if (r.name !== undefined && !validName(r.name)) return 'Use up to 64 characters for the rule name.';
+  return ruleIssue(r)?.message;
+}
+
+export function ruleIssue(r: PriorityRule): RuleIssue | undefined {
+  if (r.name !== undefined && !validName(r.name))
+    return { field: 'name', message: tx('priorities', 'priorityPresets.useUpTo64CharactersForThe') };
   if (r.device !== anyDevice && !isSourceAddress(r.device))
-    return 'Choose a device or enter an IP, MAC or subnet such as 192.168.1.0/24.';
+    return { field: 'device', message: tx('priorities', 'priorityPresets.chooseADeviceOrEnterAnIP') };
   if (r.subnet !== '' && r.device !== anyDevice && !isMac(r.device) && r.device.includes(':') !== r.subnet.includes(':'))
-    return 'Use the same IP version for the source and destination.';
-  return serviceProblem(r);
+    return { field: 'subnet', message: tx('priorities', 'priorityPresets.useTheSameIPVersionForThe') };
+  return serviceIssue(r);
 }
 
 function validName(name: string): boolean {
@@ -67,20 +79,31 @@ function validName(name: string): boolean {
 }
 
 export function serviceProblem(r: Service): string | undefined {
-  if (r.subnet !== '' && !isSubnet(r.subnet)) return 'Enter a destination subnet such as 203.0.113.0/24.';
-  if (r.priority === 'gaming' && r.protocol !== 'udp') return 'Gaming needs UDP and the game’s own port or range.';
+  return serviceIssue(r)?.message;
+}
+
+function serviceIssue(r: Service): RuleIssue | undefined {
+  if (r.subnet !== '' && !isSubnet(r.subnet))
+    return { field: 'subnet', message: tx('priorities', 'priorityPresets.enterADestinationSubnetSuchAs203') };
+  if (r.priority === 'gaming' && r.protocol !== 'udp')
+    return { field: 'ports', message: tx('priorities', 'priorityPresets.gamingNeedsUDPAndTheGamesOwn') };
   const promotion = r.priority !== 'normal' && r.priority !== 'background';
   const source = r.sourcePorts ?? '';
   if (promotion && (r.protocol === 'any' || (r.ports === '' && source === '')))
-    return 'Choose a protocol and a specific source or destination port or range.';
-  for (const port of [source, r.ports, r.ports6 ?? '']) {
-    if (port !== '' && !validPort(port)) return 'Enter a port or range between 1 and 65535.';
-    if (promotion && /^0*1-65535$/.test(port)) return 'Choose a narrower port range for this priority.';
+    return { field: 'ports', message: tx('priorities', 'priorityPresets.chooseAProtocolAndASpecificSource') };
+  for (const [field, port] of [
+    ['source-ports', source],
+    ['ports', r.ports],
+    ['ports6', r.ports6 ?? ''],
+  ] as const) {
+    if (port !== '' && !validPort(port)) return { field, message: tx('priorities', 'priorityPresets.enterAPortOrRangeBetween1') };
+    if (promotion && /^0*1-65535$/.test(port))
+      return { field, message: tx('priorities', 'priorityPresets.chooseANarrowerPortRangeForThis') };
   }
   if (r.matchDscp !== undefined && (!Number.isInteger(r.matchDscp) || r.matchDscp < 0 || r.matchDscp > 63))
-    return 'Choose an existing DSCP value from 0 to 63.';
+    return { field: 'name', message: tx('priorities', 'priorityPresets.chooseAnExistingDSCPValueFrom0') };
   if (r.preset === true && (r.priority !== 'gaming' || (r.matchDscp ?? 0) !== 0))
-    return 'The main LAN gaming preset needs unmarked traffic.';
+    return { field: 'name', message: tx('priorities', 'priorityPresets.theMainLANGamingPresetNeedsUnmarked') };
   return undefined;
 }
 
@@ -91,8 +114,8 @@ export const maxImportBytes = 65536;
 export const maxServices = 16;
 
 export function rulesProblem(rules: PriorityRule[]): string | undefined {
-  if (rules.length > maxRules) return 'Use up to 64 rules.';
-  if (size(rules) > maxRuleBytes) return 'These rules exceed 16 KiB. Shorten names or remove some rules.';
+  if (rules.length > maxRules) return tx('priorities', 'priorityPresets.useUpTo64Rules');
+  if (size(rules) > maxRuleBytes) return tx('priorities', 'priorityPresets.theseRulesExceed16KiBShortenNames');
   for (const r of rules) {
     const error = ruleProblem(r);
     if (error !== undefined) return error;
@@ -136,20 +159,21 @@ function serviceKey(s: Service): string {
 }
 
 export function libraryProblem(items: AppPreset[]): string | undefined {
-  if (items.length > 64) return 'Keep up to 64 personal presets.';
-  if (size(items) > 16384) return 'The preset library exceeds 16 KiB. Remove some services or presets.';
+  if (items.length > 64) return tx('priorities', 'priorityPresets.keepUpTo64PersonalPresets');
+  if (size(items) > 16384) return tx('priorities', 'priorityPresets.thePresetLibraryExceeds16KiBRemove');
   const names = new Set(reserved.map((b) => key(b.name)));
   for (const item of items) {
-    if (!validName(item.name) || item.name.trim() === '') return 'Give the preset a name of up to 64 characters.';
-    if (names.has(key(item.name))) return 'That preset name is already in use.';
+    if (!validName(item.name) || item.name.trim() === '') return tx('priorities', 'priorityPresets.giveThePresetANameOfUp');
+    if (names.has(key(item.name))) return tx('priorities', 'priorityPresets.thatPresetNameIsAlreadyInUse');
     names.add(key(item.name));
-    if (item.services.length === 0 || item.services.length > maxServices) return 'Include 1 to 16 services per preset.';
+    if (item.services.length === 0 || item.services.length > maxServices)
+      return tx('priorities', 'priorityPresets.include1To16ServicesPerPreset');
     const seen = new Set<string>();
     for (const s of item.services) {
       const error = serviceProblem(s);
       if (error !== undefined) return error;
       const id = serviceKey(s);
-      if (seen.has(id)) return 'Remove duplicate services from the preset.';
+      if (seen.has(id)) return tx('priorities', 'priorityPresets.removeDuplicateServicesFromThePreset');
       seen.add(id);
     }
   }
@@ -161,7 +185,8 @@ type Result<T> = { value: T; error?: never } | { error: string; value?: never };
 // Return only the additions for a preview. Apply all or none. A disabled
 // rule stays disabled and counts as an existing copy.
 export function expandPreset(preset: AppPreset, devices: string[], existing: PriorityRule[]): Result<PriorityRule[]> {
-  if (devices.length > 1 && devices.includes(anyDevice)) return { error: 'Choose either Any device or specific sources.' };
+  if (devices.length > 1 && devices.includes(anyDevice))
+    return { error: tx('priorities', 'priorityPresets.chooseEitherAnyDeviceOrSpecificSources') };
   const additions: PriorityRule[] = [];
   const ruleKey = (r: PriorityRule): string => deviceKey(r.device) + '|' + serviceKey(r);
   const seen = new Set(existing.map(ruleKey));
@@ -175,11 +200,16 @@ export function expandPreset(preset: AppPreset, devices: string[], existing: Pri
       seen.add(id);
       additions.push(r);
       if (existing.length + additions.length > maxRules)
-        return { error: 'Too many rules. Select fewer devices or free some of the 64 rule slots.' };
+        return { error: tx('priorities', 'priorityPresets.tooManyRulesSelectFewerDevicesOr') };
     }
   }
   if (additions.length === 0)
-    return { error: devices.length === 0 ? 'Choose a source.' : 'These rules already exist. Check disabled rules too.' };
+    return {
+      error:
+        devices.length === 0
+          ? tx('priorities', 'priorityPresets.chooseASource')
+          : tx('priorities', 'priorityPresets.theseRulesAlreadyExistCheckDisabledRules'),
+    };
   const error = rulesProblem([...existing, ...additions]);
   return error === undefined ? { value: additions } : { error };
 }
@@ -194,15 +224,16 @@ export function exportPresets(presets: AppPreset[]): string {
 }
 
 export function importPresets(source: string, existing: AppPreset[]): Result<AppPreset[]> {
-  if (new TextEncoder().encode(source).length > maxImportBytes) return { error: 'Choose a preset file up to 64 KiB.' };
+  if (new TextEncoder().encode(source).length > maxImportBytes)
+    return { error: tx('priorities', 'presetDialog.chooseAPresetFileUpTo64') };
   let json: unknown;
   try {
     json = JSON.parse(source);
   } catch {
-    return { error: 'The file is not valid JSON.' };
+    return { error: tx('priorities', 'priorityPresets.theFileIsNotValidJSON') };
   }
   const parsed = transfer.safeParse(json);
-  if (!parsed.success) return { error: 'Choose a MilkFlint application preset file (version 1).' };
+  if (!parsed.success) return { error: tx('priorities', 'priorityPresets.chooseAMilkFlintApplicationPresetFileVersion') };
   const incoming = parsed.data.presets;
   const error = libraryProblem(incoming);
   if (error !== undefined) return { error };
@@ -224,7 +255,7 @@ export function importPresets(source: string, existing: AppPreset[]): Result<App
     names.add(key(name));
     additions.push({ ...item, name });
   }
-  if (additions.length === 0) return { error: 'All these presets are already in your library.' };
+  if (additions.length === 0) return { error: tx('priorities', 'priorityPresets.allThesePresetsAreAlreadyInYour') };
   const problem = libraryProblem([...existing, ...additions]);
   return problem === undefined ? { value: additions } : { error: problem };
 }

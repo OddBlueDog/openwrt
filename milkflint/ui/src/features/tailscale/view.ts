@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the page says about Tailscale's state, in words: pure, so it's
 // tested without drawing.
 import { formatDurationShort } from '@/lib/format';
@@ -26,37 +27,42 @@ const EXPIRY_NOTICE_DAYS = 14;
 export function keyNotice(status: TailscaleStatus, now: number): { tone: 'warning' | 'destructive'; text: string } | undefined {
   const me = status.me;
   if (me === null) return undefined;
-  if (me.expired) return { tone: 'destructive', text: 'This router’s sign-in has expired, so your tailnet can’t reach it.' };
+  if (me.expired) return { tone: 'destructive', text: tx('tailscale', 'view.thisRoutersSignInHasExpiredSo') };
   if (me.key_expiry === null) return undefined;
   const left = (Date.parse(me.key_expiry) - now) / 1000;
   if (Number.isNaN(left) || left > EXPIRY_NOTICE_DAYS * 86_400) return undefined;
   return left <= 0
-    ? { tone: 'destructive', text: 'This router’s sign-in has expired, so your tailnet can’t reach it.' }
+    ? { tone: 'destructive', text: tx('tailscale', 'view.thisRoutersSignInHasExpiredSo') }
     : {
         tone: 'warning',
-        text: `This router’s sign-in runs out in ${formatDurationShort(left)}. Then your tailnet can’t reach it.`,
+        text: tx('tailscale', 'view.thisRoutersSignInRunsOutIn', { value: formatDurationShort(left) }),
       };
 }
 
 /** How a device is reached. */
 export function wayText(peer: Pick<Peer, 'via' | 'through'>): string | undefined {
   if (peer.via === null) return undefined;
-  if (peer.via === 'direct') return 'Direct';
-  if (peer.via === 'peer_relay') return 'Through another device';
-  return peer.through === null ? 'Relayed' : `Relayed (${peer.through})`;
+  if (peer.via === 'direct') return tx('tailscale', 'statusCard.direct');
+  if (peer.via === 'peer_relay') return tx('tailscale', 'view.throughAnotherDevice');
+  return peer.through === null ? tx('tailscale', 'view.relayed') : tx('tailscale', 'view.relayed2', { through: peer.through });
 }
 
 /** How a device in the list is reached now: idle while nothing is said, and nothing at all of one that's away. */
 export function reachedText(peer: Peer): string {
-  return wayText(peer) ?? (peer.online ? 'Idle' : '');
+  return wayText(peer) ?? (peer.online ? tx('tailscale', 'view.idle') : '');
 }
 
 /** "Online", "Seen 3d 2h ago", "Sign-in expired": a device's state in a word or three. */
 export function peerState(peer: Peer, now: number): { tone: 'success' | 'secondary' | 'warning'; text: string } {
-  if (peer.expired) return { tone: 'warning', text: 'Sign-in expired' };
-  if (peer.online) return { tone: 'success', text: 'Online' };
+  if (peer.expired) return { tone: 'warning', text: tx('tailscale', 'view.signInExpired') };
+  if (peer.online) return { tone: 'success', text: tx('tailscale', 'view.online') };
   const seen = peer.last_seen === null ? Number.NaN : (now - Date.parse(peer.last_seen)) / 1000;
-  return { tone: 'secondary', text: Number.isNaN(seen) ? 'Offline' : `Seen ${formatDurationShort(Math.max(seen, 0))} ago` };
+  return {
+    tone: 'secondary',
+    text: Number.isNaN(seen)
+      ? tx('tailscale', 'view.offline')
+      : tx('tailscale', 'view.seenAgo', { value: formatDurationShort(Math.max(seen, 0)) }),
+  };
 }
 
 /** What a ping found, as a sentence. */
@@ -66,9 +72,9 @@ export function pingText(r: PingReply): string {
     const way = wayText(r);
     return `${ms} ms${way === undefined ? '' : `, ${way.toLowerCase()}`}.`;
   }
-  if (r.error === 'no_answer') return 'No answer. It may be asleep or offline.';
-  if (r.error === 'not_running') return 'Tailscale isn’t running.';
-  return r.detail ?? 'It couldn’t be pinged.';
+  if (r.error === 'no_answer') return tx('tailscale', 'view.noAnswerItMayBeAsleepOr');
+  if (r.error === 'not_running') return tx('tailscale', 'view.tailscaleIsntRunning');
+  return r.detail ?? tx('tailscale', 'view.itCouldntBePinged');
 }
 
 export interface Headline {
@@ -81,43 +87,55 @@ export interface Headline {
 /** The page's opening answer: where the router stands, in a line and a sentence. */
 export function headline(status: TailscaleStatus | undefined, saved: Pick<TailscaleForm, 'enabled'>): Headline {
   const starting: Headline = {
-    title: 'Starting Tailscale',
-    badge: 'Starting',
+    title: tx('tailscale', 'view.startingTailscale'),
+    badge: tx('tailscale', 'view.starting'),
     tone: 'info',
-    text: 'It takes a few seconds. If it stays like this, check the router’s internet connection, then turn Tailscale off and on again.',
+    text: tx('tailscale', 'view.itTakesAFewSecondsIfIt'),
   };
   if (!saved.enabled)
     return {
-      title: 'Tailscale is off',
-      badge: 'Off',
+      title: tx('tailscale', 'view.tailscaleIsOff'),
+      badge: tx('tailscale', 'view.off'),
       tone: 'secondary',
-      text: 'The router is out of your tailnet for now. If it was signed in, it still is, and your blocks are kept.',
+      text: tx('tailscale', 'view.theRouterIsOutOfYourTailnet'),
     };
-  if (status === undefined) return { ...starting, title: 'Asking Tailscale', badge: 'Checking' };
+  if (status === undefined)
+    return { ...starting, title: tx('tailscale', 'view.askingTailscale'), badge: tx('tailscale', 'more.checking') };
   switch (status.state) {
     case 'running':
       return {
-        title: status.tailnet === null ? 'Connected' : `Connected to ${status.tailnet.name}`,
-        badge: status.applied?.ok === false && status.applied.error === null ? 'Updating' : 'On',
+        title:
+          status.tailnet === null
+            ? tx('tailscale', 'view.connected')
+            : tx('tailscale', 'view.connectedTo', { name: status.tailnet.name }),
+        badge:
+          status.applied?.ok === false && status.applied.error === null
+            ? tx('tailscale', 'view.updating')
+            : tx('tailscale', 'view.on'),
         tone: 'success',
-        text: 'Your devices reach what the blocks below allow, from anywhere, encrypted from end to end.',
+        text: tx('tailscale', 'view.yourDevicesReachWhatTheBlocksBelow'),
       };
     case 'needs_login':
       return {
-        title: 'Not signed in',
-        badge: 'Signed out',
+        title: tx('tailscale', 'view.notSignedIn'),
+        badge: tx('tailscale', 'view.signedOut'),
         tone: 'warning',
-        text: 'Your tailnet can’t reach this router until it’s signed in again.',
+        text: tx('tailscale', 'view.yourTailnetCantReachThisRouterUntil'),
       };
     case 'needs_approval':
       return {
-        title: 'Waiting for approval',
-        badge: 'Waiting',
+        title: tx('tailscale', 'view.waitingForApproval'),
+        badge: tx('tailscale', 'view.waiting'),
         tone: 'info',
-        text: 'The router is signed in, and one step is left.',
+        text: tx('tailscale', 'view.theRouterIsSignedInAndOne'),
       };
     case 'stopped':
-      return { title: 'Disconnected', badge: 'Stopped', tone: 'warning', text: 'The router is signed in but not connected.' };
+      return {
+        title: tx('tailscale', 'view.disconnected'),
+        badge: tx('tailscale', 'view.stopped'),
+        tone: 'warning',
+        text: tx('tailscale', 'view.theRouterIsSignedInButNot'),
+      };
     // off: the save that turned it on hasn't reached Tailscale yet
     case 'off':
     case 'starting':
@@ -143,10 +161,10 @@ export function systemName(os: string): string {
 /** The settings under the fold that aren't at their usual value, so nothing unusual hides there. */
 export function unusual(form: TailscaleForm): string | undefined {
   const parts = [
-    form.hostname !== '' && `named ${form.hostname}`,
-    !form.direct && 'no open port',
-    form.port !== DEFAULT_PORT && `port ${form.port}`,
-    !form.snat && 'devices’ own addresses at home',
+    form.hostname !== '' && tx('tailscale', 'view.named', { hostname: form.hostname }),
+    !form.direct && tx('tailscale', 'view.noOpenPort'),
+    form.port !== DEFAULT_PORT && tx('tailscale', 'view.port', { port: form.port }),
+    !form.snat && tx('tailscale', 'view.devicesOwnAddressesAtHome'),
   ].filter((x) => x !== false);
   return parts.length === 0 ? undefined : parts.join(', ');
 }

@@ -19,7 +19,7 @@ import { sizeLabel } from '@/features/dashboard/layout';
 import { definition, type HomeData, WIDGET_IDS } from '@/features/dashboard/widgets';
 import { pickableThemes, setThemeId } from '@/lib/theme';
 import { DEFAULT_THEME_ID } from '@/theme/themes';
-import { dashboard, live, type Scenario, SCENARIOS } from './fixtures';
+import { dashboard, live, type Scenario, SCENARIOS, ups } from './fixtures';
 import { answer } from './router';
 import { renderWithProviders } from './render';
 
@@ -151,7 +151,7 @@ const EDITING: Editing = { move: () => undefined, resize: () => undefined, remov
 
 async function drawn(scenario: Scenario, width: string, editing?: Editing): Promise<Element[]> {
   router.scenario = scenario;
-  const data: HomeData = { d: dashboard(scenario), live: live(scenario), ap: scenario === 'ap' };
+  const data: HomeData = { d: dashboard(scenario), live: live(scenario), ap: scenario === 'ap', ups: ups(scenario) };
   // being edited, every widget shows (one with nothing to show says so)
   const shown = editing === undefined ? LAYOUT.filter((w) => definition(w.id).hidden?.(data) !== true) : LAYOUT;
   const screen = await renderWithProviders(
@@ -185,7 +185,7 @@ describe.each(pickableThemes().map((t) => ({ name: t.name, id: t.id })))('$name'
     'the $scenario router at $name: every widget within its cell',
     async ({ scenario, width }) => {
       await setThemeId(id);
-      const data: HomeData = { d: dashboard(scenario), live: live(scenario), ap: scenario === 'ap' };
+      const data: HomeData = { d: dashboard(scenario), live: live(scenario), ap: scenario === 'ap', ups: ups(scenario) };
       const shown = LAYOUT.filter((w) => definition(w.id).hidden?.(data) !== true);
       const cells = await drawn(scenario, width);
       const spills = cells.flatMap((cell, i) => {

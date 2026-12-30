@@ -12,5 +12,5 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["tests"]
+  "include": ["tests", "src/i18n/virtual.d.ts"]
 }

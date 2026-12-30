@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What each DSCP mark gets on Wi-Fi: hostapd's qos_map_set, which mac80211 goes
 // by for what the router sends and devices are told for what they send.
 // Unset is the image's default, RFC 8325 for Wi-Fi at the network's edge
@@ -20,10 +21,10 @@ export function qosMapValue(choice: Exclude<QosMapChoice, 'custom'>): string | u
 export function qosMapHint(choice: QosMapChoice): string {
   switch (choice) {
     case 'edge':
-      return 'Follows RFC 8325: calls first, then video, background transfers last. Traffic marked as network control is ordinary traffic here, so nothing can take the voice queue by marking itself so.';
+      return tx('wifi', 'qosMap.edge.hint');
     case 'openwrt':
-      return 'OpenWrt’s own map. Anything marked as network control, or with a mark above it, takes the voice queue, ahead of everything else.';
+      return tx('wifi', 'qosMap.openwrt.hint');
     case 'custom':
-      return 'Set some other way (qos_map_set), and left as it is.';
+      return tx('wifi', 'qosMap.custom.hint');
   }
 }

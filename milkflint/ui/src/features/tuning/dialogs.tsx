@@ -1,14 +1,19 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Performance tuning's dialogs: what a save that turns hardware offloading
 // (WED) on or off changes besides, and what Restore defaults puts back.
 import type { ReactElement } from 'react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { formatBitrate } from '@/lib/format';
+import { NO_SPLIT_GSO_KBIT } from '../sqm/gso';
 import { isSubnetShaper } from '../wifi-guest/guest';
 import { aqlTotalValue, ecnDropLabel, l4sLabel, retriesLabel, rxDelayLabel, voAggrLabel } from './knobs';
 import {
   aqlLabel,
   aqlTotalLabel,
   defaults,
+  priorityLabel,
   forwardingSettings,
   groChanged,
   groLabels,
@@ -23,25 +28,29 @@ import { speedsText, wedEffects, wedRestores } from './wed';
 function queueText(q: { device: string; download: number; upload: number }): string {
   // on a guest network's bridge the queue's upload is what its devices download
   const speeds = isSubnetShaper(q.device) ? speedsText(q.upload, q.download) : speedsText(q.download, q.upload);
-  const what = isSubnetShaper(q.device) ? 'A subnet’s speed limit' : `Smart Queue on ${q.device}`;
+  const what = isSubnetShaper(q.device)
+    ? tx('tuning', 'dialogs.aSubnetsSpeedLimit')
+    : tx('tuning', 'wedDialog.queue.smartQueue', { device: q.device });
   return speeds === '' ? what : `${what} (${speeds})`;
 }
 
 /** "The speed limit of 1 device", "The speed limits of 3 devices" */
 function devicesLimited(n: number): string {
-  return n === 1 ? 'The speed limit of 1 device' : `The speed limits of ${String(n)} devices`;
+  return n === 1
+    ? tx('tuning', 'dialogs.theSpeedLimitOf1Device')
+    : tx('tuning', 'dialogs.theSpeedLimitsOfDevices', { n: String(n) });
 }
 
 /** What connections the hardware forwards pass by, in the words of the pages that set it. */
-const passedBy = [
-  'Smart Queue: shaping, fairness between devices, ECN and L4S marking, the ACK filter and restored DSCP.',
-  'Traffic priorities: its rules see nothing of these connections, so they aren’t marked.',
-  'The Wi-Fi’s queue limits (AQL) and its queues that send small flows first, on the way to a device.',
-  'Airtime fairness: each device’s weight, limit, tries and pacing. It also can’t tell delivered frames from failed ones while WED is on, so it judges devices by less.',
-  'The Wi-Fi priority map: the Wi-Fi chip picks the priority class of a download by itself.',
-  'Sends per frame, and the hold of a phone that stops answering, which doesn’t work at all with WED on.',
-  'Packet steering, receive interrupts and GRO: nothing of these connections reaches a CPU.',
-  'Live rates on the Dashboard and Wi-Fi pages can read low, and Data Statistics counts them a few seconds behind and less exactly.',
+const passedBy = (): string[] => [
+  tx('tuning', 'wedDialog.passedBy.smartQueue'),
+  tx('tuning', 'dialogs.trafficPrioritiesItsRulesSeeNothingOf'),
+  tx('tuning', 'wedDialog.passedBy.aql'),
+  tx('tuning', 'wedDialog.passedBy.airtime'),
+  tx('tuning', 'wedDialog.passedBy.priorityMap'),
+  tx('tuning', 'wedDialog.passedBy.sends'),
+  tx('tuning', 'wedDialog.passedBy.steering'),
+  tx('tuning', 'wedDialog.passedBy.rates'),
 ];
 
 /**
@@ -71,76 +80,86 @@ export function WedDialog({
     >
       <DialogContent className="max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{to === true ? 'Turn hardware offloading (WED) on?' : 'Turn hardware offloading (WED) off?'}</DialogTitle>
+          <DialogTitle>{to === true ? tx('tuning', 'wedDialog.titleOn') : tx('tuning', 'wedDialog.titleOff')}</DialogTitle>
           <DialogDescription>
-            {to === true
-              ? 'The router’s chip then forwards established connections by itself. That is the fastest and lightest way through the router, and it passes by what keeps latency low.'
-              : 'Connections go through the router’s software again, and what WED turned off comes back.'}
+            {to === true ? tx('tuning', 'wedDialog.descriptionOn') : tx('tuning', 'wedDialog.descriptionOff')}
           </DialogDescription>
         </DialogHeader>
         {to === true ? (
           <div className="flex flex-col gap-3 text-sm">
             <div>
-              <p className="font-medium">Turned off, and back on when WED is turned off:</p>
+              <p className="font-medium">{tx('tuning', 'wedDialog.turnedOff')}</p>
               <ul className="list-disc pl-5 text-muted-foreground">
                 {effects.queues.length === 0 && effects.deviceLimits === 0 ? (
-                  <li>Nothing: Smart Queue and the speed limits are off already.</li>
+                  <li>{tx('tuning', 'dialogs.nothingSmartQueueAndTheSpeedLimits')}</li>
                 ) : (
                   effects.queues.map((q) => <li key={q.section}>{queueText(q)}</li>)
                 )}
                 {effects.deviceLimits > 0 && (
-                  <li>{devicesLimited(effects.deviceLimits)} (All devices): kept, and not applied while WED is on.</li>
+                  <li>
+                    <T
+                      ns="tuning"
+                      k="dialogs.allDevicesKeptAndNotAppliedWhile"
+                      values={{ value: devicesLimited(effects.deviceLimits) }}
+                    />
+                  </li>
                 )}
               </ul>
             </div>
             {(effects.offload || effects.offloadHw) && (
               <div>
-                <p className="font-medium">Turned on, which WED needs:</p>
+                <p className="font-medium">{tx('tuning', 'wedDialog.turnedOn')}</p>
                 <ul className="list-disc pl-5 text-muted-foreground">
-                  {effects.offload && <li>The firewall’s software flow offloading.</li>}
-                  {effects.offloadHw && <li>The firewall’s hardware flow offloading, for wired connections too.</li>}
+                  {effects.offload && <li>{tx('tuning', 'wedDialog.offload')}</li>}
+                  {effects.offloadHw && <li>{tx('tuning', 'wedDialog.offloadHw')}</li>}
                 </ul>
               </div>
             )}
             <div>
-              <p className="font-medium">No longer applied to connections the hardware forwards:</p>
+              <p className="font-medium">{tx('tuning', 'wedDialog.passedByTitle')}</p>
               <ul className="list-disc pl-5 text-muted-foreground">
-                {passedBy.map((line) => (
+                {passedBy().map((line) => (
                   <li key={line}>{line}</li>
                 ))}
               </ul>
             </div>
-            <p className="text-muted-foreground">
-              Unchanged: the firewall’s rules and port forwards, blocked devices, guest isolation, VPNs (their traffic stays in
-              software), DNS and the rest of the Wi-Fi settings.
-            </p>
+            <p className="text-muted-foreground">{tx('tuning', 'wedDialog.unchanged')}</p>
           </div>
         ) : (
           <div className="flex flex-col gap-3 text-sm">
             <div>
-              <p className="font-medium">Put back as they were:</p>
+              <p className="font-medium">{tx('tuning', 'wedDialog.putBack')}</p>
               <ul className="list-disc pl-5 text-muted-foreground">
                 {restores.queues.map((q) => (
                   <li key={q.section}>
-                    {isSubnetShaper(q.device) ? 'A subnet’s speed limit' : `Smart Queue on ${q.device}`}, with its settings.
+                    <T
+                      ns="tuning"
+                      k="dialogs.withItsSettings"
+                      values={{
+                        value: isSubnetShaper(q.device)
+                          ? tx('tuning', 'dialogs.aSubnetsSpeedLimit')
+                          : tx('tuning', 'wedDialog.queue.smartQueue', { device: q.device }),
+                      }}
+                    />
                   </li>
                 ))}
-                {restores.offloadHw === false && <li>The firewall’s hardware flow offloading: off.</li>}
-                {restores.deviceLimits > 0 && <li>{devicesLimited(restores.deviceLimits)} (All devices), applied again.</li>}
+                {restores.offloadHw === false && <li>{tx('tuning', 'wedDialog.putBackHw')}</li>}
+                {restores.deviceLimits > 0 && (
+                  <li>
+                    <T ns="tuning" k="dialogs.allDevicesAppliedAgain" values={{ value: devicesLimited(restores.deviceLimits) }} />
+                  </li>
+                )}
                 {restores.queues.length === 0 && restores.offloadHw === undefined && restores.deviceLimits === 0 && (
-                  <li>Nothing else was changed by it.</li>
+                  <li>{tx('tuning', 'wedDialog.nothingElse')}</li>
                 )}
               </ul>
             </div>
           </div>
         )}
-        <p className="text-sm text-muted-foreground">
-          The Wi-Fi driver takes the change when the router restarts: everything is offline for a minute or two, Wi-Fi a little
-          longer on channels that check for radar first. The rest applies at once.
-        </p>
+        <p className="text-sm text-muted-foreground">{tx('tuning', 'wedDialog.restart')}</p>
         <DialogFooter>
           <Button variant="ghost" onClick={onCancel}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button
             variant="outline"
@@ -148,14 +167,14 @@ export function WedDialog({
               onSave(false);
             }}
           >
-            Save, restart later
+            {tx('tuning', 'wedDialog.saveLater')}
           </Button>
           <Button
             onClick={() => {
               onSave(true);
             }}
           >
-            Save and restart
+            {tx('tuning', 'wedDialog.saveRestart')}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -187,20 +206,18 @@ export function RestoreDialog({
     >
       <DialogContent className="max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Restore the defaults?</DialogTitle>
-          <DialogDescription>
-            Wi-Fi and the internet stay up. The router applies the defaults straight away unless a setting below needs a restart.
-          </DialogDescription>
+          <DialogTitle>{tx('tuning', 'restore.title')}</DialogTitle>
+          <DialogDescription>{tx('tuning', 'dialogs.wiFiAndTheInternetStayUp')}</DialogDescription>
         </DialogHeader>
         {data !== undefined && (
           <ul className="flex flex-col gap-2 text-sm">
             <RestoreItem
-              label="Wi-Fi queue"
+              label={tx('tuning', 'restore.aql')}
               to={aqlLabel(defaults)}
               from={data.form.aql === 'default' ? undefined : aqlLabel(data.form)}
             />
             <RestoreItem
-              label="Wi-Fi radio’s total"
+              label={tx('tuning', 'restore.aqlTotal')}
               to={aqlTotalLabel(defaults)}
               from={
                 aqlTotalValue(data.form.aqlTotal, data.form.aqlTotalCustom) === undefined && data.form.aql === 'default'
@@ -209,57 +226,93 @@ export function RestoreDialog({
               }
             />
             <RestoreItem
-              label="Wi-Fi sends per frame"
+              label={tx('tuning', 'now.retries')}
               to={retriesLabel(defaults.retries)}
               from={data.form.retries === defaults.retries ? undefined : retriesLabel(data.form.retries)}
             />
             <RestoreItem
-              label="Voice queue aggregation"
+              label={tx('tuning', 'aql.voAggr.label')}
               to={voAggrLabel(defaults.voAggr)}
               from={data.form.voAggr === defaults.voAggr ? undefined : voAggrLabel(data.form.voAggr)}
             />
             <RestoreItem
-              label="Packet steering"
+              label={tx('tuning', 'now.steering')}
               to={steeringOptions[defaults.steering].label}
               from={data.form.steering === defaults.steering ? undefined : steeringOptions[data.form.steering].label}
             />
             <RestoreItem
-              label="Smart Queue marks L4S traffic"
+              label={tx('tuning', 'steering.priority.label')}
+              to={priorityLabel(defaults.priority)}
+              from={data.form.priority === defaults.priority ? undefined : priorityLabel(data.form.priority)}
+            />
+            <RestoreItem
+              label={tx('tuning', 'restore.l4s')}
               to={l4sLabel(defaults.l4s, data.sqm?.targetMs ?? null)}
               from={data.form.l4s === defaults.l4s ? undefined : l4sLabel(data.form.l4s, data.sqm?.targetMs ?? null)}
             />
-            <RestoreItem label="Wi-Fi threads on every CPU" to="On" from={data.form.wifiAll ? undefined : 'Off'} />
-            <RestoreItem label="Internet receive threads first" to="On" from={data.form.ringsRt ? undefined : 'Off'} />
-            <RestoreItem label="Spread what the LAN ports receive" to="On" from={data.form.lanRps ? undefined : 'Off'} />
             <RestoreItem
-              label="Longest receive interrupt delay"
+              label={tx('tuning', 'cpu.rxDelay.label')}
               to={rxDelayLabel(defaults.rxDelay)}
               from={data.form.rxDelay === defaults.rxDelay ? undefined : rxDelayLabel(data.form.rxDelay)}
             />
-            {data.form.pdmaStag && <RestoreItem label="Let RSS spread what the LAN ports receive" to="Off" from="On" />}
-            {data.form.rxDimPerRing && <RestoreItem label="Each receive ring picks its own interrupt delay" to="Off" from="On" />}
+            {data.form.pdmaStag && (
+              <RestoreItem
+                label={tx('tuning', 'dialogs.letRSSSpreadWhatTheLANPorts')}
+                to={tx('tuning', 'restore.Off')}
+                from={tx('tuning', 'restore.On')}
+              />
+            )}
+            {data.form.rxDimPerRing && (
+              <RestoreItem
+                label={tx('tuning', 'dialogs.eachReceiveRingPicksItsOwnInterrupt')}
+                to={tx('tuning', 'restore.Off')}
+                from={tx('tuning', 'restore.On')}
+              />
+            )}
             {data.form.qdmaTxDim && (
-              <RestoreItem label="Send-complete interrupts follow sending’s own moderation" to="Off" from="On" />
+              <RestoreItem
+                label={tx('tuning', 'dialogs.sendCompleteInterruptsFollowSendingsOwnModeration')}
+                to={tx('tuning', 'restore.Off')}
+                from={tx('tuning', 'restore.On')}
+              />
             )}
             <RestoreItem
-              label="Smart Queue drops from downloads that ignore ECN marks"
+              label={tx('tuning', 'restore.ecnDrop')}
               to={ecnDropLabel(defaults.ecnDrop)}
               from={data.form.ecnDrop === defaults.ecnDrop ? undefined : ecnDropLabel(data.form.ecnDrop)}
             />
             {data.firewall !== undefined && (
-              <RestoreItem label="Software flow offloading" to="On" from={data.form.offload ? undefined : 'Off'} />
+              <RestoreItem
+                label={tx('tuning', 'offload.software.label')}
+                to={tx('tuning', 'restore.On')}
+                from={data.form.offload ? undefined : tx('common', 'disabled')}
+              />
             )}
             {data.form.wed && (
-              <RestoreItem label="Hardware offloading (WED)" to="Off, with a restart: you’re asked first" from="On" />
+              <RestoreItem
+                label={tx('tuning', 'offload.wed.label')}
+                to={tx('tuning', 'restore.OffWithARestartYouReAsked')}
+                from={tx('tuning', 'restore.On')}
+              />
             )}
             {forwardingSettings.map(({ id, label }) =>
-              data.form[id] ? null : <RestoreItem key={id} label={label} to="On" from="Off" />,
+              data.form[id] ? null : (
+                <RestoreItem key={id} label={label} to={tx('tuning', 'restore.On')} from={tx('tuning', 'restore.Off')} />
+              ),
             )}
             {!data.form.indexedTokens && (
-              <RestoreItem label="Indexed Wi-Fi TX tokens" to="On at the next router restart when WED is inactive" from="Off" />
+              <RestoreItem
+                label={tx('tuning', 'dialogs.indexedWiFiTXTokens')}
+                to={tx('tuning', 'restore.OnAtTheNextRouterRestartWhen')}
+                from={tx('tuning', 'restore.Off')}
+              />
             )}
             {queueSwitch(defaults, data) !== undefined && (
-              <RestoreItem label="Smart Queue" to="multi-queue CAKE" from="single-queue CAKE" />
+              <RestoreItem
+                label={tx('tuning', 'gro.now.smartQueue')}
+                to={tx('tuning', 'restore.MultiQueueCake')}
+                from={tx('tuning', 'restore.SingleQueueCake')}
+              />
             )}
             {groChanged(data.form) && (
               <>
@@ -269,30 +322,44 @@ export function RestoreDialog({
                   from={data.form.gro === defaults.gro ? undefined : groLabels[data.form.gro]}
                 />
                 <RestoreItem
-                  label="UDP GRO forwarding"
-                  to="Automatic"
-                  from={data.form.udpFwd === defaults.udpFwd ? undefined : data.form.udpFwd === 'on' ? 'On' : 'Off'}
+                  label={tx('tuning', 'gro.udpFwd.label')}
+                  to={tx('tuning', 'restore.Automatic')}
+                  from={
+                    data.form.udpFwd === defaults.udpFwd
+                      ? undefined
+                      : data.form.udpFwd === 'on'
+                        ? tx('common', 'enabled')
+                        : tx('common', 'disabled')
+                  }
                 />
                 <RestoreItem
-                  label="Largest GRO packet"
-                  to="Automatic"
+                  label={tx('tuning', 'gro.max.label')}
+                  to={tx('tuning', 'restore.Automatic')}
                   from={data.form.groMax === '' ? undefined : sizeLabel(data.form.groMax)}
                 />
                 <RestoreItem
-                  label="Smart Queue keeps grouped packets whole"
-                  to="Automatic: from 500 Mbit/s"
-                  from={data.form.whole === defaults.whole ? undefined : data.form.whole === 'on' ? 'Always' : 'Never'}
+                  label={tx('tuning', 'dialogs.smartQueueKeepsGroupedPacketsWhole')}
+                  to={tx('tuning', 'restore.automaticFrom', {
+                    value: formatBitrate(NO_SPLIT_GSO_KBIT[defaults.priority] * 1000),
+                  })}
+                  from={
+                    data.form.whole === defaults.whole
+                      ? undefined
+                      : data.form.whole === 'on'
+                        ? tx('tuning', 'gro.whole.on')
+                        : tx('tuning', 'gro.whole.never')
+                  }
                 />
               </>
             )}
           </ul>
         )}
-        {dirty && <p className="text-sm text-muted-foreground">Your unsaved changes on this page are dropped.</p>}
+        {dirty && <p className="text-sm text-muted-foreground">{tx('tuning', 'restore.dirty')}</p>}
         <DialogFooter>
           <Button variant="ghost" onClick={onCancel}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
-          <Button onClick={onRestore}>Restore defaults</Button>
+          <Button onClick={onRestore}>{tx('tuning', 'now.restore')}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -305,7 +372,9 @@ function RestoreItem({ label, to, from }: { label: string; to: string; from: str
       <span>
         <span className="font-medium">{label}:</span> {to}
       </span>
-      <span className="text-xs text-muted-foreground">{from === undefined ? 'already the default' : `now ${from}`}</span>
+      <span className="text-xs text-muted-foreground">
+        {from === undefined ? tx('tuning', 'restore.already') : tx('tuning', 'restore.now', { from })}
+      </span>
     </li>
   );
 }

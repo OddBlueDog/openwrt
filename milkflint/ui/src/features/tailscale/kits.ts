@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Kits: blocks that go together for something people want, put on at once.
 // A kit only fills the form in; nothing changes until it's saved.
 import type { BrickId, Ground } from './bricks/brick';
@@ -17,26 +18,42 @@ export interface Kit {
 export const kits: readonly Kit[] = [
   {
     id: 'home-from-away',
-    title: 'Home from anywhere',
-    description: 'Reach your devices at home and this router’s pages, with your ad blocking.',
+    get title(): string {
+      return tx('tailscale', 'kits.homeFromAnywhere');
+    },
+    get description(): string {
+      return tx('tailscale', 'kits.reachYourDevicesAtHomeAndThis');
+    },
     bricks: ['share', 'serve-dns', 'admin'],
   },
   {
     id: 'safe-travel',
-    title: 'Safer on the road',
-    description: 'Send your phone’s internet through home.',
+    get title(): string {
+      return tx('tailscale', 'kits.saferOnTheRoad');
+    },
+    get description(): string {
+      return tx('tailscale', 'kits.sendYourPhonesInternetThroughHome');
+    },
     bricks: ['offer-exit', 'serve-dns'],
   },
   {
     id: 'two-homes',
-    title: 'Join two homes',
-    description: 'Devices at both reach each other.',
+    get title(): string {
+      return tx('tailscale', 'kits.joinTwoHomes');
+    },
+    get description(): string {
+      return tx('tailscale', 'kits.devicesAtBothReachEachOther');
+    },
     bricks: ['share', 'reach', 'names', 'accept-routes'],
   },
   {
     id: 'out-elsewhere',
-    title: 'Come out elsewhere',
-    description: 'Send home’s internet through another device.',
+    get title(): string {
+      return tx('tailscale', 'kits.comeOutElsewhere');
+    },
+    get description(): string {
+      return tx('tailscale', 'kits.sendHomesInternetThroughAnotherDevice');
+    },
     bricks: ['use-exit'],
     with: { killSwitch: true },
   },

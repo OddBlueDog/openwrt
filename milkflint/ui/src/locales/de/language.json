@@ -1,0 +1,18 @@
+{
+  "choose.title": "Sprache für diesen Router",
+  "choose.description": "Jedes Gerät, das diese Seiten öffnet, zeigt die hier gewählte Sprache an. Mit „Automatisch“ sieht jedes Gerät die Sprache seines Browsers, sofern sie in der Liste steht.",
+  "choose.label": "Sprache",
+  "auto.label": "Automatisch",
+  "auto.hint": "Die Browsersprache des jeweiligen Geräts. Auf diesem Gerät: {name}.",
+  "partial": "{share, number, percent} übersetzt. Der Rest erscheint auf Englisch.",
+  "luci.title": "LuCI",
+  "luci.description": "Die erweiterten Einstellungen in LuCI folgen dieser Sprache, wenn LuCI sie hat. Die Sprachen von LuCI gibt es als Pakete, die Sie über den Paketmanager hinzufügen.",
+  "luci.following": "LuCI verwendet {name}.",
+  "luci.auto": "LuCI wählt je nach Browsersprache aus den installierten Sprachpaketen ({list}).",
+  "luci.autoNone": "LuCI hat keine Sprachpakete und erscheint daher auf Englisch.",
+  "luci.missing": "Für {name} fehlt das Sprachpaket, daher erscheint LuCI auf Englisch. Führen Sie auf dem Router <code>apk update && apk add luci-i18n-base-{pack}</code> aus und wählen Sie hier erneut {name}.",
+  "luci.none": "LuCI hat keine Übersetzung für {name} und erscheint daher auf Englisch.",
+  "about.title": "Über die Übersetzungen",
+  "about.body": "Die Oberfläche wurde auf Englisch verfasst. Für die Übersetzungen haben wir KI und maschinelle Übersetzung eingesetzt. Korrekturen sind willkommen. Noch nicht übersetzte Texte erscheinen auf Englisch.",
+  "error.notSaved": "Der Router hat die Sprache nicht gespeichert ({error})."
+}

@@ -6,9 +6,10 @@
  * settings reads as a list of settings rather than a wall of explanation.
  */
 export function splitHint(hint: string): { lead: string; rest: string | undefined } {
-  // a sentence ends at . ! or ? followed by a space and a capital, digit or quote;
-  // "e.g. 911" and "i.e. this" don't end one
-  const end = /(?<!\b(?:e\.g|i\.e|etc|vs|approx))[.!?](?=\s+[A-Z0-9“"'(])/.exec(hint);
+  // a sentence ends at . ! or ? followed by a space and a capital, digit or quote, in any
+  // script ("Ж", "가" too), or at a full-width 。！？ (Chinese, Japanese), which takes no
+  // space; "e.g. 911" and "i.e. this" don't end one
+  const end = /(?<!\b(?:e\.g|i\.e|etc|vs|approx))[.!?](?=\s+[\p{Lu}\p{Lo}\p{N}“"'(«„¿¡])|[。！？](?=\S)/u.exec(hint);
   if (end === null) return { lead: hint, rest: undefined };
   const cut = end.index + 1;
   const rest = hint.slice(cut).trim();

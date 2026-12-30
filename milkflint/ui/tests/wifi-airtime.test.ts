@@ -7,7 +7,6 @@ import {
   AIRTIME_BAND_KEYS,
   AIRTIME_CLASS_LABELS,
   AIRTIME_CLASSES,
-  AIRTIME_COST_NOTE,
   AIRTIME_STRIP_MARKS,
   type AirtimeBands,
   type AirtimeClass,
@@ -29,6 +28,7 @@ import {
   airtimeClassHint,
   airtimeColumnAgo,
   airtimeColumns,
+  airtimeCostNote,
   airtimeDoing,
   airtimeHeldWords,
   airtimePacePercent,
@@ -734,6 +734,6 @@ test('nothing is measured until a band is on, so the card asks the router for no
 });
 
 test('the card says that having it on uses CPU, and that it starts off', () => {
-  assert.match(AIRTIME_COST_NOTE, /uses some CPU/);
-  assert.match(AIRTIME_COST_NOTE, /off unless you turn it on/i);
+  assert.match(airtimeCostNote(), /uses some CPU/);
+  assert.match(airtimeCostNote(), /off unless you turn it on/i);
 });

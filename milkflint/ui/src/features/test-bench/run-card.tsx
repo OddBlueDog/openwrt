@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { CircleCheckIcon, CircleStopIcon, InfoIcon, LoaderCircleIcon } from 'lucide-react';
 import { type ReactElement, type ReactNode, useEffect, useState } from 'react';
 import { CardHeading } from '@/components/card-heading';
@@ -59,11 +61,11 @@ function RouterStrip({
   return (
     <dl className="grid grid-cols-2 gap-x-6 gap-y-4 border-t pt-4 md:grid-cols-3 2xl:grid-cols-5">
       <Figure
-        label="Router CPU, per core"
+        label={tx('test-bench', 'run.router.cpu')}
         hint={
           live.self === undefined || live.self === null
             ? undefined
-            : `recorder ${formatPercent(live.self.reduce((a, b) => a + b, 0))} of a core`
+            : tx('test-bench', 'runCard.recorderOfACore', { value: formatPercent(live.self.reduce((a, b) => a + b, 0)) })
         }
       >
         <span
@@ -78,7 +80,7 @@ function RouterStrip({
           ))}
         </span>
       </Figure>
-      <Figure label="Internet line">
+      <Figure label={tx('test-bench', 'run.router.wan')}>
         {live.wan === undefined || live.wan === null ? (
           '—'
         ) : (
@@ -87,7 +89,7 @@ function RouterStrip({
           </>
         )}
       </Figure>
-      <Figure label="Smart Queue delay" hint="the average, weighted by what each queue sent">
+      <Figure label={tx('test-bench', 'run.router.sqm')} hint={tx('test-bench', 'runCard.theAverageWeightedByWhatEachQueue')}>
         {live.down === undefined || live.down === null ? (
           '—'
         ) : (
@@ -101,12 +103,18 @@ function RouterStrip({
           </>
         )}
       </Figure>
-      <Figure label="Offloaded connections">
-        {live.off === undefined || live.off === null ? '—' : `${String(live.off[0])} of ${String(live.off[1])}`}
+      <Figure label={tx('test-bench', 'run.router.offload')}>
+        {live.off === undefined || live.off === null
+          ? '—'
+          : tx('test-bench', 'runCard.of', { value: String(live.off[0]), value2: String(live.off[1]) })}
       </Figure>
-      <Figure label="Router's ping to the internet">
+      <Figure label={tx('test-bench', 'run.router.ping')}>
         {msText(ping('wan'))}
-        {ping('far') !== undefined && <span className="text-muted-foreground"> · far {msText(ping('far'))}</span>}
+        {ping('far') !== undefined && (
+          <span className="text-muted-foreground">
+            <T ns="test-bench" k="runCard.far" values={{ value: msText(ping('far')) }} />
+          </span>
+        )}
       </Figure>
     </dl>
   );
@@ -116,15 +124,15 @@ function memberLiveText(m: Member): string | undefined {
   const l = m.live;
   if (l === undefined || l === null) return undefined;
   const parts = [
-    l.r === undefined ? undefined : `router ${msText(l.r)}`,
-    l.w === undefined ? undefined : `internet ${msText(l.w)}`,
-    l.d === undefined ? undefined : `download ${formatNumber(l.d, l.d < 10 ? 1 : 0)} Mbit/s`,
-    l.u === undefined ? undefined : `upload ${formatNumber(l.u, l.u < 10 ? 1 : 0)} Mbit/s`,
-    l.k === undefined || l.k === 0 ? undefined : `peers ${String(l.o ?? 0)} of ${String(l.k)}`,
-    l.p === undefined ? undefined : `peer ${msText(l.p)}`,
-    l.x === undefined ? undefined : `from peer ${formatNumber(l.x, l.x < 10 ? 1 : 0)} Mbit/s`,
-    l.g === undefined ? undefined : `pages ${msText(l.g)}`,
-    l.l === undefined ? undefined : `lookups ${msText(l.l)}`,
+    l.r === undefined ? undefined : tx('test-bench', 'run.time.router', { time: msText(l.r) }),
+    l.w === undefined ? undefined : tx('test-bench', 'run.time.internet', { time: msText(l.w) }),
+    l.d === undefined ? undefined : tx('test-bench', 'runCard.downloadMbitS', { value: formatNumber(l.d, l.d < 10 ? 1 : 0) }),
+    l.u === undefined ? undefined : tx('test-bench', 'runCard.uploadMbitS', { value: formatNumber(l.u, l.u < 10 ? 1 : 0) }),
+    l.k === undefined || l.k === 0 ? undefined : tx('test-bench', 'runCard.peersOf', { value: String(l.o ?? 0), k: String(l.k) }),
+    l.p === undefined ? undefined : tx('test-bench', 'run.time.peer', { time: msText(l.p) }),
+    l.x === undefined ? undefined : tx('test-bench', 'runCard.fromPeerMbitS', { value: formatNumber(l.x, l.x < 10 ? 1 : 0) }),
+    l.g === undefined ? undefined : tx('test-bench', 'run.time.pages', { time: msText(l.g) }),
+    l.l === undefined ? undefined : tx('test-bench', 'run.time.lookups', { time: msText(l.l) }),
   ].filter((x) => x !== undefined);
   return parts.length === 0 ? undefined : parts.join(' · ');
 }
@@ -166,8 +174,12 @@ export function RunCard({ member, state }: { member: BenchMember; state: MemberS
   return (
     <Card>
       <CardHeading
-        title={schedule.name ?? 'Run'}
-        status={schedule.dry ? 'Rehearsal: no traffic, only the timing' : `Started by ${run.started_by ?? 'the coordinator'}`}
+        title={schedule.name ?? tx('test-bench', 'bench.run.title')}
+        status={
+          schedule.dry
+            ? tx('test-bench', 'run.dry')
+            : tx('test-bench', 'runCard.startedBy', { value: run.started_by ?? tx('test-bench', 'runCard.theCoordinator') })
+        }
         action={<Badge variant={badge.tone}>{badge.text}</Badge>}
       />
       <CardContent className="flex flex-col gap-4">
@@ -205,19 +217,24 @@ export function RunCard({ member, state }: { member: BenchMember; state: MemberS
                 </>
               ) : t !== undefined && t >= schedule.length ? (
                 <div className="flex flex-col">
-                  <span className="text-lg font-semibold tracking-tight">Finishing</span>
-                  <span className="text-xs text-muted-foreground">
-                    The router ends the run and every device sends what it measured
-                  </span>
+                  <span className="text-lg font-semibold tracking-tight">{tx('test-bench', 'run.finishing')}</span>
+                  <span className="text-xs text-muted-foreground">{tx('test-bench', 'run.finishingText')}</span>
                 </div>
               ) : (
                 <div className="flex flex-col">
                   <span className="text-lg font-semibold tracking-tight">
-                    Starting in {t === undefined ? '…' : `${String(Math.max(0, Math.ceil(-t / 1000)))} s`}
+                    <T
+                      ns="test-bench"
+                      k="runCard.startingIn"
+                      values={{
+                        value:
+                          t === undefined
+                            ? '…'
+                            : tx('test-bench', 'planCard.s', { value: String(Math.max(0, Math.ceil(-t / 1000))) }),
+                      }}
+                    />
                   </span>
-                  <span className="text-xs text-muted-foreground">
-                    Every device starts at the same moment, by the router&apos;s clock
-                  </span>
+                  <span className="text-xs text-muted-foreground">{tx('test-bench', 'run.startingText')}</span>
                 </div>
               )}
             </div>
@@ -226,12 +243,16 @@ export function RunCard({ member, state }: { member: BenchMember; state: MemberS
                 <div className="flex flex-col items-end">
                   <span className="text-2xl font-semibold tracking-tight tabular">{clockText(phase.start + phase.dur - t)}</span>
                   <span className="text-xs text-muted-foreground">
-                    left in this phase · {clockText(schedule.length - t)} in all
+                    <T ns="test-bench" k="runCard.leftInThisPhaseInAll" values={{ value: clockText(schedule.length - t) }} />
                   </span>
                 </div>
               )}
               <Button type="button" variant="destructive" size="lg" disabled={stopping} onClick={() => void stop()}>
-                {stopping ? <LoaderCircleIcon className="animate-spin" /> : <CircleStopIcon />} Stop
+                <T
+                  ns="test-bench"
+                  k="runCard.stop"
+                  values={{ value: stopping ? <LoaderCircleIcon className="animate-spin" /> : <CircleStopIcon /> }}
+                />
               </Button>
             </div>
           </div>
@@ -245,21 +266,28 @@ export function RunCard({ member, state }: { member: BenchMember; state: MemberS
           >
             {run.ended === undefined || run.ended === null
               ? run.state === 'stopping'
-                ? `Stopping (${run.stop?.by === undefined ? 'asked' : `asked by ${run.stop.by}`})…`
-                : 'Ending…'
+                ? tx('test-bench', 'runCard.stopping', {
+                    value:
+                      run.stop?.by === undefined
+                        ? tx('test-bench', 'runCard.asked')
+                        : tx('test-bench', 'runCard.askedBy', { by: run.stop.by }),
+                  })
+                : tx('test-bench', 'run.ending')
               : run.ended.reason === 'completed'
-                ? 'The run finished on schedule.'
-                : `The run ended early: ${run.ended.reason}.`}
+                ? tx('test-bench', 'run.finished')
+                : tx('test-bench', 'check.quality.endedEarly', { reason: run.ended.reason })}
           </Note>
         )}
         {!live && data === undefined && dataError === undefined && over && (
           <p className="flex items-center gap-2 text-sm text-muted-foreground">
-            <LoaderCircleIcon className="size-4 animate-spin" /> Reading the results…
+            <LoaderCircleIcon className="size-4 animate-spin" /> {tx('test-bench', 'run.reading')}
           </p>
         )}
         {!live && data !== undefined && <RunReport data={data} />}
         {!live && dataError !== undefined && (
-          <p className="text-sm text-destructive">Couldn&apos;t read the results: {dataError}</p>
+          <p className="text-sm text-destructive">
+            <T ns="test-bench" k="runCard.couldntReadTheResults" values={{ dataError }} />
+          </p>
         )}
         {live && (
           <ul className="-mx-5 divide-y border-t">
@@ -272,11 +300,11 @@ export function RunCard({ member, state }: { member: BenchMember; state: MemberS
                     <span className="truncate font-medium">{m.name}</span>
                     <span className={cn('truncate text-xs', m.seen_ms > 3000 ? 'text-warning' : 'text-muted-foreground')}>
                       {m.seen_ms > 3000 ? (
-                        `not heard from for ${formatNumber(m.seen_ms / 1000)} s`
+                        tx('test-bench', 'runCard.notHeardFromForS', { value: formatNumber(m.seen_ms / 1000) })
                       ) : m.visible === false ? (
-                        'page hidden'
+                        tx('test-bench', 'run.member.hidden')
                       ) : (
-                        <Arrowed text={p?.label ?? m.note ?? 'Ready'} />
+                        <Arrowed text={p?.label ?? m.note ?? tx('test-bench', 'member.ready')} />
                       )}
                     </span>
                   </span>

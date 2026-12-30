@@ -6,10 +6,16 @@ import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { LanPage } from '@/features/lan/page';
 import { MultiWanPage } from '@/features/multi-wan/page';
+import * as multiWan from '@/features/multi-wan/api';
+import { REFRESH_WAIT_MS } from '@/hooks/use-apply';
 import type * as Ubus from '@/lib/ubus';
 import { renderWithProviders } from './render';
 
 const state = vi.hoisted(() => ({ mode: 'router', action: vi.fn() }));
+vi.mock('@/features/multi-wan/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof multiWan>()),
+  applyPlan: vi.fn(() => Promise.resolve()),
+}));
 vi.mock('@/lib/router-mode', () => ({ useRouterMode: () => state.mode, refreshRouterMode: () => Promise.resolve() }));
 vi.mock('@/lib/ubus', async (importOriginal) => {
   const real = await importOriginal<typeof Ubus>();
@@ -20,6 +26,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
       let raw = answer('busy', object, method, params);
       const ap = state.mode === 'ap';
       if (object === 'uci' && method === 'get') {
+        if (params['config'] === 'ddns') throw new real.UbusError(object, method, real.UbusStatus.notFound);
         if (params['config'] === 'mwan3') raw = { values: { globals: { '.type': 'globals', '.name': 'globals', enabled: '0' } } };
         if (params['config'] === 'network')
           raw = {
@@ -61,6 +68,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 afterEach(async () => {
   state.mode = 'router';
   state.action.mockReset();
+  vi.mocked(multiWan.applyPlan).mockClear();
   await cleanup();
   await page.viewport(1400, 1000);
 });
@@ -122,8 +130,41 @@ test('a new hardware link needs a deliberate confirmation and can be discarded o
   await expect.element(screen.getByRole('dialog').getByText(/LAN 1/)).toBeVisible();
   await screen.getByRole('button', { name: 'Cancel' }).click();
   await screen.getByRole('button', { name: 'Discard' }).click();
+  expect(multiWan.applyPlan).not.toHaveBeenCalled();
   await expect.element(screen.getByRole('switch', { name: 'Enable Multi-WAN' })).toHaveAttribute('aria-checked', 'false');
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(360);
+});
+test('a confirmed Multi-WAN save releases the other pages even if a refresh hangs', async () => {
+  const screen = await renderWithProviders(
+    <TooltipProvider>
+      <MultiWanPage />
+    </TooltipProvider>,
+    { path: '/multi-wan' },
+  );
+  await screen.getByRole('switch', { name: 'Enable Multi-WAN' }).click();
+  await screen.getByRole('button', { name: 'Add link' }).click();
+  await screen.getByRole('button', { name: 'Done' }).click();
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  const refresh = Promise.withResolvers<undefined>();
+  const read = vi.spyOn(screen.client, 'invalidateQueries').mockReturnValue(refresh.promise);
+  try {
+    await screen.getByRole('button', { name: 'Apply changes' }).click();
+    await expect.poll(() => read.mock.calls.length).toBe(1);
+    expect(multiWan.applyPlan).toHaveBeenCalledTimes(1);
+    await expect.poll(() => screen.client.isMutating(), { timeout: REFRESH_WAIT_MS + 2000 }).toBe(0);
+    const saved = screen.getByText('Saved and applied');
+    await expect.element(saved).toBeVisible();
+    await screen.getByRole('button', { name: 'Dismiss' }).click();
+    await expect.element(saved).not.toBeInTheDocument();
+    // Starting another edit redraws the page, as do the live status reads.
+    const toggle = screen.getByRole('switch', { name: 'Enable Multi-WAN' });
+    await toggle.click();
+    await expect.element(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(saved.elements()).toHaveLength(0);
+  } finally {
+    refresh.resolve(undefined);
+    read.mockRestore();
+  }
 });
 test('preview separates conflicting rows and never writes before import', async () => {
   const screen = await renderWithProviders(

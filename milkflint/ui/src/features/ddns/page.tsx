@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Dynamic DNS: keep one or more hostnames pointing at this router's internet
 // address (OpenWrt's ddns-scripts, /etc/config/ddns). Off by default: nothing
 // runs in the background until at least one hostname is added and turned on.
@@ -29,6 +31,7 @@ import {
   type DdnsProvider,
   type DdnsStatus,
   entryState,
+  isMissingInterface,
   PROVIDERS,
   providerLabel,
   toDeleteChanges,
@@ -36,7 +39,7 @@ import {
 } from './model';
 import { ddnsQueries, useSyncDdns } from './queries';
 
-const plural = (n: number, one: string, many: string): string => `${String(n)} ${n === 1 ? one : many}`;
+const ddnsSyntax = { package: 'ddns-scripts', config: '/etc/config/ddns' } as const;
 
 function StatusBadge({ entry, status }: { entry: DdnsEntry; status: DdnsStatus | undefined }): ReactElement {
   const s = entryState(entry, status);
@@ -57,7 +60,9 @@ function StatusBadge({ entry, status }: { entry: DdnsEntry; status: DdnsStatus |
         {s.ip !== undefined && s.tone !== 'off' && <span className="font-mono text-xs text-muted-foreground">{s.ip}</span>}
         {s.ageSeconds !== undefined && s.tone === 'ok' && (
           <span className="text-xs text-muted-foreground tabular">
-            {s.ageSeconds < 60 ? 'just now' : `${formatDuration(s.ageSeconds)} ago`}
+            {s.ageSeconds < 60
+              ? tx('ddns', 'ddnsSheet.justNow')
+              : tx('ddns', 'ddnsSheet.ago', { value: formatDuration(s.ageSeconds) })}
           </span>
         )}
       </div>
@@ -74,12 +79,17 @@ function NotInFirmware(): ReactElement {
   return (
     <Alert variant="warning">
       <ShieldAlertIcon />
-      <AlertTitle>Not in this firmware</AlertTitle>
+      <AlertTitle>{tx('ddns', 'page.notInThisFirmware')}</AlertTitle>
       <AlertDescription>
         <p>
-          The <span className="font-mono">ddns-scripts</span> package isn’t installed on this router, so Dynamic DNS isn’t
-          available. Install <span className="font-mono">ddns-scripts</span> (and{' '}
-          <span className="font-mono">ddns-scripts-cloudflare</span> for Cloudflare) to use it.
+          <T
+            ns="ddns"
+            k="page.missingPackage"
+            values={{
+              base: <code className="font-mono">{ddnsSyntax.package}</code>,
+              cloudflare: <code className="font-mono">ddns-scripts-cloudflare</code>,
+            }}
+          />
         </p>
       </AlertDescription>
     </Alert>
@@ -93,38 +103,38 @@ function Summary({ data, status }: { data: DdnsData; status: DdnsStatus | undefi
 
   const ddnsBadge =
     enabledCount === 0 ? (
-      <Badge variant="secondary">Off</Badge>
+      <Badge variant="secondary">{tx('ddns', 'model.off')}</Badge>
     ) : errorCount > 0 ? (
-      <Badge variant="destructive">Needs attention</Badge>
+      <Badge variant="destructive">{tx('ddns', 'page.needsAttention')}</Badge>
     ) : (
-      <Badge variant="success">On</Badge>
+      <Badge variant="success">{tx('ddns', 'page.on')}</Badge>
     );
 
   const countText =
     enabledCount === 0
       ? data.entries.length === 0
-        ? 'No hostnames configured'
-        : `${plural(offCount, 'hostname', 'hostnames')} paused`
+        ? tx('ddns', 'page.noHostnamesConfigured')
+        : tx('ddns', 'page.pausedCount', { count: offCount })
       : offCount > 0
-        ? `${plural(enabledCount, 'hostname', 'hostnames')} active · ${String(offCount)} off`
-        : `${plural(enabledCount, 'hostname', 'hostnames')} active`;
+        ? tx('ddns', 'page.countPluralOneOtherActiveOff', { count: enabledCount, offCount: String(offCount) })
+        : tx('ddns', 'page.activeCount', { count: enabledCount });
 
   const wan = data.wan;
   const reachBadge =
     wan.reach === 'public' ? (
-      <Badge variant="success">Public</Badge>
+      <Badge variant="success">{tx('ddns', 'page.public')}</Badge>
     ) : wan.reach === 'none' ? (
-      <Badge variant="secondary">No address</Badge>
+      <Badge variant="secondary">{tx('ddns', 'page.noAddress')}</Badge>
     ) : wan.reach === 'cgnat' ? (
-      <Badge variant="warning">Shared (CGNAT)</Badge>
+      <Badge variant="warning">{tx('ddns', 'page.sharedCGNAT')}</Badge>
     ) : (
-      <Badge variant="warning">Behind another router</Badge>
+      <Badge variant="warning">{tx('ddns', 'page.behindAnotherRouter')}</Badge>
     );
 
   return (
-    <Answer columns={2} label="Dynamic DNS summary">
+    <Answer columns={2} label={tx('ddns', 'page.dynamicDNSSummary')}>
       <AnswerCell
-        title="Dynamic DNS"
+        title={tx('ddns', 'page.dynamicDNS')}
         value={
           <>
             {ddnsBadge}
@@ -133,13 +143,13 @@ function Summary({ data, status }: { data: DdnsData; status: DdnsStatus | undefi
         }
       >
         {enabledCount === 0
-          ? 'Nothing runs in the background while Dynamic DNS is off.'
+          ? tx('ddns', 'page.nothingRunsInTheBackgroundWhileDynamic')
           : errorCount > 0
-            ? `${plural(errorCount, 'hostname', 'hostnames')} reported an error. Open a row to check its log.`
-            : 'Updates automatically when your internet address changes.'}
+            ? tx('ddns', 'page.countPluralOneOtherReportedAnError', { count: errorCount })
+            : tx('ddns', 'page.updatesAutomaticallyWhenYourInternetAddressChanges')}
       </AnswerCell>
       <AnswerCell
-        title="Internet address"
+        title={tx('ddns', 'page.internetAddress')}
         value={
           <>
             {wan.ipv4 !== undefined ? (
@@ -150,15 +160,15 @@ function Summary({ data, status }: { data: DdnsData; status: DdnsStatus | undefi
             {wan.ipv4 !== undefined && reachBadge}
           </>
         }
-        action={<GoLink to={pageLink('remote-access')}>Use with Remote access</GoLink>}
+        action={<GoLink to={pageLink('remote-access')}>{tx('ddns', 'page.useWithRemoteAccess')}</GoLink>}
       >
         {wan.ipv6 !== undefined && (
           <p className="truncate font-mono text-xs" title={wan.ipv6}>
-            IPv6: {wan.ipv6}
+            <T ns="ddns" k="page.iPv6" values={{ ipv6: wan.ipv6 }} />
           </p>
         )}
-        {wan.reach === 'cgnat' && 'Your provider shares this IPv4 address; incoming IPv4 connections won’t reach home.'}
-        {wan.reach === 'private' && 'Use “Ask the internet” under More settings to publish your public address.'}
+        {wan.reach === 'cgnat' && tx('ddns', 'page.yourProviderSharesThisIPv4AddressIncoming')}
+        {wan.reach === 'private' && tx('ddns', 'page.useAskTheInternetUnderMoreSettings')}
       </AnswerCell>
     </Answer>
   );
@@ -169,7 +179,7 @@ type SheetState = { kind: 'add'; provider: DdnsProvider } | { kind: 'edit'; sect
 export function DdnsPage(): ReactElement {
   return (
     <>
-      <PageHeader title="Dynamic DNS" description="Keep a hostname pointing at your internet address." />
+      <PageHeader title={tx('ddns', 'page.dynamicDNS')} description={tx('ddns', 'page.keepAHostnamePointingAtYourInternet')} />
       <PageBoundary>
         <DdnsBody />
       </PageBoundary>
@@ -204,7 +214,12 @@ function DdnsBody(): ReactElement {
 
   const toggle = useCallback(
     (entry: DdnsEntry, enabled: boolean) => {
-      void applyAndSync(toToggleChanges(entry, enabled), enabled ? `Turned on ${entry.hostname}.` : `Paused ${entry.hostname}.`);
+      void applyAndSync(
+        toToggleChanges(entry, enabled),
+        enabled
+          ? tx('ddns', 'page.turnedOn', { hostname: entry.hostname })
+          : tx('ddns', 'page.paused', { hostname: entry.hostname }),
+      );
     },
     [applyAndSync],
   );
@@ -217,7 +232,7 @@ function DdnsBody(): ReactElement {
   const columns = useMemo((): Column<DdnsEntry>[] => {
     return [
       {
-        label: 'Hostname',
+        label: tx('ddns', 'ddnsSheet.hostname'),
         cell: (e) => (
           <div className="flex min-w-0 items-center gap-2">
             <span
@@ -226,25 +241,28 @@ function DdnsBody(): ReactElement {
               {e.hostname !== '' ? e.hostname : e.section}
             </span>
             {e.ipVersion === 'ipv6' && <Badge variant="outline">IPv6</Badge>}
+            {isMissingInterface(e, data.knownInterfaces) && (
+              <Badge variant="warning">{tx('ddns', 'page.missingInterface')}</Badge>
+            )}
           </div>
         ),
         sort: (e) => (e.hostname !== '' ? e.hostname : e.section),
       },
       {
-        label: 'Provider',
+        label: tx('ddns', 'ddnsSheet.provider'),
         cell: (e) => <span className="text-sm text-muted-foreground">{providerLabel(e)}</span>,
         sort: (e) => providerLabel(e),
       },
       {
-        label: 'Status',
+        label: tx('ddns', 'page.status'),
         cell: (e) => <StatusBadge entry={e} status={status} />,
       },
       {
-        label: 'On',
+        label: tx('ddns', 'page.on'),
         cell: (e) => (
           <div className="flex items-center justify-end gap-2">
             <Switch
-              aria-label={`Enable ${e.hostname !== '' ? e.hostname : e.section}`}
+              aria-label={tx('ddns', 'page.enable', { value: e.hostname !== '' ? e.hostname : e.section })}
               checked={e.enabled}
               disabled={busy}
               onCheckedChange={(checked) => {
@@ -255,7 +273,7 @@ function DdnsBody(): ReactElement {
               type="button"
               variant="ghost"
               size="icon"
-              aria-label={`Edit ${e.hostname !== '' ? e.hostname : e.section}`}
+              aria-label={tx('ddns', 'page.edit', { value: e.hostname !== '' ? e.hostname : e.section })}
               onClick={() => {
                 setSheet({ kind: 'edit', section: e.section });
               }}
@@ -268,15 +286,13 @@ function DdnsBody(): ReactElement {
         className: 'w-28 text-right',
       },
     ];
-  }, [status, busy, toggle]);
+  }, [status, busy, toggle, data.knownInterfaces]);
 
   if (!data.installed) return <NotInFirmware />;
 
   const emptyState = (
     <div className="flex flex-col items-center gap-3 py-6 text-center">
-      <p className="max-w-md text-sm text-muted-foreground">
-        No hostnames yet. Pick a provider to add one — you can run as many as you like.
-      </p>
+      <p className="max-w-md text-sm text-muted-foreground">{tx('ddns', 'page.noHostnamesYetPickAProviderTo')}</p>
       <div className="flex flex-wrap justify-center gap-2">
         {PROVIDERS.map((p) => (
           <Button
@@ -303,8 +319,8 @@ function DdnsBody(): ReactElement {
 
       <Card className="pb-0">
         <CardHeading
-          title="Hostnames"
-          description="Add as many providers or hostnames as you need. Click a row to edit or check its log."
+          title={tx('ddns', 'page.hostnames')}
+          description={tx('ddns', 'page.addAsManyProvidersOrHostnamesAs')}
           action={
             <Button
               size="sm"
@@ -313,12 +329,12 @@ function DdnsBody(): ReactElement {
                 setSheet({ kind: 'add', provider: 'desec' });
               }}
             >
-              <PlusIcon /> Add hostname
+              <PlusIcon /> {tx('ddns', 'ddnsSheet.addHostname')}
             </Button>
           }
         />
         <DataTable
-          label="Dynamic DNS hostnames"
+          label={tx('ddns', 'page.dynamicDNSHostnames')}
           columns={columns}
           rows={data.entries}
           rowKey={(e) => e.section}
@@ -342,6 +358,8 @@ function DdnsBody(): ReactElement {
           entry={sheet.kind === 'edit' ? editingEntry : undefined}
           initialProvider={sheet.kind === 'add' ? sheet.provider : undefined}
           sections={data.sections}
+          connections={data.connections}
+          knownInterfaces={data.knownInterfaces}
           availableServices={data.availableServices}
           status={status}
           onClose={() => {
@@ -371,11 +389,15 @@ function DdnsBody(): ReactElement {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              Delete {deleting === undefined ? '' : deleting.hostname !== '' ? deleting.hostname : deleting.section}?
+              <T
+                ns="ddns"
+                k="page.delete"
+                values={{ value: deleting === undefined ? '' : deleting.hostname !== '' ? deleting.hostname : deleting.section }}
+              />
             </DialogTitle>
             <DialogDescription>
-              This removes the hostname and its credentials from <span className="font-mono">/etc/config/ddns</span>. To only
-              pause updates, turn it off instead.
+              {tx('ddns', 'page.thisRemovesTheHostnameAndItsCredentials')} <span className="font-mono">{ddnsSyntax.config}</span>
+              {tx('ddns', 'page.toOnlyPauseUpdatesTurnItOff')}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -385,7 +407,7 @@ function DdnsBody(): ReactElement {
                 setDeleting(undefined);
               }}
             >
-              Cancel
+              {tx('common', 'cancel')}
             </Button>
             <Button
               variant="destructive"
@@ -395,10 +417,10 @@ function DdnsBody(): ReactElement {
                 setDeleting(undefined);
                 setSheet(undefined);
                 const label = target.hostname !== '' ? target.hostname : target.section;
-                void applyAndSync(toDeleteChanges(target), `Removed ${label}.`);
+                void applyAndSync(toDeleteChanges(target), tx('ddns', 'page.removed', { label }));
               }}
             >
-              Delete
+              {tx('ddns', 'ddnsSheet.delete')}
             </Button>
           </DialogFooter>
         </DialogContent>

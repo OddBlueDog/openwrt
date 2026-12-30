@@ -1,8 +1,8 @@
 // The Network Quality page's DNS servers: a name for each (the DNS page's
 // provider when it's one of them) and a chart line for each, from the
 // probe's samples or history.
-// No imports from the app, so the tests (ui/tests) load it as it is.
 
+import { tx } from '@/i18n/core';
 import { parseLocalKey, programCaches, programName } from '../dns/programs.ts';
 import { type DnsProvider, providers } from '../dns/providers.ts';
 
@@ -18,16 +18,19 @@ function hostOf(url: string): string | undefined {
  */
 export function providerName(key: string): string | undefined {
   // the probe's line for AdGuard Home on the router, in front of the servers
-  if (key === 'adguardhome') return 'AdGuard Home (this router)';
+  if (key === 'adguardhome') return tx('network-quality', 'dns.thisRouter', { name: 'AdGuard Home' });
   // a DNS program on the router set up outside MilkFlint (ctrld, ...): timed through it
   const local = parseLocalKey(key);
   if (local !== undefined)
-    return `${local.program === undefined ? `Port ${String(local.port)}` : programName(local.program)} (this router)`;
+    return local.program === undefined
+      ? tx('network-quality', 'dns.port', { port: local.port })
+      : tx('network-quality', 'dns.thisRouter', { name: programName(local.program) });
   const all: readonly DnsProvider[] = Object.values(providers);
   for (const p of all) {
     for (const [i, s] of p.servers.entries()) {
       const hosts = [s.doh, s.dot, s.doq ?? ''].map(hostOf);
-      if (hosts.includes(key) || s.v4.includes(key) || s.v6.includes(key)) return i === 0 ? p.label : `${p.label} ${s.name}`;
+      if (hosts.includes(key) || s.v4.includes(key) || s.v6.includes(key))
+        return i === 0 ? p.label : tx('network-quality', 'dns.providerServer', { provider: p.label, server: s.name });
     }
   }
   return undefined;
@@ -45,24 +48,20 @@ export function dnsNotes(keys: readonly string[], unknown: readonly string[] = [
   const encrypted = keys.some((k, i) => local[i] === undefined && k !== 'adguardhome' && !/^[0-9.:#]+$/.test(k));
   const notes: string[] = [];
   if (keys.length > 1)
-    notes.push(
-      encrypted
-        ? 'Each DNS server is asked over plain DNS at its address, the same server your encrypted lookups reach; the score uses the first.'
-        : 'The score uses the first.',
-    );
+    notes.push(encrypted ? tx('network-quality', 'dns.note.encrypted') : tx('network-quality', 'dns.note.first'));
   const caching = new Set(
     local.flatMap((l) => (l?.program !== undefined && programCaches(l.program) ? [programName(l.program)] : [])),
   );
-  for (const name of caching) notes.push(`${name} answers repeat lookups from its own cache, so its times are mostly near zero.`);
+  for (const name of caching) notes.push(tx('network-quality', 'dns.note.cache', { name }));
   if (unknown.length > 0)
     notes.push(
-      `Address not found: the router couldn’t look up the server’s address, so it wasn’t asked. It tries again every minute.${
-        keys.every((k) => unknown.includes(k))
-          ? ' With no server’s address known, DNS counts as failing in the score.'
+      tx('network-quality', 'dnsLines.addressNotFoundTheRouterCouldntLook', {
+        value: keys.every((k) => unknown.includes(k))
+          ? tx('network-quality', 'dnsLines.withNoServersAddressKnownDNSCounts')
           : keys.slice(0, 1).some((k) => unknown.includes(k))
-            ? ' DNS is left out of the score until it’s found.'
-            : ''
-      }`,
+            ? tx('network-quality', 'dnsLines.dNSIsLeftOutOfTheScore')
+            : '',
+      }),
     );
   return notes;
 }
@@ -98,7 +97,7 @@ export function dnsLines<P>(
   if (points.some((p) => servers(p) === undefined && single(p) !== null && single(p) !== undefined)) {
     lines.push({
       key: '',
-      label: 'DNS (earlier)',
+      label: tx('network-quality', 'dns.earlier'),
       current: false,
       values: points.map((p) => (servers(p) === undefined ? (single(p) ?? undefined) : undefined)),
     });

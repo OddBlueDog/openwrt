@@ -1,3 +1,6 @@
+import { formatLocale, carryOn } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Your own rules (the lists' syntax, read as the filter reads it) and
 // "Check a name": what the filter does with a lookup, and why, with "Let it
 // through" when a list blocks it.
@@ -15,7 +18,21 @@ import { Textarea } from '@/components/ui/textarea';
 import { errorMessage } from '@/lib/utils';
 import { allowName, type Checked, setRules } from './api';
 import { CHECK_TYPES, followRules, skipText } from './model';
-import { dnsFilterQueries, useFilterWrite } from './queries';
+import { useAppName } from '../device-control/queries';
+import { dnsFilterQueries, useFilterWrite, useHousehold } from './queries';
+import { ungrouped } from './who';
+
+/** Checked as a device with no choice of its own. */
+const EVERYONE = 'everyone';
+
+const examples = {
+  host: 'ads.example.com',
+  subdomains: '*.example.com',
+  domain: '||example.com^',
+  except: '@@||shop.example.com^$dnstype=A',
+  tld: 'com',
+  test: 'example.com',
+} as const;
 
 export function Rules(): ReactElement {
   const { data } = useSuspenseQuery(dnsFilterQueries.rules());
@@ -35,18 +52,22 @@ export function Rules(): ReactElement {
     <Card>
       <CardHeading
         icon={PenLineIcon}
-        title="Your own rules"
-        description="Names you block or let through, whatever the lists say. Yours always win."
+        title={tx('dnsfilter', 'rules.yourOwnRules')}
+        description={tx('dnsfilter', 'rules.namesYouBlockOrLetThroughWhatever')}
       />
       <CardContent className="flex flex-col gap-3">
         <p className="text-sm wrap-anywhere text-muted-foreground">
-          Write one rule per line. <code>ads.example.com</code> blocks that name alone. <code>*.example.com</code> blocks only
-          subdomains. <code>||example.com^</code> blocks both. Start a rule with <code>@@</code> to allow a match. For example,{' '}
-          <code>@@||shop.example.com^$dnstype=A</code> lets IPv4 lookups through for that name and its subdomains. Use{' '}
-          <code>!</code> for comments. Whole top-level domains such as <code>com</code> are refused.
+          {tx('dnsfilter', 'rules.writeOneRulePerLine')} <code>{examples.host}</code>{' '}
+          {tx('dnsfilter', 'rules.blocksThatNameAlone')} <code>{examples.subdomains}</code>{' '}
+          {tx('dnsfilter', 'rules.blocksOnlySubdomains')} <code>{examples.domain}</code>{' '}
+          {tx('dnsfilter', 'rules.blocksBothStartARuleWith')} <code>@@</code>
+          {carryOn(tx('dnsfilter', 'rules.toAllowAMatchForExample'))} <code>{examples.except}</code>{' '}
+          {tx('dnsfilter', 'rules.letsIPv4LookupsThroughForThatName')} <code>!</code>{' '}
+          {tx('dnsfilter', 'rules.forCommentsWholeTopLevelDomainsSuch')} <code>{examples.tld}</code>
+          {carryOn(tx('dnsfilter', 'rules.areRefused'))}
         </p>
         <Textarea
-          aria-label="Your own rules"
+          aria-label={tx('dnsfilter', 'rules.yourOwnRules')}
           rows={8}
           className="font-mono"
           value={text}
@@ -67,10 +88,17 @@ export function Rules(): ReactElement {
                 });
             }}
           >
-            {write.isPending && <LoaderCircleIcon className="animate-spin" />} Save your rules
+            {write.isPending && <LoaderCircleIcon className="animate-spin" />} {tx('dnsfilter', 'rules.saveYourRules')}
           </Button>
           <span className="text-sm text-muted-foreground tabular">
-            {check.rules.toLocaleString('en')} {check.rules === 1 ? 'rule' : 'rules'} in use.
+            <T
+              ns="dnsfilter"
+              k="rules.inUse"
+              values={{
+                value: check.rules.toLocaleString(formatLocale()),
+                value2: tx('dnsfilter', 'rules.ruleWord', { count: check.rules }),
+              }}
+            />
           </span>
           {failed !== undefined && <span className="text-sm text-destructive">{failed}</span>}
         </div>
@@ -78,7 +106,7 @@ export function Rules(): ReactElement {
           <ul className="text-sm text-warning">
             {check.problems.map(([line, why]) => (
               <li key={line}>
-                Line {line}: not used ({skipText(why)}).
+                <T ns="dnsfilter" k="rules.lineNotUsed" values={{ line, value: skipText(why) }} />
               </li>
             ))}
           </ul>
@@ -89,33 +117,43 @@ export function Rules(): ReactElement {
   );
 }
 
-const verdictText = (c: Checked): string => {
-  const lists = c.lists.length > 0 ? ` by ${c.lists.join(', ')}` : '';
+const verdictText = (c: Checked, appName: (id: string) => string): string => {
+  if (c.cause === 'app' && c.verdict === 'blocked')
+    return tx('dnsfilter', 'rules.blockedApp', { apps: (c.apps ?? []).map(appName).join(', ') });
+  const lists = c.lists.length > 0 ? tx('dnsfilter', 'rules.byLists', { lists: c.lists.join(', ') }) : '';
   switch (c.verdict) {
     case 'blocked':
-      return c.cause === 'ownrule' ? 'Blocked by your own rules.' : `Blocked${lists}.`;
+      return c.cause === 'ownrule' ? tx('dnsfilter', 'rules.blockedByYourOwnRules') : tx('dnsfilter', 'rules.blocked', { lists });
     case 'observed':
-      return `It would be blocked${lists}, but the filter is only watching.`;
+      return tx('dnsfilter', 'rules.itWouldBeBlockedButTheFilter', { lists });
     case 'allowed':
-      return c.cause === 'ownrule' ? 'Let through by your own rules.' : `Let through${lists}.`;
+      return c.cause === 'ownrule'
+        ? tx('dnsfilter', 'rules.letThroughByYourOwnRules')
+        : tx('dnsfilter', 'rules.letThrough', { lists });
     case 'paused':
-      return 'Let through: the filter is paused.';
+      return tx('dnsfilter', 'rules.letThroughTheFilterIsPaused');
+    case 'rewritten':
+      return tx('dnsfilter', 'rules.answeredWith', { name: c.instead ?? '' });
     case 'special':
-      return 'Answered by the router itself (a name the filter never blocks).';
+      return tx('dnsfilter', 'rules.answeredByTheRouterItselfAName');
     default:
-      return 'No rule matched this lookup.';
+      return tx('dnsfilter', 'rules.noRuleMatchedThisLookup');
   }
 };
 
 function CheckName({ write }: { write: ReturnType<typeof useFilterWrite> }): ReactElement {
   const [name, setName] = useState('');
+  const appName = useAppName();
   const [kind, setKind] = useState('A');
+  const { household, who } = useHousehold();
+  const [as, setAs] = useState(EVERYONE);
+  const devices = ungrouped(who, household.devices);
   const [checked, setChecked] = useState(false);
   const [failed, setFailed] = useState<string>();
   // Only ask on Check or after a write. Discard the previous question as
   // soon as either field changes, including when its lookup failed.
   const lookup = useQuery({
-    ...dnsFilterQueries.check(name, kind),
+    ...dnsFilterQueries.check(name, kind, as === EVERYONE ? undefined : as),
     enabled: checked,
     gcTime: 0,
   });
@@ -130,14 +168,43 @@ function CheckName({ write }: { write: ReturnType<typeof useFilterWrite> }): Rea
   };
   return (
     <div className="flex flex-col gap-2 border-t pt-3">
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="dnsfilter-as">{tx('dnsfilter', 'rules.checkAs')}</Label>
+        <Select
+          value={as}
+          disabled={locked}
+          onValueChange={(next) => {
+            setAs(next);
+            setChecked(false);
+            setFailed(undefined);
+          }}
+        >
+          <SelectTrigger id="dnsfilter-as" className="sm:w-72">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={EVERYONE}>{tx('dnsfilter', 'rules.anyDevice')}</SelectItem>
+            {who.map((w) => (
+              <SelectItem key={w.id} value={w.id}>
+                {w.name}
+              </SelectItem>
+            ))}
+            {devices.map((d) => (
+              <SelectItem key={d.mac} value={d.mac}>
+                {d.name ?? d.mac}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
       <div className="grid grid-cols-[1fr_auto] items-end gap-2 sm:grid-cols-[minmax(0,1fr)_auto_auto]">
         <div className="col-span-2 flex min-w-0 flex-col gap-1.5 sm:col-span-1">
-          <Label htmlFor="dnsfilter-check">Check a name</Label>
+          <Label htmlFor="dnsfilter-check">{tx('dnsfilter', 'rules.checkAName')}</Label>
           <Input
             id="dnsfilter-check"
             value={name}
             readOnly={locked}
-            placeholder="example.com"
+            placeholder={examples.test}
             onChange={(e) => {
               setName(e.target.value);
               setFailed(undefined);
@@ -152,7 +219,7 @@ function CheckName({ write }: { write: ReturnType<typeof useFilterWrite> }): Rea
           />
         </div>
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="dnsfilter-kind">Record type</Label>
+          <Label htmlFor="dnsfilter-kind">{tx('dnsfilter', 'rules.recordType')}</Label>
           <Select
             value={kind}
             disabled={locked}
@@ -169,14 +236,18 @@ function CheckName({ write }: { write: ReturnType<typeof useFilterWrite> }): Rea
               {CHECK_TYPES.map(([code, type]) => (
                 <SelectItem key={code} value={type}>
                   {type}
-                  {code === 1 ? ' (IPv4)' : code === 28 ? ' (IPv6)' : ''}
+                  {code === 1 ? tx('dnsfilter', 'rules.iPv4') : code === 28 ? tx('dnsfilter', 'rules.iPv6') : ''}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </div>
         <Button variant="outline" onClick={run} disabled={locked || name.trim() === ''}>
-          {lookup.isFetching ? <LoaderCircleIcon className="animate-spin" /> : <SearchIcon />} Check
+          <T
+            ns="dnsfilter"
+            k="rules.check"
+            values={{ value: lookup.isFetching ? <LoaderCircleIcon className="animate-spin" /> : <SearchIcon /> }}
+          />
         </Button>
       </div>
       {error !== undefined && (
@@ -191,8 +262,8 @@ function CheckName({ write }: { write: ReturnType<typeof useFilterWrite> }): Rea
           icon={<SearchIcon />}
           title={`${result.name} · ${kind}`}
         >
-          {verdictText(result)}{' '}
-          {result.verdict === 'blocked' && result.cause !== 'ownrule' && result.name.includes('.') && (
+          {verdictText(result, appName)}{' '}
+          {result.verdict === 'blocked' && result.cause !== 'ownrule' && result.cause !== 'app' && result.name.includes('.') && (
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
@@ -207,9 +278,9 @@ function CheckName({ write }: { write: ReturnType<typeof useFilterWrite> }): Rea
                     });
                 }}
               >
-                Let it through
+                {tx('dnsfilter', 'rules.letItThrough')}
               </Button>
-              <span className="text-xs">Allows all record types for this name and its subdomains.</span>
+              <span className="text-xs">{tx('dnsfilter', 'rules.allowsAllRecordTypesForThisName')}</span>
             </div>
           )}
         </Note>

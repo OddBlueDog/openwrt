@@ -1,8 +1,6 @@
 // The Nearby networks page's opening answer: for each of this router's bands,
 // how crowded its channel is and where it's quietest, by the last scan; then
 // the scan itself (every band, or one) and what it costs.
-import { pageLink } from '@/lib/router';
-import { Link } from '@tanstack/react-router';
 import { ChevronRightIcon, ClockIcon, InfoIcon, LoaderCircleIcon, RadarIcon } from 'lucide-react';
 import type { ReactElement, ReactNode } from 'react';
 import { CardHeading } from '@/components/card-heading';
@@ -11,23 +9,37 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
+import { T, tx, useT } from '@/i18n';
 import type { RegRule } from '@/lib/api/wireless';
+import { pageLink } from '@/lib/router';
+import { Link } from '@tanstack/react-router';
 import type { ScannedNetwork } from './api';
 import { type BandAnswer, bandAnswer, type BandState, type Block, blockLabel, howLong, type Radio } from './model';
 import { bandLabel } from './spectrum';
 
-const stateBadge: Record<BandState, ReactElement> = {
-  off: <Badge variant="outline">Off</Badge>,
-  unscanned: <Badge variant="secondary">Not scanned</Badge>,
-  clear: <Badge variant="success">Clear</Badge>,
-  shared: <Badge variant="info">Shared</Badge>,
-  quieter: <Badge variant="warning">Quieter elsewhere</Badge>,
-};
+function StateBadge({ state }: { state: BandState }): ReactElement {
+  const t = useT('wifi-scan');
+  switch (state) {
+    case 'off':
+      return <Badge variant="outline">{t('answer.badge.off')}</Badge>;
+    case 'unscanned':
+      return <Badge variant="secondary">{t('answer.badge.unscanned')}</Badge>;
+    case 'clear':
+      return <Badge variant="success">{t('answer.badge.clear')}</Badge>;
+    case 'shared':
+      return <Badge variant="info">{t('answer.badge.shared')}</Badge>;
+    case 'quieter':
+      return <Badge variant="warning">{t('answer.badge.quieter')}</Badge>;
+  }
+}
 
-const RADAR_NOTE = ' (radar channels: it listens for radar for a minute before it starts)';
-
+/** "36 or 40", each with what a radar channel means */
 function blocksText(blocks: readonly Block[]): string {
-  return blocks.map((b) => `${blockLabel(b.channels)}${b.dfs ? RADAR_NOTE : ''}`).join(' or ');
+  const items = blocks.map((b) =>
+    b.dfs ? tx('wifi-scan', 'answer.blockDfs', { channels: blockLabel(b.channels) }) : blockLabel(b.channels),
+  );
+  const [first = '', ...rest] = items;
+  return rest.reduce((list, item) => tx('wifi-scan', 'answer.or', { list, item }), first);
 }
 
 function WifiLink({ children }: { children: ReactNode }): ReactElement {
@@ -41,45 +53,48 @@ function WifiLink({ children }: { children: ReactNode }): ReactElement {
 
 /** What the scan says about the band, in sentences. */
 function BandText({ radio, a }: { radio: Radio; a: BandAnswer }): ReactElement {
+  const t = useT('wifi-scan');
   const band = bandLabel(radio.band);
-  const yours = radio.width > 20 ? 'your channels' : 'your channel';
+  const wide = radio.width > 20 ? 'yes' : 'no';
+  const link = (c: ReactNode): ReactElement => <WifiLink>{c}</WifiLink>;
   if (a.state === 'off')
     return (
       <p className="text-sm text-muted-foreground">
-        Not on air now, so it has no channel to share. <WifiLink>Networks &amp; radios</WifiLink>
+        <T ns="wifi-scan" k="answer.off" values={{ link }} />
       </p>
     );
-  if (a.state === 'unscanned') return <p className="text-sm text-muted-foreground">Scan it to see who shares {yours}.</p>;
-  const loudest =
-    a.loudest === undefined
-      ? ''
-      : `, the loudest ${a.loudest.ssid ?? 'a hidden one'}${a.loudest.signal === null ? '' : ` at ${String(a.loudest.signal)} dBm`}`;
+  if (a.state === 'unscanned') return <p className="text-sm text-muted-foreground">{t('answer.unscanned', { wide })}</p>;
+  const name = a.loudest?.ssid ?? t('answer.hidden');
   return (
     <>
       <p className="text-sm">
         {a.sharing === 0
-          ? `No other network overlaps ${yours}.`
-          : `${String(a.sharing)} other network${a.sharing === 1 ? ' overlaps' : 's overlap'} ${yours}${loudest}.`}{' '}
+          ? t('answer.clear', { wide })
+          : a.loudest === undefined
+            ? t('answer.sharing', { n: a.sharing, wide })
+            : a.loudest.signal === null
+              ? t('answer.sharingLoudest', { n: a.sharing, wide, name })
+              : t('answer.sharingLoudestAt', { n: a.sharing, wide, name, dbm: String(a.loudest.signal) })}{' '}
         <span className="text-muted-foreground">
-          {a.heard === 0 ? `Nothing else heard on ${band}.` : `${String(a.heard)} heard on ${band} in all.`}
+          {a.heard === 0 ? t('answer.heardNone', { band }) : t('answer.heard', { n: a.heard, band })}
         </span>
       </p>
       {a.move !== undefined ? (
         <p className="text-sm">
-          Quieter at {radio.width} MHz: channel {blockLabel(a.move.channels)}
-          {a.move.dfs ? RADAR_NOTE : ''}. <WifiLink>Change it</WifiLink>
+          <T
+            ns="wifi-scan"
+            k={a.move.dfs ? 'answer.moveDfs' : 'answer.move'}
+            values={{ width: String(radio.width), channels: blockLabel(a.move.channels), link }}
+          />
         </p>
       ) : (
         a.heard > 0 && (
-          <p className="text-sm text-muted-foreground">
-            As quiet as anywhere on {band} at {radio.width} MHz.
-          </p>
+          <p className="text-sm text-muted-foreground">{t('answer.quietest', { band, width: String(radio.width) })}</p>
         )
       )}
       {a.free !== undefined && (
         <Note tone="info" icon={<InfoIcon />} className="text-muted-foreground">
-          No other network at all on channel {blocksText(a.free.blocks)}: room for {a.free.width === 80 ? 'an' : 'a'}{' '}
-          {a.free.width} MHz network there. Yours is {radio.width} MHz, which no empty stretch here fits.
+          {t('answer.free', { blocks: blocksText(a.free.blocks), width: a.free.width, yours: String(radio.width) })}
         </Note>
       )}
     </>
@@ -99,6 +114,7 @@ function BandRow({
   /** The button that scans this band alone, where there's a choice. */
   scanOne: ReactNode;
 }): ReactElement {
+  const t = useT('wifi-scan');
   return (
     <li className="flex flex-col gap-2 px-5 py-4">
       <div className="flex items-start justify-between gap-3">
@@ -108,15 +124,15 @@ function BandRow({
             {listening ? (
               <Badge variant="info">
                 <LoaderCircleIcon className="motion-safe:animate-spin" aria-hidden />
-                Listening
+                {t('answer.badge.listening')}
               </Badge>
             ) : (
-              stateBadge[a.state]
+              <StateBadge state={a.state} />
             )}
           </div>
           {a.where !== undefined && (
             <p className="text-xs text-muted-foreground tabular">
-              Yours: {a.where} · {radio.width} MHz{radio.auto ? ' · picked by Auto' : ''}
+              {t(radio.auto ? 'answer.yoursAuto' : 'answer.yours', { where: a.where, width: String(radio.width) })}
             </p>
           )}
         </div>
@@ -156,17 +172,18 @@ export function ScanAnswer({
   stale: number | undefined;
   onScan: (radios: readonly Radio[]) => void;
 }): ReactElement {
+  const t = useT('wifi-scan');
   const all =
     scannable.length === 2
-      ? 'Scan both bands'
+      ? t('scan.both')
       : scannable.length > 2
-        ? 'Scan every band'
+        ? t('scan.every')
         : scannable[0] === undefined
-          ? 'Scan'
-          : `Scan ${bandLabel(scannable[0].band)}`;
+          ? t('scan.plain')
+          : t('scan.band', { band: bandLabel(scannable[0].band) });
   return (
     <Card className="gap-0 pb-0">
-      <CardHeading title="Your channels" description="How busy the air is where this router is, by the last scan." />
+      <CardHeading title={t('legend.yourChannels')} description={t('answer.description')} />
       {radios === undefined ? (
         <div className="flex flex-col gap-3 px-5 py-4">
           <Skeleton className="h-20 rounded-lg" />
@@ -189,12 +206,12 @@ export function ScanAnswer({
                       variant="outline"
                       size="sm"
                       disabled={scanning}
-                      aria-label={`Scan ${bandLabel(r.band)} only`}
+                      aria-label={t('scan.only', { band: bandLabel(r.band) })}
                       onClick={() => {
                         onScan([r]);
                       }}
                     >
-                      Scan this band
+                      {t('scan.this')}
                     </Button>
                   )
                 }
@@ -214,19 +231,16 @@ export function ScanAnswer({
               }}
             >
               {scanning ? <LoaderCircleIcon className="motion-safe:animate-spin" /> : <RadarIcon />}
-              {scanning ? 'Scanning…' : all}
+              {scanning ? t('scan.scanning') : all}
             </Button>
           )}
         </div>
         {stale !== undefined && (
           <Note tone="warning" icon={<ClockIcon />}>
-            It’s been {howLong(stale)} since that scan. Networks come and go, and change channel, so scan again for what’s there
-            now.
+            {t('scan.stale', { time: howLong(stale) })}
           </Note>
         )}
-        <p className="text-xs text-muted-foreground">
-          While a band scans, its devices can’t send or receive: a second or a few, as it listens on every channel.
-        </p>
+        <p className="text-xs text-muted-foreground">{t('scan.cost')}</p>
       </div>
     </Card>
   );

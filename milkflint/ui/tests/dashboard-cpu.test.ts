@@ -24,6 +24,34 @@ function reading(t: number, busy: readonly (number | null)[]): Readings {
   };
 }
 
+test('a failed station read never turns wireless devices into wired ones in the Home sample', () => {
+  const r = reading(100, [0]);
+  r.interfaces = [{ interface: 'lan', up: true, proto: 'static', 'ipv4-address': [{ address: '192.168.1.1', mask: 24 }] }];
+  const station = { mac: '02:aa:00:00:00:23', ip: '192.168.1.23', dev: 'br-lan', state: 2 };
+  const wire = { ...station, mac: '02:aa:00:00:00:24', ip: '192.168.1.24' };
+  r.live = [
+    {
+      radio: 'radio0',
+      ifname: 'ap0',
+      networks: ['lan'],
+      netdevs: ['ap0'],
+      ssid: 'Home',
+      info: undefined,
+      stations: [],
+      incomplete: true,
+    },
+  ];
+  const partial = nextDashboard(r, [station, wire], [], startCarry()).dashboard;
+  assert.equal(partial.wired, undefined);
+  assert.equal(partial.wifiIncomplete, true);
+  r.live = r.live.map((ap) => ({ ...ap, incomplete: false, stations: [{ mac: station.mac.toUpperCase() }] }));
+  r.dhcp = [{ '.type': 'host', '.name': 'phone', mac: '02-AA-00-00-00-23', name: 'phone' }];
+  const recovered = nextDashboard(r, [wire, station], [], startCarry()).dashboard;
+  assert.equal(recovered.wired, 1);
+  assert.equal(recovered.clients[0]?.name, 'phone');
+  assert.equal(recovered.history.at(-1)?.devices, 2);
+});
+
 test('CPU history uses the router’s readings on open and keeps each live delta at its own time', () => {
   const carry = startCarry();
   const cores = [0.01, 0.02, 0.01, 0.04];

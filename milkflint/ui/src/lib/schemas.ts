@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Field schemas more than one form uses. Each takes its message from the
 // caller, since pages word the same rule their own way; a rule only one
 // form has stays in that feature's model.ts.
@@ -40,7 +41,7 @@ export function withoutLeadingZeros(v: string): string | undefined {
 
 /** The message for something typed with leading zeros, given it written without them. */
 export function writeWithoutZeros(plain: string): string {
-  return `Write it without leading zeros: ${plain}.`;
+  return tx('api', 'schemas.writeItWithoutLeadingZeros', { plain });
 }
 
 /** "Write it without leading zeros: 192.168.1.20." for an address whose only fault is that; undefined for any other. */
@@ -65,9 +66,9 @@ export function addressListError(list: readonly string[], ok: (v: string) => boo
 }
 
 /** A dotted IPv4 address as the router takes it; one with leading zeros is told how to write it. */
-export function ipv4(message: string): z.ZodString {
+export function ipv4(message: string | (() => string)): z.ZodString {
   return z.string().superRefine((v, ctx) => {
-    const error = ipv4Error(v, message);
+    const error = ipv4Error(v, typeof message === 'string' ? message : message());
     if (error !== undefined) ctx.addIssue({ code: 'custom', message: error });
   });
 }

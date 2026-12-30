@@ -73,6 +73,7 @@ export interface SendImage {
 export function useSendImage(): UseMutationResult<void, Error, SendImage> {
   return useStep(async ({ file, onProgress, signal }: SendImage) => {
     await uploadImage(file, onProgress, signal);
+    signal.throwIfAborted();
     await checkImage(file.name);
   });
 }

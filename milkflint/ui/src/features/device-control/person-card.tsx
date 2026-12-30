@@ -2,7 +2,8 @@
 // their internet is on now and until when, their devices (online or when
 // last seen), their week, their times in words, their data today, and the
 // two things a parent does most: Pause, and Extra time while they're off.
-// Pause and Extra time open their choices in place, as large buttons.
+// Pause and Extra time open their choices in place, as large buttons (only
+// one of a card's choices is open at a time, its apps' too).
 import { pageLink } from '@/lib/router';
 import { Link } from '@tanstack/react-router';
 import {
@@ -14,11 +15,12 @@ import {
   SquarePenIcon,
   TriangleAlertIcon,
 } from 'lucide-react';
-import { type ReactElement, useEffect, useId, useRef, useState } from 'react';
+import { type ReactElement, type ReactNode, useId, useState } from 'react';
 import { Note } from '@/components/note';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { tx, useT } from '@/i18n';
 import { formatBytes } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import type { DcDevice } from './api';
@@ -33,29 +35,25 @@ import {
   stateText,
 } from './model';
 import { WeekTimeline } from './timeline';
-import type { Entry, EntryState, Span } from './view';
+import { useChoices } from './use-choices';
+import { type Entry, type EntryState, seenText, type Span } from './view';
 
-export type Choices = 'pause' | 'extra' | undefined;
-
-function ago(s: number): string {
-  if (s < 90) return 'just now';
-  if (s < 3600) return `${String(Math.round(s / 60))} min ago`;
-  if (s < 86400 * 2) return `${String(Math.round(s / 3600))} h ago`;
-  return `${String(Math.round(s / 86400))} days ago`;
-}
+export type Choices = 'pause' | 'extra';
 
 function badgeOf(st: EntryState): ReactElement {
-  if (st.partly) return <Badge variant="warning">Partly off</Badge>;
+  if (st.partly) return <Badge variant="warning">{tx('device-control', 'card.badge.partly')}</Badge>;
   switch (st.state.reason) {
     case 'paused':
-      return <Badge variant="info">Paused</Badge>;
+      return <Badge variant="info">{tx('device-control', 'card.badge.paused')}</Badge>;
     case 'always':
     case 'schedule':
-      return <Badge variant="warning">Off</Badge>;
+    case 'limit':
+    case 'session':
+      return <Badge variant="warning">{tx('device-control', 'card.badge.off')}</Badge>;
     case 'extra':
-      return <Badge variant="success">Extra time</Badge>;
+      return <Badge variant="success">{tx('device-control', 'card.badge.extra')}</Badge>;
     case 'free':
-      return <Badge variant="success">On</Badge>;
+      return <Badge variant="success">{tx('device-control', 'card.badge.on')}</Badge>;
   }
 }
 
@@ -74,6 +72,7 @@ export function PersonCard({
   usage,
   me,
   safeSearch,
+  filtering,
   extraOk,
   morning,
   busy,
@@ -83,6 +82,7 @@ export function PersonCard({
   onPause,
   onExtra,
   onResume,
+  children,
 }: {
   entry: Entry;
   st: EntryState;
@@ -96,20 +96,25 @@ export function PersonCard({
   me: string | undefined;
   /** SafeSearch in words, when it's on for them */
   safeSearch: { on: boolean; text: string } | undefined;
+  /** their own filtering in words, when they have any */
+  filtering: string | undefined;
   /** extra time can be given now (what's off is their Device control times) */
   extraOk: 'yes' | 'old' | 'no';
   /** "until tomorrow morning" in words: "07:00" */
   morning: string;
   busy: boolean;
-  open: Choices;
-  onOpen: (c: Choices) => void;
+  open: Choices | undefined;
+  onOpen: (c: Choices | undefined) => void;
   onEdit: () => void;
   onPause: (c: PauseChoice) => void;
   onExtra: (c: ExtraChoice) => void;
   onResume: () => void;
+  /** their apps and time limit (./limits-part.tsx) */
+  children?: ReactNode;
 }): ReactElement {
+  const t = useT('device-control');
+  const tc = useT('common');
   const id = useId();
-  const choices = useRef<HTMLDivElement>(null);
   const [confirmMe, setConfirmMe] = useState<PauseChoice>();
   const { day, sec } = localParts(clock.now, clock.offset);
   const s = st.state;
@@ -120,38 +125,30 @@ export function PersonCard({
   const windows = entry.own?.windows ?? [];
   const summary = entry.person === undefined ? undefined : scheduleSummary(windows, entry.own?.always === true);
 
-  // the choices take the focus, and Escape closes them, as a menu would
-  useEffect(() => {
-    if (open === undefined) return;
-    const el = choices.current;
-    el?.querySelector<HTMLButtonElement>('button')?.focus();
-    const onKey = (e: globalThis.KeyboardEvent): void => {
-      if (e.key !== 'Escape') return;
-      e.stopPropagation();
-      onOpen(undefined);
-      setConfirmMe(undefined);
-    };
-    el?.addEventListener('keydown', onKey);
-    return () => {
-      el?.removeEventListener('keydown', onKey);
-    };
-  }, [open, onOpen]);
+  const close = (): void => {
+    onOpen(undefined);
+    setConfirmMe(undefined);
+  };
+  const around = useChoices(open, close);
 
   const pauseChoices: readonly { value: PauseChoice; label: string }[] = [
-    { value: '30m', label: '30 min' },
-    { value: '1h', label: '1 hour' },
-    { value: 'morning', label: `Until ${morning}` },
-    { value: 'resume', label: 'Until I resume' },
+    { value: '30m', label: t('choice.min30') },
+    { value: '1h', label: t('choice.hour1') },
+    { value: 'morning', label: t('choice.until', { time: morning }) },
+    { value: 'resume', label: t('choice.untilResume') },
   ];
   const extraChoices: readonly { value: ExtraChoice; label: string }[] = [
-    { value: '15m', label: '15 min' },
-    { value: '30m', label: '30 min' },
-    { value: '1h', label: '1 hour' },
-    { value: 'next', label: 'Until the next block' },
+    { value: '15m', label: t('choice.min15') },
+    { value: '30m', label: t('choice.min30') },
+    { value: '1h', label: t('choice.hour1') },
+    { value: 'next', label: t('choice.untilNext') },
   ];
 
   const stateLine = st.partly
-    ? `${devices.get(st.mac ?? '')?.name ?? 'One device'}: ${stateText(s, clock).toLowerCase()}`
+    ? t('card.partly', {
+        device: devices.get(st.mac ?? '')?.name ?? t('card.oneDevice'),
+        state: stateText(s, clock, 'mid'),
+      })
     : stateText(s, clock);
 
   return (
@@ -177,7 +174,7 @@ export function PersonCard({
         </div>
       </div>
 
-      <ul className="mt-3 flex flex-wrap gap-x-3 gap-y-1 px-5 text-sm" aria-label={`Devices in ${entry.title}`}>
+      <ul className="mt-3 flex flex-wrap gap-x-3 gap-y-1 px-5 text-sm" aria-label={t('card.devices', { name: entry.title })}>
         {entry.macs.map((m) => {
           const d = devices.get(m);
           const on = d?.online === true;
@@ -190,8 +187,8 @@ export function PersonCard({
               />
               <span className="truncate">{d?.name ?? m}</span>
               <span className="text-xs text-muted-foreground">
-                {on ? 'online' : last !== undefined ? `seen ${ago(last)}` : 'offline'}
-                {m === me ? ' · this device' : ''}
+                {on ? t('device.online') : last !== undefined ? seenText(last) : t('device.offline')}
+                {m === me ? ` · ${t('device.thisDevice')}` : ''}
               </span>
             </li>
           );
@@ -199,28 +196,29 @@ export function PersonCard({
       </ul>
 
       <div className="mt-4 px-5">
-        <WeekTimeline spans={spans} today={day} nowSec={sec} label={`The week for ${entry.title}: time off is filled in`} />
+        <WeekTimeline spans={spans} today={day} nowSec={sec} label={t('card.week', { name: entry.title })} />
       </div>
 
       <div className="mt-3 flex flex-col gap-1 px-5 text-sm">
         {summary !== undefined && <p>{summary}</p>}
         {entry.older.map((r) => (
           <p key={r.section} className="text-muted-foreground">
-            {deviceRuleText(r)}
-            {entry.person !== undefined && ' (an older rule on the Firewall page)'}
+            {entry.person === undefined ? deviceRuleText(r) : t('card.olderRule', { rule: deviceRuleText(r) })}
           </p>
         ))}
         {(entry.own?.byHand.length ?? 0) > 0 && (
           <Note tone="warning" icon={<TriangleAlertIcon />}>
-            {entry.own?.byHand.length === 1 ? 'One rule was' : `${String(entry.own?.byHand.length)} rules were`} changed on the
-            Firewall page, so it’s left as it is there.{' '}
+            {entry.own?.byHand.length === 1
+              ? tx('device-control', 'personCard.oneRuleWas')
+              : tx('device-control', 'personCard.rulesWere', { value: String(entry.own?.byHand.length) })}{' '}
+            {tx('device-control', 'personCard.changedOnTheFirewallPageSoIts')}{' '}
             <Link {...pageLink('firewall')} className="link underline-offset-4">
-              Firewall
+              {tx('device-control', 'card.byHand.link')}
             </Link>
           </Note>
         )}
         <p className="text-muted-foreground">
-          {usage === undefined ? '' : `${formatBytes(usage)} today`}
+          {usage === undefined ? '' : t('card.usage', { bytes: formatBytes(usage) })}
           {usage !== undefined && safeSearch !== undefined ? ' · ' : ''}
           {safeSearch !== undefined && (
             <span className="inline-flex items-center gap-1">
@@ -228,15 +226,23 @@ export function PersonCard({
               {safeSearch.text}
             </span>
           )}
+          {filtering !== undefined && (
+            <>
+              {usage !== undefined || safeSearch !== undefined ? ' · ' : ''}
+              {filtering}
+            </>
+          )}
         </p>
       </div>
 
-      <div className="mt-4 border-t px-5 py-4">
+      {children}
+
+      <div ref={around} className="mt-4 border-t px-5 py-4">
         {open === undefined ? (
           <div className="flex flex-wrap items-center gap-2">
             {paused || extra ? (
               <Button size="lg" className="h-11 min-w-32 flex-1 sm:flex-none" disabled={busy} onClick={onResume}>
-                <PlayIcon /> {paused ? 'Resume' : 'End extra time'}
+                <PlayIcon /> {paused ? t('card.resume') : t('card.endExtra')}
               </Button>
             ) : (
               <Button
@@ -245,11 +251,12 @@ export function PersonCard({
                 disabled={busy || entry.macs.length === 0}
                 aria-expanded={false}
                 aria-controls={`${id}-choices`}
+                data-opens="pause"
                 onClick={() => {
                   onOpen('pause');
                 }}
               >
-                <PauseIcon /> Pause
+                <PauseIcon /> {t('card.pause')}
               </Button>
             )}
             {extraOk !== 'no' && st.blocked && !paused && (
@@ -260,36 +267,34 @@ export function PersonCard({
                 disabled={busy}
                 aria-expanded={false}
                 aria-controls={`${id}-choices`}
+                data-opens="extra"
                 onClick={() => {
                   onOpen('extra');
                 }}
               >
-                <ClockPlusIcon /> Extra time
+                <ClockPlusIcon /> {t('card.extra')}
               </Button>
             )}
-            <Button size="lg" variant="ghost" className="ml-auto h-11" onClick={onEdit} aria-label={`Edit ${entry.title}`}>
-              <SquarePenIcon /> Edit
+            <Button
+              size="lg"
+              variant="ghost"
+              className="ml-auto h-11"
+              onClick={onEdit}
+              aria-label={t('card.editNamed', { name: entry.title })}
+            >
+              <SquarePenIcon /> {t('card.edit')}
             </Button>
           </div>
         ) : (
-          <div
-            ref={choices}
-            id={`${id}-choices`}
-            role="group"
-            aria-labelledby={`${id}-choices-title`}
-            className="flex flex-col gap-3"
-          >
+          <div id={`${id}-choices`} role="group" aria-labelledby={`${id}-choices-title`} className="flex flex-col gap-3">
             <p id={`${id}-choices-title`} className="text-sm font-medium">
-              {open === 'pause' ? `Pause the internet for ${entry.title}` : `Extra time for ${entry.title}`}
+              {open === 'pause' ? t('card.choices.pause', { name: entry.title }) : t('card.choices.extra', { name: entry.title })}
             </p>
             {open === 'extra' && extraOk === 'old' ? (
-              <p className="text-sm text-muted-foreground">
-                What’s off now is an older rule made on the Firewall page, which extra time can’t lift. Edit it here once and
-                Device control takes it over; then extra time works.
-              </p>
+              <p className="text-sm text-muted-foreground">{t('card.extraOld')}</p>
             ) : confirmMe !== undefined ? (
-              <Note tone="warning" icon={<TriangleAlertIcon />} title="That’s the device you’re using">
-                Pausing it cuts this page off too, until the pause ends or someone resumes it from another device.
+              <Note tone="warning" icon={<TriangleAlertIcon />} title={t('card.confirmMe.title')}>
+                {t('card.confirmMe.body')}
               </Note>
             ) : null}
             <div className="grid grid-cols-2 gap-2">
@@ -310,7 +315,7 @@ export function PersonCard({
                         onPause(c.value);
                       }}
                     >
-                      {confirmMe === c.value ? `Pause anyway` : c.label}
+                      {confirmMe === c.value ? t('card.pauseAnyway') : c.label}
                     </Button>
                   ))
                 : extraOk === 'yes'
@@ -333,21 +338,15 @@ export function PersonCard({
             <div className="flex flex-wrap items-center justify-between gap-2">
               {open === 'extra' && extraOk === 'old' ? (
                 <Button variant="outline" onClick={onEdit}>
-                  Edit {entry.title} <ChevronRightIcon />
+                  {t('card.editNamed', { name: entry.title })} <ChevronRightIcon />
                 </Button>
               ) : (
                 <span className="text-xs text-muted-foreground">
-                  {open === 'pause' ? 'Open connections end too.' : 'Their times come back by themselves when it ends.'}
+                  {open === 'pause' ? t('card.pauseNote') : t('card.extraNote')}
                 </span>
               )}
-              <Button
-                variant="ghost"
-                onClick={() => {
-                  onOpen(undefined);
-                  setConfirmMe(undefined);
-                }}
-              >
-                Cancel
+              <Button variant="ghost" onClick={close}>
+                {tc('cancel')}
               </Button>
             </div>
           </div>

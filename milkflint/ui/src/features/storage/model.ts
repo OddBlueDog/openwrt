@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // USB storage as the page edits it. The two switches and the sharing
 // account's name are milkflint.storage's (the router's init follows them:
 // on is running and started at boot, off is stopped with no port open);
@@ -116,13 +117,12 @@ const RESERVED = new Set(['global', 'homes', 'printers', 'print$', 'ipc$']);
 
 /** Why a share name won't do; undefined when it's fine. Unique among `others` (any case), as Windows sees them. */
 export function shareNameError(name: string, others: readonly string[]): string | undefined {
-  if (name === '') return 'Give it a name.';
-  if (name.length > 64) return 'At most 64 characters.';
-  if (!/^[\p{L}\p{N}][\p{L}\p{N} _.-]*$/u.test(name))
-    return 'Letters, digits, spaces, dots, dashes and underscores only, starting with a letter or digit.';
-  if (/[ .]$/.test(name)) return 'It can’t end in a space or a dot.';
-  if (RESERVED.has(name.toLowerCase())) return 'That name is kept for Samba itself.';
-  if (others.some((o) => o.toLowerCase() === name.toLowerCase())) return 'Another shared folder has that name.';
+  if (name === '') return tx('storage', 'model.giveItAName');
+  if (name.length > 64) return tx('storage', 'model.atMost64Characters');
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} _.-]*$/u.test(name)) return tx('storage', 'model.lettersDigitsSpacesDotsDashesAndUnderscores');
+  if (/[ .]$/.test(name)) return tx('storage', 'model.itCantEndInASpaceOr');
+  if (RESERVED.has(name.toLowerCase())) return tx('storage', 'model.thatNameIsKeptForSambaItself');
+  if (others.some((o) => o.toLowerCase() === name.toLowerCase())) return tx('storage', 'model.anotherSharedFolderHasThatName');
   return undefined;
 }
 
@@ -197,29 +197,29 @@ export function storageFormSchema({
       ctx.addIssue({
         code: 'custom',
         path: ['account'],
-        message: 'Lower-case letters, digits, - and _, up to 32, starting with a letter.',
+        message: tx('storage', 'model.lowerCaseLettersDigitsAndUpTo'),
       });
     if (needsPassword(f, { passwordSet, savedAccount }) || f.password !== '') {
       const why = passwordError(f.password);
       if (why !== undefined) ctx.addIssue({ code: 'custom', path: ['password'], message: why });
     }
     if (f.media && f.mediaScope === 'chosen' && f.mediaDirs.length === 0)
-      ctx.addIssue({ code: 'custom', path: ['mediaDirs'], message: 'Choose a folder, or serve all the drives.' });
+      ctx.addIssue({ code: 'custom', path: ['mediaDirs'], message: tx('storage', 'model.chooseAFolderOrServeAllThe') });
     if (f.mediaScope === 'chosen')
       f.mediaDirs.forEach((d, i) => {
         if (!folderPathOk(mediaPath(d)))
-          ctx.addIssue({ code: 'custom', path: ['mediaDirs', i], message: 'Choose a folder on a drive.' });
+          ctx.addIssue({ code: 'custom', path: ['mediaDirs', i], message: tx('storage', 'model.chooseAFolderOnADrive') });
       });
   });
 }
 
 /** Why a sharing password won't do; undefined when it's fine. */
 export function passwordError(p: string): string | undefined {
-  if (p.length < 8) return 'At least 8 characters.';
-  if (p.length > 128) return 'At most 128 characters.';
+  if (p.length < 8) return tx('storage', 'model.atLeast8Characters');
+  if (p.length > 128) return tx('storage', 'model.atMost128Characters');
   // Samba reads it in a line of 256 bytes, its end too
-  if (new TextEncoder().encode(p).length > 254) return 'Too long: use fewer characters with accents or other scripts.';
-  if (/\p{Cc}/u.test(p)) return 'No control characters.';
+  if (new TextEncoder().encode(p).length > 254) return tx('storage', 'model.tooLongUseFewerCharactersWithAccents');
+  if (/\p{Cc}/u.test(p)) return tx('storage', 'model.noControlCharacters');
   return undefined;
 }
 
@@ -237,7 +237,7 @@ export function sharingBlocked(
   { passwordSet, savedSharing }: { passwordSet: boolean | undefined; savedSharing: boolean },
 ): string | undefined {
   return f.sharing && !savedSharing && passwordSet === undefined
-    ? 'Waiting for the router to say whether the account has a password: try again in a moment.'
+    ? tx('storage', 'model.waitingForTheRouterToSayWhether')
     : undefined;
 }
 
@@ -390,7 +390,8 @@ const FORMATS: Readonly<Record<string, string>> = {
 };
 
 /** A format's usual name (FAT32 for vfat). */
-export const formatName = (fs: string | null): string => (fs === null ? 'Unknown format' : (FORMATS[fs] ?? fs));
+export const formatName = (fs: string | null): string =>
+  fs === null ? tx('storage', 'model.unknownFormat') : (FORMATS[fs] ?? fs);
 
 // ---- A share's sheet ----
 
@@ -403,10 +404,10 @@ export function shareFormSchema(others: readonly string[]): z.ZodType<Share, Sha
       ctx.addIssue({
         code: 'custom',
         path: ['path'],
-        message: 'File sharing can’t use a folder whose name has % or \\ in it, or ends in a space: rename it on a computer.',
+        message: tx('storage', 'model.fileSharingCantUseAFolderWhose'),
       });
     else if (!folderPathOk(f.path))
-      ctx.addIssue({ code: 'custom', path: ['path'], message: 'Choose a drive, or a folder on one.' });
+      ctx.addIssue({ code: 'custom', path: ['path'], message: tx('storage', 'model.chooseADriveOrAFolderOn') });
   });
 }
 

@@ -1,12 +1,10 @@
 import { GlobeIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 import { internetQueries } from './queries';
 
 export const feature = {
   id: 'internet',
-  title: 'Internet',
-  description: 'How the router connects to your provider, and which DNS it uses.',
   icon: GlobeIcon,
   order: 30,
   routerOnly: true,
@@ -15,6 +13,6 @@ export const feature = {
     (m) => m.InternetPage,
   ),
   prefetch: (client) => {
-    client.query(internetQueries.settings()).catch(() => undefined);
+    client.query(internetQueries.data()).catch(() => undefined);
   },
-} satisfies Feature;
+} satisfies FeatureDef;

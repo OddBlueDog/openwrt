@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The page's opening answer: what runs now and, once an image is here, what
 // it would run instead.
 import { ArrowDownIcon, ArrowRightIcon } from 'lucide-react';
@@ -50,11 +51,11 @@ const line = (...parts: (string | null | undefined)[]): string => {
 function DirectionBadge({ image }: { image: Image }): ReactElement | null {
   switch (image.direction) {
     case 'newer':
-      return <Badge variant="success">Newer</Badge>;
+      return <Badge variant="success">{tx('upgrade', 'choose.newer')}</Badge>;
     case 'older':
-      return <Badge variant="warning">Older</Badge>;
+      return <Badge variant="warning">{tx('upgrade', 'strip.older')}</Badge>;
     case 'same':
-      return <Badge variant="secondary">Same version</Badge>;
+      return <Badge variant="secondary">{tx('upgrade', 'strip.sameVersion')}</Badge>;
     case 'unknown':
       return null;
   }
@@ -66,7 +67,14 @@ export interface Coming {
   what: string;
 }
 
-const NOT_CHOSEN: Coming = { how: 'Not chosen yet', what: 'Choose it below.' };
+const NOT_CHOSEN: Coming = {
+  get how(): string {
+    return tx('upgrade', 'strip.notChosenYet');
+  },
+  get what(): string {
+    return tx('upgrade', 'strip.chooseItBelow');
+  },
+};
 
 export function FirmwareStrip({
   board,
@@ -84,8 +92,8 @@ export function FirmwareStrip({
   return (
     <Card className="gap-0 overflow-hidden py-0">
       <dl className="flex flex-col md:flex-row">
-        <Side label="Running now" name={shortName(now) ?? board?.release?.description ?? '—'}>
-          {line(kernel === undefined ? undefined : `Kernel ${kernel}`, now?.revision, board?.model)}
+        <Side label={tx('upgrade', 'cell.running')} name={shortName(now) ?? board?.release?.description ?? '—'}>
+          {line(kernel === undefined ? undefined : tx('upgrade', 'strip.kernel', { kernel }), now?.revision, board?.model)}
         </Side>
         <div aria-hidden className="relative h-px bg-border md:h-auto md:w-px">
           <span className="absolute top-1/2 left-1/2 flex size-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border bg-card text-muted-foreground max-md:left-10">
@@ -94,25 +102,29 @@ export function FirmwareStrip({
           </span>
         </div>
         {image === null || image === undefined ? (
-          <Side second label="New firmware" name={<span className="font-normal text-muted-foreground">{coming.how}</span>}>
+          <Side
+            second
+            label={tx('upgrade', 'strip.newFirmware')}
+            name={<span className="font-normal text-muted-foreground">{coming.how}</span>}
+          >
             <span className="break-all">{coming.what}</span>
           </Side>
         ) : (
           <Side
             key={image.sha256}
             second
-            label="New firmware"
-            name={shortName(next) ?? 'Unknown firmware'}
+            label={tx('upgrade', 'strip.newFirmware')}
+            name={shortName(next) ?? tx('upgrade', 'strip.unknownFirmware')}
             badge={<DirectionBadge image={image} />}
           >
             {next === undefined
-              ? 'The router couldn’t look into this image.'
+              ? tx('upgrade', 'strip.theRouterCouldntLookIntoThisImage')
               : line(
                   next.kernel === null
                     ? undefined
                     : next.kernel === kernel
-                      ? `Same kernel, ${next.kernel}`
-                      : `Kernel ${next.kernel}`,
+                      ? tx('upgrade', 'strip.sameKernel', { kernel: next.kernel })
+                      : tx('upgrade', 'strip.kernel', { kernel: next.kernel }),
                   next.revision,
                 )}
           </Side>

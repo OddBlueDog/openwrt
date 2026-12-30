@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { macVendor, useMacVendors } from '@/lib/mac-vendor';
+import { T } from '@/i18n/react';
 import { PlusIcon, SearchIcon, XIcon } from 'lucide-react';
 import { type ReactElement, useId, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -21,10 +24,11 @@ export function PriorityDevicePicker({ devices, selected, onSelect, input, onInp
   const box = useRef<HTMLTextAreaElement>(null);
   const [search, setSearch] = useState('');
   const [attempted, setAttempted] = useState(false);
-  const shown = devices.filter((d) => matchesDevice(d, search));
+  const vendors = useMacVendors();
+  const shown = devices.filter((d) => matchesDevice(d, search, macVendor(d.mac, vendors)));
   const batch =
     individual && input.includes('/')
-      ? { add: [], error: 'Use an individual IP or MAC address.' }
+      ? { add: [], error: tx('priorities', 'priorityDevicePicker.useAnIndividualIPOrMACAddress') }
       : parseDeviceInput(input, selected);
   const remove = (address: string): void => {
     onSelect(selected.filter((x) => x !== address));
@@ -44,13 +48,13 @@ export function PriorityDevicePicker({ devices, selected, onSelect, input, onInp
     <div className="grid min-w-0 gap-3">
       {devices.length > 0 && (
         <fieldset className="grid min-w-0 gap-2">
-          <legend className="mb-1 font-medium">Known devices</legend>
+          <legend className="mb-1 font-medium">{tx('priorities', 'priorityDevicePicker.knownDevices')}</legend>
           <div className="relative">
             <SearchIcon aria-hidden className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
             <Input
               type="search"
-              aria-label="Search known devices"
-              placeholder="Search by name, IP or MAC"
+              aria-label={tx('priorities', 'priorityDevicePicker.searchKnownDevices')}
+              placeholder={tx('priorities', 'priorityDevicePicker.searchByNameIPOrMAC')}
               value={search}
               className="pl-9"
               onChange={(event) => {
@@ -60,10 +64,13 @@ export function PriorityDevicePicker({ devices, selected, onSelect, input, onInp
           </div>
           <div className="max-h-54 divide-y overflow-y-auto rounded-lg border bg-card">
             {shown.length === 0 && (
-              <p className="px-3 py-2 text-muted-foreground">No devices match. You can add an address below.</p>
+              <p className="px-3 py-2 text-muted-foreground">
+                {tx('priorities', 'priorityDevicePicker.noDevicesMatchYouCanAddAn')}
+              </p>
             )}
             {shown.map((d) => {
               const checked = selected.includes(d.mac);
+              const vendor = macVendor(d.mac, vendors);
               return (
                 <label
                   key={d.mac}
@@ -85,18 +92,23 @@ export function PriorityDevicePicker({ devices, selected, onSelect, input, onInp
                     <span className="block font-medium wrap-anywhere">{deviceLabel(d.name)}</span>
                     <span className="block text-xs wrap-anywhere text-muted-foreground">
                       {d.ips[0]} · {d.mac}
+                      {vendor !== undefined && ` · ${vendor}`}
                     </span>
                   </span>
                 </label>
               );
             })}
           </div>
-          <p className="text-xs text-muted-foreground">Selecting a device uses its MAC address, even if its IP changes.</p>
+          <p className="text-xs text-muted-foreground">
+            {tx('priorities', 'priorityDevicePicker.selectingADeviceUsesItsMACAddress')}
+          </p>
         </fieldset>
       )}
       <div className="grid min-w-0 gap-1.5">
         <label className="font-medium" htmlFor={id}>
-          {individual ? 'Add by IP or MAC address' : 'Add by IP, MAC or subnet'}
+          {individual
+            ? tx('priorities', 'priorityDevicePicker.addByIPOrMACAddress')
+            : tx('priorities', 'priorityDevicePicker.addByIPMACOrSubnet')}
         </label>
         <div className="flex items-start gap-2">
           <Textarea
@@ -108,7 +120,7 @@ export function PriorityDevicePicker({ devices, selected, onSelect, input, onInp
             className="min-h-9 min-w-0 flex-1 py-1.5"
             aria-invalid={invalid}
             aria-describedby={id + '-help' + (invalid ? ' ' + id + '-error' : '')}
-            placeholder={individual ? '192.168.1.51' : '192.168.1.51 or 192.168.2.0/24'}
+            placeholder={individual ? '192.168.1.51' : tx('priorities', 'priorityDevicePicker.192168151Or192168')}
             onChange={(event) => {
               onInput(event.target.value);
               setAttempted(false);
@@ -122,11 +134,11 @@ export function PriorityDevicePicker({ devices, selected, onSelect, input, onInp
           />
           <Button type="button" variant="outline" disabled={input.trim() === ''} onClick={add}>
             <PlusIcon aria-hidden />
-            Add
+            {tx('priorities', 'presetDialog.add')}
           </Button>
         </div>
         <p id={id + '-help'} className="text-xs text-muted-foreground">
-          Press Enter or Add. Separate entries with commas or new lines.
+          {tx('priorities', 'priorityDevicePicker.pressEnterOrAddSeparateEntriesWith')}
         </p>
         {invalid && (
           <p id={id + '-error'} role="alert" className="text-xs wrap-anywhere text-destructive">
@@ -137,7 +149,7 @@ export function PriorityDevicePicker({ devices, selected, onSelect, input, onInp
       {selected.length > 0 && (
         <div className="grid min-w-0 gap-1.5">
           <p className="font-medium" aria-live="polite">
-            Selected ({selected.length})
+            <T ns="priorities" k="priorityDevicePicker.selected" values={{ length: selected.length }} />
           </p>
           <ul className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
             {selected.map((address) => {
@@ -148,7 +160,7 @@ export function PriorityDevicePicker({ devices, selected, onSelect, input, onInp
                 <li key={address} className="max-w-full">
                   <button
                     type="button"
-                    aria-label={'Remove ' + label}
+                    aria-label={tx('priorities', 'priorityDevicePicker.remove') + label}
                     title={address}
                     onClick={() => {
                       remove(address);

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // 802.11s wireless mesh model: OpenWrt's mesh11sd (/etc/config/mesh11sd) plus
 // UI role intent in /etc/config/milkflint. Off by default (enabled='0',
 // auto_config='0') so nothing runs in the background until opted in.
@@ -44,11 +45,17 @@ export interface MeshStatus {
 }
 
 const ENC_LABELS: Record<GateEncryption, string> = {
-  '2': 'WPA2/WPA3 mixed',
+  get '2'(): string {
+    return tx('mesh', 'model.wPA2WPA3Mixed');
+  },
   '1': 'WPA3 SAE',
   '3': 'WPA2 PSK',
-  '4': 'OWE (encrypted open)',
-  '0': 'Open / OWE transition',
+  get '4'(): string {
+    return tx('mesh', 'model.oWEEncryptedOpen');
+  },
+  get '0'(): string {
+    return tx('mesh', 'model.openOWETransition');
+  },
 };
 
 const BAND_LABELS: Record<MeshBand, string> = {
@@ -66,13 +73,25 @@ export function bandLabel(v: MeshBand): string {
 }
 
 const NODE_TYPE_LABELS: Readonly<Record<string, string>> = {
-  MRP: 'Portal',
-  MPE: 'Peer',
-  MBP: 'Bridge portal',
+  get MRP(): string {
+    return tx('mesh', 'model.portal');
+  },
+  get MPE(): string {
+    return tx('mesh', 'model.peer');
+  },
+  get MBP(): string {
+    return tx('mesh', 'model.bridgePortal');
+  },
   CPE: 'CPE',
-  TPE: 'Tunnel peer',
-  portal: 'Portal',
-  peer: 'Peer',
+  get TPE(): string {
+    return tx('mesh', 'model.tunnelPeer');
+  },
+  get portal(): string {
+    return tx('mesh', 'model.portal');
+  },
+  get peer(): string {
+    return tx('mesh', 'model.peer');
+  },
 };
 
 /** Human-readable label for mesh11sd v7's setup.node_type code (hides N/A). */
@@ -148,26 +167,26 @@ export const meshFormSchema = z
       ctx.addIssue({ code: 'custom', path: [path], message });
     };
     const id = f.autoMeshId.trim();
-    if (id === '') issue('autoMeshId', 'Enter a shared Mesh ID.');
-    else if (id.length > 32) issue('autoMeshId', 'Keep the Mesh ID to 32 characters or fewer.');
+    if (id === '') issue('autoMeshId', tx('mesh', 'model.enterASharedMeshID'));
+    else if (id.length > 32) issue('autoMeshId', tx('mesh', 'model.keepTheMeshIDTo32Characters'));
 
     // mesh11sd makes up a key of its own from the Mesh ID when none is set:
     // a mesh that's on gets one of the user's
     const mkey = f.autoMeshKey.trim();
-    if (f.enabled && mkey === '') issue('autoMeshKey', 'Enter a mesh key (8 or more characters), the same on every node.');
-    else if (mkey !== '' && mkey.length < 8) issue('autoMeshKey', 'Use at least 8 characters.');
+    if (f.enabled && mkey === '') issue('autoMeshKey', tx('mesh', 'model.enterAMeshKey8OrMore'));
+    else if (mkey !== '' && mkey.length < 8) issue('autoMeshKey', tx('mesh', 'model.useAtLeast8Characters'));
 
     const maxSsid = f.ssidSuffix ? 22 : 30;
     const ssid = f.gateSsid.replace(/\s+/g, '');
     if (ssid.length > maxSsid) {
-      issue('gateSsid', `Keep the gate SSID to ${String(maxSsid)} characters or fewer.`);
+      issue('gateSsid', tx('mesh', 'model.keepTheGateSSIDToCharactersOr', { maxSsid: String(maxSsid) }));
     }
 
     if (gateNeedsKey(f.gateEncryption)) {
       const gkey = f.gateKey.trim();
-      if (f.enabled || f.autoConfig || gkey !== '') {
-        if (gkey === '') issue('gateKey', 'Enter a password for this gate encryption mode.');
-        else if (gkey.length < 8 || gkey.length > 63) issue('gateKey', 'Use between 8 and 63 characters.');
+      if (f.enabled || gkey !== '') {
+        if (gkey === '') issue('gateKey', tx('mesh', 'model.enterAPasswordForThisGateEncryption'));
+        else if (gkey.length < 8 || gkey.length > 63) issue('gateKey', tx('mesh', 'model.useBetween8And63Characters'));
       }
     }
   });
@@ -325,7 +344,7 @@ export function firstBootScript(form: MeshForm): string {
 
 export function gateSummary(form: MeshForm): string {
   const ssid = form.gateSsid.replace(/\s+/g, '');
-  const parts = [ssid !== '' ? ssid : 'Default SSID', encryptionLabel(form.gateEncryption)];
-  if (form.ssidSuffix) parts.push('MAC suffix');
+  const parts = [ssid !== '' ? ssid : tx('mesh', 'model.defaultSSID'), encryptionLabel(form.gateEncryption)];
+  if (form.ssidSuffix) parts.push(tx('mesh', 'model.mACSuffix'));
   return parts.join(' · ');
 }

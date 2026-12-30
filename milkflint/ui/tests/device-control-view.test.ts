@@ -39,6 +39,9 @@ const form: PersonForm = {
   windows: [preset('school-nights')],
   always: false,
   safeSearch: false,
+  filtering: 'everyone',
+  lists: [],
+  youtube: 'off',
   guest: false,
 };
 
@@ -89,10 +92,43 @@ test('the Firewall page’s answer counts the devices any rule keeps off the int
   assert.ok(firewallSummary(parseFirewall(h.firewall, h.milkflint), 0).rules.page >= 3);
 });
 
+test('a skipped firewall rule or a rule for a different address set cannot put a device offline', () => {
+  const count = (opts: Record<string, string | string[]>, zone = {}) => {
+    const cfg = parseFirewall([
+      section('zone', 'online', { name: 'isp', network: ['wan'], ...zone }),
+      section('zone', 'former_isp', { name: 'isp', network: ['wan'], enabled: 'off' }),
+      section('zone', 'old', { name: 'retired', enabled: 'no' }),
+      section('rule', 'tv', { src: '*', dest: 'isp', src_mac: TV, proto: 'all', target: 'DROP', ...opts }),
+    ]);
+    return firewallSummary(cfg).rules.blocks;
+  };
+  assert.equal(count({}), 1);
+  assert.equal(count({ ipset: '!devctl_extra' }), 1);
+  assert.equal(count({ enabled: 'off' }), 0);
+  assert.equal(count({}, { network: ['net1'] }), 0);
+  assert.equal(count({}, { enabled: 'false' }), 0);
+  assert.equal(count({}, { masq: 'wrong' }), 0);
+  assert.equal(count({ src: 'retired' }), 0);
+  assert.equal(count({ src: 'missing' }), 0);
+  assert.equal(count({ ipset: 'streaming_sites' }), 0);
+  assert.equal(count({ ipset: ['!devctl_extra'] }), 0);
+});
+
 test('cards: one per person, and one for a device only an older rule covers', () => {
   const h = household();
   const cfg = parseFirewall(h.firewall, h.milkflint);
-  const people = [{ id: SAM, name: 'Sam', devices: [IPAD], safeSearch: false, guest: false }];
+  const people = [
+    {
+      id: SAM,
+      name: 'Sam',
+      devices: [IPAD],
+      safeSearch: false,
+      filtering: 'everyone' as const,
+      lists: [],
+      youtube: 'off' as const,
+      guest: false,
+    },
+  ];
   const names = new Map([[TV, 'Living room TV']]);
   const list = entries(cfg, h.firewall, people, (m) => names.get(m));
   assert.deepEqual(

@@ -2,13 +2,21 @@
 // the checks on the ports and addresses, what each switch opens for both
 // servers (WireGuard's and OpenVPN's), the guest and VLAN networks, OpenVPN's
 // devices and a server written in LuCI, and off against Remove.
+import { awgLines, newAwg, readAwg, validAwg } from '../src/lib/api/amneziawg.ts';
+import { fitsQr, qrModules } from '../src/lib/qr.ts';
+import { parseConf } from '../src/lib/api/wireguard.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  activeDdnsHosts,
   confFileName,
   describe,
   drift,
+  endpointChoices,
+  endpointHost,
+  endpointNotices,
   freeAddress,
+  isFixedAddress,
   isTcpProto,
   managedPush,
   moveOvpnTo,
@@ -168,6 +176,24 @@ test('its UDP port can’t be one in use, or one a port forward sends on', () =>
   for (const spec of ['51821', '51000-51819', '80 443', '']) {
     assert.equal(error({}, { forwards: [{ name: 'Game', port: spec }] }), undefined, spec);
   }
+});
+
+test('an inactive server does not need a free port to save or to turn off', () => {
+  const busy = { portsInUse: { udp: [51820], tcp: [443] }, exists: true, ovpnExists: true };
+  const saved = both({ ovpnTcp: true, ovpnPort: '443' });
+  const d = data(saved, busy);
+  const off = { ...saved, enabled: false, ovpnEnabled: false };
+  assert.deepEqual(validate(off, d), {});
+  assert.match(validate({ ...off, enabled: true }, d)['port'] ?? '', /already uses/);
+  assert.match(validate({ ...off, ovpnEnabled: true }, d)['ovpnPort'] ?? '', /web interface/);
+  // A forward also matters only to a server which will listen.
+  const forwarded = data(saved, { forwards: [{ name: 'Other router', port: '51820' }] });
+  const openvpn = { ...saved, enabled: false };
+  assert.deepEqual(validate(openvpn, forwarded), {});
+  assert.match(validate(saved, forwarded)['port'] ?? '', /Other router/);
+  // Keep invalid port numbers out of the saved configuration even while off.
+  assert.notEqual(validate({ ...off, port: '65536' }, d)['port'], undefined);
+  assert.notEqual(validate({ ...off, ovpnPort: '0' }, d)['ovpnPort'], undefined);
 });
 
 test('the router’s address: private, not an end of its network, not on another network', () => {
@@ -506,6 +532,8 @@ test('OpenVPN’s port: free for its protocol, not WireGuard’s, not the router
   assert.equal(error({}), undefined);
   for (const ovpnPort of ['0', '65536', 'x']) assert.notEqual(error({ ovpnPort }), undefined, ovpnPort);
   assert.match(error({ ovpnPort: '51820' }) ?? '', /WireGuard/);
+  assert.match(error({ ovpnPort: '051820' }) ?? '', /WireGuard/);
+  assert.match(error({ port: '01194' }) ?? '', /WireGuard/);
   // over TCP the same number is another port; and with WireGuard off nothing clashes
   assert.equal(error({ ovpnPort: '51820', ovpnTcp: true }), undefined);
   assert.equal(error({ ovpnPort: '51820', enabled: false }), undefined);
@@ -837,4 +865,163 @@ test('the OpenVPN server’s address and its devices’ addresses: leading zeros
     'Write it without leading zeros: 10.43.9.2.',
   );
   assert.equal(errors({ ovpnDevices: [device({ ip: '10.43.9.2' })] })['ovpn-ovpn_in_0a1b2c3d-ip'], undefined);
+});
+
+test('DDNS endpoint picker deduplicates dual-stack hostnames, omits paused ones, and computes Multi-WAN notices', () => {
+  const ddns = [
+    {
+      section: 'home_v4',
+      hostname: 'home.example.com',
+      enabled: true,
+      ipVersion: 'ipv4' as const,
+      ipSource: 'network' as const,
+      interfaceName: 'mfwan_lan1',
+    },
+    {
+      section: 'home_v6',
+      hostname: 'HOME.example.com',
+      enabled: true,
+      ipVersion: 'ipv6' as const,
+      ipSource: 'network' as const,
+      interfaceName: 'wan6',
+    },
+    {
+      section: 'backup_v4',
+      hostname: 'backup.example.com',
+      enabled: false,
+      ipVersion: 'ipv4' as const,
+      ipSource: 'web' as const,
+      interfaceName: 'wan',
+    },
+    {
+      section: 'web_v4',
+      hostname: 'auto.example.com',
+      enabled: true,
+      ipVersion: 'ipv4' as const,
+      ipSource: 'web' as const,
+      interfaceName: 'mfwan_lan1',
+    },
+  ];
+  const dFailover = data(form(), {
+    wan: { ipv4: '203.0.113.10', ipv6: undefined, gateway: '203.0.113.1', proto: 'static' },
+    multiWan: { enabled: true, strategy: 'backup', ipv4Shared: false, ipv4Links: ['mfwan_lan1', 'wan'], ipv6Links: [] },
+    ddns,
+  });
+
+  // Static primary under Multi-WAN failover is NOT treated as fixed (failover switches IP)
+  assert.equal(isFixedAddress(dFailover), false);
+  assert.equal(
+    isFixedAddress(data(form(), { wan: { ipv4: '203.0.113.10', ipv6: undefined, gateway: undefined, proto: 'static' } })),
+    true,
+  );
+
+  // Deduplicated enabled choices preserve first casing and merge IPv4+IPv6
+  assert.deepEqual(endpointChoices(dFailover), [
+    { hostname: 'home.example.com', families: ['ipv4', 'ipv6'] },
+    { hostname: 'auto.example.com', families: ['ipv4'] },
+  ]);
+  assert.deepEqual(activeDdnsHosts(dFailover), ['home.example.com', 'auto.example.com']);
+
+  // Paused DDNS hostname stays preserved and emits a 'paused' notice
+  const pausedNotices = endpointNotices({ endpoint: 'backup.example.com' }, dFailover);
+  assert.equal(pausedNotices.length, 1);
+  assert.equal(pausedNotices[0]?.kind, 'paused');
+
+  // Pinned IPv4 DDNS under Multi-WAN failover emits a 'pinned' notice naming LAN 1
+  const pinnedNotices = endpointNotices({ endpoint: 'home.example.com' }, dFailover);
+  assert.equal(pinnedNotices.length, 1);
+  assert.equal(pinnedNotices[0]?.kind, 'pinned');
+  assert.match(pinnedNotices[0].message, /LAN 1/);
+
+  // Web-follow DDNS under failover has no warning
+  assert.deepEqual(endpointNotices({ endpoint: 'auto.example.com' }, dFailover), []);
+
+  // Web-follow DDNS under Multi-WAN balance emits a 'balance' notice
+  const dBalance = data(form(), {
+    multiWan: { enabled: true, strategy: 'balance', ipv4Shared: true, ipv4Links: ['mfwan_lan1', 'wan'], ipv6Links: [] },
+    ddns,
+  });
+  assert.equal(endpointNotices({ endpoint: 'auto.example.com' }, dBalance)[0]?.kind, 'balance');
+
+  // Custom / deleted hostname emits no warning and stays intact in WireGuard and OpenVPN configs
+  assert.deepEqual(endpointNotices({ endpoint: 'deleted.example.com' }, dFailover), []);
+  const customForm = both({ endpoint: 'deleted.example.com' });
+  assert.equal(endpointHost(customForm, dFailover), 'deleted.example.com');
+  assert.equal(peerConfig(peer(), customForm, dFailover, true)?.includes('Endpoint = deleted.example.com:51820'), true);
+  assert.equal(ovpnTarget(device(), customForm, dFailover)?.host, 'deleted.example.com');
+});
+
+test('IPv6 literal endpoint brackets WireGuard config and stays unbracketed for OpenVPN', () => {
+  const v6Form = both({ endpoint: '2001:db8::42' });
+  const d = data(v6Form);
+  const wg = peerConfig(peer(), v6Form, d, true);
+  assert.equal(wg?.includes('Endpoint = [2001:db8::42]:51820'), true);
+  const target = ovpnTarget(device(), v6Form, d);
+  assert.equal(target?.host, '2001:db8::42');
+  const pem = '-----BEGIN X-----\nAA==\n-----END X-----';
+  const ovpn = deviceConfig({
+    files: { ca: pem, cert: pem, key: pem, tlsCryptV2: pem, serverCn: 'milkflint-ovpn_in' },
+    host: target.host,
+    port: target.port,
+    tcp: false,
+    everything: true,
+    name: 'Laptop',
+  });
+  assert.ok(ovpn.includes('remote 2001:db8::42 1194'));
+});
+test('AmneziaWG reuses the existing keys, device routes and server port, including guest and VLAN access', () => {
+  const plain = both({ endpoint: 'home.example.org', networks: ['guest', 'net1'], between: true });
+  const options = { exists: true, ovpnExists: true, amneziawg: true, extras: EXTRAS, dnsIntercept: true };
+  const d = data(plain, { ...options, present: onRouter(plain, options) });
+  const secure = { ...plain, awg: newAwg() };
+  assert.deepEqual(validate(secure, d), {});
+  const diff = toChanges(secure, d);
+  assert.equal(diff.length, 1);
+  assert.ok(diff[0]?.op === 'set');
+  assert.equal(diff[0].section, 'wg_in');
+  assert.equal(diff[0].values['proto'], 'amneziawg');
+  const present = onRouter(secure, options);
+  assert.deepEqual(applied(d.present, diff), present);
+  assert.deepEqual(readAwg(present.network.find((s) => s['.name'] === 'wg_in')), secure.awg);
+  const loaded = data(secure, { ...options, present });
+  assert.deepEqual(drift(loaded), []);
+  assert.deepEqual(applied(present, toChanges(plain, loaded)), d.present);
+  assert.match(summary(plain, secure, d).join(' '), /AmneziaWG/);
+  for (const all of [true, false]) {
+    const text = peerConfig(peer(), secure, loaded, all);
+    assert.ok(text !== undefined);
+    assert.equal(fitsQr(text), true);
+    assert.ok(qrModules(text));
+    assert.ok(text.includes(awgLines(secure.awg).join('\n')));
+    const parsed = parseConf(text);
+    assert.ok(!('error' in parsed));
+    assert.deepEqual(parsed.awg, secure.awg);
+    assert.equal(parsed.peer.endpointHost, 'home.example.org');
+    assert.equal(parsed.peer.endpointPort, plain.port);
+    const plainText = peerConfig(peer(), plain, d, all);
+    assert.equal(text.replace(awgLines(secure.awg).join('\n') + '\n', ''), plainText);
+  }
+});
+
+test('only supported firmware can enable AmneziaWG, and malformed settings never make a plain QR code', () => {
+  const plain = form({ endpoint: 'home.example.org' });
+  const bad = { ...plain, awg: { H1: '40' } };
+  assert.match(validate({ ...plain, awg: newAwg() }, data())['awg'] ?? '', /firmware/);
+  assert.match(validate(bad, data(plain, { amneziawg: true }))['awg'] ?? '', /invalid/);
+  assert.equal(peerConfig(peer(), bad, data(), true), undefined);
+  assert.deepEqual(validate({ ...bad, enabled: false }, data()), {});
+  for (let i = 0; i < 64; i++) assert.equal(validAwg(newAwg()), true);
+});
+test('the QR limit follows the encoded byte count and only the code is omitted for an oversized file', () => {
+  const maximum = 'é'.repeat(333);
+  assert.equal(fitsQr(maximum), true);
+  assert.ok(qrModules(maximum));
+  assert.equal(fitsQr(maximum + 'a'), false);
+  assert.equal(qrModules(maximum + 'a'), undefined);
+  const f = form({ endpoint: 'host.example.org', awg: { ...newAwg(), I1: '<b 0x' + 'ab'.repeat(250) + '>' } });
+  const profile = peerConfig(peer(), f, data(), true);
+  assert.ok(profile !== undefined);
+  assert.equal(fitsQr(profile), false);
+  assert.ok(profile.includes('I1 = <b 0x'));
+  assert.ok(!('error' in parseConf(profile)));
 });

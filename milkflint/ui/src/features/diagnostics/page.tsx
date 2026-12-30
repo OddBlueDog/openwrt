@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Network -> Diagnostics: LuCI's Network -> Diagnostics tools (Ping, Traceroute,
 // DNS lookup and ARP scan / Neighbours), built with live router context,
 // structured parsed results alongside raw command output, and URL-synced tabs
@@ -13,7 +15,7 @@ import { Answer, AnswerCell } from '@/components/page-kit';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { TabPanel, Tabs } from '@/components/ui/tabs';
-import { ipv4, wanInterfaces, wanIpv6 } from '@/lib/api/network';
+import { ipv4, wanIpv6 } from '@/lib/api/network';
 import { pageLink, tabFrom, tabLink, useSubPath } from '@/lib/router';
 import { localScanDevices, quickTargets, sourceDevices } from './model';
 import { NeighboursPanel } from './neighbours-panel';
@@ -22,16 +24,36 @@ import { PingPanel } from './ping-panel';
 import { diagnosticsQueries } from './queries';
 import { TraceroutePanel } from './traceroute-panel';
 
-const TITLE = 'Diagnostics';
-const DESCRIPTION = 'Test reachability, trace routes, look up DNS records and inspect local neighbours from the router.';
+const titleText = (): string => tx('diagnostics', 'page.diagnostics');
+const descriptionText = (): string => tx('diagnostics', 'page.testReachabilityTraceRoutesLookUpDNS');
 
 type Tab = 'ping' | 'traceroute' | 'nslookup' | 'neighbours';
 
 const TABS: readonly { id: Tab; label: string }[] = [
-  { id: 'ping', label: 'Ping' },
-  { id: 'traceroute', label: 'Traceroute' },
-  { id: 'nslookup', label: 'DNS lookup' },
-  { id: 'neighbours', label: 'Neighbours & ARP' },
+  {
+    id: 'ping',
+    get label(): string {
+      return tx('diagnostics', 'page.ping');
+    },
+  },
+  {
+    id: 'traceroute',
+    get label(): string {
+      return tx('diagnostics', 'page.traceroute');
+    },
+  },
+  {
+    id: 'nslookup',
+    get label(): string {
+      return tx('diagnostics', 'nslookupPanel.dNSLookup');
+    },
+  },
+  {
+    id: 'neighbours',
+    get label(): string {
+      return tx('diagnostics', 'page.neighboursARP');
+    },
+  },
 ];
 
 function DiagnosticsBody(): ReactElement {
@@ -39,35 +61,35 @@ function DiagnosticsBody(): ReactElement {
   const tab = tabFrom(useSubPath(), TABS, 'ping');
   const { data: ctx } = useSuspenseQuery(diagnosticsQueries.context());
 
-  const wan = useMemo(() => ctx.interfaces.find((i) => i.interface === 'wan'), [ctx.interfaces]);
+  const wan = ctx.uplinks.primaryV4?.iface;
   const wanV4 = ipv4(wan);
-  const wanGw = wan?.route?.find((r) => r.target === '0.0.0.0' && r.mask === 0)?.nexthop;
-  const v6 = useMemo(() => wanIpv6(wanInterfaces(ctx.interfaces)), [ctx.interfaces]);
+  const wanGw = ctx.uplinks.primaryV4?.gateway;
+  const v6 = useMemo(() => wanIpv6(ctx.uplinks.interfaces), [ctx.uplinks]);
   const hasIpv6 = v6.address !== undefined || v6.range !== undefined;
   const wanDns = useMemo(() => {
     const out: string[] = [];
-    for (const iface of wanInterfaces(ctx.interfaces)) {
+    for (const iface of ctx.uplinks.interfaces) {
       for (const s of iface['dns-server'] ?? []) {
         if (!out.includes(s)) out.push(s);
       }
     }
     return out;
-  }, [ctx.interfaces]);
+  }, [ctx.uplinks]);
 
-  const devices = useMemo(() => sourceDevices(ctx.interfaces), [ctx.interfaces]);
-  const scanDevices = useMemo(() => localScanDevices(ctx.interfaces), [ctx.interfaces]);
+  const devices = useMemo(() => sourceDevices(ctx.interfaces, ctx.uplinks), [ctx.interfaces, ctx.uplinks]);
+  const scanDevices = useMemo(() => localScanDevices(ctx.interfaces, ctx.uplinks), [ctx.interfaces, ctx.uplinks]);
   const targets = useMemo(
-    () => (ctx.capabilities === null ? [] : quickTargets(ctx.interfaces, ctx.capabilities.defaults, hasIpv6)),
-    [ctx.interfaces, ctx.capabilities, hasIpv6],
+    () => (ctx.capabilities === null ? [] : quickTargets(ctx.interfaces, ctx.capabilities.defaults, hasIpv6, ctx.uplinks)),
+    [ctx.interfaces, ctx.capabilities, hasIpv6, ctx.uplinks],
   );
 
   if (ctx.capabilities === null) {
     return (
       <Card className="p-5">
         <Note tone="info" icon={<TriangleAlertIcon />}>
-          This router’s firmware doesn’t include network diagnostics yet: it comes with a newer MilkFlint.{' '}
+          {tx('diagnostics', 'page.thisRoutersFirmwareDoesntIncludeNetworkDiagnostics')}{' '}
           <Link {...pageLink('upgrade')} className="font-medium link">
-            Upgrade
+            {tx('diagnostics', 'page.upgrade')}
           </Link>
         </Note>
       </Card>
@@ -76,61 +98,80 @@ function DiagnosticsBody(): ReactElement {
 
   const capabilities = ctx.capabilities;
   const availableTools = [
-    capabilities.tools.ping || capabilities.tools.ping6 ? 'Ping' : undefined,
-    capabilities.tools.traceroute || capabilities.tools.traceroute6 ? 'Traceroute' : undefined,
-    capabilities.tools.nslookup ? 'DNS lookup' : undefined,
-    capabilities.tools.arp_scan ? 'ARP scan' : undefined,
+    capabilities.tools.ping || capabilities.tools.ping6 ? tx('diagnostics', 'page.ping') : undefined,
+    capabilities.tools.traceroute || capabilities.tools.traceroute6 ? tx('diagnostics', 'page.traceroute') : undefined,
+    capabilities.tools.nslookup ? tx('diagnostics', 'nslookupPanel.dNSLookup') : undefined,
+    capabilities.tools.arp_scan ? tx('diagnostics', 'neighboursPanel.aRPScan') : undefined,
   ].filter((t): t is string => t !== undefined);
 
   return (
     <div className="flex flex-col gap-4">
-      <Answer columns={4} label="Network readiness">
+      <Answer columns={4} label={tx('diagnostics', 'page.networkReadiness')}>
         <AnswerCell
-          title="IPv4 internet"
-          value={<Badge variant={wan?.up === true ? 'success' : 'secondary'}>{wan?.up === true ? 'Up' : 'Down'}</Badge>}
+          title={tx('diagnostics', 'page.iPv4Internet')}
+          value={
+            <Badge variant={wan?.up === true ? 'success' : 'secondary'}>
+              {wan?.up === true ? tx('diagnostics', 'page.up') : tx('diagnostics', 'page.down')}
+            </Badge>
+          }
         >
           {wanV4 !== undefined ? (
             <span className="font-mono text-xs">
               {wanV4}
-              {wanGw !== undefined && wanGw !== '0.0.0.0' ? ` · gw ${wanGw}` : ''}
+              {wanGw !== undefined && wanGw !== '0.0.0.0' ? tx('diagnostics', 'page.gw', { wanGw }) : ''}
             </span>
           ) : (
-            'No WAN IPv4 address'
+            tx('diagnostics', 'page.noWANIPv4Address')
           )}
         </AnswerCell>
         <AnswerCell
-          title="IPv6 internet"
-          value={<Badge variant={hasIpv6 ? 'success' : 'secondary'}>{hasIpv6 ? 'Available' : 'None'}</Badge>}
+          title={tx('diagnostics', 'page.iPv6Internet')}
+          value={
+            <Badge variant={hasIpv6 ? 'success' : 'secondary'}>
+              {hasIpv6 ? tx('diagnostics', 'page.available') : tx('diagnostics', 'page.none')}
+            </Badge>
+          }
         >
           {v6.address !== undefined ? (
             <span className="font-mono text-xs break-all">{v6.address}</span>
           ) : v6.range !== undefined ? (
-            <span className="font-mono text-xs break-all">Prefix {v6.range}</span>
+            <span className="font-mono text-xs break-all">
+              <T ns="diagnostics" k="page.prefix" values={{ range: v6.range }} />
+            </span>
           ) : (
-            'No global IPv6 on WAN'
+            tx('diagnostics', 'page.noGlobalIPv6OnWAN')
           )}
         </AnswerCell>
         <AnswerCell
-          title="WAN DNS"
+          title={tx('diagnostics', 'page.wANDNS')}
           value={
             <span className="text-sm font-medium">
-              {wanDns.length === 0 ? 'Router default' : `${String(wanDns.length)} ${wanDns.length === 1 ? 'server' : 'servers'}`}
+              {wanDns.length === 0
+                ? tx('diagnostics', 'model.routerDefault')
+                : tx('diagnostics', 'page.serverCount', { count: wanDns.length })}
             </span>
           }
         >
           {wanDns.length > 0 ? (
             <span className="font-mono text-xs break-all">{wanDns.slice(0, 2).join(', ')}</span>
           ) : (
-            'From local resolver'
+            tx('diagnostics', 'page.fromLocalResolver')
           )}
         </AnswerCell>
-        <AnswerCell title="Router tools" value={<Badge variant="info">{availableTools.length} ready</Badge>}>
-          {availableTools.length === 0 ? 'None installed' : availableTools.join(' · ')}
+        <AnswerCell
+          title={tx('diagnostics', 'page.routerTools')}
+          value={
+            <Badge variant="info">
+              <T ns="diagnostics" k="page.ready" values={{ length: availableTools.length }} />
+            </Badge>
+          }
+        >
+          {availableTools.length === 0 ? tx('diagnostics', 'page.noneInstalled') : availableTools.join(' · ')}
         </AnswerCell>
       </Answer>
 
       <Tabs
-        label="Diagnostic tools"
+        label={tx('diagnostics', 'page.diagnosticTools')}
         prefix="diagnostics"
         items={TABS}
         value={tab}
@@ -167,7 +208,7 @@ function DiagnosticsBody(): ReactElement {
 export function DiagnosticsPage(): ReactElement {
   return (
     <>
-      <PageHeader title={TITLE} description={DESCRIPTION} />
+      <PageHeader title={titleText()} description={descriptionText()} />
       <PageBoundary>
         <DiagnosticsBody />
       </PageBoundary>

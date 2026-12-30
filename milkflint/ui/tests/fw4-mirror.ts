@@ -103,7 +103,11 @@ export function fw4Check(firewall: readonly Section[]): string {
     const src = zoneRef(s, 'src', false);
     const dest = src !== false && zoneRef(s, 'dest', false);
     const set = dest !== false && setName(s);
-    if (!taken(s, set !== false)) continue;
+    const refl = s['reflection_zone'];
+    const reflList = refl === undefined ? [] : Array.isArray(refl) ? refl : [refl];
+    const badRefl = reflList.find((z) => !zones.has(z));
+    if (set !== false && badRefl !== undefined) warn(s, `option 'reflection_zone' specifies invalid value '${badRefl}'`);
+    if (!taken(s, set !== false && badRefl === undefined)) continue;
     const target = (typeof s['target'] === 'string' ? s['target'] : 'dnat').toLowerCase();
     if (typeof set === 'string' && !sets.has(set)) warn(s, `references unknown set '${set}'`);
     else if (target === 'dnat' && src === undefined) warn(s, 'has no source specified');

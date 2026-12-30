@@ -8,6 +8,15 @@
 // reach (Network → Firewall). Shared with the Firewall page, which labels
 // them, and the DNS page, whose intercept covers the zones too.
 import { EXTRA_IDS, type ExtraId } from '../networks';
+import { intToIp, ipToInt, netmaskOf } from '@/lib/api/network';
+
+/** Format an OpenVPN `push` route directive (`route <network> <netmask>`) for an IPv4 CIDR. */
+export function ovpnPushRoute(ipaddr: string, prefix: number): string | undefined {
+  const ip = ipToInt(ipaddr);
+  if (ip === undefined || !Number.isInteger(prefix) || prefix < 1 || prefix > 32) return undefined;
+  const size = 2 ** (32 - prefix);
+  return `route ${intToIp(Math.floor(ip / size) * size)} ${netmaskOf(prefix)}`;
+}
 
 /** WireGuard's server: its interface, zone and the prefix of its sections. */
 export const SERVER = 'wg_in';

@@ -1,13 +1,14 @@
 // A setting's explanation, split the way Field shows it: the first sentence
 // on the row, the rest behind "Why?" with the UCI options the control writes.
 import type { ReactElement, ReactNode } from 'react';
+import { tx } from '@/i18n';
 import { splitHint } from '@/lib/hint';
 
 /** The UCI options a control writes, as a tinkerer would type them. */
 function uciLine(options: readonly string[]): ReactElement {
   return (
     <p className="text-muted-foreground">
-      {options.length === 1 ? 'UCI option: ' : 'UCI options: '}
+      {tx('components', 'explain.uci', { count: options.length })}{' '}
       {options.map((o, i) => (
         <span key={o}>
           {i > 0 && ', '}

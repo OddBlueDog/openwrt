@@ -80,6 +80,7 @@ test('Busiest devices: a device’s details give its fixed address, or each when
   (screen.getByRole('button', { name: 'About Sam’s MacBook Pro (16-inch, 2024)' }).element() as HTMLElement).focus();
   await vi.waitFor(() => {
     expect(tip()).toMatch(/Reserved: always gets 192\.168\.1\.117/);
+    expect(tip()).toContain('Apple, Inc.');
   });
   (screen.getByRole('button', { name: 'About DESKTOP-7Q2LX9K' }).element() as HTMLElement).focus();
   await vi.waitFor(() => {

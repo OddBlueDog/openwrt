@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A setting's bands side by side (stacked in a narrow card), each under its
 // own heading, so the two bands' choices read across.
 import { pageLink } from '@/lib/router';
@@ -26,8 +27,8 @@ export function BandColumns({
         )}
       >
         {forms.map((f) => (
-          <section key={f.radio} aria-labelledby={`${f.radio}-${topic}`} className="flex min-w-0 flex-col">
-            <h3 id={`${f.radio}-${topic}`} className="border-b pb-2 text-sm font-semibold">
+          <section key={f.radio} aria-labelledby={`${f.radio}-${topic}-heading`} className="flex min-w-0 flex-col">
+            <h3 id={`${f.radio}-${topic}-heading`} className="border-b pb-2 text-sm font-semibold">
               {bandLabel(f.band)}
             </h3>
             <div className="divide-y">{children(f)}</div>
@@ -47,9 +48,9 @@ export function NotHere({ children }: { children: ReactNode }): ReactElement {
 export function NeedsWifi6(): ReactElement {
   return (
     <NotHere>
-      Needs Wi-Fi 6: this band runs an older Wi-Fi mode.{' '}
+      {tx('wifi-driver', 'bandColumns.needsWiFi6ThisBandRuns')}{' '}
       <Link {...pageLink('wifi')} className="font-medium link">
-        Change it on Networks &amp; radios
+        {tx('wifi-driver', 'bandColumns.changeItOnNetworksRadios')}
       </Link>
       .
     </NotHere>
@@ -60,9 +61,9 @@ export function NeedsWifi6(): ReactElement {
 export function NoNetwork(): ReactElement {
   return (
     <NotHere>
-      This band has no network of its own.{' '}
+      {tx('wifi-driver', 'bandColumns.thisBandHasNoNetworkOfIts')}{' '}
       <a href="/cgi-bin/luci/admin/network/wireless" className="font-medium link">
-        Set one up in LuCI
+        {tx('wifi-driver', 'bandColumns.setOneUpInLuCI')}
       </a>
       .
     </NotHere>

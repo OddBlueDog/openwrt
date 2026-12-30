@@ -1,3 +1,4 @@
+import { tx } from '@/i18n';
 // The DNS server the home network's devices are told to use: the router, or
 // another server on the network (a Pi-hole, AdGuard Home). Kept in OpenWrt's
 // own options on the home network's DHCP section, the ones LuCI's DHCP
@@ -51,14 +52,14 @@ export function validateDeviceDns(d: DeviceDns, routerIp: string, prefix: number
   const e: Partial<Record<'ipv4' | 'ipv6', string>> = {};
   const v4 = splitAddresses(d.ipv4);
   const v6 = splitAddresses(d.ipv6);
-  const bad = addressListError(v4, isIpv4, 'IPv4 addresses, separated by commas.');
-  if (v4.length === 0 && v6.length === 0) e.ipv4 = 'Enter your DNS server’s address.';
+  const bad = addressListError(v4, isIpv4, tx('dns', 'devices.validate.ipv4'));
+  if (v4.length === 0 && v6.length === 0) e.ipv4 = tx('dns', 'devices.validate.empty');
   else if (bad !== undefined) e.ipv4 = bad;
-  else if (v4.includes(routerIp)) e.ipv4 = 'That’s the router: choose This router above instead.';
+  else if (v4.includes(routerIp)) e.ipv4 = tx('dns', 'devices.validate.router');
   else if (!v4.every((ip) => inSubnet(ip, routerIp, prefix))) {
-    e.ipv4 = `An address on your home network (the router is ${routerIp}). For a DNS service on the internet, use DNS servers above.`;
+    e.ipv4 = tx('dns', 'devices.validate.subnet', { ip: routerIp });
   }
-  if (v6.some((ip) => !isIpv6(ip))) e.ipv6 = 'IPv6 addresses, separated by commas.';
+  if (v6.some((ip) => !isIpv6(ip))) e.ipv6 = tx('dns', 'devices.validate.ipv6');
   return e;
 }
 

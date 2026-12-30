@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import type { PriorityData } from './model';
 import type { ClassIndex, Side } from '../sqm/priority-classes';
 import type { Evidence } from './priority-watch';
@@ -12,14 +13,16 @@ export interface SavedRun {
 export function comparisonSettings(data: PriorityData): string {
   const offload = data.sqm.offloading;
   return [
-    !data.sqm.form.enabled || data.sqm.form.restoreDscp ? 'Restoration on' : 'Restoration off',
+    !data.sqm.form.enabled || data.sqm.form.restoreDscp
+      ? tx('priorities', 'priorityComparison.restorationOn')
+      : tx('priorities', 'priorityComparison.restorationOff'),
     offload === undefined
-      ? 'Offload unknown'
+      ? tx('priorities', 'priorityComparison.offloadUnknown')
       : offload.hardware
-        ? 'Hardware offload'
+        ? tx('priorities', 'priorityComparison.hardwareOffload')
         : offload.software
-          ? 'Software offload'
-          : 'Offload off',
+          ? tx('priorities', 'priorityComparison.softwareOffload')
+          : tx('priorities', 'priorityComparison.offloadOff'),
   ].join(' · ');
 }
 

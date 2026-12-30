@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { formatLocale } from '@/i18n/intl';
 // The LAN & DHCP page, with Settings, Addresses and Connections tabs.
 // Settings: the router's address and the addresses it hands out, as saved,
 // followed by the server or relay settings. A save that moves
@@ -44,62 +47,65 @@ import {
   toChanges,
 } from './model';
 import { lanQueries } from './queries';
+import { lostTargets } from '../subnet-targets';
 
 /** The network as saved: the router's address, the addresses devices get, the network's size. */
 function LanAnswer({ saved, ap }: { saved: LanForm; ap: boolean }): ReactElement {
   const r = range(saved);
   const prefix = Number(saved.prefix);
   return (
-    <Answer columns={3} label="Your network now">
+    <Answer columns={3} label={tx('lan', 'answer.label')}>
       <AnswerCell
-        title={ap ? 'Access point' : 'Router address'}
-        value={<Figure>{saved.ipaddr !== '' ? saved.ipaddr : 'Waiting…'}</Figure>}
+        title={ap ? tx('lan', 'page.accessPoint') : tx('lan', 'answer.router.title')}
+        value={<Figure>{saved.ipaddr !== '' ? saved.ipaddr : tx('lan', 'page.waiting')}</Figure>}
       >
         {ap ? (
           (saved.automatic ?? false) ? (
-            'Assigned by the main router.'
+            tx('lan', 'page.assignedByTheMainRouter')
           ) : (
-            'Fixed management address.'
+            tx('lan', 'page.fixedManagementAddress')
           )
         ) : (
           <>
-            Your devices’ gateway. Open <span className="font-mono text-xs text-foreground">{routerUrl(saved.ipaddr)}</span>
+            {tx('lan', 'page.yourDevicesGatewayOpen')}{' '}
+            <span className="font-mono text-xs text-foreground">{routerUrl(saved.ipaddr)}</span>
           </>
         )}
       </AnswerCell>
       <AnswerCell
-        title="Addresses for devices"
+        title={tx('lan', 'answer.dhcp.title')}
         value={
           (saved.relay ?? false) ? (
-            <Badge variant="info">Relay</Badge>
+            <Badge variant="info">{tx('lan', 'page.relay')}</Badge>
           ) : saved.dhcp ? (
-            <Badge variant="success">On</Badge>
+            <Badge variant="success">{tx('lan', 'answer.dhcp.on')}</Badge>
           ) : (
-            <Badge variant="outline">Off</Badge>
+            <Badge variant="outline">{tx('lan', 'answer.dhcp.off')}</Badge>
           )
         }
-        action={<GoLink to={pageLink('lan', 'addresses')}>Leases and reservations</GoLink>}
+        action={<GoLink to={pageLink('lan', 'addresses')}>{tx('lan', 'page.leasesAndReservations')}</GoLink>}
       >
         {(saved.relay ?? false) ? (
-          'Forwarded to ' + (saved.target ?? '')
+          tx('lan', 'page.forwardedTo') + (saved.target ?? '')
         ) : saved.dhcp ? (
           r === undefined ? (
-            `${saved.limit} addresses, each kept for ${leaseLabel(saved.leasetime)}.`
+            tx('lan', 'page.addressesEachKeptFor', { limit: saved.limit, value: leaseLabel(saved.leasetime) })
           ) : (
             <>
-              <span className="font-mono text-xs text-foreground">{r.first}</span> to{' '}
-              <span className="font-mono text-xs text-foreground">{r.last}</span>, each kept for {leaseLabel(saved.leasetime)}.
+              <span className="font-mono text-xs text-foreground">{r.first}</span> {tx('lan', 'page.to')}{' '}
+              <span className="font-mono text-xs text-foreground">{r.last}</span>
+              {tx('lan', 'page.eachKeptFor')} {leaseLabel(saved.leasetime)}.
             </>
           )
         ) : ap ? (
-          'Your main router can hand out addresses across the bridge.'
+          tx('lan', 'page.yourMainRouterCanHandOutAddresses')
         ) : (
-          'Devices need another DHCP server or a fixed address.'
+          tx('lan', 'page.devicesNeedAnotherDHCPServerOrA')
         )}
       </AnswerCell>
-      <AnswerCell title="Network size" value={<Figure>/{saved.prefix}</Figure>}>
+      <AnswerCell title={tx('lan', 'answer.size.title')} value={<Figure>/{saved.prefix}</Figure>}>
         <span className="font-mono text-xs text-foreground">{netmaskOf(prefix)}</span> ·{' '}
-        {hostCount(prefix).toLocaleString('en-GB')} addresses
+        {hostCount(prefix).toLocaleString(formatLocale())} {tx('lan', 'page.addresses')}
       </AnswerCell>
     </Answer>
   );
@@ -117,14 +123,12 @@ export function LanPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="LAN & DHCP"
+        title={tx('lan', 'page.lANDHCP')}
         description={
-          ap
-            ? 'Manage this access point and choose how devices get their addresses.'
-            : 'Manage your network address, DHCP leases and active connections.'
+          ap ? tx('lan', 'page.manageThisAccessPointAndChooseHow') : tx('lan', 'page.manageYourNetworkAddressDHCPLeasesAnd')
         }
       />
-      <Tabs label="LAN & DHCP" prefix="lan" items={tabs} value={tab} onChange={goTo} className="mb-4" />
+      <Tabs label={tx('lan', 'page.lANDHCP')} prefix="lan" items={tabs} value={tab} onChange={goTo} className="mb-4" />
       <TabPanel prefix="lan" id="addresses" value={tab}>
         {/* mounted only while shown, so nothing polls on the other tabs */}
         {tab === 'addresses' && <AddressesTab />}
@@ -168,7 +172,7 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
   const prefixOptions = [
     ...prefixes.map((p) => ({
       value: p,
-      label: `/${p} · ${netmaskOf(Number(p))} · ${hostCount(Number(p)).toLocaleString('en-GB')} addresses`,
+      label: tx('lan', 'prefix.option', { prefix: p, netmask: netmaskOf(Number(p)), count: hostCount(Number(p)) }),
     })),
     ...((prefixes as readonly string[]).includes(values.prefix) ? [] : [{ value: values.prefix, label: `/${values.prefix}` }]),
   ];
@@ -185,32 +189,27 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
         {ap && <ModeControls addressOnly />}
         {ap && dnsmasq && (!dnsmasq.enabled || dnsmasq.running === false) && (
           <p className="rounded-xl border bg-card p-4 text-sm">
-            To serve or relay DHCP requests, enable and start dnsmasq on <GoLink to={pageLink('startup')}>Startup</GoLink>.
+            {tx('lan', 'page.toServeOrRelayDHCPRequestsEnable')}{' '}
+            <GoLink to={pageLink('startup')}>{tx('lan', 'page.startup')}</GoLink>.
           </p>
         )}
         {(saved.customRelay ?? false) ? (
-          <p role="status">This LAN has custom DHCP or relay settings. Edit them in LuCI to keep them intact.</p>
+          <p role="status">{tx('lan', 'page.thisLANHasCustomDHCPOrRelay')}</p>
         ) : (saved.automatic ?? false) ? (
-          <p className="text-sm text-muted-foreground">
-            For a normal bridged network, leave DHCP to your main router. Choose a fixed access point address above before running
-            a local DHCP server or relay.
-          </p>
+          <p className="text-sm text-muted-foreground">{tx('lan', 'page.forANormalBridgedNetworkLeaveDHCP')}</p>
         ) : (
           <>
             <Card>
               <CardHeading
-                title={ap ? 'DHCP for connected devices' : 'Address and DHCP'}
+                title={ap ? tx('lan', 'page.dHCPForConnectedDevices') : tx('lan', 'settings.title')}
                 description={
-                  ap
-                    ? 'Use Off when the main router is on this LAN. Only one server should hand out leases.'
-                    : 'Choose where devices get their IPv4 addresses.'
+                  ap ? tx('lan', 'page.useOffWhenTheMainRouterIs') : tx('lan', 'page.chooseWhereDevicesGetTheirIPv4Addresses')
                 }
               />
               <CardContent className="flex flex-col">
                 {ap && (saved.gateway ?? '') !== '' && values.dhcp && (
                   <p className="pb-4 text-sm">
-                    Devices use the main router at {saved.gateway} for their gateway and DNS unless you set other DHCP options in
-                    LuCI.
+                    <T ns="lan" k="page.devicesUseTheMainRouterAtFor" values={{ gateway: saved.gateway }} />
                   </p>
                 )}
                 <div className="divide-y border-t">
@@ -220,8 +219,8 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
                         <TextField
                           field={field}
                           id="ipaddr"
-                          label="Router address"
-                          {...explain('Where you open this page, and your devices’ gateway.', ['network.lan.ipaddr'])}
+                          label={tx('lan', 'answer.router.title')}
+                          {...explain(tx('lan', 'ipaddr.hint'), ['network.lan.ipaddr'])}
                           className="font-mono"
                           trim
                         />
@@ -234,24 +233,23 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
                         <SelectField
                           field={field}
                           id="prefix"
-                          label="Network size"
-                          {...explain(
-                            'How many addresses your network has. A larger one fits more devices; changing it moves the router like a new address does.',
-                            [values.cidrStyle ? 'network.lan.ipaddr (as address/prefix)' : 'network.lan.netmask'],
-                          )}
+                          label={tx('lan', 'answer.size.title')}
+                          {...explain(tx('lan', 'prefix.hint'), [
+                            values.cidrStyle ? tx('lan', 'prefix.uci.cidr') : 'network.lan.netmask',
+                          ])}
                           options={prefixOptions}
                         />
                       )}
                     </form.Field>
                   )}
                   <div className="flex flex-wrap items-center justify-between gap-2 py-4">
-                    <span className="text-sm font-medium">DHCP service</span>
+                    <span className="text-sm font-medium">{tx('lan', 'page.dHCPService')}</span>
                     <Segmented
-                      label="DHCP service"
+                      label={tx('lan', 'page.dHCPService')}
                       options={[
-                        { value: 'off', label: 'Off' },
-                        { value: 'server', label: 'Server' },
-                        { value: 'relay', label: 'Relay' },
+                        { value: 'off', label: tx('lan', 'answer.dhcp.off') },
+                        { value: 'server', label: tx('lan', 'page.server') },
+                        { value: 'relay', label: tx('lan', 'page.relay') },
                       ]}
                       value={(values.relay ?? false) ? 'relay' : values.dhcp ? 'server' : 'off'}
                       onChange={(v) => {
@@ -265,8 +263,8 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
                       {(field) => (
                         <FormField
                           field={field}
-                          label="Upstream DHCP server"
-                          hint="Forward requests to a reachable server on another subnet. It needs a pool for this LAN and a route back. Local reservations stay here."
+                          label={tx('lan', 'page.upstreamDHCPServer')}
+                          hint={tx('lan', 'page.forwardRequestsToAReachableServerOn')}
                         >
                           {(props) => (
                             <Input
@@ -290,10 +288,10 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
                           <strong className="font-mono text-foreground">
                             {r.first} – {r.last}
                           </strong>{' '}
-                          · {values.limit} addresses · Lease of {leaseLabel(values.leasetime)}
+                          · {values.limit} {tx('lan', 'page.addressesLeaseOf')} {leaseLabel(values.leasetime)}
                         </>
                       ) : (
-                        'Check the address range below.'
+                        tx('lan', 'page.checkTheAddressRangeBelow')
                       )}
                     </p>
                   )}
@@ -304,10 +302,8 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
                           <TextField
                             field={field}
                             id="start"
-                            label="First address offset"
-                            {...explain('Count from the start of the network. On a /24, 100 means the address ending in .100.', [
-                              'dhcp.lan.start',
-                            ])}
+                            label={tx('lan', 'page.firstAddressOffset')}
+                            {...explain(tx('lan', 'page.countFromTheStartOfTheNetwork'), ['dhcp.lan.start'])}
                             inputMode="numeric"
                             className="max-w-32 tabular"
                             trim
@@ -319,11 +315,11 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
                           <TextField
                             field={field}
                             id="limit"
-                            label="Number of addresses"
+                            label={tx('lan', 'page.numberOfAddresses')}
                             {...explain(
                               r !== undefined && errors['start'] === undefined && errors['limit'] === undefined
-                                ? `Devices get addresses from ${r.first} to ${r.last}.`
-                                : 'How many addresses the router hands out.',
+                                ? tx('lan', 'limit.hint.range', { first: r.first, last: r.last })
+                                : tx('lan', 'limit.hint'),
                               ['dhcp.lan.limit'],
                             )}
                             inputMode="numeric"
@@ -337,8 +333,8 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
                           <SelectField
                             field={field}
                             id="leasetime"
-                            label="Lease time"
-                            {...explain('How long a device keeps its address without checking in.', ['dhcp.lan.leasetime'])}
+                            label={tx('lan', 'leasetime.label')}
+                            {...explain(tx('lan', 'leasetime.hint'), ['dhcp.lan.leasetime'])}
                             options={leaseOptions}
                           />
                         )}
@@ -358,31 +354,30 @@ function LanSettings({ onDirty }: { onDirty: (value: boolean) => void }): ReactE
         warnings={
           moving
             ? [
-                `Afterwards it answers at ${routerUrl(values.ipaddr)}. Devices plugged into it or on its Wi-Fi reconnect by themselves; one behind another switch or access point may need reconnecting by hand.`,
+                tx('lan', 'page.afterwardsItAnswersAtDevicesPluggedInto', { value: routerUrl(values.ipaddr) }),
+                ...(lostTargets(saved.targets ?? [], saved, values).length > 0 ? [tx('lan', 'move.targets')] : []),
               ]
             : []
         }
-        warningTitle="This moves the router"
+        warningTitle={tx('lan', 'move.warningTitle')}
         confirm={
           moving
             ? {
-                title: `Move the router to ${values.ipaddr}?`,
-                description:
-                  'Every device loses its connection for a moment and gets a new address. This page continues at the new address. If your device can’t reach it there, unplug and replug its cable or rejoin the Wi-Fi, or restart the router: there’s no need to reset it.',
-                action: 'Move the router',
+                title: tx('lan', 'move.confirm.title', { ipaddr: values.ipaddr }),
+                description: tx('lan', 'page.everyDeviceLosesItsConnectionForA'),
+                action: tx('lan', 'move.confirm.action'),
               }
             : values.dhcp && !saved.dhcp
               ? {
-                  title: 'Start the DHCP server?',
-                  description:
-                    'Turn off any other DHCP server on this LAN first. Two servers can give devices conflicting addresses.',
-                  action: 'Start server',
+                  title: tx('lan', 'page.startTheDHCPServer'),
+                  description: tx('lan', 'page.turnOffAnyOtherDHCPServerOn'),
+                  action: tx('lan', 'page.startServer'),
                 }
               : (values.relay ?? false) && !(saved.relay ?? false)
                 ? {
-                    title: 'Forward DHCP requests?',
-                    description: 'This stops local IPv4 leases. The upstream server must be ready to serve this network.',
-                    action: 'Start relay',
+                    title: tx('lan', 'page.forwardDHCPRequests'),
+                    description: tx('lan', 'page.thisStopsLocalIPv4LeasesTheUpstream'),
+                    action: tx('lan', 'page.startRelay'),
                   }
                 : undefined
         }

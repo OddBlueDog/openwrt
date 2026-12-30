@@ -24,6 +24,9 @@ const router = vi.hoisted(() => ({
   curves: '256 384 521',
   passwords: 'on',
   port: '22',
+  https: { listen: '', own: true, der: '' },
+  uci: [] as Record<string, unknown>[],
+  renewals: 0,
   files: new Map<string, string>(),
   writes: [] as { path: string; data: string }[],
   removed: [] as string[],
@@ -60,7 +63,14 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
                   },
                 }
               : params['config'] === 'uhttpd'
-                ? { values: { main: section('main', 'uhttpd', { redirect_https: '0' }) } }
+                ? {
+                    values: {
+                      main: section('main', 'uhttpd', {
+                        redirect_https: '0',
+                        ...(router.https.listen !== '' && { listen_https: router.https.listen }),
+                      }),
+                    },
+                  }
                 : answer('busy', object, method, params);
           break;
         case 'file exec':
@@ -85,8 +95,20 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
               .map((p) => ({ name: p.slice(path.length + 1), type: 'file' })),
           };
           break;
+        case 'milkflint.https renew':
+          router.renewals++;
+          raw = { error: 'busy' };
+          break;
         case 'milkflint.https status':
-          raw = { tls: true, generator: true, own: true, cert: null, running: true, https: ['0.0.0.0:443'], redirect: false };
+          raw = {
+            tls: true,
+            generator: true,
+            own: router.https.own,
+            cert: router.https.der !== '' ? { der: router.https.der } : null,
+            running: true,
+            https: [router.https.listen === '' ? '0.0.0.0:443' : router.https.listen],
+            redirect: false,
+          };
           break;
         default:
           raw = answer('busy', object, method, params);
@@ -96,6 +118,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
     },
     exec: (object: string, method: string, params: Record<string, unknown> = {}) => {
       const path = String(params['path']);
+      if (object === 'uci' && method === 'set') router.uci.push(params);
       if (`${object} ${method}` === 'file write') {
         router.files.set(path, String(params['data']));
         router.writes.push({ path, data: String(params['data']) });
@@ -112,6 +135,9 @@ beforeEach(() => {
   router.curves = '256 384 521';
   router.passwords = 'on';
   router.port = '22';
+  router.https = { listen: '', own: true, der: '' };
+  router.renewals = 0;
+  router.uci = [];
   router.files = new Map([
     ['/etc/dropbear/authorized_keys', `# added by hand\n${ED}\n${RSA1024}\n`],
     ['/etc/apk/keys/openwrt-25.12.pem', PEM],
@@ -262,4 +288,33 @@ test('a phone shows the guidance inside each key card too', async () => {
   } finally {
     await page.viewport(1400, 1000);
   }
+});
+
+test('HTTPS redirect keeps custom listeners, links to the right port and leaves a custom certificate alone', async () => {
+  router.https = { listen: '0.0.0.0:8443', own: false, der: '!invalid!' };
+  const screen = await draw('/https');
+  await expect.element(screen.getByText('Not a certificate this page can read')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Make a new one' }).elements()).toHaveLength(0);
+  const redirect = screen.getByRole('switch', { name: 'Always use HTTPS' });
+  await expect.element(redirect).not.toBeChecked();
+  await redirect.click();
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  await expect.element(screen.getByText('Saved: carry on over HTTPS')).toBeVisible();
+  await expect
+    .element(screen.getByRole('link', { name: /8443\/milkflint/ }))
+    .toHaveAttribute('href', `https://${window.location.hostname}:8443/milkflint/#/https`);
+  expect(router.uci).toEqual([{ config: 'uhttpd', section: 'main', values: { redirect_https: '1' } }]);
+});
+
+test('without HTTPS the redirect is unavailable, and renewal needs confirmation and reports refusal', async () => {
+  const screen = await draw('/https');
+  await expect.element(screen.getByRole('switch', { name: 'Always use HTTPS' })).toBeDisabled();
+  await screen.getByRole('button', { name: 'Make a new one' }).click();
+  const dialog = screen.getByRole('dialog', { name: 'Make a new certificate?' });
+  await expect.element(dialog).toBeVisible();
+  expect(router.renewals).toBe(0);
+  await dialog.getByRole('button', { name: 'Make a new one' }).click();
+  await expect.element(screen.getByText('Couldn’t make a new certificate')).toBeVisible();
+  expect(router.renewals).toBe(1);
+  expect(router.uci).toHaveLength(0);
 });

@@ -1,9 +1,10 @@
+import { tx } from '@/i18n/core';
 // A subnet made in LuCI on a device of its own (not one of the LAN bridge's
 // VLANs): shown as it is, as these pages don't write it. LuCI keeps it.
 import { ExternalLinkIcon, WifiIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
 import { InfoRow } from '@/components/card-heading';
-import { EditorSheet } from '@/components/editor-sheet';
+import { EditorDialog } from '@/components/editor-sheet';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import type { LuciSubnet } from './model';
@@ -15,18 +16,19 @@ export const LUCI_INTERFACES = '/cgi-bin/luci/admin/network/network';
 export function LuciSheet({ subnet, onClose }: { subnet: LuciSubnet; onClose: () => void }): ReactElement {
   const labels = subnet.ports.map((p) => (/^lan\d+$/.test(p) ? `LAN ${p.slice(3)}` : p));
   return (
-    <EditorSheet
+    <EditorDialog
+      size="md"
       title={subnet.name}
-      description="Set up in LuCI, so it’s shown here as it is: LuCI changes it."
+      description={tx('vlans', 'luciSheet.setUpInLuCISoItsShown')}
       onClose={onClose}
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Close
+            {tx('common', 'close')}
           </Button>
           <Button asChild>
             <a href={LUCI_INTERFACES}>
-              Open in LuCI <ExternalLinkIcon />
+              {tx('vlans', 'luciSheet.openInLuCI')} <ExternalLinkIcon />
             </a>
           </Button>
         </>
@@ -34,23 +36,27 @@ export function LuciSheet({ subnet, onClose }: { subnet: LuciSubnet; onClose: ()
     >
       <div className="px-6 py-5">
         <div className="border-t">
-          <InfoRow label="Interface">
+          <InfoRow label={tx('vlans', 'luciSheet.interface')}>
             <span className="font-mono text-xs">{subnet.name}</span>
           </InfoRow>
-          <InfoRow label="Device">
+          <InfoRow label={tx('vlans', 'luciSheet.device')}>
             <span className="font-mono text-xs">{subnet.device}</span>
           </InfoRow>
-          <InfoRow label="Addresses">
+          <InfoRow label={tx('vlans', 'luciSheet.addresses')}>
             <span className="font-mono text-xs">{networkText(subnet.ipaddr, subnet.prefix)}</span>
           </InfoRow>
-          <InfoRow label="Router address">
+          <InfoRow label={tx('vlans', 'luciSheet.routerAddress')}>
             <span className="font-mono text-xs">{subnet.ipaddr}</span>
           </InfoRow>
-          <InfoRow label="Hands out">{subnet.pool === undefined ? 'No addresses (DHCP off)' : poolLabel(subnet.pool)}</InfoRow>
-          <InfoRow label="Ports">{labels.length === 0 ? 'None' : portsText(labels)}</InfoRow>
-          <InfoRow label="Wi-Fi">
+          <InfoRow label={tx('vlans', 'luciSheet.handsOut')}>
+            {subnet.pool === undefined ? tx('vlans', 'luciSheet.noAddressesDHCPOff') : poolLabel(subnet.pool)}
+          </InfoRow>
+          <InfoRow label={tx('vlans', 'luciSheet.ports')}>
+            {labels.length === 0 ? tx('vlans', 'luciSheet.none') : portsText(labels)}
+          </InfoRow>
+          <InfoRow label={tx('menu', 'group.wifi')}>
             {subnet.ssids.length === 0 ? (
-              'None'
+              tx('vlans', 'luciSheet.none')
             ) : (
               <span className="inline-flex flex-wrap justify-end gap-1.5">
                 {subnet.ssids.map((s) => (
@@ -64,6 +70,6 @@ export function LuciSheet({ subnet, onClose }: { subnet: LuciSubnet; onClose: ()
           </InfoRow>
         </div>
       </div>
-    </EditorSheet>
+    </EditorDialog>
   );
 }

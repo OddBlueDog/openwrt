@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import type { ReactElement } from 'react';
 import { dashboardQueries } from './queries';
 import { useLive } from '@/lib/query/use-live';
@@ -25,13 +27,13 @@ function Total({ swatch, label, bytes, fit }: { swatch: string; label: string; b
 /** Data usage's current period: totals and the busiest devices. */
 export function UsageCard({ ap }: { ap: boolean }): ReactElement {
   const { data, error } = useLive(dashboardQueries.usage());
-  const link = <WidgetLink to={pageLink('data-statistics')}>Details</WidgetLink>;
+  const link = <WidgetLink to={pageLink('data-statistics')}>{tx('dashboard', 'sqm.details')}</WidgetLink>;
 
   if (ap) {
     return (
       <Widget>
-        <OffNote action={<WidgetLink to={pageLink('mode')}>Operating mode</WidgetLink>}>
-          In access point mode your main router counts the traffic.
+        <OffNote action={<WidgetLink to={pageLink('mode')}>{tx('dashboard', 'details.mode')}</WidgetLink>}>
+          {tx('dashboard', 'usage.ap')}
         </OffNote>
       </Widget>
     );
@@ -40,24 +42,24 @@ export function UsageCard({ ap }: { ap: boolean }): ReactElement {
     return (
       <Widget>
         {error === undefined ? (
-          <p className="px-5 text-sm text-muted-foreground">Loading…</p>
+          <p className="px-5 text-sm text-muted-foreground">{tx('dashboard', 'usage.loading')}</p>
         ) : (
-          <OffNote action={link}>The router didn’t say how much was used.</OffNote>
+          <OffNote action={link}>{tx('dashboard', 'usage.error')}</OffNote>
         )}
       </Widget>
     );
   }
   if (data === 'off' || data === 'missing') {
     return (
-      <Widget aside={<StateBadge tone="off">Off</StateBadge>}>
+      <Widget aside={<StateBadge tone="off">{tx('dashboard', 'state.off')}</StateBadge>}>
         <OffNote
           action={
-            <WidgetLink to={pageLink('data-statistics')}>{data === 'off' ? 'Turn on Data usage' : 'Data usage'}</WidgetLink>
+            <WidgetLink to={pageLink('data-statistics')}>
+              {data === 'off' ? tx('dashboard', 'usage.turnOn') : tx('dashboard', 'widget.usage.title')}
+            </WidgetLink>
           }
         >
-          {data === 'off'
-            ? 'It counts how much each device downloads and uploads.'
-            : 'This firmware doesn’t count how much each device downloads and uploads.'}
+          {data === 'off' ? tx('dashboard', 'usage.off') : tx('dashboard', 'usage.missing')}
         </OffNote>
       </Widget>
     );
@@ -65,19 +67,26 @@ export function UsageCard({ ap }: { ap: boolean }): ReactElement {
 
   const most = Math.max(1, ...data.top.map((r) => r.rx + r.tx));
   return (
-    <Widget status={data.start === undefined ? 'This period' : `Since ${periodStart(data.start)}`} aside={link}>
+    <Widget
+      status={
+        data.start === undefined
+          ? tx('dashboard', 'usage.period')
+          : tx('dashboard', 'usage.periodSince', { start: periodStart(data.start) })
+      }
+      aside={link}
+    >
       <div className="flex flex-1 flex-col gap-4 px-5">
         <dl className="flex flex-wrap gap-x-5 gap-y-2 @xs:gap-x-8">
-          <Total swatch="bg-chart-2" label="Downloaded" bytes={data.rx} />
+          <Total swatch="bg-chart-2" label={tx('dashboard', 'usage.downloaded')} bytes={data.rx} />
           {/* the devices go first, then this, when the widget is short of room */}
-          <Total swatch="bg-chart-1" label="Uploaded" bytes={data.tx} fit={1} />
+          <Total swatch="bg-chart-1" label={tx('dashboard', 'usage.uploaded')} bytes={data.tx} fit={1} />
         </dl>
         {data.top.length === 0 ? (
           <p data-fit className="text-sm text-muted-foreground">
-            No traffic counted yet in this period.
+            {tx('dashboard', 'usage.empty')}
           </p>
         ) : (
-          <ul className={cn('flex flex-col gap-2.5', EMPTY_GOES)} aria-label="Busiest devices this period">
+          <ul className={cn('flex flex-col gap-2.5', EMPTY_GOES)} aria-label={tx('dashboard', 'usage.list')}>
             {data.top.map((r) => (
               <li key={r.key} data-fit className="flex flex-col gap-1">
                 <div className="flex items-baseline justify-between gap-3 text-sm">
@@ -89,7 +98,7 @@ export function UsageCard({ ap }: { ap: boolean }): ReactElement {
                     )}
                   </span>
                   <span className="shrink-0 text-xs text-muted-foreground tabular">
-                    {formatBytes(r.rx)} down · {formatBytes(r.tx)} up
+                    <T ns="dashboard" k="clientsCard.downUp" values={{ value: formatBytes(r.rx), value2: formatBytes(r.tx) }} />
                   </span>
                 </div>
                 <div className="flex h-1.5 gap-0.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">

@@ -1,28 +1,32 @@
-// The Internet page's settings as saved: wan, wan6, the WAN port's VLAN and
-// Smart Queue's queue for the internet.
-import { bool, getConfig, list, str } from '@/lib/api/uci';
-import { internetQueue } from '../sqm/model';
-import { clientIdForm, type InternetForm, wanPort } from './model';
+// The Internet page's settings as saved: wan (plus any secondary WANs such as
+// Multi-WAN port uplinks or LuCI-created wan2), their VLANs, IPv6 companions,
+// Smart Queue's queues, and what Multi-WAN has of them.
+import { getConfig, missingConfig, emptyIfMissing } from '@/lib/api/uci';
+import { getBuiltinPorts } from '@/lib/api/network';
+import { internetConnectionsFrom, type InternetData, type InternetForm } from './model';
 
+/** The router's own internet port, for a USB connection made in LuCI, which kept no note of it. */
+async function boardWanPort(): Promise<string> {
+  const ports = await getBuiltinPorts().catch(() => []);
+  return ports.find((p) => p.role === 'wan')?.device ?? 'wan';
+}
+
+export async function loadInternetData(): Promise<InternetData> {
+  const [network, firewall, sqm, mwan3, wanPortName] = await Promise.all([
+    getConfig('network'),
+    getConfig('firewall').catch(emptyIfMissing),
+    getConfig('sqm').catch(missingConfig),
+    // there only with Multi-WAN installed
+    getConfig('mwan3').catch(emptyIfMissing),
+    boardWanPort(),
+  ]);
+  return internetConnectionsFrom({ network, firewall, mwan3, sqm, boardWanPort: wanPortName });
+}
+
+/** Backwards-compatible loader for the primary `wan` interface form (used by USB Internet tests & VM checks). */
 export async function loadInternet(): Promise<InternetForm> {
-  const [sections, sqm] = await Promise.all([getConfig('network'), getConfig('sqm').catch(() => undefined)]);
-  const wan = sections.find((s) => s['.name'] === 'wan');
-  const wan6 = sections.find((s) => s['.name'] === 'wan6');
-  const dns = list(wan, 'dns');
-  const device = str(wan, 'device') ?? 'wan';
-  return {
-    proto: str(wan, 'proto') ?? 'dhcp',
-    username: str(wan, 'username') ?? '',
-    password: str(wan, 'password') ?? '',
-    ipaddr: str(wan, 'ipaddr') ?? '',
-    netmask: str(wan, 'netmask') ?? '255.255.255.0',
-    gateway: str(wan, 'gateway') ?? '',
-    staticDns: dns.join(', '),
-    ipv6: wan6 !== undefined && !bool(wan6, 'disabled'),
-    wan6Exists: wan6 !== undefined,
-    wan6Device: str(wan6, 'device') ?? device,
-    ...wanPort(sections, device),
-    ...clientIdForm(str(wan, 'clientid') ?? ''),
-    sqmQueue: internetQueue(sqm),
-  };
+  const data = await loadInternetData();
+  const wan = data.connections.find((c) => c.iface === 'wan') ?? data.connections[0];
+  if (wan === undefined) throw new Error('wan interface missing');
+  return wan.form;
 }

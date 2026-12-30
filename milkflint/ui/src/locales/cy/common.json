@@ -1,0 +1,20 @@
+{
+  "save": "Cadw",
+  "cancel": "Canslo",
+  "close": "Cau",
+  "discard": "Gwaredu",
+  "reload": "Ail-lwytho",
+  "tryAgain": "Rhoi cynnig arall",
+  "saveApply": "Cadw a rhoi ar waith",
+  "unsaved.region": "Newidiadau heb eu cadw",
+  "unsaved.invalid": "Cywirwch y meysydd sydd wedi’u hamlygu er mwyn cadw.",
+  "unsaved.applying": "Wrthi’n rhoi eich newidiadau ar waith…",
+  "unsaved.pending": "Mae gennych newidiadau heb eu cadw.",
+  "saveArea.warningTitle": "Bydd cadw’n datgysylltu dyfeisiau",
+  "error.pageCrashed": "Methu dangos y dudalen hon",
+  "error.loadSettings": "Methu llwytho’r gosodiadau",
+  "error.unreachable": "Dyw’r llwybrydd ddim yn ymateb.",
+  "error.sessionExpired": "Daeth eich sesiwn i ben. Mewngofnodwch eto i barhau.",
+  "routerOnly.title": "Ddim ar gael yn y modd pwynt mynediad",
+  "routerOnly.body": "Eich prif lwybrydd sy’n gwneud hyn nawr, a’i dudalen gosodiadau ei hun yw’r lle i’w newid. I MilkFlint ei wneud eto, newidiwch yn ôl i’r modd llwybrydd ar y dudalen <link>Modd gweithredu</link>."
+}

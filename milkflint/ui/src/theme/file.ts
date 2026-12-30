@@ -11,7 +11,9 @@
 // id in the file: the router it's added to gives it one, so a file can't name
 // a theme to replace.
 //
-// Plain data like the rest of src/theme: no browser APIs, so the tests run it.
+// No browser APIs, so the tests run it. The build doesn't read this one, so
+// unlike the rest of src/theme it may use texts: what it says is themes.json's.
+import { tx } from '@/i18n/core';
 import type { ColorToken, Theme } from './contract.ts';
 import {
   type ColorChanges,
@@ -29,7 +31,7 @@ const FORMAT = 'milkflint-theme';
 const VERSION = 1;
 /** Far more than a theme with every colour changed takes. */
 export const MAX_FILE_BYTES = 64 * 1024;
-export const TOO_BIG = 'It’s too big to be a theme: they’re 64 KB at most.';
+export const tooBig = (): string => tx('themes', 'files.tooBig');
 
 const BAD_IN_NAME = /[\p{Cc}\p{Cs}]/u;
 const editable = new Set<string>(EDITABLE);
@@ -64,12 +66,12 @@ function readColors(raw: unknown, scheme: SchemeName): Result<ColorChanges> {
   // a theme that changes nothing in one scheme may leave it out
   if (raw === undefined) return { ok: true, value: {} };
   const colors = record(raw);
-  if (colors === undefined) return fail(`Its ${scheme} colours aren’t a list of colours.`);
+  if (colors === undefined) return fail(tx('themes', 'files.coloursNotAList', { scheme }));
   const out: ColorChanges = {};
   for (const [token, value] of Object.entries(colors)) {
-    if (!editable.has(token)) return fail(`It changes ${quoted(token)}, which isn’t a colour a theme can change.`);
+    if (!editable.has(token)) return fail(tx('themes', 'files.notAThemeColour', { token: quoted(token) }));
     if (typeof value !== 'string' || !HEX.test(value))
-      return fail(`Its ${scheme} colour for ${quoted(token)} is ${quoted(value)}; colours are written like #0a5f8e.`);
+      return fail(tx('themes', 'files.badColour', { scheme, token: quoted(token), value: quoted(value) }));
     out[token as ColorToken] = value.toLowerCase();
   }
   return { ok: true, value: out };
@@ -78,29 +80,27 @@ function readColors(raw: unknown, scheme: SchemeName): Result<ColorChanges> {
 /** The theme in a file's text, or what's wrong with it in a sentence. */
 export function readThemeFile(text: string, builtIn: readonly Theme[]): Result<ThemeDraft> {
   // characters, never more than its bytes; the page checks those before it reads the file
-  if (text.length > MAX_FILE_BYTES) return fail(TOO_BIG);
+  if (text.length > MAX_FILE_BYTES) return fail(tooBig());
   let json: unknown;
   try {
     json = JSON.parse(text);
   } catch {
-    return fail('It isn’t valid JSON, so it may be damaged or another kind of file.');
+    return fail(tx('themes', 'files.notJSON'));
   }
   const file = record(json);
-  if (file?.['format'] !== FORMAT) return fail('It isn’t a MilkFlint theme.');
-  if (file['version'] !== VERSION)
-    return fail('It’s in a theme format this version of MilkFlint can’t read. A newer version may.');
+  if (file?.['format'] !== FORMAT) return fail(tx('themes', 'files.notATheme'));
+  if (file['version'] !== VERSION) return fail(tx('themes', 'files.newerFormat'));
   const theme = record(file['theme']);
   const colors = record(theme?.['colors']);
-  if (theme === undefined || colors === undefined) return fail('There’s no theme in it.');
+  if (theme === undefined || colors === undefined) return fail(tx('themes', 'files.noTheme'));
 
   const name = typeof theme['name'] === 'string' ? theme['name'].trim() : '';
   if (name === '' || name.length > NAME_MAX || BAD_IN_NAME.test(name))
-    return fail(`Its name has to be 1 to ${String(NAME_MAX)} ordinary characters.`);
+    return fail(tx('themes', 'files.badName', { max: String(NAME_MAX) }));
 
   const base = theme['base'];
-  if (typeof base !== 'string' || !THEME_ID.test(base)) return fail('It doesn’t say which built-in theme it starts from.');
-  if (!builtIn.some((t) => t.id === base))
-    return fail(`It starts from the built-in theme ${quoted(base)}, which this version of MilkFlint doesn’t have.`);
+  if (typeof base !== 'string' || !THEME_ID.test(base)) return fail(tx('themes', 'files.noBase'));
+  if (!builtIn.some((t) => t.id === base)) return fail(tx('themes', 'files.unknownBase', { base: quoted(base) }));
 
   const light = readColors(colors['light'], 'light');
   if (!light.ok) return light;
@@ -125,9 +125,8 @@ export function placeTheme(draft: ThemeDraft, existing: readonly CustomTheme[]):
       sameColors(c.colors.light, draft.colors.light) &&
       sameColors(c.colors.dark, draft.colors.dark),
   );
-  if (same) return fail(`${draft.name} is already on this router, with the same colours.`);
-  if (existing.length >= MAX_CUSTOM)
-    return fail(`This router has ${String(MAX_CUSTOM)} themes of your own, the most it keeps. Delete one first.`);
+  if (same) return fail(tx('themes', 'files.alreadyHere', { name: draft.name }));
+  if (existing.length >= MAX_CUSTOM) return fail(tx('themes', 'files.full', { max: String(MAX_CUSTOM) }));
   return {
     ok: true,
     value: {

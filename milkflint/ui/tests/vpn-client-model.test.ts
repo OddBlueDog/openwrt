@@ -5,6 +5,8 @@
 // nowhere, the leak blocks, the Smart Queue inside a tunnel); sites that go
 // direct, for every tunnel; what the next save does to all of it; and how
 // each tunnel is doing, in words.
+import { readAwg } from '../src/lib/api/amneziawg.ts';
+import { vpnsOn } from '../src/features/vpn-running.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { directOf } from '../src/features/vpn-client/api.ts';
@@ -1385,6 +1387,15 @@ test('the schema puts each message on the field the sheet shows it under', () =>
   assert.deepEqual(paths, ['endpointHost', 'macs', 'mtu']);
 });
 
+test('the VPN’s DNS servers are addresses the router can ask', () => {
+  const of = (...dns: string[]) => errorsOf(wg('wg_out', 1, { addresses: ['10.64.12.7/32', 'fd00::7/128'], dns }))['dns'];
+  for (const ip of ['10.64.0.1', 'fd00::1', '64:ff9b::192.0.2.1', '1:2:3:4:5:6:7:8'])
+    assert.equal(of('10.64.0.1', ip), undefined, ip);
+  // the router leaves such a one out: said here, not after the save
+  for (const ip of ['abc:', ':', '123456:1', '1:2:3:4:5:6:7:8:9', 'fd00::1::2', 'fd00::1#53', '010.0.0.1'])
+    assert.notEqual(of('10.64.0.1', ip), undefined, ip);
+});
+
 test('an OpenVPN tunnel without its file, or without what its server asks for, can’t be saved', () => {
   const blank = blankTunnel('openvpn', 'ovpn_out', 1, NO_QUEUE);
   assert.notEqual(errorsOf(blank)['config'], undefined);
@@ -1515,7 +1526,7 @@ test('a provider’s WireGuard config fills in its part of the tunnel and leaves
   assert.equal(f.publicKey, OTHER);
   // and what of it isn't used is said
   assert.equal(read.notes.length, 2);
-  assert.match(read.notes.join(' '), /search domain \(search\.example\) aren’t used/);
+  assert.match(read.notes.join(' '), /search domain \(search\.example\) isn’t used/);
   assert.match(read.notes.join(' '), /AllowedIPs \(10\.0\.0\.0\/8\) are replaced/);
   assert.deepEqual(errorsOf(f), {});
 });
@@ -2230,7 +2241,7 @@ test('an OpenVPN tunnel that’s up, has a problem, is connecting, isn’t runni
   assert.match(tunnelLive(ovpn(), undefined, silent).note ?? '', /gave no DNS servers.*outside the tunnel/);
   assert.equal(tunnelLive(ovpn('ovpn_out', 1, { dns: ['10.8.0.1'] }), undefined, silent).note, undefined);
   assert.equal(tunnelLive(ovpn('ovpn_out', 1, { useVpnDns: false }), undefined, silent).note, undefined);
-  // OpenVPN not yet aware the server went quiet: the watcher's word, as the kill switch acts on it
+  // OpenVPN not yet aware the server went quiet: the watcher's word
   const quiet = tunnelLive(
     ovpn(),
     wgStatus('ovpn_out', undefined, {
@@ -2238,10 +2249,26 @@ test('an OpenVPN tunnel that’s up, has a problem, is connecting, isn’t runni
     }),
     ovpnStatus({ ovpn_out: up }),
   );
+  assert.deepEqual([quiet.tone, quiet.word], ['warn', 'No answer']);
   assert.match(
-    quiet.note ?? '',
+    quiet.text,
     /^The server stopped answering at .+\. With the kill switch on, its devices have no internet until it’s back\.$/,
   );
+  // ended, its last word still "up"
+  const crashed = tunnelLive(ovpn(), undefined, ovpnStatus({ ovpn_out: { ...up, running: false } }));
+  assert.deepEqual([crashed.tone, crashed.word], ['warn', 'Not running']);
+  // a handshake a moment ago, and the watcher has it down since
+  const wgDown = tunnelLive(
+    wg(),
+    wgStatus('wg_out', peerOf({ latest_handshake: NOW - 45 }), {
+      tunnels: watched('wg_out', { up: false, since: NOW - 20, reason: 'no-answer', dns_ok: null }),
+    }),
+    undefined,
+  );
+  assert.deepEqual([wgDown.tone, wgDown.word], ['warn', 'No answer']);
+  assert.match(wgDown.text, /^The server stopped answering at /);
+  // AmneziaWG's values are among the server's
+  assert.equal(serverNeedsFixing({ awg: 'Bad AmneziaWG parameters.' }), true);
 
   const failed = tunnelLive(
     ovpn(),
@@ -2487,4 +2514,95 @@ test('a tunnel’s server, address or DNS server written with leading zeros says
   assert.equal(errors({ addresses: ['10.64.12.07/32'] })['addresses'], 'Write it without leading zeros: 10.64.12.7/32.');
   assert.equal(errors({ dns: ['10.64.0.01'] })['dns'], 'Write it without leading zeros: 10.64.0.1.');
   assert.equal(errors({ dns: ['10.64.0.1', 'fd00::1'] })['dns'], undefined);
+});
+const AWG_CONFIG = [
+  'Jc = 5',
+  'Jmin = 8',
+  'Jmax = 80',
+  'S1 = 40',
+  'S2 = 55',
+  'S3 = 16',
+  'S4 = 8',
+  'H1 = 5-1000',
+  'H2 = 1250',
+  'H3 = 1500-1800',
+  'H4 = 4294967295',
+  'I1 = <b 0x0022><rc 5><r 10><t><c><rd 3>',
+].join('\n');
+
+const readAwgOf = (fields: string): unknown => Object.fromEntries(fields.split('\n').map((l) => l.split(' = ')));
+
+test('a provider AmneziaWG file keeps the tunnel slot, DNS, kill switch and priorities on switching back', () => {
+  const old = wg('wg_out', 1, { label: 'Work', who: 'only', macs: [MAC], killSwitch: true });
+  const input = readConf(old, CONF.replace('[Interface]', '[Interface]\n' + AWG_CONFIG));
+  assert.ok(!('error' in input));
+  const t = input.form;
+  assert.equal(t.awg?.I1, '<b 0x0022><rc 5><r 10><t><c><rd 3>');
+  const d = saved([t], ['example.org'], { amneziawg: true });
+  assert.deepEqual(tunnelErrors(t, d, []), {});
+  assert.match(tunnelErrors(t, data(), [])['awg'] ?? '', /firmware/);
+  const link = d.present.network.find((s) => s['.name'] === t.name);
+  assert.equal(link?.['proto'], 'amneziawg');
+  assert.deepEqual(readAwg(link), t.awg);
+  assert.deepEqual(toChanges([t], d.direct, d), []);
+  assert.equal(vpnsOn(d.present.network, [], d.present.milkflint).filter((r) => r.id === t.name).length, 1);
+  const original = readConf(t, CONF);
+  assert.ok(!('error' in original));
+  assert.equal(original.form.awg, undefined);
+  const change = toChanges([original.form], d.direct, d);
+  assert.ok(change.every((c) => c.config === 'network' && 'section' in c && c.section === t.name));
+  assert.deepEqual(presentAfter(d, change), onRouter([original.form], d.direct));
+});
+
+test('a profile with empty optional packets, or junk of one size, is read as the AmneziaWG tools read it', () => {
+  const read = (fields: string) => readConf(wg(), CONF.replace('[Interface]', '[Interface]\n' + fields));
+  const empty = read(AWG_CONFIG + '\nI2 =\nI3=\nI4 = \nI5 =');
+  assert.ok(!('error' in empty));
+  assert.deepEqual(empty.form.awg, readAwgOf(AWG_CONFIG));
+  const oneSize = read(AWG_CONFIG.replace('Jmin = 8', 'Jmin = 80'));
+  assert.ok(!('error' in oneSize));
+  assert.equal(oneSize.form.awg?.Jmin, '80');
+  // the tools refuse an empty number, and a file of nothing but empty packets isn't plain WireGuard
+  for (const fields of [AWG_CONFIG.replace('Jc = 5', 'Jc ='), AWG_CONFIG.replace('H2 = 1250', 'H2 ='), 'I1 =\nI2 ='])
+    assert.ok('error' in read(fields), fields);
+});
+
+test('a file with junk packets and no headers has WireGuard’s own, for a provider with plain WireGuard', () => {
+  const read = (fields: string) => readConf(wg(), CONF.replace('[Interface]', '[Interface]\n' + fields));
+  const junk = read('Jc = 4\nJmin = 40\nJmax = 70');
+  assert.ok(!('error' in junk));
+  assert.deepEqual(junk.form.awg, { Jc: '4', Jmin: '40', Jmax: '70', H1: '1', H2: '2', H3: '3', H4: '4' });
+  assert.deepEqual(tunnelErrors(junk.form, saved([junk.form], [], { amneziawg: true }), []), {});
+  // some of them left out is a file cut short
+  for (const fields of ['Jc = 4\nJmin = 40\nJmax = 70\nH1 = 1\nH2 = 2', 'S1 = 40\nS2 = 55'])
+    assert.ok('error' in read(fields), fields);
+});
+
+test('reject unsupported, partial and conflicting obfuscation settings instead of silently changing protocol', () => {
+  for (const fields of [
+    'H1=100',
+    'HeaderProtectionKey=' + KEY,
+    'RandomTrailers=on',
+    'I6=<t>',
+    AWG_CONFIG + '\nh2=16',
+    ...[
+      ['Jc = 5', 'Jc = 129'],
+      ['Jmin = 8', 'Jmin = 81'],
+      ['Jmax = 80', 'Jmax = 1300'],
+      ['S2 = 55', 'S2 = 96'],
+      ['H2 = 1250', 'H2 = 1000'],
+      ['H1 = 5-1000', 'H1 = 500-50'],
+      ['4294967295', '4294967296'],
+      ['<rc 5>', '<rc 65535>'],
+      ['<b 0x0022>', '<b 0x0>'],
+      ['<c>', '<bogus>'],
+    ].map(([from = '', to = '']) => AWG_CONFIG.replace(from, to)),
+  ]) {
+    const result = readConf(wg(), CONF.replace('[Interface]', '[Interface]\n' + fields));
+    assert.ok('error' in result, fields);
+    assert.match(result.error, /AmneziaWG/);
+    assert.ok(!result.error.includes(KEY));
+  }
+  const wrongSection = readConf(wg(), CONF + 'H1 = 15');
+  assert.ok('error' in wrongSection);
 });

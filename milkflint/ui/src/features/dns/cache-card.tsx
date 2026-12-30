@@ -11,6 +11,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
+import { useT } from '@/i18n';
 import { cn } from '@/lib/utils';
 import { explain } from '@/components/explain';
 import { type CacheStage, cacheStages, httpsHint, keepLabel, sizeHint } from './cache-stages';
@@ -21,6 +22,7 @@ const DNSMASQ = 'dhcp.@dnsmasq[0]';
 
 /** One stage of an answer's life: a dot on the line, how long it lasts, and what devices get. */
 function Stage({ stage, last, children }: { stage: CacheStage; last: boolean; children?: ReactNode }): ReactElement {
+  const t = useT('dns');
   return (
     <li className="flex gap-3">
       <div aria-hidden className="flex flex-col items-center pt-1">
@@ -42,7 +44,7 @@ function Stage({ stage, last, children }: { stage: CacheStage; last: boolean; ch
             <h4 className="text-sm font-medium">{stage.title}</h4>
             {stage.lasts !== undefined && <span className="text-xs text-muted-foreground">{stage.lasts}</span>}
             <Badge variant={stage.instant ? 'success' : 'secondary'} className="ml-auto">
-              {stage.instant ? 'Answered at once' : 'Device waits'}
+              {stage.instant ? t('cache.stage.instant') : t('cache.stage.waits')}
             </Badge>
           </div>
           <p className="max-w-prose text-xs text-muted-foreground">{stage.text}</p>
@@ -66,6 +68,7 @@ export function CacheCard({
   /** AdGuard Home is on: it keeps a cache of its own in front of this one */
   adguard?: boolean;
 }): ReactElement {
+  const t = useT('dns');
   const stages = cacheStages(form);
   // encrypted DNS reuses expired answers in dnsproxy, the others in dnsmasq
   const proxy = form.mode === 'encrypted';
@@ -73,9 +76,9 @@ export function CacheCard({
     <>
       <Field
         id="dns-quick"
-        label="Keep using expired answers"
+        label={t('cache.quick.label')}
         {...explain(
-          'Devices get the old answer at once while the router fetches a new one. Rarely, a site that has just moved won’t load first time; reloading fixes it.',
+          t('cache.quick.explain'),
           proxy ? ['dnsproxy.cache.enabled', 'dnsproxy.cache.cache_optimistic'] : [`${DNSMASQ}.use_stale_cache`],
         )}
       >
@@ -90,10 +93,10 @@ export function CacheCard({
       {form.quick && (
         <Field
           id="dns-keep"
-          label="Keep them for"
+          label={t('cache.keepFor.label')}
           {...explain(
-            'Counted from when the answer expires. A site visited at least this often doesn’t wait for a lookup.',
-            proxy ? ['dnsproxy.cache.optimistic_max_age'] : [`${DNSMASQ}.use_stale_cache (in seconds)`],
+            t('cache.keepFor.explain'),
+            proxy ? ['dnsproxy.cache.optimistic_max_age'] : [t('cache.keepFor.uci', { option: `${DNSMASQ}.use_stale_cache` })],
           )}
         >
           <Select
@@ -108,8 +111,7 @@ export function CacheCard({
             <SelectContent>
               {KEEP_HOURS.map((h) => (
                 <SelectItem key={h} value={h}>
-                  {keepLabel(h)}
-                  {h === DEFAULT_KEEP_HOURS ? ' (default)' : ''}
+                  {h === DEFAULT_KEEP_HOURS ? t('cache.keep.default', { label: keepLabel(h) }) : keepLabel(h)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -121,19 +123,13 @@ export function CacheCard({
   return (
     <Card>
       <CardHeading
-        title="DNS cache"
-        description={
-          form.cacheOn ? 'The router remembers the answers it gets, so repeat lookups don’t wait for the DNS server.' : undefined
-        }
-        status={
-          form.cacheOn
-            ? undefined
-            : 'Off: every lookup goes out to the DNS server, and devices wait for the answer each time. Turn it on with the switch.'
-        }
+        title={t('cache.title')}
+        description={form.cacheOn ? t('cache.description') : undefined}
+        status={form.cacheOn ? undefined : t('cache.off')}
         action={
           <Switch
             id="dns-cache-on"
-            aria-label="DNS cache on"
+            aria-label={t('cache.switch')}
             checked={form.cacheOn}
             onCheckedChange={(v) => {
               set('cacheOn', v);
@@ -145,25 +141,24 @@ export function CacheCard({
         <CardContent className="flex flex-col gap-4">
           {form.devices.own && (
             <Note tone="info" icon={<InfoIcon />}>
-              Your devices ask another server, so only lookups that still reach the router use this cache.
+              {t('cache.note.own')}
             </Note>
           )}
           {adguard && !form.devices.own && (
             <Note tone="info" icon={<InfoIcon />}>
-              AdGuard Home keeps a small cache of its own in front of this one, so your devices’ repeat lookups don’t wait for the
-              round trip to it. This one keeps what AdGuard Home passes on, and the router’s own lookups.
+              {t('cache.note.adguard')}
             </Note>
           )}
           <section aria-labelledby="dns-keeps" className="flex flex-col">
             <h3 id="dns-keeps" className="text-sm font-medium">
-              What the router keeps
+              {t('cache.keeps.title')}
             </h3>
             <div className="divide-y">
               <Field
                 id="dns-cache-size"
-                label="Answers to keep"
-                {...explain(`How many answers the router remembers. ${sizeHint(form)}`, [
-                  `${DNSMASQ}.cachesize (0 turns the cache off)`,
+                label={t('cache.size.label')}
+                {...explain(t('cache.size.explain', { hint: sizeHint(form) }), [
+                  t('cache.size.uci', { option: `${DNSMASQ}.cachesize` }),
                 ])}
                 error={sizeError}
               >
@@ -179,7 +174,7 @@ export function CacheCard({
                   }}
                 />
               </Field>
-              <Field id="dns-cache-https" label="HTTPS records too" {...explain(httpsHint(form), [`${DNSMASQ}.cache_rr`])}>
+              <Field id="dns-cache-https" label={t('cache.https.label')} {...explain(httpsHint(form), [`${DNSMASQ}.cache_rr`])}>
                 <Switch
                   id="dns-cache-https"
                   checked={form.cacheHttps}
@@ -192,7 +187,7 @@ export function CacheCard({
           </section>
           <section aria-labelledby="dns-stages" className="flex flex-col gap-4 border-t pt-5">
             <h3 id="dns-stages" className="text-sm font-medium">
-              What happens to each answer
+              {t('cache.stages.title')}
             </h3>
             <ol aria-labelledby="dns-stages" className="max-w-3xl">
               {stages.map((stage, i) => (

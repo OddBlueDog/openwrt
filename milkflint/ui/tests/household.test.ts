@@ -19,32 +19,49 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
+import { loadDdns } from '../src/features/ddns/api.ts';
+import { formOf as ddnsFormOf, toSaveChanges as ddnsSaveChanges } from '../src/features/ddns/model.ts';
 import { parsePeople, type PersonForm, personRules, PRESETS } from '../src/features/device-control/model.ts';
+import { NO_CHOICE } from '../src/features/dnsfilter/choice.ts';
+import { loadHousehold } from '../src/features/dnsfilter/api.ts';
+import { networkChanges } from '../src/features/dnsfilter/who.ts';
 import { loadDns } from '../src/features/dns/api.ts';
 import { INTERCEPT_SECTIONS } from '../src/features/dns/intercept.ts';
 import { toChanges as dnsChanges } from '../src/features/dns/model.ts';
-import { loadFirewall } from '../src/features/firewall/api.ts';
+import { loadFirewall, zoneForIp } from '../src/features/firewall/api.ts';
+import { natFormOf } from '../src/features/firewall/nat-form.ts';
+import { zoneForm } from '../src/features/firewall/zone-form.ts';
 import { fw4Warnings } from '../src/features/firewall/model.ts';
 import { loadLan, loadTaken } from '../src/features/lan/api.ts';
 import { lanSchema, toChanges as lanChanges } from '../src/features/lan/model.ts';
+import { loadConfig as loadMultiWan } from '../src/features/multi-wan/api.ts';
+import { changes as multiWanChanges, newLine, type Plan, readPlan } from '../src/features/multi-wan/model.ts';
+import { wanTable } from '../src/features/multi-wan/sections.ts';
 import { EXTRA_IDS } from '../src/features/networks.ts';
 import { loadServer } from '../src/features/remote-access/api.ts';
-import { drift as remoteDrift, removal as remoteRemoval } from '../src/features/remote-access/model.ts';
+import {
+  drift as remoteDrift,
+  endpointChoices,
+  endpointHost,
+  endpointNotices,
+  removal as remoteRemoval,
+} from '../src/features/remote-access/model.ts';
+import { loadSqm } from '../src/features/sqm/api.ts';
 import { loadTailscale } from '../src/features/tailscale/api.ts';
 import { drift as tailscaleDrift } from '../src/features/tailscale/build.ts';
 import type { TailscaleForm } from '../src/features/tailscale/model.ts';
 import { loadVlans } from '../src/features/vlans/api.ts';
 import { l2Wanted, vlanOf } from '../src/features/vlans/bridge.ts';
 import { toForm } from '../src/features/vlans/model.ts';
-import { vnetWanted } from '../src/features/vlans/vnet.ts';
+import { vnetWanted, withAddress } from '../src/features/vlans/vnet.ts';
 import { loadClient } from '../src/features/vpn-client/api.ts';
 import { drift as vpnDrift } from '../src/features/vpn-client/model.ts';
 import { reconcile } from '../src/lib/api/owned.ts';
 import { list, type Section, str } from '../src/lib/api/uci.ts';
 import { formErrors } from '../src/lib/form/errors.ts';
-import { type FakeRouter, fakeRouter } from './fake-router.ts';
+import { type FakeRouter, fakeRouter, pppSession } from './fake-router.ts';
 import { fw4Check } from './fw4-mirror.ts';
-import { pages, type Phone, type Provider, serverOn } from './pages.ts';
+import { ovpnServerOn, pages, type Phone, type Provider, serverOn } from './pages.ts';
 import { applied, section, uciText } from './uci-fixture.ts';
 
 const KEY = `${'a'.repeat(42)}A=`;
@@ -96,6 +113,8 @@ function flint(): Record<string, Section[]> {
       section('forwarding', 'cfg04ad58', { src: 'lan', dest: 'wan' }),
     ],
     milkflint: [section('tailscale', 'tailscale', { enabled: '0' })],
+    mwan3: [section('globals', 'globals', { enabled: '0', mmx_mask: '0x3F00' })],
+    ddns: [section('ddns', 'global', {})],
     sqm: [],
     // the image has OpenVPN: its config, with no instance yet
     openvpn: [],
@@ -117,24 +136,51 @@ async function start(): Promise<FakeRouter> {
   return router;
 }
 
+test('DNS, NAT and forwarding use the active zones after an internet zone is renamed', async () => {
+  router = fakeRouter({
+    ...flint(),
+    firewall: [
+      section('zone', 'stale', { name: 'wan', network: ['wan', 'lan'], enabled: 'no' }),
+      section('zone', 'main', { name: 'lan', network: ['lan'] }),
+      section('zone', 'current', { name: 'outside', network: ['wan', 'wan6'], masq: 'on' }),
+      section('zone', 'ipv6', { name: 'uplink6', network: ['dsl'], masq6: 'yes' }),
+      section('zone', 'rooms', { name: 'net1', network: ['net1'] }),
+    ],
+  });
+  const data = await loadFirewall();
+  assert.equal((await loadDns()).wanZone, 'outside');
+  assert.deepEqual((await loadHousehold()).networks, ['lan', 'net1']);
+  assert.deepEqual(zoneForm(undefined, data).to, ['outside']);
+  assert.equal(natFormOf(undefined, data.cfg).src, 'outside');
+  data.networks = [{ name: 'lan', up: true, device: 'br-lan', ipv4: { address: '192.168.1.1', prefix: 24 } }];
+  assert.equal(zoneForIp(data, '192.168.1.44'), 'lan');
+});
+
 // ---- what must hold after every save ----
 
 /** Nothing in the config names a zone, network or device that isn't there. */
 function sound(r: FakeRouter, after: string): void {
-  const { network = [], wireless = [], dhcp = [], firewall = [], milkflint = [], sqm = [] } = r.configs;
+  const { network = [], wireless = [], dhcp = [], firewall = [], milkflint = [], sqm = [], mwan3 = [], ddns = [] } = r.configs;
   const of = (sections: readonly Section[], type: string): Section[] => sections.filter((s) => s['.type'] === type);
   const interfaces = new Set(of(network, 'interface').map((s) => s['.name']));
   const zones = new Set(of(firewall, 'zone').map((s) => str(s, 'name') ?? ''));
   const bridges = of(network, 'device').filter((s) => str(s, 'type') === 'bridge');
+  const dot1qDevices = new Set(
+    of(network, 'device')
+      .filter((s) => ['8021q', '8021ad'].includes(str(s, 'type') ?? ''))
+      .map((s) => str(s, 'name') ?? ''),
+  );
   const vlanDevices = new Set(of(network, 'bridge-vlan').map((s) => `${str(s, 'device') ?? ''}.${str(s, 'vlan') ?? ''}`));
   const devices = new Set([
     'lo',
     'eth1',
     ...PORTS,
     ...bridges.map((s) => str(s, 'name') ?? ''),
+    ...dot1qDevices,
     ...vlanDevices,
-    // a tunnel's device has its interface's name
+    // a tunnel's device has its interface's name, and `@<iface>` aliases follow it
     ...interfaces,
+    ...[...interfaces].map((i) => `@${i}`),
   ]);
   const ok = (cond: boolean, what: string): void => {
     assert.ok(cond, `after ${after}: ${what}`);
@@ -150,6 +196,9 @@ function sound(r: FakeRouter, after: string): void {
         `firewall.${s['.name']} names zone ${zone ?? ''}, which isn't there`,
       );
     }
+  for (const s of of(firewall, 'redirect'))
+    for (const rz of list(s, 'reflection_zone'))
+      ok(zones.has(rz), `firewall.${s['.name']} reflection_zone names zone ${rz}, which isn't there`);
   for (const s of of(firewall, 'forwarding'))
     ok(str(s, 'src') !== undefined && str(s, 'dest') !== undefined, `firewall.${s['.name']} is a forwarding with an end missing`);
   for (const s of of(wireless, 'wifi-iface'))
@@ -185,17 +234,65 @@ function sound(r: FakeRouter, after: string): void {
       interfaces.has(str(s, 'interface') ?? ''),
       `network.${s['.name']} routes through ${str(s, 'interface') ?? ''}, which isn't there`,
     );
-  for (const s of [...of(network, 'rule'), ...of(network, 'rule6')])
+  for (const s of [...of(network, 'rule'), ...of(network, 'rule6')]) {
     ok(
       str(s, 'in') === undefined || interfaces.has(str(s, 'in') ?? ''),
       `the routing rule ${s['.name']} is for ${str(s, 'in') ?? ''}, which isn't there`,
     );
+    ok(
+      str(s, 'out') === undefined || interfaces.has(str(s, 'out') ?? ''),
+      `the routing rule ${s['.name']} outputs on ${str(s, 'out') ?? ''}, which isn't there`,
+    );
+  }
   for (const s of of(sqm, 'queue'))
     ok(devices.has(str(s, 'interface') ?? ''), `the queue ${s['.name']} is on ${str(s, 'interface') ?? ''}, which nothing makes`);
   for (const s of milkflint)
     for (const g of list(s, 'guests')) ok(zones.has(g), `milkflint.${s['.name']} lists ${g}, which isn't there`);
   for (const s of milkflint.filter((x) => ['vlan_network', 'guest_network'].includes(x['.type'])))
     ok(interfaces.has(s['.name']), `the label of ${s['.name']} is left without its network`);
+  // mwan3 referential integrity: every tracked interface, member, policy and rule points to something present
+  const mwanIfaces = new Set(of(mwan3, 'interface').map((s) => s['.name']));
+  const mwanMembers = new Set(of(mwan3, 'member').map((s) => s['.name']));
+  const mwanPolicies = new Set(of(mwan3, 'policy').map((s) => s['.name']));
+  const mwanOn =
+    str(
+      mwan3.find((s) => s['.name'] === 'globals'),
+      'enabled',
+    ) === '1';
+  if (mwanOn) {
+    for (const s of of(mwan3, 'interface'))
+      ok(interfaces.has(s['.name']), `mwan3 interface ${s['.name']} names a network interface that isn't there`);
+  }
+  for (const s of of(mwan3, 'member'))
+    ok(
+      mwanIfaces.has(str(s, 'interface') ?? ''),
+      `mwan3 member ${s['.name']} names missing interface ${str(s, 'interface') ?? ''}`,
+    );
+  for (const s of of(mwan3, 'policy'))
+    for (const m of list(s, 'use_member')) ok(mwanMembers.has(m), `mwan3 policy ${s['.name']} uses missing member ${m}`);
+  for (const s of of(mwan3, 'rule')) {
+    const pol = str(s, 'use_policy');
+    ok(
+      pol === undefined || ['default', 'unreachable', 'blackhole'].includes(pol) || mwanPolicies.has(pol),
+      `mwan3 rule ${s['.name']} uses missing policy ${pol ?? ''}`,
+    );
+  }
+  // ddns referential integrity: enabled network-sourced entries reference a present interface
+  for (const s of of(ddns, 'service')) {
+    if (str(s, 'enabled') !== '1') continue;
+    if (str(s, 'ip_source') === 'network') {
+      const ipNet = str(s, 'ip_network');
+      ok(ipNet !== undefined && interfaces.has(ipNet), `ddns.${s['.name']} reads address of missing interface ${ipNet ?? ''}`);
+    }
+  }
+  // routing table & priority non-collision with mwan3
+  const mwanCount = mwanIfaces.size;
+  for (const s of [...of(network, 'rule'), ...of(network, 'rule6')]) {
+    const table = str(s, 'lookup');
+    if (table !== undefined && table !== 'main') {
+      ok(!wanTable(Number(table), mwanCount), `routing rule ${s['.name']} collides with mwan3 table ${table}`);
+    }
+  }
   // a section's name once in its config
   for (const [config, sections] of Object.entries(r.configs))
     ok(new Set(sections.map((s) => s['.name'])).size === sections.length, `${config} has two sections of one name`);
@@ -239,6 +336,19 @@ async function settled(r: FakeRouter, after: string): Promise<void> {
       `after ${after}: Device control no longer knows ${person.name ?? person.id}'s rules as its own`,
     );
   }
+  const mw = await loadMultiWan();
+  if (mw?.mwan3.some((s) => s['.type'] === 'interface') === true) {
+    const plan = readPlan(mw);
+    assert.deepEqual(multiWanChanges(plan, mw), [], `after ${after}: Multi-WAN would rewrite its sections`);
+  }
+  const ddns = await loadDdns();
+  for (const entry of ddns.entries) {
+    assert.deepEqual(
+      ddnsSaveChanges(ddnsFormOf(entry, ddns.connections), entry, ddns.sections),
+      [],
+      `after ${after}: Dynamic DNS would rewrite ${entry.section}`,
+    );
+  }
 }
 
 /** The Firewall page's warnings, from what fw4 would say of the firewall config: none. */
@@ -269,6 +379,9 @@ const sam = (guest: boolean): PersonForm => ({
   windows: bedtime === undefined ? [] : [bedtime],
   always: false,
   safeSearch: false,
+  filtering: 'everyone',
+  lists: [],
+  youtube: 'off',
   guest,
 });
 
@@ -364,7 +477,9 @@ test('a subnet given to a tunnel and to Remote access, then removed: nothing nam
   const cameras = await p.addSubnet('cameras', '30', ['lan3']);
   const tunnel = await p.addTunnel(PROVIDER, { who: 'none', guests: [cameras] });
   await p.remoteAccess(serverOn([cameras], [PHONE], KEY));
-  await check(r, 'the cameras given to a tunnel and to Remote access');
+  const blocks = [{ apps: ['tiktok'], times: undefined }];
+  r.apply(networkChanges(cameras, { ...NO_CHOICE, lists: [], safeSearch: true }, r.configs['milkflint'] ?? [], blocks));
+  await check(r, 'the cameras given to a tunnel and to Remote access, with SafeSearch and an app blocked');
 
   await p.removeSubnet(cameras);
   await check(r, 'the cameras removed');
@@ -561,4 +676,388 @@ test('everything removed again leaves the router as it started', async () => {
     false,
   );
   assert.deepEqual(r.configs, shipped);
+});
+
+test('Multi-WAN + VLANs + DDNS + Firewall rules/NAT/forwards + VPN + Remote access + Tailscale all on one router', async () => {
+  const r = await start();
+  const p = pages(r.apply);
+
+  // Dual WAN takes LAN 2 as backup before VLANs are set up on the remaining ports
+  await p.multiWan(() => ({
+    enabled: true,
+    strategy: 'backup',
+    links: [newLine('wan', 'ipv4'), newLine('mfwan_lan2', 'ipv4', 'lan2')],
+    rules: [],
+  }));
+  await check(r, 'Multi-WAN failover using LAN 2');
+
+  // VLANs on remaining ports (LAN 3 access, LAN 4 trunk, LAN 5 access) + pass-through VLAN
+  const cameras = await p.addSubnet('cameras', '30', ['lan3'], { internet: 'none', fromLan: true }, ['lan4']);
+  await check(r, 'cameras VLAN 30 beside Multi-WAN');
+  const iot = await p.addSubnet('devices', '20', ['lan5'], { internet: 'no-upstream', mdns: true }, ['lan4']);
+  await check(r, 'IoT VLAN 20 beside Multi-WAN');
+  const work = await p.addSubnet('work', '40', [], { internet: 'full', others: [iot] }, ['lan4']);
+  await check(r, 'work VLAN 40 with inter-VLAN forwarding to IoT');
+  await p.addPassthroughVlan('50', 'Transit', { lan4: { tagged: true, pvid: false } });
+  await check(r, 'pass-through VLAN 50 on trunk LAN 4');
+
+  // Multi-WAN custom policy pinning Work VLAN to primary WAN with fallback
+  await p.multiWan((cur) => ({
+    ...cur,
+    strategy: 'custom',
+    rules: [
+      {
+        family: 'ipv4',
+        source: '192.168.40.0/24',
+        destination: '',
+        proto: 'all',
+        port: '',
+        link: 'wan',
+        sticky: true,
+        fallback: true,
+      },
+    ],
+  }));
+  await check(r, 'Multi-WAN custom rule pinning work VLAN to WAN 1');
+
+  // DDNS: one following Multi-WAN (web) and one pinned to WAN 1 (network)
+  const dFollow = await p.addDdns({ provider: 'duckdns', duckSubdomain: 'milkflint-auto', password: 'tok', ipSource: 'web' });
+  const dWan1 = await p.addDdns({
+    provider: 'desec',
+    hostname: 'wan1.dedyn.io',
+    password: 'tok',
+    ipSource: 'network',
+    interfaceName: 'wan',
+  });
+  await check(r, 'DDNS entries for Multi-WAN follow and WAN 1');
+
+  // Custom firewall rules (reordered), NAT rule, port forward to a VLAN device, static route
+  const rDrop = await p.addRule({
+    name: 'Block-Work-SMB',
+    src: work,
+    dest: iot,
+    proto: ['tcp'],
+    conds: { dest_port: { include: ['445'], exclude: [], excluding: false } },
+    target: 'DROP',
+  });
+  const rAllow = await p.addRule({
+    name: 'Allow-Work-HTTP',
+    src: work,
+    dest: iot,
+    proto: ['tcp'],
+    conds: { dest_port: { include: ['80'], exclude: [], excluding: false } },
+    target: 'ACCEPT',
+  });
+  await p.moveRule(rAllow, rDrop);
+  const nat = await p.addNat({ name: 'Custom-Masq', target: 'MASQUERADE', src: 'wan', srcIp: '192.168.40.0/24' });
+  const fwd = await p.portForward('Cam-Proxy', '8443', '192.168.30.50', { intPort: '443', proto: 'tcp' });
+  const route = await p.addStaticRoute('ipv4', { target: '10.88.0.0/24', gateway: '192.168.1.254', interface: 'lan' });
+  await check(r, 'custom firewall rules, NAT, VLAN port forward and static route');
+
+  // WireGuard + OpenVPN + direct sites + Remote access + Tailscale alongside everything
+  const wg = await p.addTunnel(PROVIDER, { who: 'only', macs: [IPAD], guests: [work], killSwitch: true });
+  await p.setDirectSites(['bank.example.net', 'direct.example.net']);
+  const ovpn = await p.addOvpnTunnel('nl.example.com 1194 (UDP)', { who: 'none', guests: [iot], killSwitch: true });
+  await p.remoteAccess(serverOn([cameras, iot], [PHONE], KEY));
+  await p.tailscale(everythingOn([cameras]));
+  await check(r, 'all VPNs, Tailscale, Remote access, Multi-WAN, DDNS and VLANs together');
+
+  // Tear down custom firewall/routing pieces and disable Multi-WAN cleanly (lan2 must stay off VLAN-filtered br-lan)
+  await p.deletePortForward(fwd);
+  await p.deleteRule(rAllow);
+  await p.deleteRule(rDrop);
+  await p.deleteNat(nat);
+  await p.deleteStaticRoute(route);
+  await p.removeDdns(dFollow);
+  await p.removeDdns(dWan1);
+  await p.removeTunnel(wg);
+  await p.removeTunnel(ovpn);
+  await p.tailscale((f) => ({ ...f, enabled: false }));
+  r.apply(remoteRemoval(await loadServer()));
+  await p.multiWan((cur) => ({ ...cur, enabled: false }));
+  await check(r, 'Multi-WAN disabled with VLAN-filtered bridge still active');
+  assert.ok(
+    !list(
+      r.configs['network']?.find((s) => str(s, 'name') === 'br-lan'),
+      'ports',
+    ).includes('lan2'),
+  );
+});
+
+test('removing a VLAN that is targeted by a port forward, custom firewall rule or static route leaves no dangling references', async () => {
+  const r = await start();
+  const p = pages(r.apply);
+  const cameras = await p.addSubnet('cameras', '30', ['lan3']);
+  await p.portForward('Cam-HTTP', '8081', '192.168.30.50', { intPort: '80', proto: 'tcp' });
+  await p.addRule({
+    name: 'Cam-NTP',
+    src: cameras,
+    dest: 'wan',
+    proto: ['udp'],
+    conds: { dest_port: { include: ['123'], exclude: [], excluding: false } },
+    target: 'ACCEPT',
+  });
+  await p.addStaticRoute('ipv4', { target: '10.30.0.0/24', gateway: '192.168.30.254', interface: cameras });
+  await check(r, 'cameras with port forward, custom rule and static route');
+
+  await p.removeSubnet(cameras);
+  await check(r, 'cameras removed after having a port forward, custom rule and static route');
+});
+
+test('Inverted Dual-WAN on lan3/lan4 with VLANs, secondary WAN config, DDNS, and Remote access stay sound and agree on primary uplink', async () => {
+  // Simulate live netifd + mwan3 health with lan3 (primary public IP) and lan4 (backup PPPoE), wan unplugged
+  const liveMap = new Map<string, { up: boolean; ip4?: string; gw?: string; dns?: string[]; proto?: string }>([
+    ['wan', { up: false, proto: 'dhcp' }],
+    ['mfwan_lan3', { up: true, ip4: '203.0.113.30', gw: '203.0.113.1', dns: ['9.9.9.9'], proto: 'dhcp' }],
+    ['mfwan_lan4', { up: true, ip4: '198.51.100.40', gw: '198.51.100.1', dns: ['1.1.1.1'], proto: 'pppoe' }],
+  ]);
+  const mwanHealth = {
+    mfwan_lan3: { status: 'online', up: true, running: true, tracking: 'active', track_ip: [] },
+    mfwan_lan4: { status: 'online', up: true, running: true, tracking: 'active', track_ip: [] },
+  };
+  router = fakeRouter(flint(), (method, params) => {
+    if (method === 'mwan3.status' && params['section'] === 'interfaces') {
+      return [0, { interfaces: mwanHealth }];
+    }
+    if (method === 'network.interface.dump') {
+      const net = router?.configs['network'] ?? [];
+      return [
+        0,
+        {
+          interface: net
+            .filter((s) => s['.type'] === 'interface')
+            .map((s) => {
+              const name = s['.name'];
+              const live = liveMap.get(name);
+              const device = str(s, 'device') ?? name;
+              if (live !== undefined) {
+                return {
+                  interface: name,
+                  up: live.up,
+                  proto: live.proto ?? str(s, 'proto') ?? 'dhcp',
+                  device,
+                  l3_device: live.proto === 'pppoe' ? pppSession(s) : device,
+                  ...(live.ip4 !== undefined ? { 'ipv4-address': [{ address: live.ip4, mask: 24 }] } : {}),
+                  ...(live.gw !== undefined ? { route: [{ target: '0.0.0.0', mask: 0, nexthop: live.gw }] } : {}),
+                  ...(live.dns !== undefined ? { 'dns-server': live.dns } : {}),
+                };
+              }
+              return { interface: name, up: true, proto: str(s, 'proto') ?? 'static', device, l3_device: device };
+            }),
+        },
+      ];
+    }
+    return undefined;
+  });
+  const dns = await loadDns();
+  router.apply(dnsChanges(dns.form, dns));
+  const p = pages(router.apply);
+
+  // 1. Enable Multi-WAN on lan3 (primary) + lan4 (backup), leaving eth1/wan and lan1 unused
+  await p.multiWan((cur) => ({
+    ...cur,
+    enabled: true,
+    strategy: 'backup',
+    links: [newLine('mfwan_lan3', 'ipv4', 'lan3'), newLine('mfwan_lan4', 'ipv4', 'lan4')],
+  }));
+  await check(router, 'Multi-WAN enabled on lan3 and lan4');
+
+  // 2. Configure VLAN 35 on mfwan_lan3 and PPPoE + VLAN 40 + IPv6 on mfwan_lan4 directly via the Internet page
+  await p.editInternet('mfwan_lan3', { vlan: '35' });
+  await p.editInternet('mfwan_lan4', { proto: 'pppoe', username: 'isp2', password: 'pw', vlan: '40', ipv6: true });
+  await check(router, 'secondary WANs configured with 802.1q VLANs and PPPoE in Internet tab');
+  assert.equal((await loadSqm()).rttWan?.devices.includes('pppoe-mf4'), true);
+
+  // Subnets & VLANs must exclude both lan3 and lan4 from switch ports even after 802.1q VLAN tagging
+  const vlans = await loadVlans();
+  assert.ok(!vlans.l2.ports.some((port) => port.device === 'lan3' || port.device === 'lan4'));
+
+  // 3. Add a VLAN subnet on lan5 alongside the two VLAN-tagged WANs
+  const cameras = await p.addSubnet('cameras', '30', ['lan5']);
+  await check(router, 'VLAN 30 subnet added beside lan3.35 and lan4.40 WANs');
+
+  // 4. DDNS: add an entry following Multi-WAN and verify DDNS summary picks mfwan_lan3's public IP
+  const ddnsSec = await p.addDdns({
+    provider: 'desec',
+    hostname: 'home.dedyn.io',
+    password: 'token',
+    ipSource: 'web',
+  });
+  const ddnsData = await loadDdns();
+  assert.equal(ddnsData.wan.ipv4, '203.0.113.30');
+  assert.equal(ddnsData.wan.reach, 'public');
+
+  // 5. Remote access: resolves mfwan_lan3's public IP as fallback, lists home.dedyn.io in picker
+  const raBefore = await loadServer();
+  assert.equal(raBefore.wan.ipv4, '203.0.113.30');
+  assert.equal(raBefore.wanIface, 'mfwan_lan3');
+  assert.deepEqual(
+    endpointChoices(raBefore).map((c) => c.hostname),
+    ['home.dedyn.io'],
+  );
+
+  // Pick home.dedyn.io as Remote access endpoint and enable WireGuard
+  await p.remoteAccess((f, d) => ({ ...serverOn([cameras], [PHONE], KEY)(f, d), endpoint: 'home.dedyn.io' }));
+  await check(router, 'Remote access enabled with DDNS endpoint on lan3/lan4 Dual-WAN');
+
+  // 6. Pause DDNS entry -> Remote access preserves saved endpoint and surfaces paused notice
+  await p.editDdns(ddnsSec, { enabled: false });
+  const raPaused = await loadServer();
+  assert.equal(raPaused.form.endpoint, 'home.dedyn.io');
+  assert.equal(endpointHost(raPaused.form, raPaused), 'home.dedyn.io');
+  assert.equal(endpointNotices(raPaused.form, raPaused)[0]?.kind, 'paused');
+
+  // 7. Delete DDNS entry -> Remote access still preserves custom endpoint without warning
+  await p.removeDdns(ddnsSec);
+  const raDeleted = await loadServer();
+  assert.equal(raDeleted.form.endpoint, 'home.dedyn.io');
+  assert.deepEqual(endpointNotices(raDeleted.form, raDeleted), []);
+
+  // 8. Simulate soft failover (mfwan_lan3 offline in mwan3, stale lease in netifd) -> fallback shifts to mfwan_lan4
+  mwanHealth.mfwan_lan3.status = 'offline';
+  const raFailover = await loadServer();
+  assert.equal(raFailover.wan.ipv4, '198.51.100.40');
+  assert.equal(raFailover.wanIface, 'mfwan_lan4');
+  const ddnsFailover = await loadDdns();
+  assert.equal(ddnsFailover.wan.ipv4, '198.51.100.40');
+});
+
+test('Multi-WAN balance + IPv6 Dual-WAN + SQM (WAN, VPN tunnel & VLAN subnet) + OpenVPN Remote Access + Tailscale all stay sound', async () => {
+  const r = await start();
+  // Add secondary IPv4 + IPv6 WANs and a stock disabled SQM queue as on a real Flint 2
+  r.configs['network']?.push(
+    section('interface', 'wan2', { proto: 'dhcp', device: 'lan2' }),
+    section('interface', 'wan2_6', { proto: 'dhcpv6', device: 'lan2' }),
+  );
+  const br = r.configs['network']?.find((s) => str(s, 'name') === 'br-lan');
+  if (br !== undefined) br['ports'] = list(br, 'ports').filter((port) => port !== 'lan2');
+  const wz = r.configs['firewall']?.find((s) => s['.type'] === 'zone' && str(s, 'name') === 'wan');
+  if (wz !== undefined) wz['network'] = [...list(wz, 'network'), 'wan2', 'wan2_6'];
+  r.configs['sqm'] = [
+    section('queue', 'eth1', {
+      enabled: '0',
+      interface: 'eth1',
+      download: '100000',
+      upload: '50000',
+      qdisc: 'cake',
+      script: 'piece_of_cake.qos',
+    }),
+  ];
+
+  const p = pages(r.apply);
+  const iot = await p.addSubnet('devices', '20', ['lan3'], { ipv6: true, downMbit: '15', upMbit: '8' });
+  const cam = await p.addSubnet('cameras', '30', ['lan4'], { internet: 'none' });
+  const work = await p.addSubnet('work', '40', ['lan5'], { ipv6: true });
+  await check(r, 'VLANs with subnet SQM and IPv6');
+
+  // Dual-stack Multi-WAN in balance mode + sticky rule
+  await p.multiWan((): Plan => ({
+    enabled: true,
+    strategy: 'balance',
+    links: [newLine('wan', 'ipv4'), newLine('wan2', 'ipv4'), newLine('wan6', 'ipv6'), newLine('wan2_6', 'ipv6')],
+    rules: [
+      {
+        family: 'ipv4',
+        source: '192.168.40.0/24',
+        destination: '',
+        proto: 'all',
+        port: '',
+        link: 'wan',
+        sticky: true,
+        fallback: true,
+      },
+    ],
+  }));
+  await check(r, 'Dual-stack Multi-WAN balance mode');
+
+  // Enable WAN SQM via Smart Queue page
+  await p.sqm((f) => ({
+    ...f,
+    enabled: true,
+    device: 'eth1',
+    downloadMbit: '200',
+    uploadMbit: '50',
+    rttTrack: true,
+    rwndClamp: 'auto',
+  }));
+  await check(r, 'WAN SQM enabled beside Multi-WAN balance');
+
+  // Dual-stack WireGuard with tunnel SQM + OpenVPN client + direct sites
+  const wg = await p.addTunnel(
+    { ...PROVIDER, address: ['10.66.0.2/32', 'fd66::2/128'] },
+    { who: 'none', guests: [work], killSwitch: true, shaper: true, downMbit: '40', upMbit: '20' },
+  );
+  await p.setDirectSites(['direct.example.net']);
+  const ovpn = await p.addOvpnTunnel('uk.example.com 1194 (UDP)', { who: 'none', guests: [iot], killSwitch: true });
+  await check(r, 'Dual-stack WG with tunnel SQM + OpenVPN + direct sites');
+
+  // Enable BOTH WireGuard (wg_in) and OpenVPN (ovpn_in) Remote Access, then switch ovpn_in UDP -> TCP -> pause device
+  await p.remoteAccess(serverOn([cam], [PHONE], KEY));
+  await p.remoteAccess(ovpnServerOn([cam], [{ section: 'ovpn_in_11223344', name: 'Laptop' }], { tcp: false, port: '1194' }));
+  await check(r, 'Both WireGuard and OpenVPN Remote Access enabled (UDP)');
+  await p.remoteAccess(ovpnServerOn([cam], [{ section: 'ovpn_in_11223344', name: 'Laptop' }], { tcp: true, port: '1194' }));
+  await check(r, 'OpenVPN Remote Access switched to TCP');
+  await p.remoteAccess(
+    ovpnServerOn([cam], [{ section: 'ovpn_in_11223344', name: 'Laptop', enabled: false }], { tcp: true, port: '1194' }),
+  );
+  await check(r, 'OpenVPN Remote Access device paused');
+
+  // Enable Tailscale exit node for IoT + share LAN/Cam + reach LAN/Work
+  await p.tailscale((f) => ({
+    ...f,
+    enabled: true,
+    share: true,
+    shareNets: ['lan', cam],
+    reach: true,
+    reachNets: ['lan', work],
+    acceptRoutes: true,
+    useExit: true,
+    exitNode: '100.64.0.2',
+    exitName: 'Exit',
+    exitNets: [iot],
+    killSwitch: true,
+  }));
+  await check(r, 'Tailscale + Dual-stack Multi-WAN balance + SQM + dual-stack WG + OpenVPN + both Remote Access servers');
+
+  // Clean teardown
+  await p.tailscale((f) => ({ ...f, enabled: false }));
+  await p.removeTunnel(wg);
+  await p.removeTunnel(ovpn);
+  r.apply(remoteRemoval(await loadServer()));
+  await p.sqm((f) => ({ ...f, enabled: false }));
+  await p.multiWan((cur) => ({ ...cur, enabled: false }));
+  await check(r, 'clean full teardown');
+});
+
+test('only a forward or gateway left behind by moving a LAN or VLAN is disabled, never retargeted', async () => {
+  const r = await start();
+  const p = pages(r.apply);
+  const work = await p.addSubnet('work', '40');
+  const forward = await p.portForward('Printer', '8100', '192.168.1.50');
+  const gateway = await p.addStaticRoute('ipv4', { interface: 'lan', gateway: '192.168.1.254', target: '10.20.0.0/16' });
+  const office = await p.portForward('Server', '8200', '192.168.40.50');
+  const route = await p.addStaticRoute('ipv4', { interface: work, gateway: '192.168.40.254', target: '10.30.0.0/16' });
+  const disabled = (s: string) =>
+    str(
+      r.configs['network']?.find((x) => x['.name'] === s),
+      'disabled',
+    );
+  const rule = (s: string) => r.configs['firewall']?.find((x) => x['.name'] === s);
+  const lan = await loadLan();
+  assert.ok(
+    !lanChanges({ ...lan, ipaddr: '192.168.1.10' }, lan).some((c) => c.op === 'set' && [forward, gateway].includes(c.section)),
+  );
+  r.apply(lanChanges({ ...lan, ipaddr: '192.168.5.1' }, lan));
+  assert.equal(str(rule(forward), 'enabled'), '0');
+  assert.equal(str(rule(forward), 'dest_ip'), '192.168.1.50');
+  assert.equal(disabled(gateway), '1');
+  assert.notEqual(str(rule(office), 'enabled'), '0');
+  assert.notEqual(disabled(route), '1');
+  const net = (await p.subnets()).saved.nets.find((n) => n.id === work);
+  assert.ok(net);
+  await p.editSubnet(work, withAddress(net, { ipaddr: '192.168.41.1' }));
+  assert.equal(str(rule(office), 'enabled'), '0');
+  assert.equal(str(rule(office), 'dest_ip'), '192.168.40.50');
+  assert.equal(disabled(route), '1');
+  await check(r, 'both networks moved');
 });

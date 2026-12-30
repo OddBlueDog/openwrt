@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { formatLocale } from '@/i18n/intl';
 // The bench's state in words, for the answer on top of the page: who has
 // joined and whether they're ready, and where a run is. Each state comes
 // with the status badge it shows as (a word and a dot, never colour alone).
@@ -27,28 +29,42 @@ export function devicesStatus(
 ): StatusWord & { ready: number; total: number } {
   const total = members.length;
   const ready = members.filter((m) => presence(m) === 'ready').length;
-  if (total === 0) return { text: 'None yet', tone: 'outline', ready, total };
-  if (ready === total) return { text: total === 1 ? 'Ready' : `All ${String(total)} ready`, tone: 'success', ready, total };
+  if (total === 0) return { text: tx('test-bench', 'status.devices.none'), tone: 'outline', ready, total };
+  if (ready === total)
+    return {
+      text: total === 1 ? tx('test-bench', 'member.ready') : tx('test-bench', 'summary.allReady', { total: String(total) }),
+      tone: 'success',
+      ready,
+      total,
+    };
   const out = total - ready;
-  return { text: total === 1 ? 'Not ready' : `${String(out)} of ${String(total)} not ready`, tone: 'warning', ready, total };
+  return {
+    text:
+      total === 1
+        ? tx('test-bench', 'summary.notReady')
+        : tx('test-bench', 'summary.ofNotReady', { out: String(out), total: String(total) }),
+    tone: 'warning',
+    ready,
+    total,
+  };
 }
 
 /** A run's state as a status word; no run: none. */
 export function runStatus(run: Pick<Run, 'state' | 'ended'> | null | undefined): StatusWord {
-  if (run === undefined || run === null) return { text: 'Nothing running', tone: 'outline' };
+  if (run === undefined || run === null) return { text: tx('test-bench', 'status.run.none'), tone: 'outline' };
   switch (run.state) {
     case 'scheduled':
-      return { text: 'Starting', tone: 'info' };
+      return { text: tx('test-bench', 'status.run.scheduled'), tone: 'info' };
     case 'running':
-      return { text: 'Running', tone: 'success' };
+      return { text: tx('test-bench', 'status.run.running'), tone: 'success' };
     case 'stopping':
-      return { text: 'Stopping', tone: 'warning' };
+      return { text: tx('test-bench', 'status.run.stopping'), tone: 'warning' };
     case 'collecting':
-      return { text: 'Collecting results', tone: 'info' };
+      return { text: tx('test-bench', 'status.run.collecting'), tone: 'info' };
     case 'done':
       return run.ended === undefined || run.ended === null || run.ended.reason === 'completed'
-        ? { text: 'Finished', tone: 'success' }
-        : { text: 'Ended early', tone: 'warning' };
+        ? { text: tx('test-bench', 'status.run.finished'), tone: 'success' }
+        : { text: tx('test-bench', 'status.run.endedEarly'), tone: 'warning' };
   }
 }
 
@@ -59,8 +75,11 @@ export function runOn(run: Pick<Run, 'state'> | null | undefined): boolean {
 
 /** "Mac, iPhone and PC"; past `max` names, "Mac, iPhone, PC and 2 more". */
 export function namesText(names: readonly string[], max = 4): string {
-  const shown = names.length > max ? [...names.slice(0, max - 1), `${String(names.length - max + 1)} more`] : [...names];
-  return new Intl.ListFormat('en-GB', { style: 'long', type: 'conjunction' }).format(shown);
+  const shown =
+    names.length > max
+      ? [...names.slice(0, max - 1), tx('test-bench', 'summary.more', { count: names.length - max + 1 })]
+      : [...names];
+  return new Intl.ListFormat(formatLocale(), { style: 'long', type: 'conjunction' }).format(shown);
 }
 
 /** Each device's name by its id, a name two share with the id after it ("Mac (m3)"): a matrix's columns, which must differ. */

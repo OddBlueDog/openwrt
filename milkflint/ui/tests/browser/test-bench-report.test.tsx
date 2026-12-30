@@ -55,6 +55,13 @@ test('the report’s tables when wide: phases in groups, DNS, the matrix and tim
   expect(bodyRows(timing.element())).toEqual([expect.stringMatching(/^Mac/), expect.stringMatching(/^PC/)]);
 });
 
+test('what a lookup takes more than straight to the upstream is put down to what it goes in by', async () => {
+  const data = run();
+  data.dns = { ...data.dns, via: 'dnsfilter' };
+  const screen = await renderWithProviders(<RunReport data={data} />);
+  await expect.element(screen.getByText(/ · Filtered Milk adds /)).toBeVisible();
+});
+
 test('the report’s tables when narrow: cards, a phase heading over its devices, a pair each in the matrix', async () => {
   const screen = await renderWithProviders(
     <div style={{ width: 360 }}>

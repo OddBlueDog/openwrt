@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Scheduled tasks on Home: the next one to run, by the router's own clock
 // (Home's poll brings it), and how many there are. Root's crontab is read
 // once; jobs that run every few minutes are never "next", only counted.
@@ -13,12 +15,12 @@ import { OffNote, Widget, WidgetLink } from './widget';
 
 export function ScheduleCard({ d }: { d: Dashboard }): ReactElement {
   const { data: tasks, error } = useRead(dashboardQueries.tasks());
-  const link = <WidgetLink to={pageLink('schedules')}>Scheduled tasks</WidgetLink>;
+  const link = <WidgetLink to={pageLink('schedules')}>{tx('dashboard', 'widget.schedules.title')}</WidgetLink>;
   if (tasks === undefined) {
     return (
       <Widget aside={error === undefined ? undefined : link}>
         <OffNote action={null}>
-          {error === undefined ? 'Reading the scheduled tasks…' : 'The scheduled tasks didn’t load.'}
+          {error === undefined ? tx('dashboard', 'schedule.loading') : tx('dashboard', 'schedule.error')}
         </OffNote>
       </Widget>
     );
@@ -28,8 +30,8 @@ export function ScheduleCard({ d }: { d: Dashboard }): ReactElement {
   if (on.length === 0) {
     return (
       <Widget>
-        <OffNote action={<WidgetLink to={pageLink('schedules')}>Add a task</WidgetLink>}>
-          Restart the router, turn Wi-Fi off and on, or run your own commands, at set times.
+        <OffNote action={<WidgetLink to={pageLink('schedules')}>{tx('dashboard', 'schedule.add')}</WidgetLink>}>
+          {tx('dashboard', 'schedule.intro')}
         </OffNote>
       </Widget>
     );
@@ -37,10 +39,10 @@ export function ScheduleCard({ d }: { d: Dashboard }): ReactElement {
   // only jobs that run every few minutes or hourly: no "next", just what they are
   const others = next === undefined ? on : on.filter((t) => t !== next.task);
   return (
-    <Widget status={`${String(on.length)} on`} aside={link}>
+    <Widget status={tx('dashboard', 'schedule.enabled', { count: on.length })} aside={link}>
       {next !== undefined && (
         <div className="flex flex-col px-5">
-          <span className="text-xs text-muted-foreground">Next</span>
+          <span className="text-xs text-muted-foreground">{tx('dashboard', 'schedule.next')}</span>
           <span className="truncate text-xl font-semibold tracking-tight" title={label(next.task)}>
             {label(next.task)}
           </span>
@@ -55,14 +57,18 @@ export function ScheduleCard({ d }: { d: Dashboard }): ReactElement {
             next !== undefined && 'border-t pt-3',
             EMPTY_GOES,
           )}
-          aria-label={next === undefined ? 'Scheduled' : 'The others'}
+          aria-label={next === undefined ? tx('dashboard', 'schedule.scheduled') : tx('dashboard', 'schedule.others')}
         >
           {others.slice(0, 2).map((t) => (
             <li key={t.line} data-fit className="truncate" title={sentence(t)}>
               {sentence(t)}
             </li>
           ))}
-          {others.length > 2 && <li data-fit>and {String(others.length - 2)} more</li>}
+          {others.length > 2 && (
+            <li data-fit>
+              <T ns="dashboard" k="scheduleCard.andMore" values={{ value: String(others.length - 2) }} />
+            </li>
+          )}
         </ul>
       )}
     </Widget>

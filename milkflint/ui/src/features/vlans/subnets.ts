@@ -1,5 +1,6 @@
+import { tx } from '@/i18n/core';
 // The Subnets tab's list: every network the router hands addresses out on,
-// a row each. The main network first (VLAN 1, its
+// a box each. The main network first (VLAN 1, its
 // addresses the LAN's), then the guest networks (they appear here once Guest
 // Wi-Fi makes them), the subnets made here, and those made in LuCI. Each row
 // says how a device gets on it: its Wi-Fi names, the ports devices plug
@@ -8,11 +9,12 @@
 import { inSubnet } from '@/lib/api/network';
 import { formErrors } from '@/lib/form/errors';
 import { listText } from '@/lib/format';
+import { namesLeadingTo } from '../ppsk/model';
 import { type LanForm, lanSchema } from '../lan/model';
 import { EXTRA_IDS, type ExtraId } from '../networks';
 import { isGuestNetwork } from '../wifi-guest/guest';
 import { mainVlan, type PortInfo, vlanOf, type VlanEntry } from './bridge';
-import { MAIN_RANGE, pluggedPorts, rangesBesides, taggedPorts, type VlanData, vlanFor, type VlanForm } from './model';
+import { mainRangeText, pluggedPorts, rangesBesides, taggedPorts, type VlanData, vlanFor, type VlanForm } from './model';
 import type { Access, VnetForm } from './vnet';
 
 /** What a row opens. */
@@ -39,12 +41,18 @@ export interface SubnetRow {
   /** the ports that carry it tagged */
   tagged: string[];
   vid: string | undefined;
+  /** its VLAN's key in the form, when it has one there */
+  vkey: string | undefined;
   /** the main network's: VLAN 1 here, changed only on the VLANs tab */
   vidLocked: boolean;
   /** a port carries its VLAN (a Wi-Fi-only subnet's ID waits for one) */
   vidInUse: boolean;
+  /** the main network finds its speakers, TVs and printers */
+  discovery: boolean;
   /** what it may reach, in a few words; undefined where the firewall is set in LuCI */
   reach: string | undefined;
+  /** whether it has the internet; undefined where the firewall is set in LuCI */
+  internet: boolean | undefined;
   /** added in a sheet but not saved yet */
   unsaved: boolean;
   target: SubnetTarget;
@@ -53,16 +61,20 @@ export interface SubnetRow {
 /** What the firewall lets a network reach, in a few words: "Internet only", "No internet · your devices reach it". */
 export function reachText(a: Pick<Access, 'internet' | 'toLan' | 'fromLan'>): string {
   const internet =
-    a.internet === 'full' ? 'Internet' : a.internet === 'no-upstream' ? 'Internet, not the modem’s network' : 'No internet';
+    a.internet === 'full'
+      ? tx('vlans', 'subnetSheet.internet')
+      : a.internet === 'no-upstream'
+        ? tx('vlans', 'subnets.internetNotTheModemsNetwork')
+        : tx('vlans', 'subnets.noInternet');
   const lan =
     a.toLan && a.fromLan
-      ? 'your devices, both ways'
+      ? tx('vlans', 'subnets.yourDevicesBothWays')
       : a.toLan
-        ? 'reaches your devices'
+        ? tx('vlans', 'subnets.reachesYourDevices')
         : a.fromLan
-          ? 'your devices reach it'
+          ? tx('vlans', 'subnets.yourDevicesReachIt')
           : undefined;
-  if (lan === undefined) return a.internet === 'full' ? 'Internet only' : internet;
+  if (lan === undefined) return a.internet === 'full' ? tx('vlans', 'subnets.internetOnly') : internet;
   return `${internet} · ${lan}`;
 }
 
@@ -81,7 +93,7 @@ export function portsText(labels: readonly string[]): string {
     let j = i;
     while (j + 1 < nums.length && nums[j + 1] === (nums[j] ?? 0) + 1) j++;
     // three or more in a row as a range; two are said each
-    if (j - i >= 2) items.push(`LAN ${String(nums[i])}–${String(nums[j])}`);
+    if (j - i >= 2) items.push(tx('vlans', 'subnets.lAN', { value: String(nums[i]), value2: String(nums[j]) }));
     else for (let k = i; k <= j; k++) items.push(`LAN ${String(nums[k])}`);
     i = j + 1;
   }
@@ -127,8 +139,8 @@ export function subnetRows(d: VlanData, form: VlanForm): SubnetRow[] {
   const rows: SubnetRow[] = [
     {
       key: 'main',
-      title: 'Main network',
-      role: 'Your devices',
+      title: tx('vlans', 'mainSheet.mainNetwork'),
+      role: tx('vlans', 'subnets.yourDevices'),
       ipaddr: d.main.ipaddr,
       prefix: d.main.prefix,
       pool: d.main.pool,
@@ -136,8 +148,11 @@ export function subnetRows(d: VlanData, form: VlanForm): SubnetRow[] {
       ...on(main),
       // with no bridge to put VLANs on there's no VLAN to show
       vid: d.l2.bridge === undefined ? undefined : (main?.vid ?? '1'),
+      vkey: main?.key,
       vidLocked: true,
-      reach: 'Internet · the router’s pages',
+      reach: tx('vlans', 'subnets.internetTheRoutersPages'),
+      internet: true,
+      discovery: false,
       unsaved: false,
       target: { kind: 'main' },
     },
@@ -151,40 +166,59 @@ export function subnetRows(d: VlanData, form: VlanForm): SubnetRow[] {
     rows.push({
       key: f.id,
       title: f.label.trim() === '' ? f.id : f.label.trim(),
-      role: isGuestNetwork(f.id) ? 'Guest Wi-Fi' : undefined,
+      role: isGuestNetwork(f.id) ? tx('vlans', 'subnetSheet.guestWiFi') : undefined,
       ipaddr: f.ipaddr,
       prefix: Number(f.prefix),
       pool: vnetPool(f),
-      wifi: wifiNames(f),
+      wifi: [...new Set([...wifiNames(f), ...namesLeadingTo(d.present.wireless, f.id)])],
       ...on(v),
       // a guest network with no VLAN yet: the one its first port gives it (9, 10 or 11)
       vid: v?.vid ?? (fixed ? undefined : vlanFor(f.id, form.vlans).vid),
+      vkey: v?.key,
       vidLocked: false,
       reach: reachText(f),
+      internet: f.internet !== 'none',
+      // saving a new pair turns discovery on
+      discovery: f.mdns && (d.discovery.on || d.nets.find((n) => n.id === f.id)?.form.mdns !== true),
       unsaved: !d.nets.some((n) => n.id === f.id),
       target: { kind: 'net', id: f.id },
     });
   }
   for (const l of d.luci) {
     const v = l.vlanKey === undefined ? undefined : form.vlans.find((x) => x.key === l.vlanKey);
-    const ports = v === undefined ? { plugged: labelsOf(d.l2.ports, l.ports), tagged: [], vidInUse: false } : on(v);
+    // its VLAN's ports, and any its own bridge has beside that
+    const vlan = on(v);
+    const ports = { ...vlan, plugged: [...vlan.plugged, ...labelsOf(d.l2.ports, l.ports)] };
     rows.push({
       key: `luci:${l.name}`,
       title: l.name,
-      role: 'Set up in LuCI',
+      role: tx('vlans', 'subnets.inLuci'),
       ipaddr: l.ipaddr,
       prefix: l.prefix,
       pool: l.pool,
       wifi: l.ssids,
       ...ports,
       vid: v?.vid,
+      vkey: v?.key,
       vidLocked: false,
       reach: undefined,
+      internet: undefined,
+      discovery: false,
       unsaved: false,
       target: v === undefined ? { kind: 'luci', name: l.name } : { kind: 'vlan', key: v.key },
     });
   }
   return rows;
+}
+
+/** What each network is called, by its logical name. */
+export function networkNames(rows: readonly Pick<SubnetRow, 'key' | 'title' | 'target'>[]): Map<string, string> {
+  return new Map(
+    rows.map((r) => [
+      r.target.kind === 'main' ? 'lan' : r.target.kind === 'net' ? r.target.id : r.key.replace(/^luci:/, ''),
+      r.title,
+    ]),
+  );
 }
 
 /** How many devices hold an address in each row's subnet now, by its key. */
@@ -229,11 +263,13 @@ export function mainErrors(
   d: VlanData,
   nets: readonly VnetForm[],
 ): Partial<Record<string, string>> {
-  const taken = rangesBesides(d, nets, undefined).filter((u) => u.name !== MAIN_RANGE);
+  const taken = rangesBesides(d, nets, undefined).filter((u) => u.name !== mainRangeText());
   return formErrors(lanSchema(saved, taken), lan);
 }
 
 /** The fold's line: "VLAN 20 · tagged on LAN 5", "VLAN 20 · not on a tagged port". */
 export function trunkSummary(vid: string, tagged: readonly string[]): string {
-  return tagged.length === 0 ? `VLAN ${vid} · not on a tagged port` : `VLAN ${vid} · tagged on ${portsText(tagged)}`;
+  return tagged.length === 0
+    ? tx('vlans', 'subnets.vLANNotOnATaggedPort', { vid })
+    : tx('vlans', 'subnets.vLANTaggedOn', { vid, value: portsText(tagged) });
 }

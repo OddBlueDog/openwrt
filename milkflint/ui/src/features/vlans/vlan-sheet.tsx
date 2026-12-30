@@ -1,4 +1,7 @@
-// A VLAN's sheet on the VLANs tab: its ID and how each port carries it
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
+// A VLAN's editor on the VLANs tab: its ID and how each port carries it
 // (untagged, tagged, not at all), and a pass-through VLAN's name. Who it's
 // for is set up elsewhere: the main network and the subnets on the Subnets
 // tab, a guest network on Guest Wi-Fi, a network made in LuCI there; a VLAN
@@ -6,7 +9,7 @@
 import { Link } from '@tanstack/react-router';
 import { InfoIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
-import { EditorSheet } from '@/components/editor-sheet';
+import { EditorDialog } from '@/components/editor-sheet';
 import { explain } from '@/components/explain';
 import { Field } from '@/components/field';
 import { Note } from '@/components/note';
@@ -28,53 +31,59 @@ function about(v: VlanEntry, d: VlanData, leave: () => void): { description: str
   switch (v.owner.kind) {
     case 'lan':
       return {
-        description: 'Your main network. Keep it VLAN 1 unless a managed switch or access point expects another number for it.',
+        description: tx('vlans', 'vlanSheet.yourMainNetworkKeepItVLAN1'),
         elsewhere: (
           <>
-            Its address, DHCP and Wi-Fi are on the{' '}
+            {tx('vlans', 'vlanSheet.itsAddressDHCPAndWiFiAre')}{' '}
             <Link {...pageLink('subnets')} className="font-medium link" onClick={leave}>
-              Subnets
-            </Link>{' '}
-            tab.
+              {tx('vlans', 'subnetsTab.subnets')}
+            </Link>
+            {carryOn(tx('vlans', 'vlanSheet.tab'))}
           </>
         ),
       };
     case 'extra':
       return isGuestNetwork(v.owner.id)
         ? {
-            description:
-              'A guest network’s VLAN: give it ports to have devices plugged in there, or a tagged port for an access point’s guest network.',
+            description: tx('vlans', 'vlanSheet.aGuestNetworksVLANGiveItPorts'),
             elsewhere: (
               <>
-                Its Wi-Fi, address and what it can reach are on{' '}
+                {tx('vlans', 'vlanSheet.itsWiFiAddressAndWhatIt')}{' '}
                 <Link {...pageLink('wifi-guest')} className="font-medium link" onClick={leave}>
-                  Guest Wi-Fi
+                  {tx('vlans', 'subnetSheet.guestWiFi')}
                 </Link>
                 .
               </>
             ),
           }
         : {
-            description: `The VLAN of ${d.labels[v.owner.id]}, a subnet made here.`,
+            description: tx('vlans', 'vlanSheet.theVLANOfASubnetMadeHere', { value: d.labels[v.owner.id] }),
             elsewhere: (
               <>
-                Its addresses, Wi-Fi and what it can reach are on the{' '}
+                {tx('vlans', 'vlanSheet.itsAddressesWiFiAndWhatIt')}{' '}
                 <Link {...pageLink('subnets')} className="font-medium link" onClick={leave}>
-                  Subnets
-                </Link>{' '}
-                tab.
+                  {tx('vlans', 'subnetsTab.subnets')}
+                </Link>
+                {carryOn(tx('vlans', 'vlanSheet.tab'))}
               </>
             ),
           };
     case 'iface':
       return {
-        description: `LuCI’s network ${v.owner.name} is on this VLAN (${d.l2.bridge?.name ?? 'br-lan'}.${v.vid}).`,
-        elsewhere: <>Its address and firewall are set in LuCI: Network → Interfaces → {v.owner.name}.</>,
+        description: tx('vlans', 'vlanSheet.luCIsNetworkIsOnThisVLAN', {
+          name: v.owner.name,
+          value: d.l2.bridge?.name ?? 'br-lan',
+          vid: v.vid,
+        }),
+        elsewhere: (
+          <>
+            <T ns="vlans" k="vlanSheet.itsAddressAndFirewallAreSetIn" values={{ name: v.owner.name }} />
+          </>
+        ),
       };
     case 'none':
       return {
-        description:
-          'Frames on it pass between its ports only, the router not on it: an IPTV feed from the modem’s port to the TV’s, a camera VLAN between two switches.',
+        description: tx('vlans', 'vlanSheet.framesOnItPassBetweenItsPorts'),
         elsewhere: undefined,
       };
   }
@@ -117,15 +126,23 @@ export function VlanSheet({
   const onPorts = Object.keys(sheet.saved.vlans.find((x) => x.key === vkey)?.members ?? {}).length > 0;
   const vidError = errors[`vlans[${String(j)}].vid`];
   // a pass-through deleted, or a guest network or subnet taken off its ports (its VLAN ID kept): one save
-  const removal = pass ? (saved ? 'Delete this VLAN' : undefined) : extra && onPorts ? 'Take it off every port' : undefined;
+  const removal = pass
+    ? saved
+      ? tx('vlans', 'vlanSheet.deleteThisVLAN')
+      : undefined
+    : extra && onPorts
+      ? tx('vlans', 'vlanSheet.takeItOffEveryPort')
+      : undefined;
   const savedVid = sheet.saved.vlans.find((x) => x.key === vkey)?.vid;
   const mainMoved = v.owner.kind === 'lan' && savedVid !== undefined && v.vid !== savedVid && vidError === undefined;
   // the bridge-vlan section: LuCI's own name, or the one the page gives it
   const sectionName = /^(?:main$|net:|new:)/.test(vkey) ? `vlan${v.vid}` : vkey;
 
   return (
-    <EditorSheet
-      title={pass && !saved ? 'Add a VLAN' : name(vkey)}
+    <EditorDialog
+      size="md"
+      edited={sheet.changes.length > 0}
+      title={pass && !saved ? tx('vlans', 'tableSheet.addAVLAN') : name(vkey)}
       description={description}
       onClose={onClose}
       status={
@@ -136,7 +153,15 @@ export function VlanSheet({
               className="-ml-2 text-destructive hover:text-destructive"
               disabled={sheet.submitting}
               onClick={() => {
-                sheet.set(pass ? withoutVlan(values, vkey) : withoutPorts(values, vkey));
+                const next = pass
+                  ? withoutVlan(values, vkey)
+                  : withoutPorts(
+                      savedVid === undefined
+                        ? values
+                        : { ...values, vlans: values.vlans.map((x) => (x.key === vkey ? { ...x, vid: savedVid } : x)) },
+                      vkey,
+                    );
+                sheet.set(next);
                 sheet.save();
               }}
             >
@@ -145,16 +170,22 @@ export function VlanSheet({
           )}
         </SheetStatus>
       }
-      actions={<SheetActions sheet={sheet} save={pass && !saved ? 'Add VLAN' : 'Save'} onClose={onClose} />}
+      actions={
+        <SheetActions
+          sheet={sheet}
+          save={pass && !saved ? tx('vlans', 'vlanSheet.addVlan') : tx('common', 'save')}
+          onClose={onClose}
+        />
+      }
     >
       <div className="flex flex-col gap-6 px-6 py-5">
         <div className="divide-y border-t">
           {pass && (
             <Field
               id={`${vkey}-label`}
-              label="Name"
+              label={tx('vlans', 'subnetSheet.name')}
               error={errors[`vlans[${String(j)}].label`]}
-              {...explain('What this page calls it, e.g. IPTV.', [`milkflint.vlan${v.vid}.label`])}
+              {...explain(tx('vlans', 'vlanSheet.whatThisPageCallsItEG'), [`milkflint.vlan${v.vid}.label`])}
             >
               <Input
                 id={`${vkey}-label`}
@@ -169,12 +200,9 @@ export function VlanSheet({
           )}
           <Field
             id={`${vkey}-vid`}
-            label="VLAN ID"
+            label={tx('vlans', 'mainSheet.vLANID')}
             error={vidError}
-            {...explain(
-              'The number its frames carry on a tagged port: the switch or access point on that cable needs the same. 1 to 4094.',
-              [`network.${sectionName}.vlan`],
-            )}
+            {...explain(tx('vlans', 'vlanSheet.theNumberItsFramesCarryOnA'), [`network.${sectionName}.vlan`])}
           >
             <Input
               id={`${vkey}-vid`}
@@ -190,9 +218,12 @@ export function VlanSheet({
           {pass && (
             <Field
               id={`${vkey}-local`}
-              label="The router is on it too"
+              label={tx('vlans', 'vlanSheet.theRouterIsOnItToo')}
               {...explain(
-                `Off: frames pass between its ports only. On: the router has a device for it (${data.l2.bridge?.name ?? 'br-lan'}.${v.vid}) for a network set up in LuCI.`,
+                tx('vlans', 'vlanSheet.offFramesPassBetweenItsPortsOnly', {
+                  value: data.l2.bridge?.name ?? 'br-lan',
+                  vid: v.vid,
+                }),
                 [`network.${sectionName}.local`],
               )}
             >
@@ -208,19 +239,19 @@ export function VlanSheet({
         </div>
 
         {unbridged ? (
-          <Note tone="info" icon={<InfoIcon />} title="It needs saving once on Guest Wi-Fi first">
+          <Note tone="info" icon={<InfoIcon />} title={tx('vlans', 'vlanSheet.itNeedsSavingOnceOnGuestWi')}>
             <p>
-              An earlier version of MilkFlint made it without a bridge of its own, which its ports join. Open it on{' '}
+              {tx('vlans', 'vlanSheet.anEarlierVersionOfMilkFlintMadeIt')}{' '}
               <Link {...pageLink('wifi-guest')} className="font-medium link">
-                Guest Wi-Fi
+                {tx('vlans', 'subnetSheet.guestWiFi')}
               </Link>{' '}
-              and save it (nothing needs changing); then it can have ports here.
+              {tx('vlans', 'vlanSheet.andSaveItNothingNeedsChangingThen')}
             </p>
           </Note>
         ) : (
           <section className="flex flex-col gap-2" aria-labelledby={`${vkey}-ports`}>
             <h3 id={`${vkey}-ports`} className="text-sm font-medium">
-              Ports
+              {tx('vlans', 'luciSheet.ports')}
             </h3>
             <PortRoles
               ports={data.l2.ports}
@@ -234,17 +265,19 @@ export function VlanSheet({
               }}
             />
             <p className="text-xs text-muted-foreground">
-              Untagged: a device plugged in there is on this network. Tagged: for a managed switch or access point set up with
-              VLAN {v.vid}.
+              <T ns="vlans" k="vlanSheet.untaggedADevicePluggedInThereIs" values={{ vid: v.vid }} />
             </p>
           </section>
         )}
 
         {mainMoved && (
-          <Note tone="warning" icon={<TriangleAlertIcon />} title={`The main network moves to VLAN ${v.vid}`}>
+          <Note
+            tone="warning"
+            icon={<TriangleAlertIcon />}
+            title={tx('vlans', 'vlanSheet.theMainNetworkMovesToVLAN', { vid: v.vid })}
+          >
             <p>
-              Ports that carry it untagged keep it. A managed switch or access point that has it tagged needs VLAN {v.vid} too, or
-              the devices behind it lose the router, and this page with them.
+              <T ns="vlans" k="vlanSheet.portsThatCarryItUntaggedKeepIt" values={{ vid: v.vid }} />
             </p>
           </Note>
         )}
@@ -253,6 +286,6 @@ export function VlanSheet({
 
         <SaveNote warnings={sheet.warnings} lockouts={sheet.lockouts} />
       </div>
-    </EditorSheet>
+    </EditorDialog>
   );
 }

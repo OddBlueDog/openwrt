@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Zones (fw4 zone, forwarding and defaults sections) as OpenWrt lays them
 // out: one row per zone with the networks it covers, its three policies
 // (input: connections to the router; output: from the router; forward:
@@ -10,7 +12,6 @@ import { pageLink } from '@/lib/router';
 import { Link } from '@tanstack/react-router';
 import { CheckIcon, ExternalLinkIcon, PlusIcon, ShieldIcon, SquarePenIcon, Trash2Icon } from 'lucide-react';
 import { type ReactElement, useId, useMemo, useState } from 'react';
-import { type Column, DataTable } from '@/components/data-table';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -22,7 +23,8 @@ import { cn } from '@/lib/utils';
 import { useWed } from '../tuning/use-wed';
 import { WedNotice } from '../tuning/wed-notice';
 import type { Counters, FirewallData } from './api';
-import { type Actions, rowClick } from './forms';
+import type { Actions } from './forms';
+import { useOpenedSection } from './use-opened-section';
 import { defaultsChanges, defaultsFormOf, defaultsFormSchema, zoneChanges, zoneForm, zoneFormSchema } from './zone-form';
 import {
   type FirewallConfig,
@@ -31,6 +33,7 @@ import {
   SYN_RATE_FW4,
   SYN_RATE_MILKFLINT,
   synRateLabel,
+  verdictLabel,
   type Zone,
   zoneTitle,
   zoneUsers,
@@ -38,18 +41,24 @@ import {
 import { NatTable } from './nat';
 import { Segmented, SwitchRow } from './parts';
 import { FieldLabel, Opt, UciPreview } from './sheet-parts';
-import { GroupHeader, RowButton, VerdictBadge } from './table-parts';
+import { OffBadge, OriginMark, RowButton, Verdict, ZoneIcon } from './table-parts';
 
-const policies = [
-  { value: 'ACCEPT', label: 'accept' },
-  { value: 'REJECT', label: 'reject' },
-  { value: 'DROP', label: 'drop' },
-] as const;
+const MASQ_OPTION = 'masq';
+const MTU_OPTION = 'mtu_fix';
+const FORWARDING_SECTION = 'forwarding';
+
+const policies: readonly Policy[] = ['ACCEPT', 'REJECT', 'DROP'];
 
 const policyHints: Record<Policy, string> = {
-  ACCEPT: 'Let it through.',
-  REJECT: 'Block it with a reply, so the other end knows at once.',
-  DROP: 'Block it silently: the other end hears nothing.',
+  get ACCEPT(): string {
+    return tx('firewall', 'sheet.action.accept');
+  },
+  get REJECT(): string {
+    return tx('firewall', 'zones.policy.reject');
+  },
+  get DROP(): string {
+    return tx('firewall', 'zones.policy.drop');
+  },
 };
 
 /** A policy as three choices, with what the chosen one does under it. */
@@ -70,7 +79,12 @@ function PolicyField({
     <div className="grid gap-1.5">
       <FieldLabel label={label} opt={opt} />
       <p className="-mt-1 text-xs text-muted-foreground">{hint}</p>
-      <Segmented<Policy> label={label} value={value} options={policies} onChange={onChange} />
+      <Segmented<Policy>
+        label={label}
+        value={value}
+        options={policies.map((value) => ({ value, label: verdictLabel(value) }))}
+        onChange={onChange}
+      />
       <p className="text-xs text-muted-foreground">{policyHints[value]}</p>
     </div>
   );
@@ -90,7 +104,7 @@ function ZoneChips({
   onChange: (v: string[]) => void;
   label: string;
 }): ReactElement {
-  if (zones.length === 0) return <p className="text-xs text-muted-foreground">No other zones.</p>;
+  if (zones.length === 0) return <p className="text-xs text-muted-foreground">{tx('firewall', 'zones.chips.none')}</p>;
   return (
     <div id={id} className="flex flex-wrap gap-1.5" role="group" aria-label={label}>
       {zones.map((z) => {
@@ -141,21 +155,23 @@ function ZoneSheet({
   const { form } = settings;
   const nameError = formErrors(schema, f)['name'];
   const changes = nameError === undefined ? zoneChanges(f, zone, data) : [];
-  const section = zone === undefined ? undefined : data.sections.find((s) => s['.name'] === zone.section);
+  const { last, gone } = useOpenedSection(zone?.section, data.sections);
+  const problem = gone ?? failed;
   const others = data.cfg.zones.filter((z) => z.name !== zone?.name).map((z) => z.name);
   const elsewhere = new Map<string, string>();
   for (const z of data.cfg.zones) if (z.name !== zone?.name) for (const n of z.networks) elsewhere.set(n, z.name);
   const networks = [...new Set([...data.networks.map((n) => n.name), ...f.networks])];
   const internet = f.name === 'wan' || f.networks.includes('wan') || f.networks.includes('wan6');
   const forwardNotes = changes.flatMap((c) => {
-    if (c.op === 'add' && c.type === 'forwarding') return [`adds ${String(c.values['src'])} → ${String(c.values['dest'])}`];
+    if (c.op === 'add' && c.type === 'forwarding')
+      return [tx('firewall', 'zones.adds', { value: String(c.values['src']), value2: String(c.values['dest']) })];
     if (c.op === 'delete') {
       const fw = data.cfg.forwardings.find((x) => x.section === c.section);
-      return fw === undefined ? [] : [`removes ${fw.src} → ${fw.dest}`];
+      return fw === undefined ? [] : [tx('firewall', 'zones.forwardNote.removes', { src: fw.src, dest: fw.dest })];
     }
     if (c.op === 'unset' && c.options.includes('enabled')) {
       const fw = data.cfg.forwardings.find((x) => x.section === c.section);
-      return fw === undefined ? [] : [`turns on ${fw.src} → ${fw.dest}`];
+      return fw === undefined ? [] : [tx('firewall', 'zones.forwardNote.turnsOn', { src: fw.src, dest: fw.dest })];
     }
     return [];
   });
@@ -170,26 +186,28 @@ function ZoneSheet({
     >
       <SheetContent aria-describedby={`${id}-desc`}>
         <div className="border-b px-6 py-4">
-          <SheetTitle className="pr-8">{zone === undefined ? 'New zone' : `Zone ${zone.name}`}</SheetTitle>
+          <SheetTitle className="pr-8">
+            {zone === undefined ? tx('firewall', 'zones.sheet.new') : tx('firewall', 'zones.sheet.title', { name: zone.name })}
+          </SheetTitle>
           <SheetDescription id={`${id}-desc`} className="mt-0.5 text-xs">
             {zone === undefined
-              ? 'A group of networks with the same rules, e.g. one for smart-home gadgets. It starts locked down.'
+              ? tx('firewall', 'zones.sheet.newDescription')
               : managed !== undefined
-                ? `${zoneTitle(zone.name, data.cfg)}, made by the ${managed.title} page.`
+                ? tx('firewall', 'zones.madeByThePage', { value: zoneTitle(zone.name, data.cfg), title: managed.title })
                 : zoneTitle(zone.name, data.cfg) === zone.name
-                  ? 'A firewall zone: networks that share these rules.'
-                  : `${zoneTitle(zone.name, data.cfg)}: networks that share these rules.`}
+                  ? tx('firewall', 'zones.sheet.plain')
+                  : tx('firewall', 'zones.networksThatShareTheseRules', { value: zoneTitle(zone.name, data.cfg) })}
           </SheetDescription>
         </div>
         <div className="flex-1 overflow-y-auto">
           <div className="flex flex-col gap-5 px-6 py-5">
             <div className="grid gap-1.5">
-              <FieldLabel htmlFor={`${id}-name`} label="Name" opt="name" />
+              <FieldLabel htmlFor={`${id}-name`} label={tx('firewall', 'sheet.name.label')} opt="name" />
               <Input
                 id={`${id}-name`}
                 className="font-mono"
                 value={f.name}
-                placeholder="iot"
+                placeholder={tx('firewall', 'zones.iot')}
                 disabled={zone !== undefined}
                 aria-invalid={f.name !== '' && nameError !== undefined}
                 onChange={(e) => {
@@ -202,13 +220,13 @@ function ZoneSheet({
                 {f.name !== '' && nameError !== undefined
                   ? nameError
                   : zone === undefined
-                    ? 'Rules and forwards refer to zones by name.'
-                    : 'Rules and forwards refer to it by name, so it stays.'}
+                    ? tx('firewall', 'zones.field.nameHint.new')
+                    : tx('firewall', 'zones.field.nameHint.existing')}
               </p>
             </div>
             <div className="grid gap-1.5">
-              <FieldLabel label="Networks" opt="network" />
-              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Networks">
+              <FieldLabel label={tx('firewall', 'zones.field.networks')} opt="network" />
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label={tx('firewall', 'zones.field.networks')}>
                 {networks.map((n) => {
                   const on = f.networks.includes(n);
                   const live = data.networks.find((x) => x.name === n);
@@ -218,7 +236,7 @@ function ZoneSheet({
                       key={n}
                       type="button"
                       aria-pressed={on}
-                      title={other === undefined ? undefined : `Also in zone ${other}`}
+                      title={other === undefined ? undefined : tx('firewall', 'zones.alsoInZone', { other })}
                       onClick={() => {
                         form.setFieldValue('networks', on ? f.networks.filter((x) => x !== n) : [...f.networks, n]);
                       }}
@@ -239,17 +257,19 @@ function ZoneSheet({
               </div>
               <p className={cn('text-xs', f.networks.some((n) => elsewhere.has(n)) ? 'text-warning' : 'text-muted-foreground')}>
                 {f.networks.some((n) => elsewhere.has(n))
-                  ? `${f.networks
-                      .filter((n) => elsewhere.has(n))
-                      .map((n) => `${n} is also in ${elsewhere.get(n) ?? ''}`)
-                      .join('; ')}: a network belongs in one zone only.`
-                  : 'The interfaces it covers (LuCI: Network → Interfaces). A green dot is up.'}
+                  ? tx('firewall', 'zones.aNetworkBelongsInOneZoneOnly', {
+                      value: f.networks
+                        .filter((n) => elsewhere.has(n))
+                        .map((n) => tx('firewall', 'zones.isAlsoIn', { n, value: elsewhere.get(n) ?? '' }))
+                        .join('; '),
+                    })
+                  : tx('firewall', 'zones.field.networksHint')}
               </p>
             </div>
             <PolicyField
-              label="Input"
+              label={tx('firewall', 'zones.policy.input')}
               opt="input"
-              hint="Connections from this zone to the router itself: its web page, DNS, DHCP."
+              hint={tx('firewall', 'zones.zone.inputHint')}
               value={f.input}
               onChange={(p) => {
                 form.setFieldValue('input', p);
@@ -257,29 +277,27 @@ function ZoneSheet({
             />
             {internet && f.input === 'ACCEPT' && (
               <Alert variant="destructive">
-                <AlertDescription>
-                  Anyone on the internet could reach the router’s login and every service on it.
-                </AlertDescription>
+                <AlertDescription>{tx('firewall', 'zones.zone.inputOpen')}</AlertDescription>
               </Alert>
             )}
             {f.name === 'lan' && f.input !== 'ACCEPT' && (
               <Alert variant="warning">
-                <AlertDescription>Devices at home lose this page, DNS and DHCP unless rules allow them.</AlertDescription>
+                <AlertDescription>{tx('firewall', 'zones.zone.lanClosed')}</AlertDescription>
               </Alert>
             )}
             <PolicyField
-              label="Output"
+              label={tx('firewall', 'zones.policy.output')}
               opt="output"
-              hint="Connections from the router into this zone. Usually accept."
+              hint={tx('firewall', 'zones.zone.outputHint')}
               value={f.output}
               onChange={(p) => {
                 form.setFieldValue('output', p);
               }}
             />
             <PolicyField
-              label="Forward"
+              label={tx('firewall', 'zones.policy.forward')}
               opt="forward"
-              hint="Between the zone’s own networks; only matters when it covers more than one. Other zones: forwarding, below."
+              hint={tx('firewall', 'zones.zone.forwardHint')}
               value={f.forward}
               onChange={(p) => {
                 form.setFieldValue('forward', p);
@@ -293,10 +311,10 @@ function ZoneSheet({
               }}
               title={
                 <span className="flex items-center gap-2">
-                  Masquerading <Opt>masq</Opt>
+                  {tx('firewall', 'zones.masq.title')} <Opt>{MASQ_OPTION}</Opt>
                 </span>
               }
-              hint="Traffic leaving through this zone takes the router’s address (NAT): how your devices share one internet address. On for the internet zone."
+              hint={tx('firewall', 'zones.masq.hint')}
             />
             <SwitchRow
               id={`${id}-mtu`}
@@ -306,25 +324,23 @@ function ZoneSheet({
               }}
               title={
                 <span className="flex items-center gap-2">
-                  MSS clamping <Opt>mtu_fix</Opt>
+                  {tx('firewall', 'zones.mss.title')} <Opt>{MTU_OPTION}</Opt>
                 </span>
               }
-              hint="Fits TCP to links that carry smaller packets, like PPPoE or a VPN. On for the internet zone."
+              hint={tx('firewall', 'zones.mss.hint')}
             />
             <div className="flex flex-col gap-3 border-t pt-5">
               <div>
                 <h3 className="flex items-center gap-2 text-sm font-semibold">
-                  Forwarding <Opt>forwarding</Opt>
+                  {tx('firewall', 'zones.forwarding.title')} <Opt>{FORWARDING_SECTION}</Opt>
                 </h3>
-                <p className="text-xs text-muted-foreground">
-                  Between zones, one way each: replies always come back. Anything else falls to the defaults.
-                </p>
+                <p className="text-xs text-muted-foreground">{tx('firewall', 'zones.forwarding.hint')}</p>
               </div>
               <div className="grid gap-1.5">
-                <span className="text-sm">May start connections to</span>
+                <span className="text-sm">{tx('firewall', 'zones.forwarding.to')}</span>
                 <ZoneChips
                   id={`${id}-to`}
-                  label="May start connections to"
+                  label={tx('firewall', 'zones.forwarding.to')}
                   zones={others}
                   value={f.to}
                   onChange={(v) => {
@@ -333,10 +349,10 @@ function ZoneSheet({
                 />
               </div>
               <div className="grid gap-1.5">
-                <span className="text-sm">Accepts connections from</span>
+                <span className="text-sm">{tx('firewall', 'zones.forwarding.from')}</span>
                 <ZoneChips
                   id={`${id}-from`}
-                  label="Accepts connections from"
+                  label={tx('firewall', 'zones.forwarding.from')}
                   zones={others}
                   value={f.from}
                   onChange={(v) => {
@@ -347,27 +363,29 @@ function ZoneSheet({
             </div>
           </div>
           <div className="border-t px-6 py-5">
-            <UciPreview type="zone" original={section} changes={changes} />
+            <UciPreview type="zone" original={last} changes={changes} />
             {forwardNotes.length > 0 && (
-              <p className="mt-2 text-xs text-muted-foreground">Forwarding: {forwardNotes.join('; ')}.</p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                <T ns="firewall" k="zones.forwarding2" values={{ value: forwardNotes.join('; ') }} />
+              </p>
             )}
           </div>
         </div>
         <div className="flex items-center justify-between gap-3 border-t px-6 py-3">
-          {failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
-          <p className={cn('text-xs text-muted-foreground', failed !== undefined && 'sr-only')}>
+          {problem !== undefined && <p className="text-xs font-medium text-destructive">{problem}</p>}
+          <p className={cn('text-xs text-muted-foreground', problem !== undefined && 'sr-only')}>
             {nameError !== undefined
-              ? 'Give it a name to save.'
+              ? tx('firewall', 'zones.footer.noName')
               : changes.length === 0
-                ? 'No changes yet.'
-                : `${String(changes.length)} change${changes.length === 1 ? '' : 's'} to apply.`}
+                ? tx('firewall', 'sheet.footer.none')
+                : tx('firewall', 'sheet.footer.changes', { count: changes.length })}
           </p>
           <div className="flex gap-2">
             <Button variant="ghost" onClick={onClose}>
-              Cancel
+              {tx('firewall', 'confirm.cancel')}
             </Button>
             <Button disabled={nameError !== undefined || changes.length === 0 || submitting} onClick={settings.save}>
-              Save zone
+              {tx('firewall', 'zones.sheet.save')}
             </Button>
           </div>
         </div>
@@ -444,17 +462,17 @@ function DefaultsSheet({
     >
       <SheetContent aria-describedby={`${id}-desc`}>
         <div className="border-b px-6 py-4">
-          <SheetTitle className="pr-8">Defaults</SheetTitle>
+          <SheetTitle className="pr-8">{tx('firewall', 'zones.defaults.title')}</SheetTitle>
           <SheetDescription id={`${id}-desc`} className="mt-0.5 text-xs">
-            For whatever no zone, forwarding or rule decides, and settings for the whole firewall.
+            {tx('firewall', 'zones.defaults.description')}
           </SheetDescription>
         </div>
         <div className="flex-1 overflow-y-auto">
           <div className="flex flex-col gap-5 px-6 py-5">
             <PolicyField
-              label="Forward"
+              label={tx('firewall', 'zones.policy.forward')}
               opt="forward"
-              hint="Between zones when no forwarding allows it, the internet to your devices’ IPv6 addresses included. MilkFlint’s default, drop, keeps them silent."
+              hint={tx('firewall', 'zones.defaults.forwardHint')}
               value={f.forward}
               onChange={(p) => {
                 form.setFieldValue('forward', p);
@@ -462,22 +480,22 @@ function DefaultsSheet({
             />
             {f.forward === 'ACCEPT' && (
               <Alert variant="destructive">
-                <AlertDescription>Every zone could reach every other, the internet included.</AlertDescription>
+                <AlertDescription>{tx('firewall', 'zones.defaults.forwardOpen')}</AlertDescription>
               </Alert>
             )}
             <PolicyField
-              label="Input"
+              label={tx('firewall', 'zones.policy.input')}
               opt="input"
-              hint="To the router from networks in no zone."
+              hint={tx('firewall', 'zones.defaults.inputHint')}
               value={f.input}
               onChange={(p) => {
                 form.setFieldValue('input', p);
               }}
             />
             <PolicyField
-              label="Output"
+              label={tx('firewall', 'zones.policy.output')}
               opt="output"
-              hint="From the router to networks in no zone."
+              hint={tx('firewall', 'zones.defaults.outputHint')}
               value={f.output}
               onChange={(p) => {
                 form.setFieldValue('output', p);
@@ -485,12 +503,12 @@ function DefaultsSheet({
             />
             {toggle(
               'synFlood',
-              'SYN flood protection',
+              tx('firewall', 'zones.defaults.synFlood.title'),
               d.synFloodOption,
-              'Limits how fast each address may open new connections to the router itself. Connections through the router to the internet aren’t counted.',
+              tx('firewall', 'zones.defaults.synFlood.hint'),
             )}
             <div className="grid gap-1.5">
-              <FieldLabel htmlFor={`${id}-synrate`} label="New connections a second, per address" opt="synflood_rate" />
+              <FieldLabel htmlFor={`${id}-synrate`} label={tx('firewall', 'zones.defaults.synRate.label')} opt="synflood_rate" />
               <Input
                 id={`${id}-synrate`}
                 inputMode="numeric"
@@ -505,48 +523,49 @@ function DefaultsSheet({
               />
               <p className={cn('text-xs', rateError === undefined ? 'text-muted-foreground' : 'text-destructive')}>
                 {rateError ??
-                  `Each device, and each address on the internet, may open this many to the router (its pages, SSH, DNS over TCP), and twice as many at once (synflood_burst); more wait a second to be sent again. Empty is OpenWrt’s ${String(SYN_RATE_FW4)}; MilkFlint sets ${String(SYN_RATE_MILKFLINT)}.`}
+                  tx('firewall', 'zones.eachDeviceAndEachAddressOnThe', {
+                    SYN_RATE_FW4: String(SYN_RATE_FW4),
+                    SYN_RATE_MILKFLINT: String(SYN_RATE_MILKFLINT),
+                  })}
               </p>
             </div>
             {toggle(
               'dropInvalid',
-              'Drop invalid packets',
+              tx('firewall', 'zones.defaults.dropInvalid.title'),
               'drop_invalid',
-              'Packets that belong to no known connection. Off is OpenWrt’s default.',
+              tx('firewall', 'zones.defaults.dropInvalid.hint'),
             )}
             {toggle(
               'offload',
-              'Software flow offloading',
+              tx('firewall', 'zones.defaults.offload.title'),
               'flow_offloading',
-              'Established connections take a shortcut through the router: less CPU at high speeds. Smart Queue still shapes them. MilkFlint turns it on.',
+              tx('firewall', 'zones.defaults.offload.hint'),
             )}
             {toggle(
               'offloadHw',
-              'Hardware flow offloading',
+              tx('firewall', 'zones.defaults.offloadHw.title'),
               'flow_offloading_hw',
-              'The Ethernet chip forwards established connections by itself: no CPU at all, but Smart Queue can’t shape them and Traffic priorities can’t mark them. Needs software offloading.',
+              tx('firewall', 'zones.defaults.offloadHw.trafficHint'),
               !f.offload && !f.offloadHw,
             )}
             {wed.on && (
-              <WedNotice title="Hardware offloading runs with Wireless Ethernet Dispatch (WED)" turningOff={wedOff}>
-                {wedOff
-                  ? 'WED needs both software and hardware flow offloading.'
-                  : 'Both kinds of flow offloading are on for it, and Smart Queue is off. Turning either off here turns WED off too, and Smart Queue comes back.'}
+              <WedNotice title={tx('firewall', 'zones.defaults.wed.title')} turningOff={wedOff}>
+                {wedOff ? tx('firewall', 'zones.defaults.wed.off') : tx('firewall', 'zones.defaults.wed.on')}
               </WedNotice>
             )}
             {f.offloadHw && !wed.on && (
               <Alert variant="warning">
                 <AlertDescription>
                   <p>
-                    Smart Queue can’t shape what bypasses the CPU: latency under load comes back (
+                    {tx('firewall', 'zones.smartQueueCantShapeWhatBypassesThe')}
                     <Link {...pageLink('sqm')} className="underline">
-                      Smart Queue
+                      {tx('firewall', 'zones.smartQueue')}
                     </Link>
                     ).{' '}
                     <Link {...pageLink('priorities')} className="underline">
-                      Traffic priorities
+                      {tx('firewall', 'zones.trafficPriorities')}
                     </Link>{' '}
-                    stops marking too.
+                    {tx('firewall', 'zones.stopsMarkingToo')}
                   </p>
                 </AlertDescription>
               </Alert>
@@ -561,15 +580,15 @@ function DefaultsSheet({
             <p className="text-xs font-medium text-destructive">{failed}</p>
           ) : (
             <p className="text-xs text-muted-foreground">
-              {changes.length === 0 ? 'No changes yet.' : 'Applies to the whole firewall.'}
+              {changes.length === 0 ? tx('firewall', 'sheet.footer.none') : tx('firewall', 'zones.defaults.footer')}
             </p>
           )}
           <div className="flex gap-2">
             <Button variant="ghost" onClick={onClose}>
-              Cancel
+              {tx('firewall', 'confirm.cancel')}
             </Button>
             <Button disabled={changes.length === 0 || rateError !== undefined || submitting} onClick={settings.save}>
-              Save defaults
+              {tx('firewall', 'zones.defaults.save')}
             </Button>
           </div>
         </div>
@@ -578,77 +597,22 @@ function DefaultsSheet({
   );
 }
 
-function Flag({ on }: { on: boolean }): ReactElement {
-  return on ? <CheckIcon className="size-4 text-success" aria-label="on" /> : <span className="text-muted-foreground">—</span>;
-}
-
-function Chips({ items }: { items: readonly string[] }): ReactElement {
-  if (items.length === 0) return <span className="text-muted-foreground">—</span>;
-  return (
-    <span className="flex flex-wrap gap-1">
-      {items.map((x) => (
-        <span key={x} className="rounded border bg-muted px-1.5 py-px font-mono text-xs">
-          {x}
-        </span>
-      ))}
-    </span>
-  );
-}
-
 type Open = { kind: 'zone'; zone: Zone | undefined } | { kind: 'defaults' };
 
-/** A row of the zones table: a zone, or the defaults for what no zone covers. */
-type ZoneRow = { kind: 'zone'; zone: Zone } | { kind: 'defaults' };
-
-// (a section's name has no spaces, so no zone's key is this)
-const DEFAULTS_KEY = 'the defaults';
-const DEFAULTS: ZoneRow = { kind: 'defaults' };
-
-function ZoneName({ z, cfg }: { z: Zone; cfg: FirewallConfig }): ReactElement {
-  const managed = managerOf(z.section);
-  const title = zoneTitle(z.name, cfg) === z.name ? '' : zoneTitle(z.name, cfg);
-  return (
-    <span className="flex flex-col">
-      <span className="flex items-center gap-1.5">
-        <ShieldIcon className="size-3.5 text-muted-foreground" />
-        <span className="font-mono text-xs font-medium">{z.name}</span>
-      </span>
-      <span className="text-xs text-muted-foreground">
-        {managed === undefined ? title : `${zoneTitle(z.name, cfg)} · ${managed.title} page`}
-      </span>
-    </span>
-  );
-}
-
-function DefaultsName(): ReactElement {
-  return (
-    <span className="flex flex-col">
-      <span className="font-mono text-xs font-medium">defaults</span>
-      <span className="text-xs text-muted-foreground">what no zone covers</span>
-    </span>
-  );
-}
-
-/** What the zones table's cells and cards work with. */
 interface ZoneCtx {
   data: FirewallData;
   actions: Actions;
   setOpen: (open: Open) => void;
 }
 
-/** The zones each zone may forward to (its forwardings that are on). */
-function forwardsTo(z: Zone, cfg: FirewallConfig): string[] {
-  return cfg.forwardings.filter((f) => f.enabled && f.src === z.name).map((f) => f.dest);
-}
-
 function removeZone({ data: { cfg }, actions }: ZoneCtx, z: Zone): void {
   const users = zoneUsers(cfg, z.name);
   actions.confirm({
-    title: `Delete zone ${z.name}?`,
-    body: `Its networks are left in no zone, so only the defaults apply to them, and its forwardings go too.${
-      users.length === 0 ? '' : ` These still name it, and the firewall skips them until you change them: ${users.join(', ')}.`
-    }`,
-    action: 'Delete zone',
+    title: tx('firewall', 'zones.delete.title', { name: z.name }),
+    body: tx('firewall', 'zones.itsNetworksAreLeftInNoZone', {
+      value: users.length === 0 ? '' : tx('firewall', 'zones.theseStillNameItAndTheFirewall', { value: users.join(', ') }),
+    }),
+    action: tx('firewall', 'zones.delete.action'),
     changes: [
       { op: 'delete', config: 'firewall', section: z.section },
       ...cfg.forwardings
@@ -658,124 +622,126 @@ function removeZone({ data: { cfg }, actions }: ZoneCtx, z: Zone): void {
   });
 }
 
-/** A row's edit and delete buttons; the defaults only edit. */
-function RowActions({ row, ctx }: { row: ZoneRow; ctx: ZoneCtx }): ReactElement {
-  if (row.kind === 'defaults') {
-    return (
-      <span className="flex justify-end">
-        <RowButton
-          label="Edit the defaults"
-          icon={SquarePenIcon}
-          onClick={() => {
-            ctx.setOpen({ kind: 'defaults' });
-          }}
-        />
-      </span>
-    );
-  }
-  const z = row.zone;
-  return (
-    <span className="flex items-center justify-end">
-      <RowButton
-        label={`Edit zone ${z.name}`}
-        icon={SquarePenIcon}
-        onClick={() => {
-          ctx.setOpen({ kind: 'zone', zone: z });
-        }}
-      />
-      <RowButton
-        label={`Delete zone ${z.name}`}
-        icon={Trash2Icon}
-        disabled={ctx.actions.applying}
-        onClick={() => {
-          removeZone(ctx, z);
-        }}
-      />
-    </span>
-  );
-}
-
 /** The defaults' notes: SYN flood protection, invalid packets, offloading. */
 function defaultsNotes(cfg: FirewallConfig): string[] {
   return [
-    cfg.defaults.synFlood ? `SYN flood protection ${synRateLabel(cfg.defaults.synRate)}` : 'no SYN flood protection',
-    cfg.defaults.dropInvalid && 'drops invalid',
-    cfg.defaults.offloadHw ? 'hardware offloading' : cfg.defaults.offload && 'software offloading',
+    cfg.defaults.synFlood
+      ? tx('firewall', 'zones.sYNFloodProtection', { value: synRateLabel(cfg.defaults.synRate) })
+      : tx('firewall', 'zones.defaults.note.noSynFlood'),
+    cfg.defaults.dropInvalid && tx('firewall', 'zones.defaults.note.dropInvalid'),
+    cfg.defaults.offloadHw
+      ? tx('firewall', 'zones.defaults.note.offloadHw')
+      : cfg.defaults.offload && tx('firewall', 'zones.defaults.note.offload'),
   ].filter((x): x is string => typeof x === 'string');
 }
 
-function zoneColumns(ctx: ZoneCtx): Column<ZoneRow>[] {
+/** Keep the same policy names and controls in view on a phone and on a desktop. */
+function ZoneRow({ zone, ctx }: { zone?: Zone; ctx: ZoneCtx }): ReactElement {
   const { cfg } = ctx.data;
-  // a zone's policies, or the defaults'
-  const policy = (row: ZoneRow): Pick<Zone, 'input' | 'output' | 'forward'> => (row.kind === 'zone' ? row.zone : cfg.defaults);
-  // the defaults have no masquerading, MSS clamping or forwardings: their notes go under their row instead
-  const ofZone = (cell: (z: Zone) => ReactElement) => (row: ZoneRow) => (row.kind === 'zone' ? cell(row.zone) : null);
-  return [
-    { label: 'Zone', cell: (row) => (row.kind === 'zone' ? <ZoneName z={row.zone} cfg={cfg} /> : <DefaultsName />) },
-    { label: 'Networks', cell: (row) => <Chips items={row.kind === 'zone' ? row.zone.networks : []} /> },
-    { label: 'Input', cell: (row) => <VerdictBadge verdict={policy(row).input} /> },
-    { label: 'Output', cell: (row) => <VerdictBadge verdict={policy(row).output} /> },
-    { label: 'Forward', cell: (row) => <VerdictBadge verdict={policy(row).forward} /> },
-    { label: 'Masq', cell: ofZone((z) => <Flag on={z.masq} />) },
-    { label: 'MSS', cell: ofZone((z) => <Flag on={z.mtuFix} />) },
-    { label: 'Forwards to', cell: ofZone((z) => <Chips items={forwardsTo(z, cfg)} />) },
-    { label: 'Actions', className: 'w-24 py-1', hidden: true, cell: (row) => <RowActions row={row} ctx={ctx} /> },
-  ];
-}
-
-/** A zone's card on a phone or in a narrow window, or the defaults'. */
-function ZoneCard({ row, ctx }: { row: ZoneRow; ctx: ZoneCtx }): ReactElement {
-  const { cfg } = ctx.data;
-  const z = row.kind === 'zone' ? row.zone : undefined;
-  const notes = defaultsNotes(cfg);
-  const policy = (dt: string, verdict: string): ReactElement => (
-    <>
-      <dt className="text-muted-foreground">{dt}</dt>
-      <dd>
-        <VerdictBadge verdict={verdict} />
+  const policy = zone ?? cfg.defaults;
+  const title = zone === undefined ? tx('firewall', 'zones.defaults.title') : zoneTitle(zone.name, cfg);
+  const edit =
+    zone === undefined ? tx('firewall', 'zones.defaults.editLabel') : tx('firewall', 'zones.row.edit', { name: zone.name });
+  const managed = zone === undefined ? undefined : managerOf(zone.section);
+  const destinations =
+    zone === undefined ? [] : cfg.forwardings.filter((f) => f.enabled && f.src === zone.name).map((f) => f.dest);
+  const notes = zone === undefined ? defaultsNotes(cfg) : [];
+  const on = (value: boolean): string => (value ? tx('firewall', 'rules.column.on') : tx('firewall', 'table.off'));
+  const decision = (label: string, value: Policy): ReactElement => (
+    <div className="flex items-center justify-between gap-2 @xl:flex-col @xl:items-start @xl:gap-1">
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="flex">
+        <Verdict target={value} off={zone?.enabled === false} />
       </dd>
-    </>
+    </div>
   );
   return (
-    <div className="flex flex-col gap-2 px-4 py-3">
-      <span className="flex items-start justify-between gap-2">
-        {z === undefined ? <DefaultsName /> : <ZoneName z={z} cfg={cfg} />}
-        <RowActions row={row} ctx={ctx} />
-      </span>
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1.5 text-xs">
-        {z === undefined ? (
-          <>
-            {policy('To the router (input)', cfg.defaults.input)}
-            {policy('From the router (output)', cfg.defaults.output)}
-            {policy('Between zones (forward)', cfg.defaults.forward)}
-            {notes.length > 0 && (
-              <>
-                <dt className="text-muted-foreground">Also</dt>
-                <dd>{notes.join(' · ')}</dd>
-              </>
+    <li className="relative grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-3 px-4 py-4 first:rounded-t-xl last:rounded-b-xl hover:bg-accent/40 @3xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_5rem] @3xl:items-center @3xl:px-5">
+      <div className="flex min-w-0 items-start gap-2.5">
+        <span className="mt-0.5">
+          {zone === undefined ? <ShieldIcon className="size-4 text-muted-foreground" /> : <ZoneIcon name={zone.name} />}
+        </span>
+        <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold wrap-anywhere">{title}</h3>
+            {zone !== undefined && title !== zone.name && (
+              <span className="font-mono text-xs wrap-anywhere text-muted-foreground">{zone.name}</span>
             )}
-          </>
+            {zone?.enabled === false && <OffBadge />}
+            {managed !== undefined && (
+              <span className="relative z-10">
+                <OriginMark origin={managed} />
+              </span>
+            )}
+          </div>
+          {zone === undefined ? (
+            <p className="text-xs text-muted-foreground">{tx('firewall', 'zones.defaults.covers')}</p>
+          ) : (
+            <dl className="flex flex-wrap gap-x-3 gap-y-1 text-xs">
+              <div className="flex min-w-0 flex-wrap gap-x-1.5">
+                <dt className="text-muted-foreground">{tx('firewall', 'zones.field.networks')}</dt>
+                <dd className="font-mono wrap-anywhere">{zone.networks.length === 0 ? '—' : zone.networks.join(', ')}</dd>
+              </div>
+              <div className="flex min-w-0 flex-wrap gap-x-1.5">
+                <dt className="text-muted-foreground">{tx('firewall', 'zones.column.forwardsTo')}</dt>
+                <dd className="font-mono wrap-anywhere">{destinations.length === 0 ? '—' : destinations.join(', ')}</dd>
+              </div>
+            </dl>
+          )}
+        </div>
+      </div>
+      <div className="col-span-full grid min-w-0 gap-2 text-xs @3xl:col-span-1">
+        <dl className="grid gap-x-4 gap-y-1.5 @xl:grid-cols-3">
+          {decision(tx('firewall', 'zones.dl.input'), policy.input)}
+          {decision(tx('firewall', 'zones.dl.output'), policy.output)}
+          {decision(
+            zone === undefined ? tx('firewall', 'zones.dl.betweenZones') : tx('firewall', 'zones.dl.forward'),
+            policy.forward,
+          )}
+        </dl>
+        {zone !== undefined ? (
+          <dl className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <div className="flex items-center gap-1.5">
+              <dt className="text-muted-foreground">{tx('firewall', 'zones.masq.title')}</dt>
+              <dd>{on(zone.masq)}</dd>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <dt className="text-muted-foreground">{tx('firewall', 'zones.mss.title')}</dt>
+              <dd>{on(zone.mtuFix)}</dd>
+            </div>
+          </dl>
         ) : (
-          <>
-            <dt className="text-muted-foreground">Networks</dt>
-            <dd>
-              <Chips items={z.networks} />
-            </dd>
-            {policy('To the router (input)', z.input)}
-            {policy('From the router (output)', z.output)}
-            {policy('Within the zone (forward)', z.forward)}
-            <dt className="text-muted-foreground">Masquerading</dt>
-            <dd>{z.masq ? 'On' : 'Off'}</dd>
-            <dt className="text-muted-foreground">MSS clamping</dt>
-            <dd>{z.mtuFix ? 'On' : 'Off'}</dd>
-            <dt className="text-muted-foreground">Forwards to</dt>
-            <dd>
-              <Chips items={forwardsTo(z, cfg)} />
-            </dd>
-          </>
+          notes.length > 0 && <p className="text-muted-foreground">{notes.join(' · ')}</p>
         )}
-      </dl>
-    </div>
+      </div>
+      <div className="col-start-2 row-start-1 flex items-center justify-end @3xl:col-start-3">
+        <Button
+          variant="ghost"
+          size="icon"
+          className="text-muted-foreground after:absolute after:inset-0 hover:text-foreground"
+          aria-label={edit}
+          title={edit}
+          disabled={ctx.actions.applying}
+          onClick={() => {
+            ctx.setOpen(zone === undefined ? { kind: 'defaults' } : { kind: 'zone', zone });
+          }}
+        >
+          <SquarePenIcon />
+        </Button>
+        {zone !== undefined && (
+          <span className="relative">
+            <RowButton
+              label={tx('firewall', 'zones.row.delete', { name: zone.name })}
+              icon={Trash2Icon}
+              disabled={ctx.actions.applying}
+              onClick={() => {
+                removeZone(ctx, zone);
+              }}
+            />
+          </span>
+        )}
+      </div>
+    </li>
   );
 }
 
@@ -803,25 +769,13 @@ export function ZonesTab({
     if (failed === undefined) setOpen(undefined);
     return failed;
   };
-  const ctx = useMemo((): ZoneCtx => ({ data, actions, setOpen }), [data, actions]);
-  const columns = useMemo(() => zoneColumns(ctx), [ctx]);
-  const notes = defaultsNotes(cfg);
-  const groups = [
-    {
-      key: 'zones',
-      header: (
-        <GroupHeader title={<span className="font-medium">Zones</span>} count={cfg.zones.length} noun={['zone', 'zones']} />
-      ),
-      rows: cfg.zones.map((zone): ZoneRow => ({ kind: 'zone', zone })),
-    },
-    { key: 'defaults', header: <GroupHeader title={<span className="font-medium">Defaults</span>} />, rows: [DEFAULTS] },
-  ];
+  const ctx: ZoneCtx = { data, actions, setOpen };
 
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
-          {cfg.zones.length} zone{cfg.zones.length === 1 ? '' : 's'}, {on.length} forwarding{on.length === 1 ? '' : 's'}
+          {tx('firewall', 'zones.count', { zones: cfg.zones.length, forwardings: on.length })}
         </p>
         <Button
           size="sm"
@@ -830,48 +784,29 @@ export function ZonesTab({
             setOpen({ kind: 'zone', zone: undefined });
           }}
         >
-          <PlusIcon /> Add zone
+          <PlusIcon /> {tx('firewall', 'zones.add')}
         </Button>
       </div>
-      <div className="flex flex-col gap-2">
-        <DataTable
-          label="Zones"
-          columns={columns}
-          groups={groups}
-          rowKey={(row) => (row.kind === 'zone' ? row.zone.section : DEFAULTS_KEY)}
-          empty="No zones."
-          wide="lg"
-          card={(row) => <ZoneCard row={row} ctx={ctx} />}
-          rowProps={(row) =>
-            row.kind === 'zone'
-              ? {
-                  onClick: rowClick(() => {
-                    setOpen({ kind: 'zone', zone: row.zone });
-                  }),
-                  className: 'cursor-pointer',
-                }
-              : {}
-          }
-          // the defaults' notes, across the columns a zone's flags and forwardings are in
-          detail={(row) =>
-            row.kind === 'defaults' && (
-              <span className="text-xs text-muted-foreground">{notes.length === 0 ? '—' : notes.join(' · ')}</span>
-            )
-          }
-        />
-        <p className="text-xs text-muted-foreground lg:text-right">
-          Input: connections to the router · Output: from the router · Forward: between a zone’s own networks · Forwards to: zones
-          it may start connections to, one way; replies always come back.
-        </p>
-      </div>
+      <ul
+        aria-label={tx('firewall', 'tabs.zones')}
+        className="@container divide-y rounded-xl border bg-card text-card-foreground shadow-xs"
+      >
+        {cfg.zones.map((zone) => (
+          <ZoneRow key={zone.section} zone={zone} ctx={ctx} />
+        ))}
+        {cfg.zones.length === 0 && <li className="p-4 text-sm text-muted-foreground">{tx('firewall', 'zones.empty')}</li>}
+        <ZoneRow ctx={ctx} />
+      </ul>
       <NatTable data={data} counters={counters} actions={actions} />
       {cfg.ipsets + cfg.includes > 0 && (
         <p className="flex flex-wrap items-center gap-1 text-sm text-muted-foreground">
-          Your firewall also has {cfg.ipsets > 0 && `${String(cfg.ipsets)} IP set${cfg.ipsets === 1 ? '' : 's'}`}
-          {cfg.ipsets > 0 && cfg.includes > 0 && ' and '}
-          {cfg.includes > 0 && `${String(cfg.includes)} custom include${cfg.includes === 1 ? '' : 's'}`}; they keep working.
+          {cfg.ipsets > 0 && cfg.includes > 0
+            ? tx('firewall', 'zones.extra.both', { ipsets: cfg.ipsets, includes: cfg.includes })
+            : cfg.includes > 0
+              ? tx('firewall', 'zones.extra.includes', { includes: cfg.includes })
+              : tx('firewall', 'zones.extra.ipsets', { ipsets: cfg.ipsets })}{' '}
           <a href="/cgi-bin/luci/admin/network/firewall" className="inline-flex items-center gap-1 link underline-offset-4">
-            Edit in LuCI <ExternalLinkIcon className="size-3" />
+            {tx('firewall', 'zones.extra.luci')} <ExternalLinkIcon className="size-3" />
           </a>
         </p>
       )}

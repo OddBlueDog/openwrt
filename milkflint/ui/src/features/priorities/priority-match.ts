@@ -1,3 +1,5 @@
+import { priorityLabel, queueName } from './priority-labels';
+import { tx } from '@/i18n/core';
 import { isMac } from '@/lib/schemas';
 import { anyDevice, deviceKey, deviceFor, matchesDevice, type PriorityDevice } from './priority-devices';
 import { ruleProblem, portSummary, type PriorityRule, type Service } from './priority-presets';
@@ -39,16 +41,24 @@ const codepoints: Record<number, string> = {
 };
 
 export function markingLabel(mark: number): string {
-  if (mark === 0) return 'Unmarked (0)';
+  if (mark === 0) return tx('priorities', 'priorityMatch.unmarked0');
   const name = codepoints[mark];
   return name === undefined ? 'DSCP ' + String(mark) : name + ' (' + String(mark) + ')';
 }
 
 export function ruleSummary(rule: PriorityRule, devices: PriorityDevice[]): string {
-  const device = rule.device === anyDevice ? 'Any device' : (deviceFor(devices, rule.device)?.name ?? rule.device);
+  const device =
+    rule.device === anyDevice
+      ? tx('priorities', 'priorityMatch.anyDevice')
+      : (deviceFor(devices, rule.device)?.name ?? rule.device);
   const ports = rule.ports === '' && (rule.sourcePorts ?? '') === '' && (rule.ports6 ?? '') === '' ? '' : portSummary(rule);
   const protocol = rule.protocol === 'any' ? '' : rule.protocol.toUpperCase();
-  const mark = rule.preset === true ? 'Main LAN unmarked' : rule.matchDscp === undefined ? '' : markingLabel(rule.matchDscp);
+  const mark =
+    rule.preset === true
+      ? tx('priorities', 'priorityMatch.mainLANUnmarked')
+      : rule.matchDscp === undefined
+        ? ''
+        : markingLabel(rule.matchDscp);
   return [device, [protocol, ports].filter(Boolean).join(' '), rule.subnet, mark].filter(Boolean).join(' · ');
 }
 
@@ -59,23 +69,25 @@ export function matchesRule(rule: PriorityRule, index: number, device: PriorityD
   const output = priorityMap[rule.priority];
   const incoming =
     rule.preset === true
-      ? 'Main LAN unmarked preset'
+      ? tx('priorities', 'priorityMatch.mainLANUnmarkedPreset')
       : rule.matchDscp === undefined
-        ? 'Any marking'
+        ? tx('priorities', 'priorityMatch.anyMarking')
         : markingLabel(rule.matchDscp);
   const text = [
     rule.name,
-    rule.device === anyDevice ? 'Any device' : rule.device,
+    rule.device === anyDevice ? tx('priorities', 'priorityMatch.anyDevice') : rule.device,
     rule.protocol,
     portSummary(rule),
     rule.subnet,
     incoming,
-    rule.preset === true ? '' : 'Override',
-    rule.enabled ? 'Enabled' : 'Disabled',
+    rule.preset === true ? '' : tx('priorities', 'priorityMatch.override'),
+    rule.enabled ? tx('priorities', 'priorityMatch.enabled') : tx('priorities', 'priorityDiagnostics.disabled'),
     rule.priority,
+    priorityLabel(rule.priority),
     output.code,
     'DSCP ' + String(output.dscp),
     output.cake,
+    queueName(output.cake),
   ]
     .join(' ')
     .toLowerCase();
@@ -177,7 +189,7 @@ export function wifiQueues(priority: Service['priority'], maps: string[] | undef
 }
 
 export function wifiPriority(priority: Service['priority'], maps: string[] | undefined): string {
-  return wifiQueues(priority, maps).join(' / ');
+  return wifiQueues(priority, maps).map(queueName).join(' / ');
 }
 
 interface Address {

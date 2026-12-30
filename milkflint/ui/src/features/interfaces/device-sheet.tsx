@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A device's own MAC address and MTU, in a side sheet. An empty box is what
 // the device has without one. The form and its changes are model.ts's; the
 // sheet closes once the save went through and keeps the failure on screen
@@ -43,17 +44,17 @@ export function DeviceSheet({
   return (
     <EditorSheet
       title={row.name}
-      description={`${row.kind}: a MAC address or MTU of its own, in place of the one it has.`}
+      description={tx('interfaces', 'deviceSheet.aMACAddressOrMTUOfIts', { kind: row.kind })}
       onClose={onClose}
       focusSheet
       status={failed !== undefined && <p className="text-xs font-medium text-destructive">{failed}</p>}
       actions={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button disabled={!valid || !settings.dirty || submitting || applying} onClick={settings.save}>
-            Save
+            {tx('common', 'save')}
           </Button>
         </>
       }
@@ -64,12 +65,16 @@ export function DeviceSheet({
             <TextField
               field={field}
               id={`${id}-mac`}
-              label="MAC address"
+              label={tx('interfaces', 'deviceSheet.mACAddress')}
               layout="stacked"
               trim
               className="font-mono"
               placeholder={ownMac ?? '02:1a:2b:3c:4d:5e'}
-              hint={ownMac === undefined ? 'Empty: its own.' : `Empty: its own, ${ownMac}.`}
+              hint={
+                ownMac === undefined
+                  ? tx('interfaces', 'deviceSheet.emptyItsOwn')
+                  : tx('interfaces', 'deviceSheet.emptyItsOwn2', { ownMac })
+              }
             />
           )}
         </form.Field>
@@ -84,13 +89,13 @@ export function DeviceSheet({
               inputMode="numeric"
               className="tabular"
               placeholder={ownMtu === undefined ? '1500' : String(ownMtu)}
-              hint="The largest packet it sends, in bytes. Empty: what it has without one, usually 1500."
+              hint={tx('interfaces', 'deviceSheet.theLargestPacketItSendsInBytes')}
             />
           )}
         </form.Field>
         <Note tone="info" icon={<InfoIcon />}>
-          Saving restarts what runs on it, so its connections drop for a moment.
-          {row.internet && ' With a new MAC address, your provider may give the router a new internet address.'}
+          {tx('interfaces', 'deviceSheet.savingRestartsWhatRunsOnItSo')}
+          {row.internet && tx('interfaces', 'deviceSheet.withANewMACAddressYourProvider')}
         </Note>
       </div>
     </EditorSheet>

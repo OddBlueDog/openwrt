@@ -1,17 +1,43 @@
+import { tx } from '@/i18n/core';
 // The form of the sheet that adds or edits a group of devices or a single
 // device (./person-sheet.tsx): what it starts from and its checks.
 import { z } from 'zod';
+import { choiceOf, FILTERINGS, NO_CHOICE, YOUTUBE } from '../dnsfilter/choice';
+import {
+  asksForFilter,
+  blockError,
+  limitError,
+  parseBlocks,
+  parseLimit,
+  NO_LIMIT,
+  type AppBlock,
+  type LimitForm,
+} from './limits-model';
 import type { Entry } from './view';
+import type { Section } from '@/lib/api/uci';
 import { type Window, windowError, windowOfRule } from './model';
 
 export type When = 'times' | 'always' | 'never';
+
+/** Apps to block, checked: also what a network's sheet holds (../dnsfilter/choices-card.tsx). */
+export const appBlockSchema = z.custom<AppBlock>().superRefine((b, ctx) => {
+  const message = blockError(b);
+  if (message !== undefined) ctx.addIssue({ code: 'custom', message });
+});
 
 const sheetFields = z.object({
   name: z.string(),
   devices: z.array(z.string()),
   when: z.custom<When>(),
   windows: z.array(z.custom<Window>()),
+  filtering: z.enum(FILTERINGS),
+  lists: z.array(z.string()),
   safeSearch: z.boolean(),
+  youtube: z.enum(YOUTUBE),
+  blocks: z.array(appBlockSchema),
+  limit: z.custom<LimitForm>(),
+  /** turn Filtered Milk on with the save, where that's offered */
+  turnOn: z.boolean(),
   guest: z.boolean(),
   /** older rules taken over: deleted on save */
   takeOver: z.array(z.string()),
@@ -28,15 +54,18 @@ export function sheetFormSchema(single: boolean): z.ZodType<SheetForm, SheetForm
   return sheetFields.superRefine((f, ctx) => {
     const nameError =
       !single && f.name.trim() === ''
-        ? 'A name for the group, like Sam or Games consoles.'
+        ? tx('device-control', 'sheet.name.missing')
         : f.name.length > 32
-          ? 'At most 32 characters.'
+          ? tx('device-control', 'sheet.name.tooLong')
           : undefined;
     if (nameError !== undefined) ctx.addIssue({ code: 'custom', path: ['name'], message: nameError });
-    if (f.devices.length === 0) ctx.addIssue({ code: 'custom', path: ['devices'], message: 'Pick at least one device.' });
+    if (f.devices.length === 0)
+      ctx.addIssue({ code: 'custom', path: ['devices'], message: tx('device-control', 'sheet.devices.missing') });
+    const limit = limitError(f.limit);
+    if (limit !== undefined) ctx.addIssue({ code: 'custom', path: ['limit'], message: limit });
     if (f.when === 'times') {
       if (f.windows.length === 0)
-        ctx.addIssue({ code: 'custom', path: ['windows'], message: 'Add a time, or choose Always or Only when paused.' });
+        ctx.addIssue({ code: 'custom', path: ['windows'], message: tx('device-control', 'sheet.times.missing') });
       f.windows.forEach((w, i) => {
         const e = windowError(w);
         if (e !== undefined) ctx.addIssue({ code: 'custom', path: ['windows', i], message: e });
@@ -46,16 +75,28 @@ export function sheetFormSchema(single: boolean): z.ZodType<SheetForm, SheetForm
 }
 
 /** What the sheet starts from: an entry's group, a device an older rule covers, or someone new. */
-export function initialForm(entry: Entry | undefined, kind: 'person' | 'device', blocking: boolean): SheetForm {
+export function initialForm(
+  entry: Entry | undefined,
+  kind: 'person' | 'device',
+  blocking: boolean,
+  milkflint: readonly Section[],
+): SheetForm {
+  const id = entry?.person?.id;
+  const extras = {
+    blocks: id === undefined ? [] : parseBlocks(milkflint, id),
+    limit: id === undefined ? { ...NO_LIMIT } : parseLimit(milkflint, id),
+    turnOn: !asksForFilter(milkflint),
+  };
   if (entry?.person !== undefined) {
     const p = entry.person;
     const own = entry.own;
     return {
       name: p.name ?? '',
       devices: [...p.devices],
-      when: own?.always === true ? 'always' : (own?.windows.length ?? 0) > 0 || kind === 'person' ? 'times' : 'never',
+      when: own?.always === true ? 'always' : (own?.windows.length ?? 0) > 0 ? 'times' : 'never',
       windows: own?.windows.map((w) => ({ ...w, days: [...w.days] })) ?? [],
-      safeSearch: p.safeSearch,
+      ...choiceOf(p),
+      ...extras,
       guest: p.guest,
       takeOver: [],
       manual: '',
@@ -73,7 +114,8 @@ export function initialForm(entry: Entry | undefined, kind: 'person' | 'device',
       devices: [...entry.macs],
       when: always ? 'always' : 'times',
       windows,
-      safeSearch: false,
+      ...choiceOf(NO_CHOICE),
+      ...extras,
       guest: false,
       takeOver: entry.older.map((r) => r.section),
       manual: '',
@@ -85,7 +127,8 @@ export function initialForm(entry: Entry | undefined, kind: 'person' | 'device',
     // blocking (the Firewall page's Block a device) starts on always; anything else on set times, as a group does
     when: kind === 'device' && blocking ? 'always' : 'times',
     windows: [],
-    safeSearch: false,
+    ...choiceOf(NO_CHOICE),
+    ...extras,
     guest: false,
     takeOver: [],
     manual: '',

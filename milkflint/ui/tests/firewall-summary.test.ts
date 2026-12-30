@@ -24,6 +24,7 @@ const stock = [
   }),
   section('rule', 'r2', {
     name: 'Allow-Ping',
+    family: 'ipv4',
     src: 'wan',
     proto: 'icmp',
     icmp_type: 'echo-request',
@@ -43,6 +44,78 @@ test('a fresh install: closed both ways, apart from OpenWrt’s standard rules',
   assert.equal(s.devices.reach, 'closed');
   assert.equal(s.devices.openwrt, 1);
   assert.deepEqual(s.rules, { own: 0, page: 0, openwrt: 4, off: 1, blocks: 0 });
+});
+
+test('inactive zones cannot open a path on the firewall or the port forwards overview', () => {
+  const cfg = parseFirewall([
+    ...stock,
+    section('zone', 'old', { name: 'old', network: 'wan', enabled: 'off', input: 'ACCEPT' }),
+    section('zone', 'paused', { name: 'paused', network: 'net1', enabled: 'no' }),
+    section('rule', 'inactive', { src: 'old', target: 'ACCEPT' }),
+    section('rule', 'to_inactive', { src: 'wan', dest: 'paused', target: 'ACCEPT' }),
+    section('forwarding', 'forward', { src: 'wan', dest: 'paused' }),
+    section('redirect', 'stale', { src: 'old', dest: 'lan', dest_ip: '192.168.1.5', src_dport: '8001' }),
+    section('redirect', 'asleep', { src: 'wan', dest: 'paused', dest_ip: '192.168.2.5', src_dport: '8002' }),
+    section('redirect', 'reflect', {
+      src: 'wan',
+      dest: 'lan',
+      dest_ip: '192.168.1.6',
+      src_dport: '8003',
+      reflection_zone: 'paused',
+    }),
+  ]);
+  const overview = firewallSummary(cfg);
+  assert.equal(overview.router.reach, 'closed');
+  assert.equal(overview.devices.reach, 'closed');
+  assert.equal(overview.devices.forwards, 0);
+  assert.deepEqual(overview.devices.zones, []);
+  const ports = forwardsSummary(cfg, '203.0.113.2', false, []);
+  assert.equal(ports.forwards, 0);
+  assert.deepEqual(ports.destinations, []);
+  assert.equal(cfg.redirects.length, 3, 'the original rules are still there to edit');
+});
+
+test('an edited rule cannot hide inbound ports under a standard OpenWrt name', () => {
+  const cfg = parseFirewall([
+    ...stock.slice(0, 4),
+    section('zone', 'guest', { name: 'guest', network: 'guest' }),
+    section('rule', 'custom', {
+      name: 'Allow-Ping',
+      src: 'wan',
+      family: 'ipv4',
+      proto: 'tcp',
+      dest_port: '22',
+      target: 'ACCEPT',
+    }),
+    section('rule', 'extra', {
+      name: 'Allow-ISAKMP',
+      src: 'wan',
+      dest: 'lan',
+      proto: 'udp',
+      dest_port: ['500', '53'],
+      target: 'ACCEPT',
+    }),
+    section('rule', 'other', {
+      name: 'Allow-ISAKMP',
+      src: 'wan',
+      dest: 'guest',
+      proto: 'udp',
+      dest_port: '500',
+      target: 'ACCEPT',
+    }),
+  ]);
+  const summary = firewallSummary(cfg);
+  assert.equal(summary.router.reach, 'some');
+  assert.equal(summary.devices.reach, 'some');
+  assert.deepEqual(
+    summary.router.opened.map((rule) => rule.section),
+    ['custom'],
+  );
+  assert.deepEqual(
+    summary.devices.opened.map((rule) => rule.section),
+    ['extra', 'other'],
+  );
+  assert.ok(foldOpenWrt(cfg.rules, false).every((row) => row.kind === 'rule'));
 });
 
 test('a rule of yours to the router, a port forward and UPnP: some ports open', () => {

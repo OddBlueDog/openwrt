@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the Nearby Networks page works out from a scan: where each network
 // sits on the radar (angle: its frequency, by band; distance: its signal),
 // which ones share this router's channels, and how crowded each channel is.
@@ -191,15 +192,15 @@ export function coverLabel(n: { band: BandId; center: number; width: number; cha
 
 /** How strong a signal is here, in a word. */
 export function signalWord(signal: number | null): string {
-  if (signal === null) return 'Unknown';
-  if (signal >= -55) return 'Strong';
-  if (signal >= -67) return 'Good';
-  if (signal >= -77) return 'Fair';
-  return 'Faint';
+  if (signal === null) return tx('wifi-scan', 'signal.unknown');
+  if (signal >= -55) return tx('wifi-scan', 'signal.strong');
+  if (signal >= -67) return tx('wifi-scan', 'signal.good');
+  if (signal >= -77) return tx('wifi-scan', 'signal.fair');
+  return tx('wifi-scan', 'signal.faint');
 }
 
 export function standardLabel(standard: string): string {
-  return { be: 'Wi-Fi 7', ax: 'Wi-Fi 6', ac: 'Wi-Fi 5', n: 'Wi-Fi 4' }[standard] ?? 'Legacy';
+  return { be: 'Wi-Fi 7', ax: 'Wi-Fi 6', ac: 'Wi-Fi 5', n: 'Wi-Fi 4' }[standard] ?? tx('wifi-scan', 'standard.legacy');
 }
 
 export interface Security {
@@ -216,7 +217,7 @@ export function securityOf(n: ScannedNetwork): Security {
   const has = (...names: string[]): boolean => names.some((a) => akm.has(a));
   if (has('eap', 'ft-eap', 'eap-sha256', 'eap-suite-b', 'eap-suite-b-192'))
     return {
-      label: has('eap-suite-b-192') || rsn?.mfp === 'required' ? 'WPA3-Enterprise' : 'Enterprise',
+      label: has('eap-suite-b-192') || rsn?.mfp === 'required' ? 'WPA3-Enterprise' : tx('wifi-scan', 'security.enterprise'),
       weak: false,
       open: false,
     };
@@ -224,12 +225,12 @@ export function securityOf(n: ScannedNetwork): Security {
   const psk = has('psk', 'ft-psk', 'psk-sha256');
   if (sae && psk) return { label: 'WPA2/WPA3', weak: false, open: false };
   if (sae) return { label: 'WPA3', weak: false, open: false };
-  if (has('owe')) return { label: 'Enhanced Open', weak: false, open: true };
+  if (has('owe')) return { label: tx('wifi-scan', 'security.enhancedOpen'), weak: false, open: true };
   if (psk && rsn !== undefined && wpa !== undefined) return { label: 'WPA/WPA2', weak: false, open: false };
   if (psk && rsn !== undefined) return { label: 'WPA2', weak: false, open: false };
   if (wpa !== undefined) return { label: 'WPA', weak: true, open: false };
   if (n.security.privacy) return { label: 'WEP', weak: true, open: false };
-  return { label: 'Open', weak: true, open: true };
+  return { label: tx('wifi-scan', 'security.open'), weak: true, open: true };
 }
 
 /** "36", or "36–48" for a wider channel (by its 20 MHz channels). */

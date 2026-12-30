@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The ports one network is on: a row per port with how it carries it (not
 // at all, untagged for a device plugged in there, tagged for a switch or
 // access point), and what else the port carries, so a change that takes a
@@ -10,9 +11,30 @@ import { type Role, portView, roleOf, withRole } from './ports';
 import type { PortLink } from './api';
 
 const ROLES = [
-  { value: 'off', label: 'Not on it' },
-  { value: 'untagged', label: 'Untagged', title: 'A device plugged in here is on this network' },
-  { value: 'tagged', label: 'Tagged', title: 'For a managed switch or access point that knows this VLAN' },
+  {
+    value: 'off',
+    get label(): string {
+      return tx('vlans', 'portRoles.notOnIt');
+    },
+  },
+  {
+    value: 'untagged',
+    get label(): string {
+      return tx('vlans', 'bridge.untagged');
+    },
+    get title(): string {
+      return tx('vlans', 'portRoles.aDevicePluggedInHereIsOn');
+    },
+  },
+  {
+    value: 'tagged',
+    get label(): string {
+      return tx('vlans', 'bridge.tagged');
+    },
+    get title(): string {
+      return tx('vlans', 'portRoles.forAManagedSwitchOrAccessPoint');
+    },
+  },
 ] as const satisfies readonly { value: Role; label: string; title?: string }[];
 
 export function PortRoles({
@@ -52,19 +74,21 @@ export function PortRoles({
                   aria-hidden
                 />
                 {p.label}
-                <span className="sr-only">{link?.up === true ? ', connected' : ', nothing plugged in'}</span>
+                <span className="sr-only">
+                  {link?.up === true ? tx('vlans', 'portRoles.connected') : tx('vlans', 'portRoles.nothingPluggedIn')}
+                </span>
               </span>
               <span className="truncate text-xs text-muted-foreground">
                 {taken !== undefined
-                  ? `Used by ${taken}: change it in LuCI`
+                  ? tx('vlans', 'portRoles.usedByChangeItInLuCI', { taken })
                   : view.mode === 'off'
-                    ? 'Nothing else on it'
-                    : `Also: ${portText(view, name)}`}
+                    ? tx('vlans', 'portRoles.nothingElseOnIt')
+                    : tx('vlans', 'portRoles.also', { value: portText(view, name) })}
               </span>
             </div>
             {taken === undefined && (
               <Segmented
-                label={`${p.label} on this network`}
+                label={tx('vlans', 'portRoles.onThisNetwork', { label: p.label })}
                 size="xs"
                 value={role}
                 options={ROLES}

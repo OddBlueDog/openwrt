@@ -1,10 +1,11 @@
+import { tx } from '@/i18n/core';
 // The traffic map's model: the ways out of the router (each Wi-Fi band, the
 // cables), the devices on each, which of them show and which wait behind
 // "N more", how full the line is, how wide a rate's stream is, and whose the
 // drops are. Plain data and pure functions, so the tests run them.
 import { inSubnet } from '@/lib/api/network';
 import type { BusyDevice } from '../model';
-import { shapingShare } from '../model';
+import { displayBand, shapingShare } from '../model';
 import type { Dashboard } from '../use-dashboard';
 import type { Sender } from './flow';
 import { LANES_EACH } from './front';
@@ -100,9 +101,9 @@ export function branchesOf(d: Pick<Dashboard, 'radios' | 'wired'>, devices: read
   };
   const out = [...bands]
     .sort(([a], [b]) => ghz(b) - ghz(a))
-    .map(([key, broken]) => branch(key, { label: key === ANY_WIFI ? 'Wi-Fi' : key, wifi: true, broken }));
+    .map(([key, broken]) => branch(key, { label: key === ANY_WIFI ? 'Wi-Fi' : displayBand(key), wifi: true, broken }));
   // a wired device that's only on the network, with nothing through the router, is counted but has no row
-  const cable = branch(CABLE, { label: 'Ethernet', wifi: false, broken: false }, d.wired ?? 0);
+  const cable = branch(CABLE, { label: tx('dashboard', 'clientsCard.ethernet'), wifi: false, broken: false }, d.wired ?? 0);
   return cable.count > 0 ? [...out, cable] : out;
 }
 

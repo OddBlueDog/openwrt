@@ -14,6 +14,7 @@
     "build:demo": "node scripts/demo-check.ts && tsc -b && vite build --mode demo",
     "demo:record": "node scripts/demo-record.ts",
     "typecheck": "tsc -b",
+    "i18n": "node scripts/i18n.ts",
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

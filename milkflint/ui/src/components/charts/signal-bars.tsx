@@ -1,4 +1,6 @@
 import type { ReactElement } from 'react';
+import { useT } from '@/i18n';
+import { snrHint } from '@/lib/snr';
 import { cn } from '@/lib/utils';
 
 /** Four bars for a received signal in dBm: -55 or better is full. */
@@ -18,10 +20,6 @@ export function SignalBars({ dbm, className }: { dbm: number | undefined; classN
   );
 }
 
-/** What SNR means, for a hint wherever it shows. */
-export const SNR_HINT =
-  'Signal-to-noise ratio: how far the signal stands above the noise on the channel. 25 dB or more is good; under 15 dB is poor.';
-
 /** Bars, the signal and, when the noise is known, the SNR: "-62 dBm · SNR 31 dB". */
 export function SignalReading({
   dbm,
@@ -34,14 +32,16 @@ export function SignalReading({
   empty?: string;
   className?: string;
 }): ReactElement {
+  const t = useT('components');
   return (
     <span className={cn('flex items-center gap-2 tabular', className)}>
       <SignalBars dbm={dbm} />
       <span className="text-xs whitespace-nowrap text-muted-foreground">
-        {dbm === undefined ? empty : `${String(dbm)} dBm`}
+        {dbm === undefined ? empty : t('signal.dbm', { dbm: String(dbm) })}
         {dbm !== undefined && snr !== undefined && (
-          <span title={SNR_HINT} className="cursor-help">
-            {' · '}SNR {String(snr)} dB
+          <span title={snrHint()} className="cursor-help">
+            {' · '}
+            {t('signal.snr', { snr: String(snr) })}
           </span>
         )}
       </span>

@@ -26,7 +26,9 @@ import {
   radarNote,
   validateDriver,
   networkErrors,
+  cipherAfter,
 } from '../src/features/wifi/model.ts';
+import { driverFormSchema } from '@/features/wifi-driver/model';
 import { twtOf } from '../src/features/wifi/twt.ts';
 import type { Change } from '../src/lib/api/uci.ts';
 
@@ -396,4 +398,38 @@ test('2.4 GHz’s Stay at 40 MHz writes noscan, which restarts the radio; off re
   );
   assert.ok(!touched(networkChanges({ ...forty, ssid: 'other' }, forty)).includes('radio0.noscan'));
   assert.equal(networkRestart(on, forty), 'radio');
+});
+
+test('another security mode keeps the cipher it can use, and CCMP alone with extra passwords', () => {
+  assert.equal(cipherAfter('gcmp256', 'sae', false), 'gcmp256');
+  assert.equal(cipherAfter('tkip+ccmp', 'psk2', false), '');
+  assert.equal(cipherAfter('gcmp256', 'psk2', true), '');
+  // CCMP as LuCI may have spelt it
+  for (const cipher of ['ccmp', 'aes', '']) assert.equal(cipherAfter(cipher, 'psk2', true), cipher);
+});
+
+test('a band whose name has extra passwords stays on WPA2, with a password of its own', () => {
+  const f = band('radio0', '2g', { encryption: 'psk2', cipher: 'ccmp', key: 'main password', extraKeys: ['camera password'] });
+  assert.deepEqual(networkErrors(f), {});
+  assert.deepEqual(Object.keys(networkErrors({ ...f, encryption: 'sae-mixed', cipher: '' })), ['encryption']);
+  assert.deepEqual(Object.keys(networkErrors({ ...f, cipher: 'gcmp' })), ['encryption']);
+  assert.deepEqual(Object.keys(networkErrors({ ...f, key: 'camera password' })), ['key']);
+  // without extra passwords any security goes
+  assert.deepEqual(networkErrors({ ...f, encryption: 'sae', cipher: '', extraKeys: [] }), {});
+  // a raw key is one hostapd forgets when it reads the passwords again
+  const raw = { ...f, key: '0123456789abcdef'.repeat(4) };
+  assert.match(networkErrors(raw).key ?? '', /64-digit/);
+  assert.deepEqual(networkErrors({ ...raw, extraKeys: [] }), {});
+});
+
+test('the driver form puts errors on the right radio and ignores a disabled policy', () => {
+  const bad = band('radio1', '5g', { airtimeBands: { ...airtimeBandDefaults('5g'), auto: 'manual', full: 'bad' } });
+  const good = band('radio0', '2g', { key: 'wrong' });
+  const result = driverFormSchema.safeParse({ radios: [good, bad] });
+  assert.ok(!result.success);
+  assert.deepEqual(
+    result.error.issues.map((i) => i.path),
+    [['radios', 1, 'full']],
+  );
+  assert.ok(driverFormSchema.safeParse({ radios: [good, { ...bad, airtime: false }] }).success);
 });

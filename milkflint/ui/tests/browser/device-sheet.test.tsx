@@ -146,9 +146,12 @@ test('access point mode: a Wi-Fi device still has its live speed', async () => {
   });
 });
 
-test('an offline device has no live speed', async () => {
+test('an offline device shows the recorded day it was last seen and has no live speed', async () => {
+  seenRecord.devices = { [MAC]: [NOW - 86400, NOW] };
   const screen = await open({ ...wired, online: false }, true);
   await expect.element(screen.getByText('Offline')).toBeVisible();
+  await expect.element(screen.getByText('Last seen', { exact: true })).toBeVisible();
+  await expect.element(screen.getByText(/^\d{1,2} Nov 2026$/)).toBeVisible();
   expect(document.querySelector('[data-device-live]')).toBeNull();
 });
 
@@ -157,6 +160,7 @@ test('the sheet shows the first-seen line, with the record start while the recor
   seenRecord.devices = { [MAC]: [NOW - 86400, NOW] };
   const screen = await open(wired, true);
   await expect.element(screen.getByText(/^First seen .*\(records began .*\)$/)).toBeVisible();
+  await expect.element(screen.getByText('Last seen', { exact: true })).not.toBeInTheDocument();
   seenRecord.since = NOW - 40 * 86400;
 });
 
@@ -339,8 +343,8 @@ test('an address on another network: lines named with their ranges; the one adde
   });
   await expect.element(screen.getByRole('textbox', { name: 'Main network' })).toHaveValue('192.168.1.20');
   await expect.element(screen.getByText('192.168.1.0/24')).toBeVisible();
-  // the only line can't be removed: the switch turns it off
-  expect(screen.getByRole('button', { name: /^Remove the address/ }).elements()).toHaveLength(0);
+  // A single saved address can be removed directly too.
+  await expect.element(screen.getByRole('button', { name: 'Remove the address on Main network' })).toBeVisible();
   await screen.getByRole('combobox', { name: 'Add an address on another network' }).click();
   // the networks it has none on, with their ranges
   await expect.element(screen.getByRole('option', { name: 'Cameras 10.20.0.0/16' })).toBeVisible();

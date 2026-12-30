@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { QueryObserver } from '@tanstack/react-query';
 import { z } from 'zod';
-import { readPrioritySnapshot } from '../src/features/lan/queries.ts';
+import { prioritySnapshotGate, readPrioritySnapshot } from '../src/features/lan/queries.ts';
 import { feature as priorities } from '../src/features/priorities/feature.ts';
 import { priorityData } from '../src/features/priorities/model.ts';
 import { priorityQueries } from '../src/features/priorities/queries.ts';
@@ -59,6 +59,21 @@ function connections(cost: number, result = 0) {
   };
   return calls;
 }
+
+test('the finder reopens when the cooldown expires during a countdown tick', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const clock = t.mock.method(performance, 'now', () => 0);
+  const gate = prioritySnapshotGate(createQueryClient());
+  const changes: number[] = [];
+  t.after(gate.subscribe(() => changes.push(gate.snapshot())));
+  gate.wait(1000);
+  // The timer fires just before its deadline. The next clock read is already past it.
+  clock.mock.mockImplementation(() => 1000);
+  clock.mock.mockImplementationOnce(() => 999.9);
+  t.mock.timers.tick(1000);
+  t.mock.timers.tick(1);
+  assert.deepEqual(changes, [1, 0]);
+});
 
 test('snapshot admission is single-flight and cost-limited across owners and reads never stay cached', async (t) => {
   let now = 10;

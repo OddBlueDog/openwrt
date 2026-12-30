@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Data usage: nlbwmon's count of what each device (or application) has
 // downloaded and uploaded this accounting period. It opens on the totals and
 // the period, then the devices, busiest first (or sorted by a column): a
@@ -31,17 +33,29 @@ import { Segmented } from '../firewall/parts';
 import { Answer, AnswerCell, Figure, GoLink } from '@/components/page-kit';
 import { explain } from '@/components/explain';
 import { DeviceAddresses } from '../clients/addresses';
-import { deviceLabel, UNNAMED_DEVICE } from '../clients/model';
+import { deviceLabel, unnamedDeviceText } from '../clients/model';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { useLive } from '@/lib/query/use-live';
 import { isMac } from '@/lib/schemas';
 import { periodStart, type UsageRow } from './api';
 import { HistoryCard } from './history-card';
-import { dataUsageFormSchema, macFromPath, routerMacs, shownRows, toChanges, toForm, totals, type View } from './model';
+import {
+  dataUsageFormSchema,
+  macFromPath,
+  resetDays,
+  routerMacs,
+  shownRows,
+  toChanges,
+  toForm,
+  totals,
+  type View,
+} from './model';
 import { dataUsageQueries } from './queries';
 
 function periodLabel(start: string, index: number): string {
-  return index === 0 ? `This period (since ${periodStart(start)})` : `Since ${periodStart(start)}`;
+  return index === 0
+    ? tx('data-statistics', 'page.thisPeriodSince', { value: periodStart(start) })
+    : tx('data-statistics', 'page.since', { value: periodStart(start) });
 }
 
 /** Download and upload against the busiest row's total, in the chart colours the totals use. */
@@ -57,7 +71,7 @@ function ShareBar({ row, top }: { row: UsageRow; top: number }): ReactElement {
 function Down({ children }: { children: ReactNode }): ReactElement {
   return (
     <span className="inline-flex items-center gap-1 whitespace-nowrap">
-      <ArrowDownIcon className="size-3.5 shrink-0 text-chart-2" aria-label="Downloaded" />
+      <ArrowDownIcon className="size-3.5 shrink-0 text-chart-2" aria-label={tx('data-statistics', 'list.downloaded')} />
       {children}
     </span>
   );
@@ -66,13 +80,13 @@ function Down({ children }: { children: ReactNode }): ReactElement {
 function Up({ children }: { children: ReactNode }): ReactElement {
   return (
     <span className="inline-flex items-center gap-1 whitespace-nowrap">
-      <ArrowUpIcon className="size-3.5 shrink-0 text-chart-1" aria-label="Uploaded" />
+      <ArrowUpIcon className="size-3.5 shrink-0 text-chart-1" aria-label={tx('data-statistics', 'list.uploaded')} />
       {children}
     </span>
   );
 }
 
-const appName = (r: UsageRow): string => (r.key === 'other' || r.key === '' ? 'Other' : r.key);
+const appName = (r: UsageRow): string => (r.key === 'other' || r.key === '' ? tx('data-statistics', 'list.otherApp') : r.key);
 
 /** A device's name (or that it has none) over its IPv4 address and MAC, each with a copy button; or an application's name. */
 function Title({ r, view, name }: { r: UsageRow; view: View; name: string | undefined }): ReactElement {
@@ -95,35 +109,35 @@ function usageColumns(view: View, names: Map<string, string>, top: number): Colu
   const name = (r: UsageRow): string | undefined => names.get(r.key.toLowerCase());
   return [
     {
-      label: view === 'devices' ? 'Device' : 'Application',
+      label: view === 'devices' ? tx('data-statistics', 'list.column.device') : tx('data-statistics', 'list.column.application'),
       cell: (r) => <Title r={r} view={view} name={name(r)} />,
       sort: view === 'devices' ? name : appName,
-      sortLabel: 'By name',
+      sortLabel: tx('data-statistics', 'page.byName'),
       className: 'w-1/3 max-w-0',
     },
     {
-      label: 'Download',
+      label: tx('data-statistics', 'list.column.download'),
       cell: (r) => formatBytes(r.rx),
       sort: (r) => r.rx,
       sortDescFirst: true,
-      sortLabel: 'Most downloaded first',
+      sortLabel: tx('data-statistics', 'page.mostDownloadedFirst'),
       className: 'text-right tabular',
     },
     {
-      label: 'Upload',
+      label: tx('data-statistics', 'list.column.upload'),
       cell: (r) => formatBytes(r.tx),
       sort: (r) => r.tx,
       sortDescFirst: true,
-      sortLabel: 'Most uploaded first',
+      sortLabel: tx('data-statistics', 'page.mostUploadedFirst'),
       className: 'text-right tabular',
     },
-    { label: 'Share', cell: (r) => <ShareBar row={r} top={top} />, className: 'w-1/4' },
+    { label: tx('data-statistics', 'list.column.share'), cell: (r) => <ShareBar row={r} top={top} />, className: 'w-1/4' },
     {
-      label: 'Connections',
+      label: tx('data-statistics', 'list.column.connections'),
       cell: (r) => formatNumber(r.conns),
       sort: (r) => r.conns,
       sortDescFirst: true,
-      sortLabel: 'Most connections first',
+      sortLabel: tx('data-statistics', 'page.mostConnectionsFirst'),
       className: 'text-right text-muted-foreground tabular',
     },
   ];
@@ -147,12 +161,16 @@ function UsageList({
     <DataTable
       // devices and applications sort apart
       key={view}
-      label={view === 'devices' ? 'Data usage by device' : 'Data usage by application'}
+      label={
+        view === 'devices'
+          ? tx('data-statistics', 'page.dataUsageByDevice')
+          : tx('data-statistics', 'page.dataUsageByApplication')
+      }
       columns={columns}
       rows={rows}
       rowKey={(r) => r.key}
       empty={empty}
-      defaultOrder="Busiest first"
+      defaultOrder={tx('data-statistics', 'defaultOrder.BusiestFirst')}
       pageSize={50}
       framed={false}
       inset
@@ -170,7 +188,7 @@ function UsageList({
           </span>
           <ShareBar row={r} top={top} />
           <span className="text-xs text-muted-foreground tabular">
-            {formatNumber(r.conns)} {r.conns === 1 ? 'connection' : 'connections'}
+            {formatNumber(r.conns)} {tx('data-statistics', 'page.connectionWord', { count: r.conns })}
           </span>
         </div>
       )}
@@ -179,7 +197,7 @@ function UsageList({
 }
 
 const resetText = (day: string): string =>
-  day === 'custom' ? 'Starts again on a schedule set in LuCI.' : `Starts again on day ${day} of each month.`;
+  day === 'custom' ? tx('data-statistics', 'reset.custom') : tx('data-statistics', 'reset.day', { day });
 
 /** The totals for what's shown, and the period they cover (an earlier one can be picked). */
 function UsageAnswer({
@@ -200,7 +218,7 @@ function UsageAnswer({
   return (
     <Answer columns={3}>
       <AnswerCell
-        title="Downloaded"
+        title={tx('data-statistics', 'list.downloaded')}
         value={
           <>
             <ArrowDownIcon className="size-4 shrink-0 text-chart-2" aria-hidden="true" />
@@ -211,7 +229,7 @@ function UsageAnswer({
         {whose}
       </AnswerCell>
       <AnswerCell
-        title="Uploaded"
+        title={tx('data-statistics', 'list.uploaded')}
         value={
           <>
             <ArrowUpIcon className="size-4 shrink-0 text-chart-1" aria-hidden="true" />
@@ -222,12 +240,18 @@ function UsageAnswer({
         {whose}
       </AnswerCell>
       <AnswerCell
-        title="Period"
-        value={<Figure>{current === undefined ? 'This period' : `Since ${periodStart(current)}`}</Figure>}
+        title={tx('data-statistics', 'answer.period.title')}
+        value={
+          <Figure>
+            {current === undefined
+              ? tx('data-statistics', 'answer.period.this')
+              : tx('data-statistics', 'page.since', { value: periodStart(current) })}
+          </Figure>
+        }
         action={
           periods.length > 1 && (
             <Select value={current ?? ''} onValueChange={onPeriod}>
-              <SelectTrigger className="h-8 w-full sm:w-64" aria-label="Period">
+              <SelectTrigger className="h-8 w-full sm:w-64" aria-label={tx('data-statistics', 'answer.period.title')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -250,7 +274,7 @@ function UsageAnswer({
 export function DataStatisticsPage(): ReactElement {
   return (
     <>
-      <PageHeader title="Data usage" description="How much each device downloads and uploads, and on what." />
+      <PageHeader title={tx('data-statistics', 'header.title')} description={tx('data-statistics', 'header.description')} />
       <PageBoundary>
         <DataUsage />
       </PageBoundary>
@@ -288,10 +312,10 @@ function DataUsage(): ReactElement {
   const current = period === '' ? list[0] : period;
   const oneGiven = one === undefined ? undefined : names.get(one);
   // (not deviceLabel(): React's compiler takes a call on `names` for a change to it)
-  const oneName = one === undefined ? undefined : (oneGiven ?? UNNAMED_DEVICE);
+  const oneName = one === undefined ? undefined : (oneGiven ?? unnamedDeviceText());
   // an unnamed device's MAC, beside "Unnamed device"
   const oneMac = oneGiven === undefined ? one : undefined;
-  const whose = `${oneName ?? (view === 'devices' ? 'Your devices' : 'Everything counted')}, ${period === '' ? 'this period' : 'that period'}.`;
+  const whose = `${oneName ?? (view === 'devices' ? tx('data-statistics', 'page.yourDevices') : tx('data-statistics', 'page.everythingCounted'))}, ${period === '' ? tx('data-statistics', 'page.thisPeriod') : tx('data-statistics', 'page.thatPeriod')}.`;
   const installed = periods.data?.installed !== false;
   const off = periods.data?.enabled === false;
 
@@ -301,19 +325,19 @@ function DataUsage(): ReactElement {
         <ApplyStatus state={state} />
         {!installed ? (
           <Card className="px-5 py-5">
-            <Note tone="warning" icon={<PackageXIcon />} title="Not in this firmware">
-              <p>Counting needs the nlbwmon package, which isn’t in this firmware.</p>
+            <Note tone="warning" icon={<PackageXIcon />} title={tx('data-statistics', 'missing.title')}>
+              <p>{tx('data-statistics', 'missing.text')}</p>
               <GoLink to={pageLink('upgrade')} className="mt-2">
-                Upgrade the firmware
+                {tx('data-statistics', 'missing.upgrade')}
               </GoLink>
             </Note>
           </Card>
         ) : off ? (
           <Card className="px-5 py-5">
-            <Note tone="info" icon={<ChartColumnIcon />} title="Data usage is off">
+            <Note tone="info" icon={<ChartColumnIcon />} title={tx('data-statistics', 'off.title')}>
               <p>
-                Nothing is counted while it’s off; the counts from before are kept.
-                {saved.history && ' The 24-hour history is deleted.'}
+                {tx('data-statistics', 'off.text')}
+                {saved.history && tx('data-statistics', 'page.the24HourHistoryIsDeleted')}
               </p>
               {saved.toggle && !values.enabled && (
                 <Button
@@ -323,7 +347,7 @@ function DataUsage(): ReactElement {
                     form.setFieldValue('enabled', true);
                   }}
                 >
-                  Turn it on
+                  {tx('data-statistics', 'off.turnOn')}
                 </Button>
               )}
             </Note>
@@ -346,16 +370,18 @@ function DataUsage(): ReactElement {
             />
             <Card className="gap-0 pb-0">
               <CardHeading
-                title={view === 'devices' ? 'By device' : 'By application'}
-                description="Busiest first. Counted from the router’s connection tracking."
+                title={
+                  view === 'devices' ? tx('data-statistics', 'usage.title.devices') : tx('data-statistics', 'usage.title.apps')
+                }
+                description={tx('data-statistics', 'page.busiestFirstCountedFromTheRoutersConnection')}
                 status={<Freshness at={usage.at} next={usage.next} />}
                 action={
                   <Segmented<View>
-                    label="Group by"
+                    label={tx('data-statistics', 'usage.groupBy')}
                     value={view}
                     options={[
-                      { value: 'devices', label: 'Devices' },
-                      { value: 'apps', label: 'Applications' },
+                      { value: 'devices', label: tx('data-statistics', 'usage.groupBy.devices') },
+                      { value: 'apps', label: tx('data-statistics', 'usage.groupBy.apps') },
                     ]}
                     onChange={setView}
                   />
@@ -364,11 +390,11 @@ function DataUsage(): ReactElement {
               {oneName !== undefined && (
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t bg-muted/60 px-5 py-2 text-sm">
                   <span>
-                    Only <span className="font-medium">{oneName}</span>
+                    {tx('data-statistics', 'page.only')} <span className="font-medium">{oneName}</span>
                     {oneMac !== undefined && <span className="ml-2 font-mono text-xs text-muted-foreground">{oneMac}</span>}
                     {firstSeen !== undefined && <span className="block text-xs text-muted-foreground">{firstSeen}</span>}
                   </span>
-                  <GoLink to={pageLink('data-statistics')}>Every device</GoLink>
+                  <GoLink to={pageLink('data-statistics')}>{tx('data-statistics', 'usage.everyDevice')}</GoLink>
                 </div>
               )}
               {one !== undefined && (
@@ -382,7 +408,7 @@ function DataUsage(): ReactElement {
                   view={view}
                   names={names}
                   empty={
-                    one === undefined ? 'Nothing counted yet in this period.' : 'Nothing counted for this device in this period.'
+                    one === undefined ? tx('data-statistics', 'usage.empty.all') : tx('data-statistics', 'usage.empty.device')
                   }
                 />
               </div>
@@ -392,19 +418,21 @@ function DataUsage(): ReactElement {
         )}
         {installed && (saved.toggle || saved.section !== undefined) && (
           <Card>
-            <CardHeading title="Counting" description="What the router counts, and when it starts again." />
+            <CardHeading
+              title={tx('data-statistics', 'counting.title')}
+              description={tx('data-statistics', 'counting.description')}
+            />
             <CardContent className="divide-y">
               {saved.toggle && (
                 <Field
                   id="ds-on"
-                  label="Count data usage"
+                  label={tx('data-statistics', 'counting.enabled.label')}
                   {...explain(
-                    `Counts what each device downloads and uploads. While it’s off nothing is counted; the counts from before are kept.${saved.history ? ' The 24-hour history is deleted.' : ''}`,
+                    tx('data-statistics', 'page.countsWhatEachDeviceDownloadsAndUploads', {
+                      value: saved.history ? tx('data-statistics', 'page.the24HourHistoryIsDeleted') : '',
+                    }),
                     ['milkflint.datastats.enabled'],
-                    <p>
-                      The counting is nlbwmon reading the router’s connection tracking. Whether the counts outlast a restart is on
-                      Logs, under Kept after a restart.
-                    </p>,
+                    <p>{tx('data-statistics', 'page.theCountingIsNlbwmonReadingTheRouters')}</p>,
                   )}
                 >
                   <form.Field name="enabled">
@@ -423,12 +451,9 @@ function DataUsage(): ReactElement {
               {saved.toggle && (
                 <Field
                   id="ds-history"
-                  label="Keep a 24-hour history per device"
-                  status={!values.enabled ? 'Needs Data usage counting to be on.' : undefined}
-                  {...explain(
-                    'Adds the last 1, 4, 8 and 24 hours per device to this page. Every 5 minutes the router notes what each device moved. Each hour’s figures are deleted 24 hours after that hour ends, and turning this off deletes them all at once.',
-                    ['milkflint.datastats.history'],
-                  )}
+                  label={tx('data-statistics', 'page.keepA24HourHistoryPerDevice')}
+                  status={!values.enabled ? tx('data-statistics', 'page.needsDataUsageCountingToBeOn') : undefined}
+                  {...explain(tx('data-statistics', 'page.addsTheLast148And'), ['milkflint.datastats.history'])}
                 >
                   <form.Field name="history">
                     {(field) => (
@@ -447,10 +472,8 @@ function DataUsage(): ReactElement {
               {saved.section !== undefined && (
                 <Field
                   id="ds-day"
-                  label="Start counting again on"
-                  {...explain('The day of the month your plan’s allowance resets. Changing it starts a fresh count.', [
-                    `nlbwmon.${saved.section}.database_interval`,
-                  ])}
+                  label={tx('data-statistics', 'counting.day.label')}
+                  {...explain(tx('data-statistics', 'counting.day.explain'), [`nlbwmon.${saved.section}.database_interval`])}
                 >
                   <form.Field name="day">
                     {(field) => (
@@ -464,12 +487,14 @@ function DataUsage(): ReactElement {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent className="max-h-72">
-                          {Array.from({ length: 28 }, (_, i) => String(i + 1)).map((d) => (
+                          {resetDays.map((d) => (
                             <SelectItem key={d} value={d}>
-                              Day {d} of each month
+                              <T ns="data-statistics" k="page.dayOfEachMonth" values={{ d }} />
                             </SelectItem>
                           ))}
-                          {saved.day === 'custom' && <SelectItem value="custom">Custom (set in LuCI)</SelectItem>}
+                          {saved.day === 'custom' && (
+                            <SelectItem value="custom">{tx('data-statistics', 'counting.day.custom')}</SelectItem>
+                          )}
                         </SelectContent>
                       </Select>
                     )}

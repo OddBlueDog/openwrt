@@ -6,6 +6,7 @@
 // subnets), which of them it hands addresses out on, and devices that have
 // left forgotten.
 import {
+  clientMac,
   getDhcpLeases,
   getHostHints,
   getNeighbors,
@@ -17,12 +18,14 @@ import {
   isReachable,
   type Lease6,
   prefixLength,
+  validClientMac,
 } from '@/lib/api/network';
-import { getConfig, list, type Section, str } from '@/lib/api/uci';
+import { emptyIfMissing, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { isPrivateIpv4 } from '@/lib/schemas';
 import { call } from '@/lib/ubus';
 import type { MilkflintReply } from '@/lib/ubus-schema.generated';
 import { bandOf, getAccessPoints, stationSnr } from '@/lib/api/wireless';
-import { extraLabels, isExtraNetwork } from '../networks';
+import { extraLabels, isExtraNetwork, networkLabel } from '../networks';
 import { type DeviceLimit, hwOffloadOn, readLimits } from './limits';
 import { addressLines, localPool, networkOf } from './reservations';
 
@@ -56,11 +59,19 @@ export interface Device {
         snr: number | undefined;
         rate: number | undefined;
         connected: number | undefined;
+        /** the subnet an extra Wi-Fi password put it on, as the pages call it */
+        subnet?: string | undefined;
       }
     | undefined;
   /** the port it's on; undefined on Wi-Fi, offline, or when the router hasn't heard it on one lately */
   wired: WiredLink | undefined;
   online: boolean;
+  /** A missing live reading is not evidence that a device went away. */
+  unknown?: boolean;
+  /** Interface for a user-requested check of this local address. */
+  checkVia?: string;
+  /** The MAC actually answering for the address displayed on this row. */
+  otherMac?: string;
   /** seconds left on the DHCP lease of the address it has now */
   leaseExpires: number | undefined;
   /** its dhcp host sections (its name; its fixed addresses, one each), in the config's order */
@@ -88,12 +99,6 @@ export interface ClientsData {
   unserved: Network[];
   /** every dhcp host section, in the config's order (each device has its own in `hosts`) */
   hosts: Section[];
-}
-
-/** What the pages call a network: the main one, a guest network or subnet by its label, else its interface's name. */
-export function networkLabel(name: string, labels: Readonly<Record<string, string>>): string {
-  if (name === 'lan') return 'Main network';
-  return isExtraNetwork(name) ? (labels[name] ?? name) : name;
 }
 
 /**
@@ -205,9 +210,11 @@ export function addIpv6(devices: ReadonlyMap<string, Device>, v6: readonly Lease
     }
   };
   const macOf = new Map<string, string>();
-  for (const [mac, h] of Object.entries(hints)) for (const a of h.ip6addrs ?? []) macOf.set(a.toLowerCase(), mac.toLowerCase());
+  for (const [mac, h] of Object.entries(hints)) for (const a of h.ip6addrs ?? []) macOf.set(a.toLowerCase(), clientMac(mac));
   for (const l of v6) {
-    const mac = l.ip6addrs.map((a) => macOf.get(a.toLowerCase())).find((m) => m !== undefined) ?? l.macaddr?.toLowerCase();
+    const mac =
+      l.ip6addrs.map((a) => macOf.get(a.toLowerCase())).find((m) => m !== undefined) ??
+      (l.macaddr === undefined ? undefined : clientMac(l.macaddr));
     const d = mac === undefined ? undefined : devices.get(mac);
     if (d === undefined) continue;
     add(d, l.ip6addrs);
@@ -215,7 +222,7 @@ export function addIpv6(devices: ReadonlyMap<string, Device>, v6: readonly Lease
     if (duid !== undefined && duid !== '' && !d.duids.includes(duid)) d.duids.push(duid);
   }
   for (const [mac, h] of Object.entries(hints)) {
-    const d = devices.get(mac.toLowerCase());
+    const d = devices.get(clientMac(mac));
     if (d !== undefined) add(d, h.ip6addrs ?? []);
   }
   for (const d of devices.values()) {
@@ -228,8 +235,8 @@ export async function loadClients(): Promise<ClientsData> {
   const [leases, hints, neighbors, aps, wired, dhcp, network, milkflint] = await Promise.all([
     getDhcpLeases().catch(() => ({ v4: [], v6: [] })),
     getHostHints().catch(() => ({})),
-    getNeighbors().catch(() => []),
-    getAccessPoints().catch(() => []),
+    getNeighbors().catch(() => undefined),
+    getAccessPoints().catch(() => undefined),
     call('milkflint.devices', 'links', {}).catch(() => undefined),
     getConfig('dhcp'),
     getConfig('network'),
@@ -237,11 +244,12 @@ export async function loadClients(): Promise<ClientsData> {
     getConfig('milkflint').catch((): Section[] => []),
   ]);
   const { served: networks, unserved } = routerNetworks(network, dhcp, milkflint);
+  const labels = extraLabels(milkflint);
   const hosts = dhcp.filter((s) => s['.type'] === 'host');
 
   const devices = new Map<string, Device>();
   const get = (mac: string): Device => {
-    const key = mac.toLowerCase();
+    const key = clientMac(mac);
     let d = devices.get(key);
     if (d === undefined) {
       d = {
@@ -269,17 +277,26 @@ export async function loadClients(): Promise<ClientsData> {
   // clients.)
   const answering = new Map<string, string[]>();
   const seen = new Map<string, string>();
-  for (const n of neighbors) {
-    if (networkOf(n.ip, networks) === undefined) continue;
+  // A static client on a MilkFlint subnet can be active with DHCP off.
+  const inside = [...networks, ...unserved.filter((n) => isExtraNetwork(n.name))];
+  const liveOwner = new Map<string, string>();
+  const viaWifi = new Set<string>();
+  const checkVia = new Map(
+    network.filter((s) => s['.type'] === 'interface' && str(s, 'proto') === 'static').map((s) => [s['.name'], str(s, 'device')]),
+  );
+  for (const n of neighbors ?? []) {
+    if (networkOf(n.ip, inside) === undefined || !validClientMac(clientMac(n.mac))) continue;
     const d = get(n.mac);
     seen.set(d.mac, n.ip);
     if (isReachable(n)) {
       d.online = true;
+      if (n.via_wifi === true) viaWifi.add(d.mac);
+      liveOwner.set(n.ip, d.mac);
       answering.set(d.mac, [...(answering.get(d.mac) ?? []), n.ip]);
     }
   }
   for (const [mac, h] of Object.entries(hints)) {
-    const d = devices.get(mac.toLowerCase());
+    const d = devices.get(clientMac(mac));
     if (d !== undefined) d.name = hintName(h) ?? d.name;
   }
   // the newest first: one that never runs out, then the most time left
@@ -292,7 +309,8 @@ export async function loadClients(): Promise<ClientsData> {
     d.leases.push(l.ipaddr);
     if (!expires.has(`${d.mac} ${l.ipaddr}`)) expires.set(`${d.mac} ${l.ipaddr}`, l.expires === false ? undefined : l.expires);
   }
-  for (const ap of aps) {
+  const wifiIncomplete = aps === undefined || aps.some((ap) => ap.incomplete === true);
+  for (const ap of aps ?? []) {
     for (const s of ap.stations) {
       const d = get(s.mac);
       d.online = true;
@@ -303,6 +321,7 @@ export async function loadClients(): Promise<ClientsData> {
         snr: stationSnr(s, ap.info?.noise),
         rate: s.tx?.rate === undefined ? undefined : s.tx.rate * 1000,
         connected: s.connected_time,
+        subnet: s.network === undefined ? undefined : networkLabel(s.network, labels),
       };
     }
   }
@@ -313,9 +332,26 @@ export async function loadClients(): Promise<ClientsData> {
     }
   }
   for (const d of devices.values()) {
-    // one that has just moved to Wi-Fi is on its port's list for a while yet
-    d.wired = d.online && d.wifi === undefined ? wired?.devices[d.mac] : undefined;
-    d.now = currentAddress(d.leases, answering.get(d.mac) ?? [], seen.get(d.mac), networks);
+    // A learned port can outlive a client by minutes. Only recent source
+    // traffic counts, and association always wins when a device moves to Wi-Fi.
+    const link = wired?.devices[d.mac];
+    if (link?.recent === true) d.online = true;
+    if (
+      (!d.online && neighbors === undefined) ||
+      ((wifiIncomplete || viaWifi.has(d.mac)) && d.wifi === undefined && link?.recent !== true)
+    )
+      d.unknown = true;
+    d.wired = d.online && d.wifi === undefined && d.unknown !== true ? link : undefined;
+    // A lease can outlive an IP change. Never attribute another live
+    // device's address to this MAC just because its lease hasn't expired.
+    const possible = (ip: string) => !liveOwner.has(ip) || liveOwner.get(ip) === d.mac;
+    const last = seen.get(d.mac);
+    d.now = currentAddress(
+      d.leases.filter(possible),
+      answering.get(d.mac) ?? [],
+      last !== undefined && possible(last) ? last : undefined,
+      inside,
+    );
     d.leaseExpires = d.now === undefined ? undefined : expires.get(`${d.mac} ${d.now}`);
     d.fixed = addressLines(d.hosts, networks).map((l) => l.ip);
     // the name you gave it wins
@@ -328,6 +364,15 @@ export async function loadClients(): Promise<ClientsData> {
     }
     // one online keeps the address it has now (it moves at its next renewal, or on another network not at all)
     d.ip = shownAddress(d, networks);
+    if (d.ip !== undefined) {
+      const other = liveOwner.get(d.ip);
+      if (other !== undefined && other !== d.mac) d.otherMac = other;
+      const local = networkOf(d.ip, inside);
+      if (local !== undefined && local.gateway !== d.ip && isPrivateIpv4(ipToInt(d.ip) ?? 0)) {
+        const via = checkVia.get(local.name);
+        if (via !== undefined && via !== '') d.checkVia = via;
+      }
+    }
   }
   addIpv6(devices, leases.v6, hints);
 
@@ -352,10 +397,10 @@ export interface LimitsData {
 
 export async function loadLimits(): Promise<LimitsData> {
   const [milkflint, network, sqm, firewall] = await Promise.all([
-    getConfig('milkflint').catch(() => []),
+    getConfig('milkflint').catch(emptyIfMissing),
     getConfig('network'),
     // a firmware without SQM has no config
-    getConfig('sqm').catch(() => []),
+    getConfig('sqm').catch(emptyIfMissing),
     getConfig('firewall'),
   ]);
   return { limits: readLimits(milkflint), network, sqm, milkflint, firewall, hwOffload: hwOffloadOn(firewall) };

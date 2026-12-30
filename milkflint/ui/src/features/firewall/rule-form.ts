@@ -1,19 +1,25 @@
+import { tx } from '@/i18n/core';
 // A traffic rule's form (fw4 rule sections): its schema, made for the
 // firewall as loaded, the form as a rule holds it, and the options it
 // writes. The sheet that edits it is rule-sheet.tsx.
 import { z } from 'zod';
-import { list, type Section, str } from '@/lib/api/uci';
+import { type Change, list, type Section, str } from '@/lib/api/uci';
 import { isExtraNetwork } from '../networks';
 import { bedtime, type RulePreset, scheduleError, scheduleForm, scheduleFormSchema, scheduleValues } from './forms';
 import {
+  changedValues,
+  editSection,
   type FirewallConfig,
   isAddress,
   isInternetZone,
   isMac,
   isShortName,
   logPrefixError,
+  type Opened,
   portError,
+  protoNames,
   type Rule,
+  type Schedule,
   type Values,
   type Zone,
   zonePhrase,
@@ -60,8 +66,7 @@ export const PORT_PROTOS = ['tcp', 'udp', 'sctp', 'udplite', 'dccp'];
 export const ICMP_PROTOS = ['icmp', 'icmpv6', 'ipv6-icmp'];
 
 /** fw4 matches ports only with protocols that have them; no protocol is its default, TCP and UDP. */
-export const portsApply = (proto: readonly string[]): boolean =>
-  proto.length === 0 || proto.every((p) => PORT_PROTOS.includes(p));
+export const portsApply = (proto: readonly string[]): boolean => protoNames(proto).every((p) => PORT_PROTOS.includes(p));
 export const icmpApplies = (proto: readonly string[]): boolean => proto.some((p) => ICMP_PROTOS.includes(p));
 
 export const conditions: readonly {
@@ -70,12 +75,66 @@ export const conditions: readonly {
   placeholder: string;
   check: (v: string) => boolean;
 }[] = [
-  { key: 'dest_port', label: 'Destination ports', placeholder: 'Port or range', check: (v) => portError(v) === undefined },
-  { key: 'src_port', label: 'Source ports', placeholder: 'Port or range', check: (v) => portError(v) === undefined },
-  { key: 'src_ip', label: 'Source addresses', placeholder: 'Address or network', check: isAddress },
-  { key: 'dest_ip', label: 'Destination addresses', placeholder: 'Address or network', check: isAddress },
-  { key: 'src_mac', label: 'Source devices', placeholder: 'MAC address', check: isMac },
-  { key: 'icmp_type', label: 'ICMP types', placeholder: 'e.g. echo-request', check: (v) => /^[a-z0-9-]+(\/\d+)?$/i.test(v) },
+  {
+    key: 'dest_port',
+    get label(): string {
+      return tx('firewall', 'sheet.cond.destPort');
+    },
+    get placeholder(): string {
+      return tx('firewall', 'sheet.cond.port.placeholder');
+    },
+    check: (v) => portError(v) === undefined,
+  },
+  {
+    key: 'src_port',
+    get label(): string {
+      return tx('firewall', 'sheet.cond.srcPort');
+    },
+    get placeholder(): string {
+      return tx('firewall', 'sheet.cond.port.placeholder');
+    },
+    check: (v) => portError(v) === undefined,
+  },
+  {
+    key: 'src_ip',
+    get label(): string {
+      return tx('firewall', 'sheet.cond.srcIp');
+    },
+    get placeholder(): string {
+      return tx('firewall', 'sheet.cond.ip.placeholder');
+    },
+    check: isAddress,
+  },
+  {
+    key: 'dest_ip',
+    get label(): string {
+      return tx('firewall', 'sheet.cond.destIp');
+    },
+    get placeholder(): string {
+      return tx('firewall', 'sheet.cond.ip.placeholder');
+    },
+    check: isAddress,
+  },
+  {
+    key: 'src_mac',
+    get label(): string {
+      return tx('firewall', 'sheet.cond.srcMac');
+    },
+    get placeholder(): string {
+      return tx('firewall', 'sheet.cond.mac.placeholder');
+    },
+    check: isMac,
+  },
+  {
+    key: 'icmp_type',
+    get label(): string {
+      return tx('firewall', 'sheet.cond.icmpType');
+    },
+    get placeholder(): string {
+      return tx('firewall', 'sheet.cond.icmp.placeholder');
+    },
+    check: (v) => /^[a-z0-9-]+(\/\d+)?$/i.test(v),
+  },
 ];
 
 /** Values of one option: "!x" entries (fw4's "not") go to exclude. */
@@ -96,7 +155,7 @@ export function cond(s: Section | undefined, option: string): Cond | undefined {
   return { include, exclude, excluding: exclude.length > 0 };
 }
 
-export function formOf(rule: Rule | undefined, s: Section | undefined, preset: RulePreset | undefined): SheetForm {
+export function formOf(rule: Rule | undefined, s: Section | undefined, preset: RulePreset | undefined, wan = 'wan'): SheetForm {
   const conds: Partial<Record<CondKey, Cond>> = {};
   for (const c of conditions) {
     const v = cond(s, c.key);
@@ -107,7 +166,7 @@ export function formOf(rule: Rule | undefined, s: Section | undefined, preset: R
     if (ports.length > 0) conds.dest_port = { include: ports, exclude: [], excluding: false };
     return {
       name: preset?.name ?? '',
-      src: preset === undefined ? 'wan' : preset.src === '' ? ROUTER : preset.src,
+      src: preset === undefined ? wan : preset.src === '' ? ROUTER : preset.src,
       dest: preset === undefined || preset.dest === '' ? ROUTER : preset.dest,
       proto: preset === undefined || preset.proto === 'tcp udp' ? [] : preset.proto.split(' '),
       family: 'any',
@@ -167,6 +226,33 @@ export function valuesOf(f: SheetForm, s: Section | undefined): Values {
   return values;
 }
 
+/** Mirror the save when previewing an existing rule. A day-only rule
+ * has no clock fields, and an untouched time can have nonzero seconds. */
+export function previewSchedule(f: SheetForm, saved: SheetForm, original: Schedule | undefined): Schedule | undefined {
+  if (!f.scheduled) return undefined;
+  const { start, stop, days } = f.schedule;
+  return {
+    start: original !== undefined && start === saved.schedule.start ? original.start : start,
+    stop: original !== undefined && stop === saved.schedule.stop ? original.stop : stop,
+    weekdays: days,
+  };
+}
+
+/**
+ * Compare the two forms before comparing with UCI. A minute picker cannot
+ * round-trip 23:59:59, for example, and a one-sided schedule has no other
+ * endpoint to write. Leave the original options alone until edited.
+ */
+export function ruleChanges(f: SheetForm, opened: Opened<SheetForm> | undefined): Change[] {
+  if (opened === undefined) return editSection('rule', undefined, valuesOf(f, undefined));
+  const { saved, section } = opened;
+  if (section === undefined) return [];
+  const changed = changedValues(valuesOf(f, section), valuesOf(saved, section));
+  // Switching to Always also removes an explicit list of all seven days.
+  if (saved.scheduled && !f.scheduled) changed['weekdays'] = undefined;
+  return editSection('rule', section, changed);
+}
+
 export type Errors = Partial<Record<'name' | 'path' | 'proto' | 'open' | 'limit' | 'log' | 'schedule' | CondKey, string>>;
 
 /**
@@ -183,11 +269,14 @@ export function opensEverything(f: SheetForm, cfg: FirewallConfig): { from: stri
   const outside = f.src === ANY || (src !== undefined && (isInternetZone(src) || isExtraNetwork(src.name)));
   const dest = zone(f.dest);
   if (!outside || (dest !== undefined && isInternetZone(dest))) return undefined;
-  if (f.proto.length > 0 && !f.proto.some((p) => p === 'all' || PORT_PROTOS.includes(p))) return undefined;
+  if (f.proto.length > 0 && !protoNames(f.proto).some((p) => p === 'all' || PORT_PROTOS.includes(p))) return undefined;
   if ((['dest_port', 'src_ip', 'src_mac'] as const).some((k) => (f.conds[k]?.include.length ?? 0) > 0)) return undefined;
   return {
-    from: f.src === ANY ? 'every network, the internet included' : zonePhrase(f.src, 'src', cfg),
-    to: f.dest === ROUTER ? 'the router, its login included' : `the devices on ${zonePhrase(f.dest, 'dest', cfg)}`,
+    from: f.src === ANY ? tx('firewall', 'sheet.open.from.any') : zonePhrase(f.src, 'src', cfg),
+    to:
+      f.dest === ROUTER
+        ? tx('firewall', 'sheet.open.to.router')
+        : tx('firewall', 'ruleForm.theDevicesOn', { value: zonePhrase(f.dest, 'dest', cfg) }),
   };
 }
 
@@ -195,31 +284,31 @@ export function opensEverything(f: SheetForm, cfg: FirewallConfig): { from: stri
 export function ruleFormSchema(cfg: FirewallConfig): z.ZodType<SheetForm, SheetForm> {
   return ruleFields.superRefine((f, ctx) => {
     const e: Errors = {};
-    if (!isShortName(f.name)) e.name = 'A short name, e.g. Allow-WireGuard.';
-    if (f.src === ROUTER && f.dest === ROUTER) e.path = 'From the router to the router isn’t something a rule can match.';
-    if (f.proto.some((p) => !/^[a-z0-9-]+$/.test(p))) e.proto = 'Protocol names or numbers, e.g. tcp, udp, icmp, all.';
+    if (!isShortName(f.name)) e.name = tx('firewall', 'sheet.error.name');
+    if (f.src === ROUTER && f.dest === ROUTER) e.path = tx('firewall', 'sheet.error.path');
+    if (f.proto.some((p) => !/^[a-z0-9-]+$/.test(p))) e.proto = tx('firewall', 'sheet.error.proto');
     for (const c of conditions) {
       const v = f.conds[c.key];
       if (v === undefined) continue;
       const all = [...v.include, ...v.exclude];
       const bad = all.find((x) => !c.check(x));
-      if (bad !== undefined) e[c.key] = `“${bad}” doesn’t fit here.`;
+      if (bad !== undefined) e[c.key] = tx('firewall', 'ruleForm.doesntFitHere', { bad });
       else if ((c.key === 'dest_port' || c.key === 'src_port') && all.length > 0 && !portsApply(f.proto))
-        e[c.key] = 'Ports need TCP or UDP (or SCTP) as the protocol.';
+        e[c.key] = tx('firewall', 'sheet.error.portsProto');
       else if (c.key === 'icmp_type' && all.length > 0 && !icmpApplies(f.proto))
-        e[c.key] = 'ICMP types need icmp as the protocol.';
+        e[c.key] = tx('firewall', 'sheet.error.icmpProto');
       else if (
         f.family !== 'any' &&
         (c.key === 'src_ip' || c.key === 'dest_ip') &&
         all.some((a) => a.includes(':') !== (f.family === 'ipv6'))
       ) {
-        e[c.key] = `Only ${f.family === 'ipv4' ? 'IPv4' : 'IPv6'} addresses: the rule is for that only.`;
+        e[c.key] = tx('firewall', 'ruleForm.onlyAddressesTheRuleIsForThat', { value: f.family === 'ipv4' ? 'IPv4' : 'IPv6' });
       }
     }
-    if (!f.openAll && opensEverything(f, cfg) !== undefined) e.open = 'Add the ports it needs, or tick to open every port.';
+    if (!f.openAll && opensEverything(f, cfg) !== undefined) e.open = tx('firewall', 'sheet.error.open');
     if (f.limit.trim() !== '' && !/^\d+\/(s|sec|second|m|min|minute|h|hour|d|day)$/i.test(f.limit.trim()))
-      e.limit = 'A rate like 10/second or 100/minute.';
-    else if (f.limitBurst.trim() !== '' && !/^\d+$/.test(f.limitBurst.trim())) e.limit = 'The burst is a number of packets.';
+      e.limit = tx('firewall', 'sheet.error.limit');
+    else if (f.limitBurst.trim() !== '' && !/^\d+$/.test(f.limitBurst.trim())) e.limit = tx('firewall', 'sheet.error.burst');
     const log = logPrefixError(f.log, f.name);
     if (log !== undefined) e.log = log;
     if (f.scheduled) {

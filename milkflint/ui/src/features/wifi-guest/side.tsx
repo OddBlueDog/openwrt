@@ -1,3 +1,4 @@
+import { useT } from '@/i18n';
 // The devices on a guest network now: each one's address, band, signal and
 // time connected, strongest first.
 import type { ReactElement } from 'react';
@@ -20,18 +21,19 @@ function GuestLine({ ip, rest }: { ip: string | undefined; rest: readonly (strin
 }
 
 export function ConnectedNow({ guests, on }: { guests: readonly Guest[] | undefined; on: boolean }): ReactElement {
+  const t = useT('wifi-guest');
   return (
     <Card className="gap-0">
       <CardHeading
-        title="Connected now"
+        title={t('connected.title')}
         status={
           guests === undefined
-            ? 'Looking…'
+            ? t('connected.looking')
             : guests.length === 0
               ? on
-                ? 'No devices right now.'
-                : 'This network is off.'
-              : `${String(guests.length)} device${guests.length === 1 ? '' : 's'}, strongest first.`
+                ? t('connected.none')
+                : t('connected.off')
+              : t('connected.count', { n: guests.length })
         }
       />
       {guests !== undefined && guests.length > 0 && (

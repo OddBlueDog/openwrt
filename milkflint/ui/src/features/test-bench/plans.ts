@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The test plans: a preset and the bench's members in, the run's schedule
 // out (phases one after another, each with who does what). Members not
 // named in a phase still probe: latency to the router, the internet and
@@ -25,21 +26,40 @@ export type PresetId = 'quick' | 'full' | 'wifi-wired' | 'custom';
 export const presets: readonly { id: PresetId; title: string; description: string }[] = [
   {
     id: 'quick',
-    title: 'Quick check',
-    description: 'Idle latency, one download and one upload under load, DNS. About a minute.',
+    get title(): string {
+      return tx('test-bench', 'preset.quick.title');
+    },
+    get description(): string {
+      return tx('test-bench', 'preset.quick.description');
+    },
   },
   {
     id: 'full',
-    title: 'Full',
-    description:
-      'Everything: single and shared downloads, uploads, both ways, device to device, DNS and pages, a busy household.',
+    get title(): string {
+      return tx('test-bench', 'preset.full.title');
+    },
+    get description(): string {
+      return tx('test-bench', 'preset.full.description');
+    },
   },
   {
     id: 'wifi-wired',
-    title: 'Wi-Fi vs wired',
-    description: 'The same loads on a wired device and a Wi-Fi one, then between them.',
+    get title(): string {
+      return tx('test-bench', 'preset.wifiWired.title');
+    },
+    get description(): string {
+      return tx('test-bench', 'preset.wifiWired.description');
+    },
   },
-  { id: 'custom', title: 'Custom', description: 'Pick the tests and how long each load runs.' },
+  {
+    id: 'custom',
+    get title(): string {
+      return tx('test-bench', 'preset.custom.title');
+    },
+    get description(): string {
+      return tx('test-bench', 'preset.custom.description');
+    },
+  },
 ];
 
 /** What a custom plan runs; times in seconds. */
@@ -169,13 +189,14 @@ class Builder {
 
   /** a connect phase, unless one came before: the connections stay up for the rest of the run */
   connect(): void {
-    if (!this.phases.some((p) => p.kind === 'connect')) this.add('connect', CONNECT_S, 'Connect devices');
+    if (!this.phases.some((p) => p.kind === 'connect')) this.add('connect', CONNECT_S, tx('test-bench', 'plan.label.connect'));
   }
 
   /** a short gap after a load, for the queues to drain before the next */
   settle(): void {
     const last = this.phases[this.phases.length - 1];
-    if (last !== undefined && last.kind !== 'cooldown' && last.kind !== 'idle') this.add('cooldown', SETTLE_S, 'Settle');
+    if (last !== undefined && last.kind !== 'cooldown' && last.kind !== 'idle')
+      this.add('cooldown', SETTLE_S, tx('test-bench', 'plan.label.settle'));
   }
 }
 
@@ -234,103 +255,130 @@ export function buildPlan(
   const b = new Builder();
   const notes: string[] = [];
   const l = loaders(members);
-  const name = presets.find((p) => p.id === preset)?.title ?? 'Custom';
+  const name = presets.find((p) => p.id === preset)?.title ?? tx('test-bench', 'preset.custom.title');
 
   const download = (m: PlanMember, seconds: number): void => {
-    b.add('wan_down', seconds, `Download · ${m.name}`, { [m.id]: 'down' }, { streams: STREAMS.down });
+    b.add(
+      'wan_down',
+      seconds,
+      tx('test-bench', 'plan.label.download', { name: m.name }),
+      { [m.id]: 'down' },
+      { streams: STREAMS.down },
+    );
     b.settle();
   };
   const upload = (m: PlanMember, seconds: number): void => {
-    b.add('wan_up', seconds, `Upload · ${m.name}`, { [m.id]: 'up' }, { streams: STREAMS.up });
+    b.add('wan_up', seconds, tx('test-bench', 'plan.label.upload', { name: m.name }), { [m.id]: 'up' }, { streams: STREAMS.up });
     b.settle();
   };
 
   if (preset === 'quick') {
-    b.add('idle', 15, 'Idle');
+    b.add('idle', 15, tx('test-bench', 'plan.label.idle'));
     if (l.any !== undefined) {
       download(l.any, 15);
       upload(l.any, 15);
     }
-    b.add('dns', 10, 'DNS and pages', everyone(members, 'dns'));
-    b.add('cooldown', 5, 'Cool down');
+    b.add('dns', 10, tx('test-bench', 'plan.label.dns'), everyone(members, 'dns'));
+    b.add('cooldown', 5, tx('test-bench', 'plan.label.coolDown'));
   } else if (preset === 'full') {
-    b.add('idle', 30, 'Idle');
+    b.add('idle', 30, tx('test-bench', 'plan.label.idle'));
     if (l.wired !== undefined) download(l.wired, 20);
     if (l.wifi !== undefined) download(l.wifi, 20);
     if (l.wired === undefined && l.wifi === undefined && l.any !== undefined) download(l.any, 20);
     if (l.any !== undefined) {
       upload(l.any, 20);
-      b.add('wan_both', 20, `Both ways · ${l.any.name}`, { [l.any.id]: 'both' }, { streams: STREAMS.up });
+      b.add(
+        'wan_both',
+        20,
+        tx('test-bench', 'plan.label.both', { name: l.any.name }),
+        { [l.any.id]: 'both' },
+        { streams: STREAMS.up },
+      );
       b.settle();
     }
     if (members.length > 1) {
-      b.add('wan_down', 20, 'Everyone downloads', everyone(members, 'down'), { streams: STREAMS.shared });
+      b.add('wan_down', 20, tx('test-bench', 'plan.label.everyone'), everyone(members, 'down'), { streams: STREAMS.shared });
       b.settle();
     }
     const pairs = d2dPairs(members);
-    if (pairs.length === 0) notes.push('Device to device needs two devices.');
+    if (pairs.length === 0) notes.push(tx('test-bench', 'plan.note.d2dTwo'));
     d2dPhases(b, pairs, 8);
-    b.add('dns', 30, 'DNS and pages', everyone(members, 'dns'));
+    b.add('dns', 30, tx('test-bench', 'plan.label.dns'), everyone(members, 'dns'));
     const h = householdRoles(members);
-    b.add('household', 30, 'Busy household', h.roles, h.pair === undefined ? {} : { pair: h.pair, dir: 'both' });
-    b.add('cooldown', 10, 'Cool down');
+    b.add(
+      'household',
+      30,
+      tx('test-bench', 'plan.label.household'),
+      h.roles,
+      h.pair === undefined ? {} : { pair: h.pair, dir: 'both' },
+    );
+    b.add('cooldown', 10, tx('test-bench', 'plan.label.coolDown'));
   } else if (preset === 'wifi-wired') {
     if (l.wired === undefined || l.wifi === undefined) {
-      notes.push('Wi-Fi vs wired needs a wired device and a Wi-Fi one.');
+      notes.push(tx('test-bench', 'plan.note.wifiWired'));
     }
-    b.add('idle', 20, 'Idle');
+    b.add('idle', 20, tx('test-bench', 'plan.label.idle'));
     for (const m of [l.wired, l.wifi]) if (m !== undefined) download(m, 20);
     for (const m of [l.wired, l.wifi]) if (m !== undefined) upload(m, 15);
     const pairs: [PlanMember, PlanMember][] = [];
     if (l.wired !== undefined && l.wifi !== undefined) pairs.push([l.wired, l.wifi]);
     const wifi2 = members.find((m) => m.wired === false && m.id !== l.wifi?.id);
     if (l.wifi !== undefined && wifi2 !== undefined) pairs.push([l.wifi, wifi2]);
-    else notes.push('Wi-Fi to Wi-Fi needs a second Wi-Fi device.');
+    else notes.push(tx('test-bench', 'plan.note.wifiWifi'));
     d2dPhases(b, pairs, 8);
-    b.add('cooldown', 5, 'Cool down');
+    b.add('cooldown', 5, tx('test-bench', 'plan.label.coolDown'));
   } else {
     const c = custom;
-    if (c.idleS > 0) b.add('idle', c.idleS, 'Idle');
+    if (c.idleS > 0) b.add('idle', c.idleS, tx('test-bench', 'plan.label.idle'));
     if (l.any !== undefined) {
       if (c.download) download(l.any, c.loadS);
       if (c.upload) upload(l.any, c.loadS);
       if (c.both) {
-        b.add('wan_both', c.loadS, `Both ways · ${l.any.name}`, { [l.any.id]: 'both' }, { streams: STREAMS.up });
+        b.add(
+          'wan_both',
+          c.loadS,
+          tx('test-bench', 'plan.label.both', { name: l.any.name }),
+          { [l.any.id]: 'both' },
+          { streams: STREAMS.up },
+        );
         b.settle();
       }
     }
     if (c.everyone) {
       if (members.length > 1) {
-        b.add('wan_down', c.loadS, 'Everyone downloads', everyone(members, 'down'), { streams: STREAMS.shared });
+        b.add('wan_down', c.loadS, tx('test-bench', 'plan.label.everyone'), everyone(members, 'down'), {
+          streams: STREAMS.shared,
+        });
         b.settle();
-      } else notes.push('Everyone downloads needs two devices.');
+      } else notes.push(tx('test-bench', 'plan.note.everyoneTwo'));
     }
     if (c.d2d) {
       const pairs = d2dPairs(members);
-      if (pairs.length === 0) notes.push('Device to device needs two devices.');
+      if (pairs.length === 0) notes.push(tx('test-bench', 'plan.note.d2dTwo'));
       d2dPhases(b, pairs, Math.min(c.loadS, 20));
     }
-    if (c.dns) b.add('dns', 20, 'DNS and pages', everyone(members, 'dns'));
+    if (c.dns) b.add('dns', 20, tx('test-bench', 'plan.label.dns'), everyone(members, 'dns'));
     if (c.household) {
       const h = householdRoles(members);
       if (h.pair !== undefined) b.connect();
       b.add(
         'household',
         Math.max(c.loadS, 20),
-        'Busy household',
+        tx('test-bench', 'plan.label.household'),
         h.roles,
         h.pair === undefined ? {} : { pair: h.pair, dir: 'both' },
       );
     }
-    if (b.phases.length === 0) b.add('idle', 10, 'Idle');
-    b.add('cooldown', 5, 'Cool down');
+    if (b.phases.length === 0) b.add('idle', 10, tx('test-bench', 'plan.label.idle'));
+    b.add('cooldown', 5, tx('test-bench', 'plan.label.coolDown'));
   }
 
   // a plan longer than a run may be loses its last phases
   const phases = b.phases;
   while (phases.length > 1 && scheduleLength({ phases }) > MAX_RUN_S * 1000) {
     const p = phases.pop();
-    if (p !== undefined) notes.push(`Left out "${p.label ?? p.kind}": a run is ${String(MAX_RUN_S / 60)} minutes at most.`);
+    if (p !== undefined)
+      notes.push(tx('test-bench', 'plans.leftOutARunIsMinutesAt', { value: p.label ?? p.kind, value2: String(MAX_RUN_S / 60) }));
   }
   connectRoles(phases);
   return { schedule: { name, dry, phases, options }, notes };

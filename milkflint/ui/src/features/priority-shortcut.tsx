@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { ChevronRightIcon } from 'lucide-react';
 import { type ReactElement, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -8,8 +9,13 @@ import { type PriorityEntry, useOpenPriorities } from './priority-entry';
  * choice before discarding edits, including edits in a hidden tab. */
 export function LeaveForPriorities({ onClose, onConfirm }: { onClose: () => void; onConfirm: () => void }): ReactElement {
   return (
-    <ConfirmDialog title="Discard your changes?" action="Discard and continue" onClose={onClose} onConfirm={onConfirm}>
-      <p>Opening Traffic priorities will discard unsaved changes on this page. Cancel to keep editing.</p>
+    <ConfirmDialog
+      title={tx('api', 'priorityShortcut.discardYourChanges')}
+      action={tx('components', 'action.DiscardAndContinue')}
+      onClose={onClose}
+      onConfirm={onConfirm}
+    >
+      <p>{tx('api', 'priorityShortcut.openingTrafficPrioritiesWillDiscardUnsavedChanges')}</p>
     </ConfirmDialog>
   );
 }

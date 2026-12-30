@@ -1,10 +1,14 @@
+import { tx } from '@/i18n/core';
 // Dynamic DNS model: OpenWrt's ddns-scripts service sections (/etc/config/ddns),
 // mapped cleanly to five curated providers (deSEC, DuckDNS, Dynu, Cloudflare,
 // and Custom / other) while preserving any extra UCI options set in LuCI.
 import { z } from 'zod';
-import { ipToInt, type NetworkInterface } from '@/lib/api/network';
+import { globalIpv6, ipToInt, type NetworkInterface, wanInterfaces } from '@/lib/api/network';
+import { type Mwan3HealthMap, plannedLinks, resolveUplinks, sharesLinks } from '@/lib/api/uplinks';
 import { bool, type Change, type Section, str } from '@/lib/api/uci';
 import { isPrivateIpv4 } from '@/lib/schemas';
+import { isMainLink } from '../multi-wan/link-name';
+import { candidates, type Config, label } from '../multi-wan/model';
 
 export const DDNS_PROVIDERS = ['desec', 'duckdns', 'dynu', 'cloudflare', 'custom'] as const;
 export type DdnsProvider = (typeof DDNS_PROVIDERS)[number];
@@ -24,31 +28,43 @@ export const PROVIDERS: readonly ProviderMeta[] = [
   {
     id: 'desec',
     label: 'deSEC',
-    hint: 'Free dedyn.io or own domain',
+    get hint(): string {
+      return tx('ddns', 'model.freeDedynIoOrOwnDomain');
+    },
     serviceName: 'desec.io',
   },
   {
     id: 'duckdns',
     label: 'DuckDNS',
-    hint: 'Free duckdns.org subdomain',
+    get hint(): string {
+      return tx('ddns', 'model.freeDuckdnsOrgSubdomain');
+    },
     serviceName: 'duckdns.org',
   },
   {
     id: 'dynu',
     label: 'Dynu',
-    hint: 'Free subdomain or own domain',
+    get hint(): string {
+      return tx('ddns', 'model.freeSubdomainOrOwnDomain');
+    },
     serviceName: 'dynu.com',
   },
   {
     id: 'cloudflare',
     label: 'Cloudflare',
-    hint: 'Own domain with an API token',
+    get hint(): string {
+      return tx('ddns', 'model.ownDomainWithAnAPIToken');
+    },
     serviceName: 'cloudflare.com-v4',
   },
   {
     id: 'custom',
-    label: 'Custom or other',
-    hint: 'Update URL or another OpenWrt provider',
+    get label(): string {
+      return tx('ddns', 'model.customOrOther');
+    },
+    get hint(): string {
+      return tx('ddns', 'model.updateURLOrAnotherOpenWrtProvider');
+    },
   },
 ];
 
@@ -65,8 +81,8 @@ export function providerMeta(id: DdnsProvider): ProviderMeta {
   return (
     PROVIDERS.find((p) => p.id === id) ?? {
       id: 'custom',
-      label: 'Custom or other',
-      hint: 'Update URL or another OpenWrt provider',
+      label: tx('ddns', 'model.customOrOther'),
+      hint: tx('ddns', 'model.updateURLOrAnotherOpenWrtProvider'),
     }
   );
 }
@@ -89,6 +105,7 @@ export interface DdnsEntry {
   updateUrl: string;
   ipVersion: IpVersion;
   ipSource: IpSource;
+  /** the connection whose address it reads, when it doesn't ask the internet */
   interfaceName: string;
   checkMinutes: string;
   forceHours: string;
@@ -110,6 +127,65 @@ export interface DdnsStatus {
   services: Readonly<Record<string, DdnsServiceRuntime>>;
   available_services: readonly string[];
 }
+
+/** The internet connections a hostname's address can come from. */
+export interface Connections {
+  /** Multi-WAN's links while it's on, else the main connection, as netifd names them */
+  links: readonly { name: string; family: IpVersion }[];
+  /** the IP versions whose new connections go over several links at once */
+  shared: readonly IpVersion[];
+}
+
+const NONE: Connections = { links: [], shared: [] };
+
+export function connectionsOf(config: Config | null): Connections {
+  if (config === null) return NONE;
+  const planned = plannedLinks(config);
+  if (planned.length === 0) return { links: candidates(config).filter((l) => isMainLink(l.name)), shared: [] };
+  // sort keeps the order of equal ones
+  const links = [...planned].sort((x, y) => x.tier - y.tier).map(({ name, family }) => ({ name, family }));
+  return { links, shared: (['ipv4', 'ipv6'] as const).filter((family) => sharesLinks(planned, family)) };
+}
+
+/** Whether an entry pinned to an interface names one that no longer exists on the router. */
+export function isMissingInterface(
+  entry: Pick<DdnsEntry, 'ipSource' | 'interfaceName'>,
+  knownInterfaces: readonly string[] | undefined,
+): boolean {
+  if (entry.ipSource !== 'network' || knownInterfaces === undefined || knownInterfaces.length === 0) return false;
+  const name = entry.interfaceName.trim();
+  if (name === '') return false;
+  if (knownInterfaces.includes(name)) return false;
+  const stem = name.replace(/_[46]$/, '');
+  return !knownInterfaces.includes(stem);
+}
+
+/** A connection's name now: another than was saved once it went to or from a modem. */
+const linkNow = (
+  { ipVersion, interfaceName: name }: Pick<DdnsEntry, 'ipVersion' | 'interfaceName'>,
+  { links }: Connections,
+): string => links.find((l) => l.family === ipVersion && label(l) === label({ name }))?.name ?? name;
+
+/** The connections a hostname of this IP version can be kept to: the one it has first, then the others. */
+export function linkOptions(
+  version: IpVersion,
+  entry: Pick<DdnsEntry, 'ipVersion' | 'interfaceName'> | undefined,
+  connections: Connections,
+): [string, ...string[]] {
+  const names = connections.links.filter((l) => l.family === version).map((l) => l.name);
+  const [first = version === 'ipv6' ? 'wan6' : 'wan', ...rest] = names;
+  if (entry?.ipVersion !== version) return [first, ...rest];
+  const own = linkNow(entry, connections);
+  return [own, ...[first, ...rest].filter((n) => n !== own)];
+}
+
+/**
+ * Whether asking the internet follows Multi-WAN from one link to the next.
+ * Not over IPv6: what the router sends keeps its first link's address, which
+ * the next one's provider refuses.
+ */
+export const followsLinks = (version: IpVersion, { links }: Connections): boolean =>
+  version === 'ipv4' && links.filter((l) => l.family === 'ipv4').length > 1;
 
 export type WanReach = 'public' | 'private' | 'cgnat' | 'none';
 
@@ -194,7 +270,9 @@ export function entryFromSection(s: Section): DdnsEntry {
   const ipVersion: IpVersion = useIpv6 ? 'ipv6' : 'ipv4';
   const ipSource: IpSource = str(s, 'ip_source') === 'web' ? 'web' : 'network';
   const defaultIface = useIpv6 ? 'wan6' : 'wan';
-  const interfaceName = str(s, 'ip_network') ?? str(s, 'interface') ?? defaultIface;
+  // asking the internet, some set loopback here in LuCI so the updater never stops: that's no connection
+  const interfaceName =
+    [str(s, 'ip_network'), str(s, 'interface')].find((n) => n !== 'loopback' && n !== undefined) ?? defaultIface;
 
   const duckSubdomain = provider === 'duckdns' ? normaliseDuckSubdomain(domain !== '' ? domain : lookupHost) : '';
   const cf = provider === 'cloudflare' ? splitCloudflareDomain(domain, lookupHost) : { zone: '', subdomain: '' };
@@ -259,6 +337,7 @@ export const ddnsFormSchema = z
     updateUrl: z.string(),
     ipVersion: z.enum(['ipv4', 'ipv6']),
     ipSource: z.enum(['network', 'web']),
+    interfaceName: z.string(),
     checkMinutes: z.string(),
     forceHours: z.string(),
     useHttps: z.boolean(),
@@ -269,53 +348,54 @@ export const ddnsFormSchema = z
     };
 
     if (f.provider === 'desec') {
-      if (f.hostname.trim() === '') issue('hostname', 'Enter your deSEC hostname.');
-      else if (!isValidHostname(f.hostname)) issue('hostname', 'Enter a hostname like home.dedyn.io.');
-      if (f.password.trim() === '') issue('password', 'Enter your deSEC token.');
+      if (f.hostname.trim() === '') issue('hostname', tx('ddns', 'model.enterYourDeSECHostname'));
+      else if (!isValidHostname(f.hostname)) issue('hostname', tx('ddns', 'model.enterAHostnameLikeHomeDedynIo'));
+      if (f.password.trim() === '') issue('password', tx('ddns', 'model.enterYourDeSECToken'));
     } else if (f.provider === 'duckdns') {
       const sub = normaliseDuckSubdomain(f.duckSubdomain);
-      if (sub === '') issue('duckSubdomain', 'Enter your DuckDNS subdomain.');
-      else if (!DUCK_SUB_RE.test(sub)) issue('duckSubdomain', 'Use letters, numbers and hyphens only.');
-      if (f.password.trim() === '') issue('password', 'Enter your DuckDNS token.');
+      if (sub === '') issue('duckSubdomain', tx('ddns', 'model.enterYourDuckDNSSubdomain'));
+      else if (!DUCK_SUB_RE.test(sub)) issue('duckSubdomain', tx('ddns', 'model.useLettersNumbersAndHyphensOnly'));
+      if (f.password.trim() === '') issue('password', tx('ddns', 'model.enterYourDuckDNSToken'));
     } else if (f.provider === 'dynu') {
-      if (f.hostname.trim() === '') issue('hostname', 'Enter your Dynu hostname.');
-      else if (!isValidHostname(f.hostname)) issue('hostname', 'Enter a hostname like home.freeddns.org.');
-      if (f.username.trim() === '') issue('username', 'Enter your Dynu username.');
-      if (f.password.trim() === '') issue('password', 'Enter your Dynu password.');
+      if (f.hostname.trim() === '') issue('hostname', tx('ddns', 'model.enterYourDynuHostname'));
+      else if (!isValidHostname(f.hostname)) issue('hostname', tx('ddns', 'model.enterAHostnameLikeHomeFreeddnsOrg'));
+      if (f.username.trim() === '') issue('username', tx('ddns', 'model.enterYourDynuUsername'));
+      if (f.password.trim() === '') issue('password', tx('ddns', 'model.enterYourDynuPassword'));
     } else if (f.provider === 'cloudflare') {
       const zone = f.cfZone.trim().toLowerCase();
       const sub = f.cfSubdomain.trim().toLowerCase();
-      if (zone === '') issue('cfZone', 'Enter your Cloudflare domain.');
-      else if (!isValidHostname(zone)) issue('cfZone', 'Enter a domain like example.com.');
-      if (sub !== '' && !SUBDOMAIN_RE.test(sub)) issue('cfSubdomain', 'Use letters, numbers, hyphens and dots only.');
-      if (f.password.trim() === '') issue('password', 'Enter your Cloudflare API token.');
+      if (zone === '') issue('cfZone', tx('ddns', 'model.enterYourCloudflareDomain'));
+      else if (!isValidHostname(zone)) issue('cfZone', tx('ddns', 'model.enterADomainLikeExampleCom'));
+      if (sub !== '' && !SUBDOMAIN_RE.test(sub)) issue('cfSubdomain', tx('ddns', 'model.useLettersNumbersHyphensAndDotsOnly'));
+      if (f.password.trim() === '') issue('password', tx('ddns', 'model.enterYourCloudflareAPIToken'));
     } else {
-      if (f.hostname.trim() === '') issue('hostname', 'Enter the hostname to update.');
-      else if (!isValidHostname(f.hostname)) issue('hostname', 'Enter a hostname like home.example.com.');
+      if (f.hostname.trim() === '') issue('hostname', tx('ddns', 'model.enterTheHostnameToUpdate'));
+      else if (!isValidHostname(f.hostname)) issue('hostname', tx('ddns', 'model.enterAHostnameLikeHomeExampleCom'));
       if (f.customMode === 'url') {
         const u = f.updateUrl.trim();
-        if (u === '') issue('updateUrl', 'Enter the provider’s update URL.');
-        else if (!/^https?:\/\/\S+$/i.test(u)) issue('updateUrl', 'Start with https:// or http://, with no spaces.');
+        if (u === '') issue('updateUrl', tx('ddns', 'model.enterTheProvidersUpdateURL'));
+        else if (!/^https?:\/\/\S+$/i.test(u)) issue('updateUrl', tx('ddns', 'model.startWithHttpsOrHttpWithNo'));
       } else if (f.serviceName.trim() === '') {
-        issue('serviceName', 'Choose or enter an OpenWrt DDNS provider.');
+        issue('serviceName', tx('ddns', 'model.chooseOrEnterAnOpenWrtDDNSProvider'));
       }
     }
 
     const check = Number(f.checkMinutes.trim());
     // dynamic_dns_updater.sh clamps check_interval below 5 minutes (300 s) to check_interval_min.
     if (!/^\d+$/.test(f.checkMinutes.trim()) || check < 5 || check > 1440) {
-      issue('checkMinutes', 'Use a whole number from 5 to 1440 minutes.');
+      issue('checkMinutes', tx('ddns', 'model.useAWholeNumberFrom5To'));
     }
     const force = Number(f.forceHours.trim());
     // force_interval=0 puts ddns-scripts into one-shot cron mode (exits after 1 run), which procd respawns in a loop.
     if (!/^\d+$/.test(f.forceHours.trim()) || force < 1 || force > 720) {
-      issue('forceHours', 'Use a whole number from 1 to 720 hours (0 runs once and exits).');
+      issue('forceHours', tx('ddns', 'model.useAWholeNumberFrom1To'));
     }
   });
 
 export type DdnsForm = z.infer<typeof ddnsFormSchema>;
 
-export function emptyForm(provider: DdnsProvider = 'desec'): DdnsForm {
+export function emptyForm(provider: DdnsProvider = 'desec', connections: Connections = NONE): DdnsForm {
+  const follows = followsLinks('ipv4', connections) && !connections.shared.includes('ipv4');
   return {
     enabled: true,
     provider,
@@ -330,14 +410,15 @@ export function emptyForm(provider: DdnsProvider = 'desec'): DdnsForm {
     password: '',
     updateUrl: '',
     ipVersion: 'ipv4',
-    ipSource: 'network',
+    ipSource: follows ? 'web' : 'network',
+    interfaceName: linkOptions('ipv4', undefined, connections)[0],
     checkMinutes: '10',
     forceHours: '72',
     useHttps: true,
   };
 }
 
-export function formOf(entry: DdnsEntry): DdnsForm {
+export function formOf(entry: DdnsEntry, connections: Connections = NONE): DdnsForm {
   return {
     enabled: entry.enabled,
     provider: entry.provider,
@@ -353,6 +434,7 @@ export function formOf(entry: DdnsEntry): DdnsForm {
     updateUrl: entry.updateUrl,
     ipVersion: entry.ipVersion,
     ipSource: entry.ipSource,
+    interfaceName: entry.ipSource === 'network' ? linkNow(entry, connections) : entry.interfaceName,
     checkMinutes: entry.checkMinutes,
     forceHours: entry.forceHours,
     useHttps: entry.useHttps,
@@ -378,7 +460,7 @@ export function resolvedHostname(form: DdnsForm): string {
 export function providerLabel(entry: Pick<DdnsEntry, 'provider' | 'customMode' | 'serviceName'>): string {
   if (entry.provider !== 'custom') return providerMeta(entry.provider).label;
   if (entry.customMode === 'service' && entry.serviceName.trim() !== '') return entry.serviceName.trim();
-  return 'Custom URL';
+  return tx('ddns', 'ddnsSheet.customURL');
 }
 
 /** Generate a readable, valid UCI section name unique within /etc/config/ddns. */
@@ -401,24 +483,31 @@ export function newSectionName(form: DdnsForm, existingSections: readonly Sectio
   }
 }
 
+/**
+ * Where ddns-scripts reads the address (ip_source, ip_network), the interface
+ * it starts and stops with, and the one it sends through (bind_network: with
+ * none, the one it reads from, or any when it asks the internet). As LuCI set
+ * them until one of the page's own choices changes.
+ */
+function addressOptions(form: DdnsForm, entry: DdnsEntry | undefined): Record<string, string | undefined> {
+  if ((['ipVersion', 'ipSource', 'interfaceName'] as const).every((k) => form[k] === entry?.[k])) return {};
+  return {
+    interface: form.interfaceName,
+    ip_source: form.ipSource,
+    ip_network: form.ipSource === 'network' ? form.interfaceName : undefined,
+    bind_network: undefined,
+  };
+}
+
 /** Build the desired UCI option map for one ddns service section (undefined means unset). */
-function desiredOptions(form: DdnsForm, existingSection: Section | undefined): Record<string, string | undefined> {
+function desiredOptions(form: DdnsForm, entry: DdnsEntry | undefined): Record<string, string | undefined> {
   const host = resolvedHostname(form);
-  const iface = form.ipVersion === 'ipv6' ? 'wan6' : 'wan';
-  // Keep a custom interface/ip_network set in LuCI when the IP version hasn't changed.
-  const prevV6 = bool(existingSection, 'use_ipv6');
-  const keepIface = existingSection !== undefined && prevV6 === (form.ipVersion === 'ipv6');
-  const existingIface = keepIface ? str(existingSection, 'interface') : undefined;
-  const existingIpNet = keepIface ? str(existingSection, 'ip_network') : undefined;
-  const targetIface = existingIface ?? iface;
 
   const opts: Record<string, string | undefined> = {
     enabled: form.enabled ? '1' : '0',
     lookup_host: host,
     use_ipv6: form.ipVersion === 'ipv6' ? '1' : '0',
-    interface: targetIface,
-    ip_source: form.ipSource,
-    ip_network: form.ipSource === 'network' ? (existingIpNet ?? targetIface) : undefined,
+    ...addressOptions(form, entry),
     check_interval: form.checkMinutes.trim(),
     check_unit: 'minutes',
     force_interval: form.forceHours.trim(),
@@ -470,7 +559,7 @@ function desiredOptions(form: DdnsForm, existingSection: Section | undefined): R
 /** Minimal UCI changes to add or update one DDNS service section, preserving unknown options. */
 export function toSaveChanges(form: DdnsForm, existing: DdnsEntry | undefined, sections: readonly Section[]): Change[] {
   const existingSection = existing === undefined ? undefined : sections.find((s) => s['.name'] === existing.section);
-  const desired = desiredOptions(form, existingSection);
+  const desired = desiredOptions(form, existing);
 
   if (existingSection === undefined) {
     const name = newSectionName(form, sections);
@@ -519,51 +608,78 @@ export interface EntryState {
 }
 
 export function entryState(entry: Pick<DdnsEntry, 'section' | 'enabled'>, status: DdnsStatus | undefined): EntryState {
-  if (!entry.enabled) return { tone: 'off', label: 'Off' };
+  if (!entry.enabled) return { tone: 'off', label: tx('ddns', 'model.off') };
   const rt = status?.services[entry.section];
-  if (rt === undefined) return { tone: 'waiting', label: 'Starting' };
+  if (rt === undefined) return { tone: 'waiting', label: tx('ddns', 'model.starting') };
   const ip = rt.registered_ip ?? undefined;
   const ageSeconds = rt.last_update !== null && status !== undefined ? Math.max(0, status.now - rt.last_update) : undefined;
   if (rt.last_error !== null && rt.last_error !== '') {
-    return { tone: 'error', label: 'Error', ip, ageSeconds, error: rt.last_error };
+    return { tone: 'error', label: tx('ddns', 'model.error'), ip, ageSeconds, error: rt.last_error };
   }
   if (rt.running && rt.last_update !== null) {
-    return { tone: 'ok', label: 'Updated', ip, ageSeconds };
+    return { tone: 'ok', label: tx('ddns', 'model.updated'), ip, ageSeconds };
   }
   if (rt.running) {
-    return { tone: 'waiting', label: 'Updating', ip };
+    return { tone: 'waiting', label: tx('ddns', 'model.updating'), ip };
   }
   if (rt.last_update !== null) {
-    return { tone: 'stopped', label: 'Stopped', ip, ageSeconds };
+    return { tone: 'stopped', label: tx('ddns', 'model.stopped'), ip, ageSeconds };
   }
-  return { tone: 'stopped', label: 'Stopped' };
+  return { tone: 'stopped', label: tx('ddns', 'model.stopped') };
 }
 
 /** Summarise non-default choices tucked under More settings. */
 export function moreSettingsSummary(form: DdnsForm): string {
   const parts: string[] = [];
   if (form.ipVersion === 'ipv6') parts.push('IPv6');
-  if (form.ipSource === 'web') parts.push('Ask the internet');
-  if (form.checkMinutes.trim() !== '10') parts.push(`Check every ${form.checkMinutes.trim()} min`);
+  if (form.ipSource === 'web') parts.push(tx('ddns', 'ddnsSheet.askTheInternet'));
+  else if (!isMainLink(form.interfaceName) && form.interfaceName !== 'wan6') parts.push(label({ name: form.interfaceName }));
+  if (form.checkMinutes.trim() !== '10') parts.push(tx('ddns', 'model.checkEveryMin', { value: form.checkMinutes.trim() }));
   if (form.forceHours.trim() !== '72') {
-    parts.push(`Force every ${form.forceHours.trim()} h`);
+    parts.push(tx('ddns', 'model.forceEveryH', { value: form.forceHours.trim() }));
   }
   if (form.provider === 'custom' && form.customMode === 'url' && !form.useHttps) parts.push('HTTP');
-  return parts.length > 0 ? parts.join(' · ') : 'IPv4 · Internet port · every 10 min';
+  return parts.length > 0 ? parts.join(' · ') : tx('ddns', 'model.iPv4InternetPortEvery10Min');
 }
 
-/** Extract current WAN IPv4/IPv6 and reachability (public, private, CGNAT, or none). */
-export function wanSummary(interfaces: readonly NetworkInterface[]): WanSummary {
-  const wan =
-    interfaces.find((i) => i.interface === 'wan') ?? interfaces.find((i) => i.up && (i['ipv4-address']?.length ?? 0) > 0);
-  const wan6 = interfaces.find((i) => i.interface === 'wan6');
-  const ipv4 = wan?.['ipv4-address']?.[0]?.address;
-  const ipv6 =
-    wan6?.['ipv6-address']?.find((a) => !a.address.toLowerCase().startsWith('fe80:'))?.address ??
-    wan?.['ipv6-address']?.find((a) => !a.address.toLowerCase().startsWith('fe80:'))?.address;
-
+function classifyReach(ipv4: string | undefined): WanReach {
   const n = ipv4 === undefined ? undefined : ipToInt(ipv4);
-  const reach: WanReach =
-    n === undefined ? 'none' : isPrivateIpv4(n) ? 'private' : Math.floor(n / 2 ** 22) === 401 ? 'cgnat' : 'public';
-  return { ipv4, ipv6, reach };
+  return n === undefined ? 'none' : isPrivateIpv4(n) ? 'private' : Math.floor(n / 2 ** 22) === 401 ? 'cgnat' : 'public';
+}
+
+/**
+ * The internet connections' IPv4 and IPv6 now, active primary uplink first
+ * (separated by address family), and how reachable that IPv4 address is.
+ */
+export function wanSummary(
+  interfaces: readonly NetworkInterface[],
+  { links }: Connections,
+  mwan3Config?: Config | null,
+  mwan3Health?: Mwan3HealthMap | null,
+): WanSummary {
+  if (mwan3Config !== undefined) {
+    const uplinks = resolveUplinks(interfaces, mwan3Config, mwan3Health);
+    const ipv4 = uplinks.primaryV4?.ipv4;
+    const ipv6 = uplinks.primaryV6?.ipv6 ?? uplinks.primaryV4?.ipv6;
+    return { ipv4, ipv6, reach: classifyReach(ipv4) };
+  }
+  const v4Order: string[] = [];
+  const addV4 = (name: string): void => {
+    if (!v4Order.includes(name)) v4Order.push(name);
+  };
+  for (const l of links) if (l.family === 'ipv4') addV4(l.name);
+  addV4('wan');
+
+  const v6Order: string[] = [];
+  const addV6 = (name: string): void => {
+    if (!v6Order.includes(name)) v6Order.push(name);
+  };
+  for (const l of links) if (l.family === 'ipv6') addV6(l.name);
+  for (const name of v4Order) addV6(name.replace(/_4$/, ''));
+
+  const upV4 = v4Order.flatMap((name) => interfaces.filter((i) => i.up && i.interface === name));
+  const upV6 = wanInterfaces(interfaces, v6Order).filter((i) => i.up);
+  const ipv4 = upV4.flatMap((i) => i['ipv4-address'] ?? [])[0]?.address;
+  const ipv6 = upV6.flatMap((i) => i['ipv6-address'] ?? []).find((a) => globalIpv6([a.address]).length > 0)?.address;
+  return { ipv4, ipv6, reach: classifyReach(ipv4) };
 }

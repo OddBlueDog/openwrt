@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Operating mode: MilkFlint as the main router, or as an access point on
 // another router's network. It opens on how it runs now and whether that's
 // working, then the two modes to pick from with their diagrams; picking the
@@ -68,26 +70,33 @@ function ModeAnswer({ status }: { status: ModeStatus }): ReactElement {
     const up = now?.up === true;
     return (
       <Answer columns={3}>
-        <AnswerCell title="Mode now" value={<Figure>Access point</Figure>}>
-          {status.handmade === true
-            ? 'Set up outside this page (by hand or in LuCI).'
-            : 'Your main router runs the network; MilkFlint adds its Wi-Fi and ports.'}
+        <AnswerCell title={tx('mode', 'answer.modeNow')} value={<Figure>{tx('mode', 'choice.ap.title')}</Figure>}>
+          {status.handmade === true ? tx('mode', 'answer.ap.handmade') : tx('mode', 'answer.ap.text')}
         </AnswerCell>
         <AnswerCell
-          title="On your main router’s network"
-          value={up ? <Badge variant="success">Connected</Badge> : <Badge variant="destructive">Not connected</Badge>}
+          title={tx('mode', 'answer.ap.network')}
+          value={
+            up ? (
+              <Badge variant="success">{tx('mode', 'answer.connected')}</Badge>
+            ) : (
+              <Badge variant="destructive">{tx('mode', 'answer.notConnected')}</Badge>
+            )
+          }
         >
           {addressText(now) === undefined ? (
-            'Waiting for an address.'
+            tx('mode', 'answer.ap.waiting')
           ) : (
             <>
-              At <span className="font-mono text-foreground">{addressText(now)}</span>
-              {status.lan.proto === 'dhcp' ? ', from your main router.' : ', a fixed address.'}
+              {tx('mode', 'page.at')} <span className="font-mono text-foreground">{addressText(now)}</span>
+              {status.lan.proto === 'dhcp' ? tx('mode', 'page.fromYourMainRouter') : tx('mode', 'page.aFixedAddress')}
             </>
           )}
         </AnswerCell>
-        <AnswerCell title="Main router" value={<Figure>{now?.gateway ?? status.lan.gateway ?? '—'}</Figure>}>
-          <GoLink to={pageLink('lan')}>Address and DHCP settings</GoLink>
+        <AnswerCell
+          title={tx('mode', 'choice.path.mainRouter')}
+          value={<Figure>{now?.gateway ?? status.lan.gateway ?? '—'}</Figure>}
+        >
+          <GoLink to={pageLink('lan')}>{tx('mode', 'page.addressAndDHCPSettings')}</GoLink>
         </AnswerCell>
       </Answer>
     );
@@ -96,22 +105,28 @@ function ModeAnswer({ status }: { status: ModeStatus }): ReactElement {
   const lanAddress = now?.ipaddr ?? status.lan.ipaddr;
   return (
     <Answer columns={3}>
-      <AnswerCell title="Mode now" value={<Figure>Router</Figure>}>
-        MilkFlint connects to the internet and runs your network.
+      <AnswerCell title={tx('mode', 'answer.modeNow')} value={<Figure>{tx('mode', 'choice.router.title')}</Figure>}>
+        {tx('mode', 'answer.router.text')}
       </AnswerCell>
       <AnswerCell
-        title="Internet (WAN port)"
-        value={wan?.up === true ? <Badge variant="success">Connected</Badge> : <Badge variant="destructive">Not connected</Badge>}
-        action={<GoLink to={pageLink('internet')}>Internet</GoLink>}
+        title={tx('mode', 'answer.router.wan')}
+        value={
+          wan?.up === true ? (
+            <Badge variant="success">{tx('mode', 'answer.connected')}</Badge>
+          ) : (
+            <Badge variant="destructive">{tx('mode', 'answer.notConnected')}</Badge>
+          )
+        }
+        action={<GoLink to={pageLink('internet')}>{tx('mode', 'choice.path.internet')}</GoLink>}
       >
         {addressText(wan) === undefined ? (
-          'No address on it yet.'
+          tx('mode', 'answer.router.noAddress')
         ) : (
           <>
-            At <span className="font-mono text-foreground">{addressText(wan)}</span>
+            {tx('mode', 'page.at')} <span className="font-mono text-foreground">{addressText(wan)}</span>
             {wan?.gateway !== undefined && wan.gateway !== null && (
               <>
-                , via <span className="font-mono text-foreground">{wan.gateway}</span>
+                {tx('mode', 'page.via')} <span className="font-mono text-foreground">{wan.gateway}</span>
               </>
             )}
             .
@@ -119,11 +134,11 @@ function ModeAnswer({ status }: { status: ModeStatus }): ReactElement {
         )}
       </AnswerCell>
       <AnswerCell
-        title="Its address"
+        title={tx('mode', 'answer.router.address')}
         value={<Figure>{lanAddress ?? '—'}</Figure>}
-        action={<GoLink to={pageLink('lan')}>LAN & DHCP</GoLink>}
+        action={<GoLink to={pageLink('lan')}>{tx('mode', 'page.lANDHCP')}</GoLink>}
       >
-        Where your devices find it, and this page.
+        {tx('mode', 'answer.router.addressText')}
       </AnswerCell>
     </Answer>
   );
@@ -142,7 +157,10 @@ function ToAccessPoint({
   // where it starts: kept as it was first drawn, so a status read meanwhile doesn't move it
   const editing = status.mode === 'ap';
   const [start] = useState((): ApForm => {
-    const initial = initialForm(editing ? status.lan_now : status.uplink, status.bridge_offload);
+    const initial = initialForm(
+      editing ? status.lan_now : status.uplink,
+      status.bridge_offload && status.bridge_offload_available,
+    );
     if (!editing) return initial;
     const lan = status.lan;
     const fixed = ifaceAddress(lan.ipaddr ?? undefined, lan.netmask ?? undefined);
@@ -165,29 +183,25 @@ function ToAccessPoint({
   return (
     <Card>
       <CardHeading
-        title={editing ? 'Access point address' : 'Switch to access point mode'}
-        description={
-          editing
-            ? 'Change how you reach MilkFlint. If the main router does not answer within two minutes, the previous settings return.'
-            : 'Your other settings stay, for when you switch back.'
-        }
+        title={editing ? tx('mode', 'page.accessPointAddress') : tx('mode', 'toAp.title')}
+        description={editing ? tx('mode', 'page.changeHowYouReachMilkFlintIfThe') : tx('mode', 'toAp.description')}
       />
       <CardContent className="flex flex-col gap-6">
         <section aria-labelledby="ap-address" className="flex flex-col gap-3">
           <div className="flex flex-col gap-1">
             <h3 id="ap-address" className="text-sm font-medium">
-              {editing ? 'Management address' : 'Its address after the switch'}
+              {editing ? tx('mode', 'page.managementAddress') : tx('mode', 'toAp.address.title')}
             </h3>
             <p className="text-xs text-muted-foreground">
-              Where you’ll open this page.
+              {tx('mode', 'toAp.address.help')}
               {network !== undefined && (
                 <>
                   {' '}
-                  The WAN port is on your main router’s network now, at{' '}
-                  <span className="font-mono text-foreground">{network}</span>
+                  {tx('mode', 'page.theWANPortIsOnYourMain')} <span className="font-mono text-foreground">{network}</span>
                   {status.uplink?.gateway !== undefined && status.uplink.gateway !== null && (
                     <>
-                      , with the router at <span className="font-mono text-foreground">{status.uplink.gateway}</span>
+                      {tx('mode', 'page.withTheRouterAt')}{' '}
+                      <span className="font-mono text-foreground">{status.uplink.gateway}</span>
                     </>
                   )}
                   .
@@ -196,7 +210,7 @@ function ToAccessPoint({
             </p>
           </div>
           <ChoiceCards
-            label="Its address"
+            label={tx('mode', 'answer.router.address')}
             columns={2}
             value={form.proto}
             disabled={busy}
@@ -206,13 +220,13 @@ function ToAccessPoint({
             options={[
               {
                 value: 'dhcp',
-                label: 'From your main router',
-                hint: 'Its DHCP server gives MilkFlint an address: look for MilkFlint in its list of devices.',
+                label: tx('mode', 'toAp.address.dhcp.label'),
+                hint: tx('mode', 'toAp.address.dhcp.hint'),
               },
               {
                 value: 'static',
-                label: 'A fixed address',
-                hint: 'One you pick on its network, outside the range its DHCP server hands out, so it always answers there.',
+                label: tx('mode', 'toAp.address.static.label'),
+                hint: tx('mode', 'toAp.address.static.hint'),
               },
             ]}
           />
@@ -223,7 +237,7 @@ function ToAccessPoint({
                   <TextField
                     field={field}
                     id="ap-ipaddr"
-                    label="IP address"
+                    label={tx('mode', 'toAp.ipaddr.label')}
                     className="font-mono"
                     placeholder="192.168.0.2"
                     trim
@@ -235,7 +249,7 @@ function ToAccessPoint({
                   <SelectField
                     field={field}
                     id="ap-prefix"
-                    label="Network size"
+                    label={tx('mode', 'toAp.prefix.label')}
                     options={[
                       ...prefixes.map((p) => ({ value: p, label: `/${p} · ${netmaskOf(Number(p))}` })),
                       ...((prefixes as readonly string[]).includes(form.prefix)
@@ -250,8 +264,8 @@ function ToAccessPoint({
                   <TextField
                     field={field}
                     id="ap-gateway"
-                    label="Main router"
-                    hint="Its address on this network."
+                    label={tx('mode', 'choice.path.mainRouter')}
+                    hint={tx('mode', 'toAp.gateway.hint')}
                     className="font-mono"
                     placeholder="192.168.0.1"
                     trim
@@ -263,8 +277,8 @@ function ToAccessPoint({
                   <TextField
                     field={field}
                     id="ap-dns"
-                    label="DNS servers"
-                    hint="For MilkFlint’s own lookups. Blank: your main router."
+                    label={tx('mode', 'toAp.dns.label')}
+                    hint={tx('mode', 'toAp.dns.hint')}
                     className="font-mono"
                     placeholder={form.gateway === '' ? '192.168.0.1' : form.gateway}
                   />
@@ -277,28 +291,24 @@ function ToAccessPoint({
           <>
             <section aria-labelledby="ap-changes" className="flex flex-col gap-1">
               <h3 id="ap-changes" className="text-sm font-medium">
-                What changes
+                {tx('mode', 'changes.title')}
               </h3>
               <ul className="divide-y">
                 <ChangeItem icon={CableIcon}>
-                  The WAN port (<span className="font-mono">{port}</span>) becomes one more LAN port. Plug your main router into
-                  it, or into any port.
+                  {tx('mode', 'page.theWANPort')}
+                  <span className="font-mono">{port}</span>
+                  {tx('mode', 'page.becomesOneMoreLANPortPlugYour')}
                 </ChangeItem>
-                <ChangeItem icon={ServerOffIcon}>
-                  MilkFlint stops handing out addresses and IPv6 settings: your main router does that for every device.
-                </ChangeItem>
-                <ChangeItem icon={RouterIcon}>
-                  Smart Queue, Traffic priorities, UPnP and guest Wi-Fi turn off. Their pages leave the menu, with the others only
-                  a router needs: Internet, Multi-WAN, IPv6, Firewall, DNS, VPN and Data usage.
-                </ChangeItem>
-                <ChangeItem icon={WifiIcon}>Your Wi-Fi networks keep their names and passwords.</ChangeItem>
-                <ChangeItem icon={Undo2Icon}>
-                  If MilkFlint can’t reach your main router within two minutes, it goes back to router mode by itself.
-                </ChangeItem>
+                <ChangeItem icon={ServerOffIcon}>{tx('mode', 'toAp.changes.dhcp')}</ChangeItem>
+                <ChangeItem icon={RouterIcon}>{tx('mode', 'page.smartQueueTrafficPrioritiesUPnPAndGuest')}</ChangeItem>
+                <ChangeItem icon={WifiIcon}>{tx('mode', 'toAp.changes.wifi')}</ChangeItem>
+                <ChangeItem icon={Undo2Icon}>{tx('mode', 'toAp.changes.revert')}</ChangeItem>
               </ul>
             </section>
             <div className="-mt-3">
-              <MoreSettings summary={form.bridgeOffload && status.bridge_offload_available ? 'faster bridging on' : undefined}>
+              <MoreSettings
+                summary={form.bridgeOffload && status.bridge_offload_available ? tx('mode', 'toAp.moreSummary') : undefined}
+              >
                 <BridgeField
                   checked={form.bridgeOffload}
                   available={status.bridge_offload_available}
@@ -315,9 +325,9 @@ function ToAccessPoint({
       <CardFooter className="flex-wrap gap-x-4 gap-y-2">
         <Button disabled={busy || !valid || (editing && !settings.dirty)} onClick={settings.save}>
           <RadioTowerIcon />
-          {editing ? 'Change address' : 'Switch to access point mode'}
+          {editing ? tx('mode', 'page.changeAddress') : tx('mode', 'toAp.title')}
         </Button>
-        <p className="text-xs text-muted-foreground">You’ll confirm before the connection changes.</p>
+        <p className="text-xs text-muted-foreground">{tx('mode', 'page.youllConfirmBeforeTheConnectionChanges')}</p>
       </CardFooter>
     </Card>
   );
@@ -330,43 +340,37 @@ function ToRouter({ status, busy, onSwitch }: { status: ModeStatus; busy: boolea
   return (
     <Card>
       <CardHeading
-        title={handmade ? 'Switch to router mode' : 'Back to router mode'}
-        status={
-          handmade
-            ? 'This access point was set up outside this page, so MilkFlint takes OpenWrt’s router settings.'
-            : 'MilkFlint takes back the settings it had before.'
-        }
+        title={handmade ? tx('mode', 'toRouter.title') : tx('mode', 'toRouter.titleBack')}
+        status={handmade ? tx('mode', 'toRouter.statusHandmade') : tx('mode', 'toRouter.status')}
       />
       <CardContent className="flex flex-col gap-5">
         <section aria-labelledby="router-changes" className="flex flex-col gap-1">
           <h3 id="router-changes" className="text-sm font-medium">
-            What changes
+            {tx('mode', 'changes.title')}
           </h3>
           <ul className="divide-y">
             <ChangeItem icon={NetworkIcon}>
-              {handmade ? 'Its own network' : 'Its own network again'}, at <span className="font-mono">{routerUrl(address)}</span>
-              , with its DHCP server
-              {handmade ? ', its firewall and IPv6 settings, turned on if they were off' : ''}.
+              {handmade ? tx('mode', 'page.itsOwnNetwork') : tx('mode', 'page.itsOwnNetworkAgain')}
+              {tx('mode', 'page.at2')} <span className="font-mono">{routerUrl(address)}</span>
+              {tx('mode', 'page.withItsDHCPServer')}
+              {handmade ? tx('mode', 'page.itsFirewallAndIPv6SettingsTurnedOn') : ''}.
             </ChangeItem>
-            <ChangeItem icon={CableIcon}>
-              The WAN port goes back to the internet (or to your main router, as its internet). Move the cable if it’s in a LAN
-              port.
-            </ChangeItem>
+            <ChangeItem icon={CableIcon}>{tx('mode', 'toRouter.changes.wan')}</ChangeItem>
             <ChangeItem icon={RouterIcon}>
               {handmade
-                ? 'Faster bridging turns off.'
-                : 'Smart Queue, Traffic priorities, UPnP and guest Wi-Fi come back as they were. Faster bridging turns off.'}
+                ? tx('mode', 'toRouter.changes.featuresHandmade')
+                : tx('mode', 'page.smartQueueTrafficPrioritiesUPnPAndGuest2')}
             </ChangeItem>
-            <ChangeItem icon={LaptopIcon}>Your device then needs MilkFlint’s Wi-Fi or a LAN port to reach it.</ChangeItem>
+            <ChangeItem icon={LaptopIcon}>{tx('mode', 'toRouter.changes.reach')}</ChangeItem>
           </ul>
         </section>
       </CardContent>
       <CardFooter className="flex-wrap gap-x-4 gap-y-2">
         <Button disabled={busy} onClick={onSwitch}>
           <RouterIcon />
-          Switch to router mode
+          {tx('mode', 'toRouter.title')}
         </Button>
-        <p className="text-xs text-muted-foreground">You’ll confirm before the connection changes.</p>
+        <p className="text-xs text-muted-foreground">{tx('mode', 'page.youllConfirmBeforeTheConnectionChanges')}</p>
       </CardFooter>
     </Card>
   );
@@ -384,10 +388,7 @@ function Bridging({ status }: { status: ModeStatus }): ReactElement {
     <>
       <ApplyStatus state={state} />
       <Card>
-        <CardHeading
-          title="Bridging"
-          description="How MilkFlint passes traffic between its ports and Wi-Fi. A change applies at once."
-        />
+        <CardHeading title={tx('mode', 'bridging.title')} description={tx('mode', 'bridging.description')} />
         <CardContent>
           <BridgeField
             checked={status.bridge_offload}
@@ -427,39 +428,49 @@ function SwitchStatus({
     return (
       <Alert variant="destructive" role="alert">
         <TriangleAlertIcon />
-        <AlertTitle>Couldn’t start the switch</AlertTitle>
+        <AlertTitle>{tx('mode', 'status.error.title')}</AlertTitle>
         <AlertDescription>{progress.message}</AlertDescription>
       </Alert>
     );
   }
-  if (progress.phase === 'starting' || (progress.phase === 'started' && last?.state !== 'failed' && last?.state !== 'done')) {
-    const target = progress.target;
+  // After a reload only the router knows the target. The address and
+  // countdown are only available to the tab that requested the switch.
+  const target = progress.phase === 'idle' ? (status.switching ? last?.target : undefined) : progress.target;
+  if (target !== undefined && (progress.phase !== 'started' || (last?.state !== 'failed' && last?.state !== 'done'))) {
     const editing = status.mode === 'ap' && target === 'ap' && status.last?.from === 'ap';
     const left = progress.phase === 'started' ? Math.max(0, Math.ceil(progress.seconds - (now - progress.at) / 1000)) : undefined;
     const url = progress.phase === 'started' ? progress.url : undefined;
     return (
       <Alert variant="info" role="status">
         <LoaderCircleIcon className="animate-spin" />
-        <AlertTitle>{editing ? 'Updating the access point address…' : `Switching to ${modeName(target)} mode…`}</AlertTitle>
+        <AlertTitle>
+          {editing
+            ? tx('mode', 'page.updatingTheAccessPointAddress')
+            : tx('mode', 'page.switchingToMode', { value: modeName(target) })}
+        </AlertTitle>
         <AlertDescription>
           <span>
-            {reachable ? 'This page stops answering in a moment. ' : 'This page has lost the router, as expected. '}
-            Reconnect your device (rejoin the Wi-Fi, or unplug and replug the cable), then open MilkFlint{' '}
-            {url !== undefined ? (
+            {reachable ? tx('mode', 'status.switching.reachable') : tx('mode', 'status.switching.lost')}
+            {progress.phase !== 'idle' && (
               <>
-                at{' '}
-                <a href={url} className="font-medium text-foreground underline underline-offset-2">
-                  {url}
-                </a>
+                {tx('mode', 'page.reconnectYourDeviceRejoinTheWiFi')}{' '}
+                {url !== undefined ? (
+                  <>
+                    {tx('mode', 'page.at3')}{' '}
+                    <a href={url} className="font-medium text-foreground underline underline-offset-2">
+                      {url}
+                    </a>
+                  </>
+                ) : (
+                  tx('mode', 'page.atTheAddressYourMainRouterGives')
+                )}
+                .{' '}
+                {left !== undefined &&
+                  (left > 0
+                    ? tx('mode', 'page.ifTheNewSettingsDontWorkThe', { left: String(left) })
+                    : tx('mode', 'page.ifTheNewSettingsDidntWorkReload'))}
               </>
-            ) : (
-              'at the address your main router gives it (look for MilkFlint in its list of devices)'
             )}
-            .{' '}
-            {left !== undefined &&
-              (left > 0
-                ? `If the new settings don’t work, the previous settings return in about ${String(left)} s, and this page works again.`
-                : 'If the new settings didn’t work, reload this page at the old address.')}
           </span>
         </AlertDescription>
       </Alert>
@@ -469,10 +480,13 @@ function SwitchStatus({
     return (
       <Alert variant="warning">
         <Undo2Icon />
-        <AlertTitle>Still in {modeName(last.mode ?? last.from ?? 'router')} mode</AlertTitle>
+        <AlertTitle>
+          <T ns="mode" k="page.stillInMode" values={{ value: modeName(last.mode ?? last.from ?? 'router') }} />
+        </AlertTitle>
         <AlertDescription>
-          The switch to {modeName(last.target ?? 'ap')} mode didn’t work ({last.error ?? 'no reason given'}), so MilkFlint went
-          back to how it was.
+          {tx('mode', 'page.theSwitchTo')} {modeName(last.target ?? 'ap')} {tx('mode', 'page.modeDidntWork')}
+          {last.error ?? tx('mode', 'status.failed.noReason')}
+          {tx('mode', 'page.soMilkFlintWentBackToHowIt')}
         </AlertDescription>
       </Alert>
     );
@@ -481,11 +495,13 @@ function SwitchStatus({
     return (
       <Alert variant="success" role="status">
         <CheckCircle2Icon />
-        <AlertTitle>In {modeName(last.mode ?? progress.target)} mode</AlertTitle>
+        <AlertTitle>
+          <T ns="mode" k="page.inMode" values={{ value: modeName(last.mode ?? progress.target) }} />
+        </AlertTitle>
         {last.address !== undefined && last.address !== null && (
           <AlertDescription>
             <p>
-              At <span className="font-mono">{last.address}</span>.
+              {tx('mode', 'page.at')} <span className="font-mono">{last.address}</span>.
             </p>
           </AlertDescription>
         )}
@@ -500,13 +516,13 @@ function RouterOnly({ networks }: { networks: readonly { id: string; name: strin
   return (
     <Card>
       <CardHeading
-        title="Subnets are for router mode"
-        description="An access point joins one network, its main router’s, so networks of its own, with their addresses and firewall zones, can’t come along."
+        title={tx('mode', 'page.subnetsAreForRouterMode')}
+        description={tx('mode', 'page.anAccessPointJoinsOneNetworkIts')}
       />
       <CardContent className="flex flex-col items-start gap-3">
         <p className="text-sm">{firstSteps(networks)}</p>
         <Button asChild variant="outline">
-          <Link {...pageLink('subnets')}>Open Subnets &amp; VLANs</Link>
+          <Link {...pageLink('subnets')}>{tx('mode', 'page.openSubnetsVLANs')}</Link>
         </Button>
       </CardContent>
     </Card>
@@ -531,9 +547,13 @@ export function ModeControls({ addressOnly = false }: { addressOnly?: boolean })
   const [progress, setProgress] = useState<Progress>({ phase: 'idle' });
   const [now, setNow] = useState(() => Date.now());
 
-  // while a switch runs: follow it as long as the router answers
-  const following = progress.phase === 'started';
+  // A reload (or a second tab) can arrive during a switch. Follow that
+  // transaction too, ignoring any cached result from an earlier one.
+  const routerAt =
+    progress.phase === 'started' ? progress.routerAt : data?.switching === true ? (data.last?.started ?? 0) : undefined;
+  const following = routerAt !== undefined;
   const live = useLive(modeQueries.following(following));
+  const currentSwitch = following && (live.data?.last?.started ?? 0) >= routerAt ? live.data : undefined;
   const reachable = live.error === undefined;
   useEffect(() => {
     if (!following) return undefined;
@@ -545,12 +565,7 @@ export function ModeControls({ addressOnly = false }: { addressOnly?: boolean })
     };
   }, [following]);
   // Once it has ended, refresh the menu and the affected pages.
-  const ended =
-    progress.phase === 'started' &&
-    live.data !== undefined &&
-    (live.data.last?.started ?? 0) >= progress.routerAt &&
-    !live.data.switching &&
-    live.data.last?.state !== 'switching';
+  const ended = currentSwitch !== undefined && !currentSwitch.switching && currentSwitch.last?.state !== 'switching';
   useEffect(() => {
     if (!ended) return;
     void refreshRouterMode();
@@ -559,7 +574,7 @@ export function ModeControls({ addressOnly = false }: { addressOnly?: boolean })
     });
   }, [client, ended]);
 
-  const status = following ? (live.data ?? data) : data;
+  const status = currentSwitch ?? data;
   const current = status?.mode ?? 'router';
   const selected = choice ?? current;
   const blocking = status?.vlan_networks ?? [];
@@ -598,12 +613,7 @@ export function ModeControls({ addressOnly = false }: { addressOnly?: boolean })
 
   return (
     <>
-      {!addressOnly && (
-        <PageHeader
-          title="Operating mode"
-          description="MilkFlint as your main router, or as an access point that adds its Wi-Fi to another router’s network."
-        />
-      )}
+      {!addressOnly && <PageHeader title={tx('mode', 'choice.label')} description={tx('mode', 'page.description')} />}
       <div className="flex flex-col gap-4">
         {status !== undefined && <SwitchStatus progress={progress} status={status} reachable={reachable} now={now} />}
         {error !== undefined && data === undefined ? (
@@ -628,8 +638,8 @@ export function ModeControls({ addressOnly = false }: { addressOnly?: boolean })
                 <ModeAnswer status={status} />
                 <Card>
                   <CardHeading
-                    title="Router or access point"
-                    status={selected === current ? 'Pick the other one to switch.' : 'Nothing changes until you switch, below.'}
+                    title={tx('mode', 'choice.title')}
+                    status={selected === current ? tx('mode', 'choice.statusSame') : tx('mode', 'choice.statusOther')}
                   />
                   <CardContent>
                     <ModeChoice value={selected} current={current} disabled={busy} onChange={setChoice} />
@@ -669,16 +679,25 @@ export function ModeControls({ addressOnly = false }: { addressOnly?: boolean })
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {addressOnly ? 'Change access point address?' : <>Switch to {modeName(pending?.target ?? 'ap')} mode?</>}
+              {addressOnly ? (
+                tx('mode', 'page.changeAccessPointAddress')
+              ) : (
+                <>
+                  <T ns="mode" k="page.switchToMode" values={{ value: modeName(pending?.target ?? 'ap') }} />
+                </>
+              )}
             </DialogTitle>
             <DialogDescription>
               {pending?.target === 'ap'
-                ? `This page loses its connection. MilkFlint then answers ${
-                    pending.form !== undefined && apAddress(pending.form) !== undefined
-                      ? `at ${routerUrl(apAddress(pending.form) ?? '')}`
-                      : 'at the address your main router gives it (look for MilkFlint in its list of devices)'
-                  }, once your device has reconnected. If it can’t reach your main router within two minutes, it restores the previous settings.`
-                : `This page loses its connection. MilkFlint then answers at ${routerUrl(status?.router_address ?? '192.168.1.1')} on its own Wi-Fi and LAN ports. If its LAN doesn’t come up, it goes back to access point mode by itself.`}
+                ? tx('mode', 'page.thisPageLosesItsConnectionMilkFlintThen', {
+                    value:
+                      pending.form !== undefined && apAddress(pending.form) !== undefined
+                        ? tx('mode', 'change.at', { address: routerUrl(apAddress(pending.form) ?? '') })
+                        : tx('mode', 'page.atTheAddressYourMainRouterGives'),
+                  })
+                : tx('mode', 'page.thisPageLosesItsConnectionMilkFlintThen2', {
+                    value: routerUrl(status?.router_address ?? '192.168.1.1'),
+                  })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -688,14 +707,14 @@ export function ModeControls({ addressOnly = false }: { addressOnly?: boolean })
                 setPending(undefined);
               }}
             >
-              Cancel
+              {tx('mode', 'dialog.cancel')}
             </Button>
             <Button
               onClick={() => {
                 if (pending !== undefined) start(pending.target, pending.form);
               }}
             >
-              {addressOnly ? 'Change address' : 'Switch'}
+              {addressOnly ? tx('mode', 'page.changeAddress') : tx('mode', 'dialog.switch')}
             </Button>
           </DialogFooter>
         </DialogContent>

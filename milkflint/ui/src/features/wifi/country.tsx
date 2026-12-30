@@ -1,3 +1,7 @@
+import { SOURCE_LOCALE } from '@/i18n/locales';
+import { collator, formatLocale } from '@/i18n/intl';
+import { activeLocale, tx, searchWords } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The Wi-Fi country, searchable, with what that country's law lets Wi-Fi
 // do (Linux's regulatory database, read on the router for any country).
 import { MapPinCheckIcon, TriangleAlertIcon } from 'lucide-react';
@@ -17,12 +21,22 @@ import { bandLabel, countryHere, type RadioCountry } from './model';
 
 /** Names people search by that aren't in the list's own names. */
 const aliases: Record<string, string> = {
-  GB: 'uk britain great britain england scotland wales northern ireland',
-  US: 'usa america united states',
-  AE: 'uae emirates dubai',
+  get GB(): string {
+    return searchWords('wifi', 'country.ukBritainGreatBritainEnglandScotlandWales');
+  },
+  get US(): string {
+    return searchWords('wifi', 'country.usaAmericaUnitedStates');
+  },
+  get AE(): string {
+    return searchWords('wifi', 'country.uaeEmiratesDubai');
+  },
   NL: 'holland',
-  KR: 'south korea',
-  CZ: 'czech republic czechia',
+  get KR(): string {
+    return searchWords('wifi', 'country.southKorea');
+  },
+  get CZ(): string {
+    return searchWords('wifi', 'country.czechRepublicCzechia');
+  },
   RU: 'russia',
   TW: 'taiwan',
 };
@@ -76,9 +90,15 @@ function channelRanges(band: string, rule: RegRule): string {
 // adopt one of these three rather than their own (the channels and power are
 // still the country's).
 const regionNames: Record<string, string> = {
-  ETSI: 'the European ETSI standard, which many countries use',
-  FCC: 'the US FCC standard, which many countries use',
-  JP: 'Japan’s own standard',
+  get ETSI(): string {
+    return tx('wifi', 'country.theEuropeanETSIStandardWhichManyCountries');
+  },
+  get FCC(): string {
+    return tx('wifi', 'country.theUSFCCStandardWhichManyCountries');
+  },
+  get JP(): string {
+    return tx('wifi', 'country.japansOwnStandard');
+  },
 };
 
 /** A rule of a country's, on the band it's listed under (a rule can reach into two). */
@@ -92,38 +112,69 @@ interface BandRule {
 const CELL = 'px-2 py-1.5 first:pl-3 last:pr-3';
 const columns: readonly Column<BandRule>[] = [
   {
-    label: 'Channels',
+    get label(): string {
+      return tx('wifi', 'country.rules.channels');
+    },
     className: CELL,
     cell: ({ band, rule: r }) => (
       <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="whitespace-nowrap tabular">{channelRanges(band, r)}</span>
-        {r.indoor_only && <span className="text-xs whitespace-nowrap text-muted-foreground">indoors only</span>}
+        {r.indoor_only && (
+          <span className="text-xs whitespace-nowrap text-muted-foreground">{tx('wifi', 'country.rules.indoors')}</span>
+        )}
         {r.dfs && (
           <span className="inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap text-warning">
             <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
-            radar check
+            {tx('wifi', 'country.rules.radar')}
           </span>
         )}
-        {r.no_ir && <span className="text-xs whitespace-nowrap text-muted-foreground">can’t start a network</span>}
+        {r.no_ir && (
+          <span className="text-xs whitespace-nowrap text-muted-foreground">{tx('wifi', 'country.rules.noStart')}</span>
+        )}
       </span>
     ),
   },
   {
-    label: 'Max power',
+    get label(): string {
+      return tx('wifi', 'country.rules.power');
+    },
     className: cn(CELL, 'whitespace-nowrap tabular'),
     cell: ({ rule: r }) => (
       <>
         {r.eirp} dBm {/* the milliwatts only where there's room: a phone keeps the dBm */}
-        <span className="hidden text-muted-foreground @md:inline">({Math.round(10 ** (r.eirp / 10))} mW)</span>
+        <span className="hidden text-muted-foreground @md:inline">
+          <T ns="wifi" k="country.mW" values={{ value: Math.round(10 ** (r.eirp / 10)) }} />
+        </span>
       </>
     ),
   },
   {
-    label: 'Max width',
+    get label(): string {
+      return tx('wifi', 'country.rules.width');
+    },
     className: cn(CELL, 'text-right whitespace-nowrap tabular'),
     cell: ({ rule: r }) => `${String(r.max_bw)} MHz`,
   },
 ];
+
+/** A country's name in the language shown; in English, the name the router gives it. */
+function countryNamer(): (c: Country) => string {
+  if (activeLocale() === SOURCE_LOCALE) return (c) => c.name;
+  let names: Intl.DisplayNames | undefined;
+  try {
+    names = new Intl.DisplayNames([formatLocale()], { type: 'region' });
+  } catch {
+    names = undefined;
+  }
+  return (c) => {
+    try {
+      const name = names?.of(c.code);
+      return name === undefined || name === c.code ? c.name : name;
+    } catch {
+      return c.name;
+    }
+  };
+}
 
 function Rules({ country, bandsHere }: { country: string; bandsHere: readonly string[] }): ReactElement | null {
   const reg = useLive(wifiQueries.regulatory(country)).data;
@@ -137,24 +188,32 @@ function Rules({ country, bandsHere }: { country: string; bandsHere: readonly st
         key: b.label,
         header: <span className="font-medium">{b.label}</span>,
         rows: rules.map((rule) => ({ band, rule })),
-        empty: <span className="text-destructive">Not allowed in this country</span>,
+        empty: <span className="text-destructive">{tx('wifi', 'country.rules.notAllowed')}</span>,
       },
     ];
   });
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <DataTable
-        label={`What ${country} allows on each band`}
+        label={tx('wifi', 'country.rules.caption', { country })}
         columns={columns}
         groups={groups}
         rowKey={({ band, rule: r }) => `${band}:${String(r.start)}-${String(r.end)}`}
-        empty="No Wi-Fi band here."
+        empty={tx('wifi', 'empty.NoWiFiBandHere')}
         framed={false}
         cards={false}
       />
       <p className="text-xs text-muted-foreground">
-        From wireless-regdb, the country rules OpenWrt and Linux use.
-        {reg.dfs_region in regionNames ? ` Radar detection follows ${regionNames[reg.dfs_region] ?? ''}.` : ''}
+        <T
+          ns="wifi"
+          k="country.fromWirelessRegdbTheCountryRulesOpenWrt"
+          values={{
+            value:
+              reg.dfs_region in regionNames
+                ? tx('wifi', 'country.radarDetectionFollows', { value: regionNames[reg.dfs_region] ?? '' })
+                : '',
+          }}
+        />
       </p>
     </div>
   );
@@ -187,14 +246,23 @@ export function CountryCard({
   bandsHere: readonly string[];
   onChange: (country: string) => void;
 }): ReactElement {
-  const options: SearchOption[] = countries.map((c) => ({
-    value: c.code,
-    label: `${c.name} (${c.code})`,
-    ...(aliases[c.code] === undefined ? {} : { keywords: aliases[c.code] }),
-  }));
+  const english = activeLocale() === SOURCE_LOCALE;
+  const nameOf = countryNamer();
+  const named = countries.map((c) => ({ c, name: nameOf(c) }));
+  // the router lists them by their English names: in another language, by the names shown
+  if (!english) named.sort((a, b) => collator().compare(a.name, b.name));
+  const options: SearchOption[] = named.map(({ c, name }) => {
+    // the English name is searched too, with the aliases
+    const keywords = [english ? undefined : c.name, aliases[c.code]].filter((k) => k !== undefined).join(' ');
+    return {
+      value: c.code,
+      label: tx('wifi', 'country.option', { name, code: c.code }),
+      ...(keywords === '' ? {} : { keywords }),
+    };
+  });
   // set before (LuCI, or an older version of this page) to a country with no rules
   const unregulated = value !== '' && !countries.some((c) => c.code === value);
-  if (unregulated) options.unshift({ value, label: `${value} (no Wi-Fi rules)` });
+  if (unregulated) options.unshift({ value, label: tx('wifi', 'country.noWiFiRules', { value }) });
   const unset = saved === '' && value === '' && mixed.length === 0;
   const here = useMemo(() => (unset ? countryHere(countries) : undefined), [unset, countries]);
   return (
@@ -203,44 +271,55 @@ export function CountryCard({
       <CardContent>
         <div className="grid items-start gap-x-8 gap-y-4 lg:grid-cols-[minmax(15rem,20rem)_minmax(0,1fr)]">
           <div className="flex flex-col gap-1">
-            <CardTitle id="wifi-country-title">Country</CardTitle>
+            <CardTitle id="wifi-country-title">{tx('wifi', 'country.title')}</CardTitle>
             <Field
               id="wifi-country"
-              label="Country the router is in"
+              label={tx('wifi', 'country.label')}
               labelHidden
               className="pt-1 pb-0"
               {...explain(
-                'Its rules set every band’s channels and power, and following them is up to you. Each country’s law decides which Wi-Fi channels may be used, how much power they may transmit, which are indoors only, and where Wi-Fi must listen for and give way to radar (weather, aviation, military); the wrong country can break those rules and interfere with radar. The limits shown come from wireless-regdb, the list of country rules OpenWrt and Linux use, and may be out of date or incomplete: check them where you are.',
+                tx('wifi', 'country.hint'),
                 radios.map((r) => `wireless.${r}.country`),
               )}
             >
-              <SearchSelect id="wifi-country" options={options} value={value} onChange={onChange} placeholder="Not set" />
+              <SearchSelect
+                id="wifi-country"
+                options={options}
+                value={value}
+                onChange={onChange}
+                placeholder={tx('wifi', 'country.placeholder')}
+              />
             </Field>
             {unregulated && (
               <Note tone="warning" icon={<TriangleAlertIcon />}>
-                This router has no Wi-Fi rules for {value}, so the radio ignores it and keeps the rules it had. Choose the country
-                the router is in.
+                <T ns="wifi" k="country.thisRouterHasNoWiFiRules" values={{ value }} />
               </Note>
             )}
             {saved === '' && mixed.length > 0 && (
               <Note tone="warning" icon={<TriangleAlertIcon />}>
-                The bands have different countries (
-                {mixed.map((r) => `${bandLabel(r.band)}: ${r.code === '' ? 'not set' : r.code}`).join(', ')}
-                ), set outside this page; the router uses one of them for every band. Choose the country the router is in: saving
-                sets it on every band.
+                <T
+                  ns="wifi"
+                  k="country.theBandsHaveDifferentCountriesSetOutside"
+                  values={{
+                    value: mixed
+                      .map((r) => `${bandLabel(r.band)}: ${r.code === '' ? tx('wifi', 'country.notSet') : r.code}`)
+                      .join(', '),
+                  }}
+                />
               </Note>
             )}
             {saved === '' && filled !== '' && (
               <Note tone="warning" icon={<TriangleAlertIcon />}>
-                The country isn’t set on every band yet, and 5 GHz may not start until it is.
-                {value === '' ? '' : ` ${value} is filled in: save to use it.`}
+                <T
+                  ns="wifi"
+                  k="country.theCountryIsntSetOnEveryBand"
+                  values={{ value: value === '' ? '' : tx('wifi', 'country.isFilledInSaveToUseIt', { value }) }}
+                />
               </Note>
             )}
             {unset && (
               <Note tone={needed ? 'destructive' : 'warning'} icon={<TriangleAlertIcon />}>
-                {needed
-                  ? 'Choose the country the router is in to turn Wi-Fi on.'
-                  : 'No country is set yet. It’s needed to turn Wi-Fi on, and 5 GHz may not start without it.'}
+                {needed ? tx('wifi', 'country.chooseTheCountryTheRouterIsIn') : tx('wifi', 'country.noCountryIsSetYetItsNeeded')}
               </Note>
             )}
             {here !== undefined && (
@@ -253,9 +332,9 @@ export function CountryCard({
                   }}
                 >
                   <MapPinCheckIcon />
-                  It’s in {here.name}
+                  {tx('wifi', 'country.itsIn')} {nameOf(here)}
                 </Button>
-                <p className="text-xs text-muted-foreground">Suggested by this device’s time zone.</p>
+                <p className="text-xs text-muted-foreground">{tx('wifi', 'country.suggestedByThisDevicesTimeZone')}</p>
               </div>
             )}
           </div>

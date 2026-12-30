@@ -4,6 +4,7 @@ import { AskButton, AskPanel } from '@/components/on-request';
 import { shown, useOnRequest, useStateSymbols } from '@/lib/presentation';
 import { Label } from '@/components/ui/label';
 import { StateMark } from '@/components/ui/state-mark';
+import { useT } from '@/i18n';
 import { splitHint } from '@/lib/hint';
 import { cn } from '@/lib/utils';
 
@@ -44,6 +45,7 @@ export function Field({
   children: ReactNode;
   className?: string;
 }): ReactElement {
+  const t = useT('components');
   const split = typeof hint === 'string' && why === undefined ? splitHint(hint) : undefined;
   const lead = split?.lead ?? hint;
   const more = why ?? split?.rest;
@@ -102,7 +104,7 @@ export function Field({
                     }}
                     className="inline-flex cursor-pointer items-center gap-0.5 rounded-sm font-medium link"
                   >
-                    Why?
+                    {t('field.why')}
                     <ChevronDownIcon className={cn('size-3 transition-transform duration-fast', open && 'rotate-180')} />
                   </button>
                 </>
@@ -120,7 +122,7 @@ export function Field({
                 }}
                 className="inline-flex cursor-pointer items-center gap-0.5 rounded-sm font-medium link"
               >
-                Why?
+                {t('field.why')}
                 <ChevronDownIcon className={cn('size-3 transition-transform duration-fast', open && 'rotate-180')} />
               </button>
             </p>

@@ -1,6 +1,8 @@
+import { tx } from '@/i18n/core';
 import type { ReactElement } from 'react';
 import { formatBitrate, formatNumber } from '@/lib/format';
 import { pageLink } from '@/lib/router';
+import { displayBand } from './model';
 import type { Dashboard } from './use-dashboard';
 import { cn } from '@/lib/utils';
 import { Dot, OffNote, Way, Widget, WidgetLink } from './widget';
@@ -15,14 +17,18 @@ export function RadiosCard({ d }: { d: Dashboard }): ReactElement {
   const on = radios.filter((r) => !r.off).length;
   // one column: each band's channel and devices on a line; wider: the bands side by side, in full
   const narrow = useWidgetInfo().size.w === 1;
-  const link = <WidgetLink to={pageLink('wifi')}>Wi-Fi settings</WidgetLink>;
+  const link = <WidgetLink to={pageLink('wifi')}>{tx('dashboard', 'clients.wifiSettings')}</WidgetLink>;
   return (
     <Widget
-      status={on === radios.length ? `${String(on)} turned on` : `${String(on)} of ${String(radios.length)} turned on`}
+      status={
+        on === radios.length
+          ? tx('dashboard', 'radios.on', { on })
+          : tx('dashboard', 'radiosCard.ofTurnedOn', { on: String(on), length: String(radios.length) })
+      }
       aside={radios.length === 0 ? undefined : link}
     >
       {radios.length === 0 ? (
-        <OffNote action={link}>No Wi-Fi band is turned on.</OffNote>
+        <OffNote action={link}>{tx('dashboard', 'radios.none')}</OffNote>
       ) : (
         // each band an equal share of the widget's height (or width), however big its cell
         <ul
@@ -42,27 +48,27 @@ export function RadiosCard({ d }: { d: Dashboard }): ReactElement {
               )}
             >
               <div className="flex items-center justify-between gap-3">
-                <span className="font-semibold">{r.band ?? r.name}</span>
+                <span className="font-semibold">{displayBand(r.band ?? r.name)}</span>
                 <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   <Dot tone={r.off ? 'off' : r.up ? 'success' : 'warning'} />
-                  {r.off ? 'Off' : r.up ? 'On' : 'Down'}
+                  {r.off ? tx('dashboard', 'state.off') : r.up ? tx('dashboard', 'state.on') : tx('dashboard', 'state.down')}
                 </span>
               </div>
               {!r.off && (
                 <div data-fit className="truncate text-sm text-muted-foreground" title={r.ssids.join(', ')}>
-                  {r.ssids.length > 0 ? r.ssids.join(', ') : 'No network'}
+                  {r.ssids.length > 0 ? r.ssids.join(', ') : tx('dashboard', 'radios.noNetwork')}
                 </div>
               )}
               {r.off ? null : narrow ? (
                 <p data-fit="2" className="truncate text-xs text-muted-foreground tabular">
-                  {r.channel === undefined ? '' : `Channel ${String(r.channel)} · `}
-                  {formatNumber(r.clients)} device{r.clients === 1 ? '' : 's'}
+                  {r.channel !== undefined && tx('dashboard', 'radiosCard.channel', { channel: String(r.channel) })}
+                  {tx('dashboard', 'guest.devices', { count: r.clients })}
                 </p>
               ) : (
                 <dl data-fit="2" className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-0.5 text-xs">
                   {r.channel !== undefined && (
                     <>
-                      <dt className="text-muted-foreground">Channel</dt>
+                      <dt className="text-muted-foreground">{tx('dashboard', 'radios.channel')}</dt>
                       <dd className="tabular">
                         {r.channel}
                         {r.htmode !== undefined && ` · ${r.htmode}`}
@@ -71,13 +77,16 @@ export function RadiosCard({ d }: { d: Dashboard }): ReactElement {
                   )}
                   {r.txpower !== undefined && (
                     <>
-                      <dt className="text-muted-foreground">Power</dt>
+                      <dt className="text-muted-foreground">{tx('dashboard', 'radios.power')}</dt>
                       <dd className="tabular">
-                        {r.txpower} dBm{r.noise !== undefined && r.noise !== 0 && ` · noise ${String(r.noise)} dBm`}
+                        {r.txpower} dBm
+                        {r.noise !== undefined &&
+                          r.noise !== 0 &&
+                          tx('dashboard', 'radiosCard.noiseDBm', { noise: String(r.noise) })}
                       </dd>
                     </>
                   )}
-                  <dt className="text-muted-foreground">Devices</dt>
+                  <dt className="text-muted-foreground">{tx('dashboard', 'glance.devices')}</dt>
                   <dd className="tabular">
                     {formatNumber(r.clients)}
                     {r.rateDown !== undefined && (

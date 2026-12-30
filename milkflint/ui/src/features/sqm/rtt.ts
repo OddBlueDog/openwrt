@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { listFormat } from '@/i18n/intl';
 // Smart Queue's round-trip settings (More settings): sch_cake module
 // parameters that features/tuning/bin/cake-shaper writes from milkflint.cake
 // (at boot, when they change, and after sqm sets up a queue). Unset is off:
@@ -14,7 +16,8 @@
 // under a measurement that's off. Turning the measurement on in the form puts
 // the allowance, if it's off, at Automatic; nothing else ever picks one. A
 // new install has both on (files/uci-defaults.sh).
-// No imports from the app, so the tests (ui/tests) load it as it is.
+export const rttTrackLabelText = (): string => tx('sqm', 'rttSettings.measureEachConnectionsRoundTrip');
+export const rwndLabelText = (): string => tx('sqm', 'rttSettings.holdDownloadsToTheirShare');
 
 /** The allowance that follows the latency target, as milkflint.cake.rwnd_clamp holds it */
 export const RWND_AUTO = 'auto';
@@ -93,10 +96,10 @@ export function msText(ms: number): string {
 
 /** An allowance's choice: "Off", "Automatic (1 ms)" (what it comes to at this target, when that can be told), "3 ms" */
 export function rwndLabel(value: string, targetMs: number | null): string {
-  if (value === '') return 'Off';
+  if (value === '') return tx('sqm', 'page.multiQueue.off');
   if (value !== RWND_AUTO) return `${value} ms`;
   const ms = rwndAutoMs(targetMs);
-  return ms === null ? 'Automatic' : `Automatic (${String(ms)} ms)`;
+  return ms === null ? tx('sqm', 'sheet.memlimit.placeholder') : tx('sqm', 'rtt.automaticMs', { ms: String(ms) });
 }
 
 /** A choice as the page offers it, and why it can't be picked when it can't */
@@ -113,29 +116,30 @@ export function rwndOptions(current: string, targetMs: number | null): RttChoice
   return values.map((v) => ({ value: v, label: rwndLabel(v, targetMs), disabled: v !== current && !rwndWorks(v, targetMs) }));
 }
 
-/** "4 ms", "2 ms and 4 ms" */
-function msList(values: readonly string[]): string {
-  const ms = values.map((v) => `${v} ms`);
-  return ms.length <= 1 ? (ms[0] ?? '') : `${ms.slice(0, -1).join(', ')} and ${ms.at(-1) ?? ''}`;
+/** "4 ms", "2 ms and 4 ms"; as a disjunction, "2 ms or 4 ms" */
+function msList(values: readonly string[], type: 'conjunction' | 'disjunction' = 'conjunction'): string {
+  return listFormat({ type }).format(values.map((v) => `${v} ms`));
 }
 
 /** Why some of the page's allowances can't be picked at this target (ms); undefined when they all can */
 export function rwndLeftOut(targetMs: number | null): string | undefined {
   const out = rwndChoices.filter((v) => !rwndWorks(v, targetMs));
   if (targetMs === null || out.length === 0) return undefined;
-  const target = `the latency target, ${msText(targetMs)} ms here`;
+  const target = tx('sqm', 'rtt.theLatencyTargetMsHere', { value: msText(targetMs) });
   return out.length === rwndChoices.length
-    ? `A set time works only below ${target}, so only Automatic can be picked.`
-    : `${msList(out)} can’t be picked: a set time works only below ${target}.`;
+    ? tx('sqm', 'rtt.aSetTimeWorksOnlyBelowSo', { target })
+    : tx('sqm', 'rtt.cantBePickedASetTimeWorks', { value: msList(out), target });
 }
 
 /** Why the allowance set doesn't work at this target; undefined when it does */
 export function rwndTooHigh(value: string, targetMs: number | null): string | undefined {
   if (rwndWorks(value, targetMs) || targetMs === null) return undefined;
   const fits = rwndChoices.filter((v) => rwndWorks(v, targetMs));
-  return `${value} ms doesn’t work with a ${msText(targetMs)} ms latency target: only below it. Choose Automatic${
-    fits.length === 0 ? '' : `, ${msList(fits).replace(' and ', ' or ')}`
-  } or Off.`;
+  return tx('sqm', 'rtt.msDoesntWorkWithAMsLatency', {
+    value,
+    value2: msText(targetMs),
+    value3: fits.length === 0 ? '' : `, ${msList(fits, 'disjunction')}`,
+  });
 }
 
 /** What sch_cake has now, from milkflint.cake_rtt: null where the module (or the router) doesn't say */
@@ -150,8 +154,6 @@ export interface RttLive {
   held: number | null;
 }
 
-const count = (n: number, one: string, many: string): string => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
-
 /**
  * The measurement's live line: what it's doing while it's on, as sch_cake
  * has it, or what it has now when that isn't what's saved; undefined when
@@ -159,11 +161,12 @@ const count = (n: number, one: string, many: string): string => `${n.toLocaleStr
  */
 export function rttTrackNow(saved: boolean, live: RttLive | undefined): string | undefined {
   if (live === undefined || live.track === null) return undefined;
-  if (live.track !== saved) return `In use now: ${live.track ? 'on' : 'off'}.`;
+  if (live.track !== saved)
+    return tx('sqm', 'cakeExtras.inUseNow', { value: live.track ? tx('common', 'on') : tx('common', 'off') });
   if (!live.track) return undefined;
-  if (live.wan !== null && live.wan.length === 0) return 'On, but no internet device is named yet, so nothing is measured.';
-  const where = live.wan === null ? '' : `, at ${live.wan.join(', ')}`;
-  return live.conns === null ? `On${where}.` : `Measuring ${count(live.conns, 'connection', 'connections')} now${where}.`;
+  if (live.wan !== null && live.wan.length === 0) return tx('sqm', 'rtt.onButNoInternetDeviceIsNamed');
+  const where = live.wan === null ? '' : tx('sqm', 'rtt.at', { value: live.wan.join(', ') });
+  return live.conns === null ? tx('sqm', 'rtt.active', { where }) : tx('sqm', 'rtt.measuringNow', { count: live.conns, where });
 }
 
 /**
@@ -182,7 +185,7 @@ export function rwndNow(saved: RttForm, live: RttLive | undefined, targetMs: num
     : saved.rwndClamp === RWND_AUTO
       ? (rwndAutoMs(targetMs) ?? (now === 0 ? 1 : now))
       : Number(saved.rwndClamp);
-  if (now !== want) return `In use now: ${now === 0 ? 'off' : `${String(now)} ms`}.`;
+  if (now !== want) return tx('sqm', 'cakeExtras.inUseNow', { value: now === 0 ? tx('common', 'off') : `${String(now)} ms` });
   if (now === 0 || live?.held === null || live?.held === undefined) return undefined;
-  return `Holding ${count(live.held, 'download', 'downloads')} now.`;
+  return tx('sqm', 'rtt.holdingNow', { count: live.held });
 }

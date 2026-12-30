@@ -16,6 +16,7 @@ import {
   keepAddressChanges,
   lineNetwork,
   lineStates,
+  moveReservation,
   rangeText,
   type ReserveContext,
   reservedIp,
@@ -662,4 +663,90 @@ test('sections LuCI gave different host IDs: the one odhcpd uses now (the lastâ€
     after(set, editChanges(MAC, set, { name: 'tv', reserve: true, lines: linesOf(set) })).map((h) => h['hostid']),
     ['bb', 'bb'],
   );
+});
+
+const MOVE_IP = '192.168.1.35';
+const SOURCE = section('host', 'workstation', { mac: MAC, ip: MOVE_IP, name: 'desktop', dns: '1' });
+const MOVE = { key: 'workstation', section: 'workstation', network: 'lan', ip: MOVE_IP };
+
+test('moving one address to a typed MAC keeps names, unrelated reservations and per-device options on their owners', () => {
+  const dest = 'aa:bb:cc:dd:ee:ac';
+  const hosts = [
+    SOURCE,
+    section('host', 'office', { mac: MAC, ip: '192.168.9.10', name: 'desktop', leasetime: '2h', tag: 'lab' }),
+    section('host', 'laptop', { mac: dest, name: 'laptop', duid: '0003', hostid: 'a6', tag: 'x' }),
+    section('host', 'printer', { mac: DOCK, name: 'printer', ip: '192.168.1.222' }),
+  ];
+  const plan = moveReservation(MAC, MOVE, ' AA-BB-CC-DD-EE-AC ', { ...CTX, hosts, devices: [] });
+  assert.equal(plan.error, undefined);
+  assert.ok(plan.changes.every((c) => c.config === 'dhcp'));
+  const saved = applied({ dhcp: hosts }, plan.changes)['dhcp'] ?? [];
+  assert.deepEqual(fixedAddresses(hostsOf(MAC, saved), NETS), ['192.168.9.10']);
+  assert.deepEqual(fixedAddresses(hostsOf(dest, saved), NETS), [MOVE_IP]);
+  assert.equal(givenName(hostsOf(MAC, saved)), 'desktop');
+  assert.equal(givenName(hostsOf(dest, saved)), 'laptop');
+  assert.deepEqual(hostsOf(DOCK, saved), [hosts[3]]);
+  assert.equal(hostsOf(dest, saved)[0]?.['hostid'], 'a6');
+  assert.equal(hostsOf(dest, saved)[0]?.['tag'], 'x');
+  assert.equal(hostsOf(dest, saved)[0]?.['duid'], '0003');
+  assert.equal(hostsOf(MAC, saved)[0]?.['leasetime'], '2h');
+  assert.equal(hostsOf(MAC, saved)[0]?.['tag'], 'lab');
+  assert.equal(saved.filter((h) => h['ip'] === MOVE_IP).length, 1);
+  assert.equal(moveReservation(MAC, MOVE, dest, { ...CTX, hosts: saved }).changes.length, 0);
+});
+
+test('moving a reservation does not move the name, IPv6 identity or speed limit and never drops the current lease', () => {
+  const hosts = [section('host', 'workstation', { mac: MAC, ip: MOVE_IP, name: 'desktop', duid: '1234', hostid: 'cafe' })];
+  const device = { mac: MAC, name: 'desktop', leases: [MOVE_IP], now: MOVE_IP, online: true };
+  const plan = moveReservation(MAC, MOVE, OTHER, { ...CTX, hosts, devices: [device] });
+  assert.match(plan.warning ?? '', /old device/);
+  assert.deepEqual(plan.changes, [
+    { op: 'unset', config: 'dhcp', section: 'workstation', options: ['ip'] },
+    { op: 'add', config: 'dhcp', type: 'host', values: { mac: OTHER, dns: '1', ip: MOVE_IP } },
+  ]);
+  assert.deepEqual(
+    moveReservation(MAC, MOVE, OTHER, { ...CTX, hosts, devices: [{ ...device, mac: OTHER }] }).changes,
+    plan.changes,
+  );
+});
+
+test('a move refuses stale, invalid, shared and conflicting records with no partial writes', () => {
+  const ctx = { ...CTX, hosts: [SOURCE], devices: [] };
+  for (const raw of ['', MAC, '00:00:00:00:00:00', '03:20:20:20:20:20', 'bad', 'ff:ff:ff:ff:ff:ff', '11:22']) {
+    assert.deepEqual(moveReservation(MAC, MOVE, raw, ctx).changes, []);
+  }
+  const variants = [
+    { ...ctx, hosts: [] },
+    { ...ctx, hosts: [section('host', 'workstation', { mac: DOCK, ip: MOVE_IP })] },
+    { ...ctx, hosts: [section('host', 'workstation', { mac: MAC, ip: '192.168.1.36' })] },
+    { ...ctx, hosts: [section('host', 'workstation', { mac: [MAC, DOCK], ip: MOVE_IP })] },
+    { ...ctx, hosts: [SOURCE, section('host', 't', { mac: OTHER, ip: 'ignore' })] },
+    { ...ctx, hosts: [SOURCE, section('host', 't', { mac: OTHER, ip: '192.168.1.44' })] },
+    { ...ctx, hosts: [SOURCE, section('host', 't', { mac: DOCK, ip: MOVE_IP })] },
+    { ...ctx, hosts: [SOURCE, section('host', 't', { mac: [DOCK, OTHER], ip: '192.168.9.6' })] },
+    { ...ctx, lanDhcp: false },
+    { ...ctx, networks: [GUEST] },
+    { ...ctx, devices: [{ name: 'another', mac: DOCK, now: MOVE_IP, online: true, leases: [] }] },
+  ];
+  for (const c of variants) {
+    const plan = moveReservation(MAC, MOVE, OTHER, c);
+    assert.deepEqual(plan.changes, []);
+    assert.ok(plan.error !== undefined);
+  }
+});
+
+test('moving one of several addresses must not silently remove custom DHCP options or an IPv6 identity', () => {
+  const main = (options: Record<string, string>) =>
+    section('host', 'workstation', { mac: MAC, name: 'desktop', ip: MOVE_IP, ...options });
+  const guest = section('host', 'guest', { mac: MAC, name: 'desktop', ip: '192.168.9.35', hostid: '35' });
+  for (const extra of [{ tag: 'media' }, { duid: '012345' }, { leasetime: '14h' }, { hostid: 'cafe' }]) {
+    const hosts = [main(extra), guest];
+    const plan = moveReservation(MAC, MOVE, OTHER, { ...CTX, hosts, devices: [] });
+    assert.match(plan.error ?? '', /LuCI/);
+    assert.deepEqual(plan.changes, []);
+  }
+  const hosts = [main({ hostid: '35' }), guest];
+  const plan = moveReservation(MAC.replaceAll(':', '-'), MOVE, OTHER, { ...CTX, hosts, devices: [] });
+  assert.equal(plan.error, undefined);
+  assert.deepEqual(after(hosts, plan.changes), [hosts[1]]);
 });

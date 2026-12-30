@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the Upgrade page makes of the router's answer (milkflint.upgrade
 // status): which step it's at, which packages start picked, what they add
 // up to, and every reason in words. No React: tests/upgrade-model.test.ts.
@@ -15,7 +16,13 @@ export type Reason = NonNullable<PlanPackage['reason']>;
 export type Releases = MilkflintReply<'milkflint.upgrade', 'releases'>;
 export type Release = NonNullable<Releases['newest']>;
 
-export const STEPS = ['Firmware', 'Review', 'Download', 'Install'] as const;
+export const stepNames = () =>
+  [
+    tx('upgrade', 'model.firmware'),
+    tx('upgrade', 'model.review'),
+    tx('upgrade', 'imageSteps.download'),
+    tx('upgrade', 'model.install'),
+  ] as const;
 export type Step = 0 | 1 | 2 | 3;
 
 /** "MilkFlint 1.0.0b10"; undefined when it doesn't say. */
@@ -151,13 +158,13 @@ export const exactly = (plan: Plan, names: readonly string[]): Map<string, boole
 export function askText(ask: NonNullable<PlanPackage['ask']>): string {
   switch (ask) {
     case 'feed':
-      return 'You asked for it from one software source. This takes the version the new firmware’s sources offer.';
+      return tx('upgrade', 'model.youAskedForItFromOneSoftware');
     case 'version':
-      return 'You asked for one version. This takes the version the new firmware’s sources offer.';
+      return tx('upgrade', 'model.youAskedForOneVersionThisTakes');
     case 'file':
-      return 'You installed it from a file. This takes the version the new firmware’s sources offer instead.';
+      return tx('upgrade', 'model.youInstalledItFromAFileThis');
     case 'interrupted':
-      return 'The router restarted twice while the last upgrade installed it, so think twice about bringing it.';
+      return tx('upgrade', 'model.theRouterRestartedTwiceWhileTheLast');
   }
 }
 
@@ -165,28 +172,30 @@ export function askText(ask: NonNullable<PlanPackage['ask']>): string {
 export function reasonText(reason: Reason | null, kernel?: string | null): string {
   switch (reason) {
     case 'not_in_feeds':
-      return 'None of the new firmware’s software sources has it.';
+      return tx('upgrade', 'model.noneOfTheNewFirmwaresSoftwareSources');
     case 'kernel':
-      return `No build for the new firmware’s kernel${kernel === null || kernel === undefined ? '' : ` (${kernel})`}.`;
+      return tx('upgrade', 'model.noBuildForTheNewFirmwaresKernel', {
+        value: kernel === null || kernel === undefined ? '' : ` (${kernel})`,
+      });
     case 'needs':
-      return 'Something it needs isn’t available for the new firmware.';
+      return tx('upgrade', 'model.somethingItNeedsIsntAvailableForThe');
     case 'conflict':
-      return 'It doesn’t go with the package versions in the new firmware.';
+      return tx('upgrade', 'model.itDoesntGoWithThePackageVersions');
     case 'feed':
-      return 'Its software source couldn’t be read, so nobody knows yet.';
+      return tx('upgrade', 'model.itsSoftwareSourceCouldntBeReadSo');
     case 'download':
-      return 'The download didn’t finish. Check the router’s internet connection.';
+      return tx('upgrade', 'model.theDownloadDidntFinishCheckTheRouters');
     case 'damaged':
-      return 'The file isn’t the one its signed source lists, so it wasn’t used.';
+      return tx('upgrade', 'model.theFileIsntTheOneItsSigned');
     case 'space':
-      return 'The router ran out of room.';
+      return tx('upgrade', 'model.theRouterRanOutOfRoom');
     case 'interrupted':
-      return 'The router restarted twice while installing it, so it was left out.';
+      return tx('upgrade', 'model.theRouterRestartedTwiceWhileInstallingIt');
     case 'setup':
-      return 'Installed, but its own setup reported an error.';
+      return tx('upgrade', 'model.installedButItsOwnSetupReportedAn');
     case 'apk':
     case null:
-      return 'The router’s package manager couldn’t say.';
+      return tx('upgrade', 'model.theRoutersPackageManagerCouldntSay');
   }
 }
 
@@ -200,72 +209,81 @@ export function problemText(code: Problem['code']): Words {
   switch (code) {
     case 'offline':
       return {
-        title: 'Couldn’t reach GitHub',
-        text: 'Check the router’s internet connection and its clock, then try again.',
+        title: tx('upgrade', 'model.couldntReachGitHub'),
+        text: tx('upgrade', 'model.checkTheRoutersInternetConnectionAndIts'),
       };
     case 'answer':
       return {
-        title: 'That wasn’t GitHub’s answer',
-        text: 'A network that asks you to sign in first can cause this. Try again later, or download the file on this device.',
+        title: tx('upgrade', 'model.thatWasntGitHubsAnswer'),
+        text: tx('upgrade', 'model.aNetworkThatAsksYouToSign'),
       };
     case 'limit':
       return {
-        title: 'GitHub asks you to wait',
-        text: 'It has had many requests from your internet address. Try again in an hour.',
+        title: tx('upgrade', 'model.gitHubAsksYouToWait'),
+        text: tx('upgrade', 'model.itHasHadManyRequestsFromYour'),
       };
     case 'no_release':
-      return { title: 'Nothing to download', text: 'No published release has a file for this router. Check again.' };
+      return { title: tx('upgrade', 'model.nothingToDownload'), text: tx('upgrade', 'model.noPublishedReleaseHasAFileFor') };
     case 'cut':
-      return { title: 'The download stopped early', text: 'Nothing was kept. Try again.' };
+      return { title: tx('upgrade', 'model.theDownloadStoppedEarly'), text: tx('upgrade', 'model.nothingWasKeptTryAgain') };
     case 'checksum':
       return {
-        title: 'The file isn’t the one that was published',
-        text: 'Its SHA-256 doesn’t match, so the router deleted it. Try again; if it happens twice, don’t install that release.',
+        title: tx('upgrade', 'model.theFileIsntTheOneThatWas'),
+        text: tx('upgrade', 'model.itsSHA256DoesntMatchSoThe'),
       };
     case 'signature':
       return {
-        title: 'This release isn’t signed by MilkFlint',
-        text: 'Its signature is missing, or isn’t MilkFlint’s for this file, so the router didn’t download it. Releases up to 1.0.0b9 have none. Don’t install a later one.',
+        title: tx('upgrade', 'model.thisReleaseIsntSignedByMilkFlint'),
+        text: tx('upgrade', 'model.itsSignatureIsMissingOrIsntMilkFlints'),
       };
     case 'memory':
       return {
-        title: 'Not enough free memory',
-        text: 'Restart the router to free some, then start again. If packages come along, picking fewer helps too.',
+        title: tx('upgrade', 'model.notEnoughFreeMemory'),
+        text: tx('upgrade', 'model.restartTheRouterToFreeSomeThen'),
       };
     case 'storage':
-      return { title: 'Not enough storage', text: 'Pick fewer packages: the new firmware wouldn’t have room for these.' };
+      return {
+        title: tx('upgrade', 'model.notEnoughStorage'),
+        text: tx('upgrade', 'model.pickFewerPackagesTheNewFirmwareWouldnt'),
+      };
     case 'packages':
       return {
-        title: 'A downloaded package is missing or changed',
-        text: 'The router checks them once more before it installs. Download them again.',
+        title: tx('upgrade', 'model.aDownloadedPackageIsMissingOrChanged'),
+        text: tx('upgrade', 'model.theRouterChecksThemOnceMoreBefore'),
       };
     case 'flash':
       return {
-        title: 'The upgrade stopped before it began',
-        text: 'The firmware wasn’t installed and nothing was erased. You can try again.',
+        title: tx('upgrade', 'model.theUpgradeStoppedBeforeItBegan'),
+        text: tx('upgrade', 'model.theFirmwareWasntInstalledAndNothingWas'),
       };
     case 'feed':
       return {
-        title: 'Couldn’t read the package lists',
-        text: 'So it isn’t known which packages can come along. Check the router’s internet connection, then check again.',
+        title: tx('upgrade', 'model.couldntReadThePackageLists'),
+        text: tx('upgrade', 'model.soItIsntKnownWhichPackagesCan'),
       };
     case 'database':
     case 'lock':
       return {
-        title: 'Couldn’t read your packages',
-        text: 'The router’s package list didn’t open, so none can come along. Check again, or restart the router first.',
+        title: tx('upgrade', 'model.couldntReadYourPackages'),
+        text: tx('upgrade', 'model.theRoutersPackageListDidntOpenSo'),
       };
     case 'busy':
       return {
-        title: 'The router is busy',
-        text: 'Packages are being installed, or an upgrade is under way. Try again shortly.',
+        title: tx('upgrade', 'model.theRouterIsBusy'),
+        text: tx('upgrade', 'model.packagesAreBeingInstalledOrAnUpgrade'),
       };
     case 'no_image':
-      return { title: 'The image is gone', text: 'The router’s memory is emptied when it restarts. Choose the file again.' };
+      return { title: tx('upgrade', 'model.theImageIsGone'), text: tx('upgrade', 'model.theRoutersMemoryIsEmptiedWhenIt') };
     case 'image':
-      return { title: 'The router won’t install this image', text: 'It failed the router’s checks. Choose another one.' };
+      return {
+        title: tx('upgrade', 'model.theRouterWontInstallThisImage'),
+        text: tx('upgrade', 'model.itFailedTheRoutersChecksChooseAnother'),
+      };
     case 'missing':
-      return { title: 'That choice isn’t possible any more', text: 'Check the image again to see what can come along now.' };
+      return {
+        title: tx('upgrade', 'model.thatChoiceIsntPossibleAnyMore'),
+        text: tx('upgrade', 'model.checkTheImageAgainToSeeWhat'),
+      };
   }
 }
 
@@ -279,7 +297,8 @@ export class RefusedError extends Error {
 }
 
 /** "3 packages", "1 package". */
-export const count = (n: number, one: string, many = `${one}s`): string => `${String(n)} ${n === 1 ? one : many}`;
+export const count = (n: number, one: 'package' | 'driver'): string =>
+  tx('upgrade', one === 'package' ? 'model.packages' : 'model.drivers', { count: n });
 
 /** How the last upgrade's packages got on. */
 export interface Tally {

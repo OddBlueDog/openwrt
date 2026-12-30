@@ -100,8 +100,8 @@ test('a server whose address wasn’t found says so, not that it didn’t answer
       .find((r) => r.textContent.includes(name))?.lastElementChild?.textContent;
   expect(lost('DNS · dns.example')).toBe('—');
   expect(lost('DNS · Quad9')).toBe('100%');
-  expect(lost('Route uk')).toBe('0%');
-  expect(lost('Route us')).toBe('—');
+  expect(lost('UK')).toBe('0%');
+  expect(lost('US')).toBe('—');
 });
 
 test('with every address found there’s no note, and DNS is in the score', async () => {

@@ -1,9 +1,11 @@
+import { tx } from '@/i18n/core';
 // Which VPNs the router runs, from its config: the two remote access servers
 // (WireGuard's wg_in, OpenVPN's ovpn_in), every client tunnel and Tailscale.
 // The VPN pages ask here, so that turning one on while another runs says so:
 // each VPN running at once takes its own share of the processor and memory,
 // and OpenVPN, which encrypts in a program rather than in the kernel unless
 // its offload applies, the most.
+import { isWireGuard } from '@/lib/api/amneziawg';
 import { bool, type Section, str } from '@/lib/api/uci';
 import { listText } from '@/lib/format';
 import { TAILSCALE } from './tailscale/sections';
@@ -22,7 +24,7 @@ export const OVPN_SERVER = 'ovpn_in';
 
 /** A client tunnel's name when it has no label of its own. */
 export function defaultTunnelLabel(kind: TunnelKind): string {
-  return kind === 'openvpn' ? 'OpenVPN tunnel' : 'WireGuard tunnel';
+  return kind === 'openvpn' ? tx('vpn', 'tunnel.openvpn') : tx('vpn', 'tunnel.wireguard');
 }
 
 /**
@@ -58,15 +60,15 @@ export function vpnsOn(
   const out: RunningVpn[] = [];
   const iface = (name: string): Section | undefined =>
     network.find((s) => s['.type'] === 'interface' && s['.name'] === name && !bool(s, 'disabled'));
-  if (str(iface(WG_SERVER), 'proto') === 'wireguard')
-    out.push({ id: WG_SERVER, name: 'WireGuard remote access', kind: 'wireguard' });
+  if (isWireGuard(str(iface(WG_SERVER), 'proto')))
+    out.push({ id: WG_SERVER, name: tx('vpn', 'server.wireguard'), kind: 'wireguard' });
   if (iface(OVPN_SERVER) !== undefined && ovpnOn(openvpn, OVPN_SERVER))
-    out.push({ id: OVPN_SERVER, name: 'OpenVPN remote access', kind: 'openvpn' });
+    out.push({ id: OVPN_SERVER, name: tx('vpn', 'server.openvpn'), kind: 'openvpn' });
   for (const s of network) {
     const name = s['.name'];
     if (s['.type'] !== 'interface' || !isTunnelName(name) || bool(s, 'disabled')) continue;
     const kind = kindOfName(name);
-    if (kind === 'openvpn' ? !ovpnOn(openvpn, name) : str(s, 'proto') !== 'wireguard') continue;
+    if (kind === 'openvpn' ? !ovpnOn(openvpn, name) : !isWireGuard(str(s, 'proto'))) continue;
     out.push({ id: name, name: tunnelLabel(name, milkflint, network), kind });
   }
   // encrypted in a program too, but WireGuard's way
@@ -83,10 +85,6 @@ export function vpnsOn(
 /** What the note says: the VPNs already running, and what another costs. */
 export function othersText(others: readonly RunningVpn[], kind: TunnelKind): string {
   const names = listText(others.map((o) => o.name));
-  const verb = others.length === 1 ? 'is' : 'are';
-  const cost =
-    kind === 'openvpn'
-      ? 'Each VPN running at once takes more of the router’s processor and memory, and OpenVPN takes the most: under a full line, the internet can slow down for everyone.'
-      : 'Each VPN running at once takes more of the router’s processor and memory: under a full line, the internet can slow down for everyone.';
-  return `${names} ${verb} already running. ${cost}`;
+  const cost = kind === 'openvpn' ? tx('vpn', 'cost.openvpn') : tx('vpn', 'cost.vpn');
+  return tx('vpn', 'running', { names, count: others.length, cost });
 }

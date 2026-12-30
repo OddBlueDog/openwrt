@@ -1,3 +1,5 @@
+import { keepsApart, namesLeadingTo, subnetPasswordRemoval } from '../ppsk/model';
+import { tx } from '@/i18n/core';
 // A subnet's settings as the pages edit them, and the UCI sections that make
 // it: an interface on a bridge of its own, a DHCP pool, a firewall zone with
 // forwardings for what it may reach and rules for what of the router it may
@@ -14,13 +16,24 @@ import { ifaceAddress, intToIp, ipToInt, netmaskOf, overlaps } from '@/lib/api/n
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { addressListError, ipv4Error, isIpv4, isPrivateIpv4, leadingZerosError } from '@/lib/schemas';
 import { addIntercept, interceptSection } from '../dns/intercept';
-import { NETWORK_LISTS } from '../tailscale/sections';
+import { controlsOf } from '../device-control/limits-model';
+import { networkTarget } from '../dnsfilter/who';
+import { NETWORK_LISTS, TAILSCALE } from '../tailscale/sections';
 import { defaultExtraLabel, EXTRA_IDS, type ExtraId, extraBridge, extraFirewallSections } from '../networks';
-import { SPEED_ERROR, speedOk } from '../speed-limit';
+import { speedErrorText, speedOk } from '../speed-limit';
 import { isGuestNetwork } from '../wifi-guest/guest';
 import { bandLabel, type Creds, credsOf, generateKey, type JoinCode, type Radio } from '../wifi-guest/model';
 import { NET_STANDARDS, standardBlocked, standardOf, withStandard } from '../wifi/net-standard';
 import { keyError } from '../wifi/security';
+import {
+  discoveryWanted,
+  linkName,
+  mainLinks,
+  readDiscovery,
+  SERVICE_FILTERS,
+  serviceListError,
+  switchWanted,
+} from './discovery';
 import { VNET_META_TYPE } from './ids';
 
 /** What a network is for decides what it starts with. */
@@ -91,6 +104,11 @@ export const vnetFields = z.object({
   /** The speed limit for all its devices together, Mbit/s; '' is none that way. */
   downMbit: z.string(),
   upMbit: z.string(),
+  /** Discovery between it and the main network (discovery.ts). */
+  mdns: z.boolean(),
+  mdnsServices: z.enum(SERVICE_FILTERS),
+  /** The service types that cross, as typed, when `mdnsServices` is custom. */
+  mdnsCustom: z.string(),
 });
 
 export type VnetForm = z.infer<typeof vnetFields>;
@@ -117,6 +135,8 @@ export interface VnetData {
   /** radio -> its access point */
   aps: Record<string, Section>;
   meta: Section | undefined;
+  /** the sections of its discovery pairs with the main network */
+  links: string[];
   /** its interface isn't a plain static address (set in LuCI): left as it is */
   addressFixed: boolean;
   /** its address is written "192.168.30.1/24" (the page's way); else with a netmask, kept so */
@@ -171,20 +191,32 @@ export const kinds: Record<
 > = {
   // visitors' phones and laptops: the internet only, kept from your devices and from each other; addresses come and go
   visitors: {
-    label: 'Guests',
-    title: 'Guests',
-    text: 'Visitors’ phones and laptops: the internet only, kept apart from your devices and from each other.',
+    get label(): string {
+      return tx('vlans', 'vnet.guests');
+    },
+    get title(): string {
+      return tx('vlans', 'vnet.guests');
+    },
+    get text(): string {
+      return tx('vlans', 'vnet.visitorsPhonesAndLaptopsTheInternetOnly');
+    },
     vid: 9,
     wifi: { on: true, suffix: 'Guest', encryption: 'sae-mixed', only2g: false, isolate: true },
     access: { internet: 'full', toLan: false, fromLan: false, router: false },
     leasetime: '1h',
   },
   // plugs, bulbs, hubs: the internet, and the home network may reach them (their pages and apps); speakers and
-  // TVs stay on the home network, as casting's discovery (mDNS, SSDP) doesn't cross subnets
+  // TVs found there by casting need discovery between subnets (mDNS), turned on per subnet
   devices: {
-    label: 'Smart home',
-    title: 'Smart home',
-    text: 'Plugs, bulbs, sensors and hubs: the internet, and your devices can reach them, but not the other way.',
+    get label(): string {
+      return tx('vlans', 'vnet.smartHome');
+    },
+    get title(): string {
+      return tx('vlans', 'vnet.smartHome');
+    },
+    get text(): string {
+      return tx('vlans', 'vnet.plugsBulbsSensorsAndHubsTheInternet');
+    },
     vid: 20,
     wifi: { on: true, suffix: 'IoT', encryption: 'psk2', only2g: true, isolate: false },
     access: { internet: 'full', toLan: false, fromLan: true, router: false },
@@ -192,9 +224,15 @@ export const kinds: Record<
   },
   // cameras and recorders: no internet, so they can't send anything out; your devices watch them
   cameras: {
-    label: 'Cameras',
-    title: 'Cameras',
-    text: 'Security cameras and recorders: no internet at all, and your devices can still watch them.',
+    get label(): string {
+      return tx('vlans', 'vnet.cameras');
+    },
+    get title(): string {
+      return tx('vlans', 'vnet.cameras');
+    },
+    get text(): string {
+      return tx('vlans', 'vnet.securityCamerasAndRecordersNoInternetAt');
+    },
     vid: 30,
     wifi: { on: false, suffix: 'Cameras', encryption: 'psk2', only2g: true, isolate: false },
     access: { internet: 'none', toLan: false, fromLan: true, router: false },
@@ -202,18 +240,30 @@ export const kinds: Record<
   },
   // a work laptop: the internet only, kept from the household and from each other
   work: {
-    label: 'Work',
-    title: 'Work or study',
-    text: 'A work laptop or a lodger: the internet only, kept apart from your devices.',
+    get label(): string {
+      return tx('vlans', 'vnet.work');
+    },
+    get title(): string {
+      return tx('vlans', 'vnet.workOrStudy');
+    },
+    get text(): string {
+      return tx('vlans', 'vnet.aWorkLaptopOrALodgerThe');
+    },
     vid: 40,
     wifi: { on: true, suffix: 'Work', encryption: 'sae-mixed', only2g: false, isolate: true },
     access: { internet: 'full', toLan: false, fromLan: false, router: false },
     leasetime: '12h',
   },
   custom: {
-    label: 'Network',
-    title: 'Something else',
-    text: 'The internet only, to start with: set every part yourself.',
+    get label(): string {
+      return tx('vlans', 'portSheet.network');
+    },
+    get title(): string {
+      return tx('vlans', 'vnet.somethingElse');
+    },
+    get text(): string {
+      return tx('vlans', 'vnet.theInternetOnlyToStartWithSet');
+    },
     vid: 50,
     wifi: { on: false, suffix: 'VLAN', encryption: 'sae-mixed', only2g: false, isolate: false },
     access: { internet: 'full', toLan: false, fromLan: false, router: false },
@@ -223,17 +273,52 @@ export const kinds: Record<
 
 /** How long a device keeps its address before it asks again. */
 export const LEASE_TIMES = [
-  { value: '1h', label: '1 hour' },
-  { value: '4h', label: '4 hours' },
-  { value: '12h', label: '12 hours' },
-  { value: '1d', label: '1 day' },
-  { value: '7d', label: '1 week' },
+  {
+    value: '1h',
+    get label(): string {
+      return tx('vlans', 'vnet.1Hour');
+    },
+  },
+  {
+    value: '4h',
+    get label(): string {
+      return tx('vlans', 'vnet.4Hours');
+    },
+  },
+  {
+    value: '12h',
+    get label(): string {
+      return tx('vlans', 'vnet.12Hours');
+    },
+  },
+  {
+    value: '1d',
+    get label(): string {
+      return tx('vlans', 'vnet.1Day');
+    },
+  },
+  {
+    value: '7d',
+    get label(): string {
+      return tx('vlans', 'vnet.1Week');
+    },
+  },
 ] as const;
 
 /** The network's size: one of these two. */
 export const PREFIXES = [
-  { value: '24', label: '/24 · 254 devices (255.255.255.0)' },
-  { value: '16', label: '/16 · 65,534 devices (255.255.0.0)' },
+  {
+    value: '24',
+    get label() {
+      return tx('vlans', 'vnet.size', { prefix: 24, count: 254, mask: '255.255.255.0' });
+    },
+  },
+  {
+    value: '16',
+    get label() {
+      return tx('vlans', 'vnet.size', { prefix: 16, count: 65534, mask: '255.255.0.0' });
+    },
+  },
 ] as const;
 
 export interface Range {
@@ -372,7 +457,7 @@ export function readVnet(
     c.firewall.find((s) => isZone(s) && list(s, 'network').includes(id));
   const zoneName = str(zone, 'name') ?? id;
   const touches = (s: Section): boolean =>
-    ['forwarding', 'rule', 'redirect'].includes(s['.type']) && (str(s, 'src') === zoneName || str(s, 'dest') === zoneName);
+    ['forwarding', 'rule', 'redirect', 'nat'].includes(s['.type']) && (str(s, 'src') === zoneName || str(s, 'dest') === zoneName);
   const isAp = (s: Section): boolean =>
     s['.type'] === 'wifi-iface' && (str(s, 'mode') ?? 'ap') === 'ap' && list(s, 'network').includes(id);
   const aps: Record<string, Section> = {};
@@ -409,6 +494,8 @@ export function readVnet(
     const kbit = Number(str(shaper ?? undefined, option) ?? '0');
     return limited && kbit > 0 ? String(kbit / 1000) : '';
   };
+  const links = mainLinks(readDiscovery(c.milkflint).links, id);
+  const [link] = links;
   return {
     id,
     iface,
@@ -418,6 +505,7 @@ export function readVnet(
     firewall: c.firewall.filter(touches),
     aps,
     meta,
+    links: links.map((l) => l.section),
     addressFixed,
     cidr: address?.cidr ?? true,
     deviceFixed,
@@ -449,12 +537,21 @@ export function readVnet(
         same: Object.values(aps).every((ap) => sameCreds(credsOf(ap, creds), creds)),
         creds,
         own,
-        isolate: first === undefined ? fresh.isolate : bool(first, 'isolate'),
+        // its own Wi-Fi off, but reached by extra passwords: as those keep them, not as its access points last did
+        isolate:
+          !enabled && namesLeadingTo(c.wireless, id).length > 0
+            ? keepsApart(c.wireless, id)
+            : first === undefined
+              ? fresh.isolate
+              : bool(first, 'isolate'),
         hidden: first !== undefined && bool(first, 'hidden'),
         standard: first === undefined ? fresh.standard : standardOf(list(first, 'hostapd_bss_options')),
       },
       downMbit: mbit('upload'),
       upMbit: mbit('download'),
+      mdns: link !== undefined,
+      mdnsServices: link?.services ?? 'common',
+      mdnsCustom: link?.custom.join(' ') ?? '',
     },
   };
 }
@@ -511,6 +608,9 @@ export function newVnet(
     wifi: newWifi(k, ctx, taken.ssids),
     downMbit: '',
     upMbit: '',
+    mdns: false,
+    mdnsServices: 'common',
+    mdnsCustom: '',
   };
 }
 
@@ -525,6 +625,7 @@ export function blankVnet(form: VnetForm): VnetData {
     firewall: [],
     aps: {},
     meta: undefined,
+    links: [],
     addressFixed: false,
     cidr: true,
     deviceFixed: false,
@@ -569,22 +670,21 @@ export function vnetErrors(
     const c = (w: typeof a): Creds => (radio === undefined ? w.creds : (w.own[radio] ?? w.creds));
     return JSON.stringify(c(a)) !== JSON.stringify(c(b));
   };
-  if (new TextEncoder().encode(f.label).length > 32) e['label'] = 'Use up to 32 characters.';
-  if (f.label.trim() === '') e['label'] = 'Give it a name, e.g. Cameras.';
+  if (new TextEncoder().encode(f.label).length > 32) e['label'] = tx('vlans', 'model.useUpTo32Characters');
+  if (f.label.trim() === '') e['label'] = tx('vlans', 'vnet.giveItANameEGCameras');
   const ip = ipToInt(f.ipaddr);
   const prefix = Number(f.prefix);
   // leading zeros are checked as saved too (LuCI takes them): netifd and dnsmasq won't use them
   const zeros = (v: string): boolean => leadingZerosError(v) !== undefined;
   if (!net.addressFixed && (changed('ipaddr', 'prefix') || zeros(f.ipaddr))) {
-    const ipError = ipv4Error(f.ipaddr, 'Enter an IPv4 address, e.g. 192.168.20.1.');
+    const ipError = ipv4Error(f.ipaddr, tx('vlans', 'vnet.enterAnIPv4AddressEG192'));
     if (ipError !== undefined) e['ipaddr'] = ipError;
-    else if (ip !== undefined && !isPrivateIpv4(ip)) e['ipaddr'] = 'Use a private address (10.x, 172.16–31.x or 192.168.x).';
+    else if (ip !== undefined && !isPrivateIpv4(ip)) e['ipaddr'] = tx('vlans', 'vnet.useAPrivateAddress10X172');
     else if (ip !== undefined) {
       const { base, size } = block(ip, prefix);
       const clash = used.find((u) => overlaps(ip, prefix, u.ip, u.prefix));
-      if (ip === base || ip === base + size - 1)
-        e['ipaddr'] = 'That’s the network’s own address, not one for the router: end it in 1, say.';
-      else if (clash !== undefined) e['ipaddr'] = `${clash.name} uses that range: pick another.`;
+      if (ip === base || ip === base + size - 1) e['ipaddr'] = tx('vlans', 'vnet.thatsTheNetworksOwnAddressNotOne');
+      else if (clash !== undefined) e['ipaddr'] = tx('vlans', 'vnet.usesThatRangePickAnother', { name: clash.name });
     }
   }
   if (f.dhcp && ip !== undefined && !Number.isNaN(prefix) && changed('dhcp', 'dhcpFrom', 'dhcpTo', 'ipaddr', 'prefix')) {
@@ -595,22 +695,23 @@ export function vnetErrors(
     const fromZeros = leadingZerosError(f.dhcpFrom);
     const toZeros = leadingZerosError(f.dhcpTo);
     if (fromZeros !== undefined) e['dhcpFrom'] = fromZeros;
-    else if (from === undefined || !inside(from)) e['dhcpFrom'] = `An address inside the network, e.g. ${intToIp(base + 100)}.`;
+    else if (from === undefined || !inside(from))
+      e['dhcpFrom'] = tx('vlans', 'vnet.anAddressInsideTheNetworkEG', { value: intToIp(base + 100) });
     else if (toZeros !== undefined) e['dhcpTo'] = toZeros;
     else if (to === undefined || !inside(to))
-      e['dhcpTo'] = `An address inside the network, e.g. ${intToIp(base + Math.min(249, size - 2))}.`;
-    else if (to < from) e['dhcpTo'] = 'The last address comes after the first.';
+      e['dhcpTo'] = tx('vlans', 'vnet.anAddressInsideTheNetworkEG', { value: intToIp(base + Math.min(249, size - 2)) });
+    else if (to < from) e['dhcpTo'] = tx('vlans', 'vnet.theLastAddressComesAfterTheFirst');
   }
   const dns = dnsList(f.dns);
-  const dnsError = addressListError(dns, isIpv4, 'IPv4 addresses, e.g. 9.9.9.9, 149.112.112.112.');
+  const dnsError = addressListError(dns, isIpv4, tx('vlans', 'vnet.iPv4AddressesEG999'));
   if (!changed('dns') && !dns.some(zeros)) {
     // as LuCI set it
-  } else if (dns.length > 2) e['dns'] = 'Up to two servers.';
+  } else if (dns.length > 2) e['dns'] = tx('vlans', 'vnet.upToTwoServers');
   else if (dnsError !== undefined) e['dns'] = dnsError;
   if (f.wifi.enabled) {
     const check = (c: Creds, at: string): void => {
       const bytes = new TextEncoder().encode(c.ssid).length;
-      if (bytes < 1 || bytes > 32) e[`${at}.ssid`] = 'Use 1 to 32 characters.';
+      if (bytes < 1 || bytes > 32) e[`${at}.ssid`] = tx('vlans', 'vnet.use1To32Characters');
       const bad = keyError(c.encryption, c.key);
       if (bad !== undefined) e[`${at}.key`] = bad;
     };
@@ -619,7 +720,7 @@ export function vnetErrors(
     } else
       for (const [radio, on] of Object.entries(f.wifi.bands))
         if (on && wifiChanged(radio)) check(f.wifi.own[radio] ?? f.wifi.creds, `wifi.own.${radio}`);
-    if (!Object.values(f.wifi.bands).some(Boolean)) e['wifi.bands'] = 'Pick at least one band.';
+    if (!Object.values(f.wifi.bands).some(Boolean)) e['wifi.bands'] = tx('vlans', 'vnet.pickAtLeastOneBand');
     // a band that newly gets it counts as a change too: no device could join it there
     for (const r of radios) {
       if (f.wifi.bands[r.name] !== true) continue;
@@ -631,8 +732,12 @@ export function vnetErrors(
       }
     }
   }
-  if (changed('downMbit') && !speedOk(f.downMbit)) e['downMbit'] = SPEED_ERROR;
-  if (changed('upMbit') && !speedOk(f.upMbit)) e['upMbit'] = SPEED_ERROR;
+  if (changed('downMbit') && !speedOk(f.downMbit)) e['downMbit'] = speedErrorText();
+  if (changed('upMbit') && !speedOk(f.upMbit)) e['upMbit'] = speedErrorText();
+  if (f.mdns && f.mdnsServices === 'custom' && changed('mdns', 'mdnsServices', 'mdnsCustom')) {
+    const bad = serviceListError(f.mdnsCustom);
+    if (bad !== undefined) e['mdnsCustom'] = bad;
+  }
   return e;
 }
 
@@ -691,6 +796,9 @@ export function vnetWanted(
   ];
   const pool = poolOptions(f);
   w('dhcp', 'dhcp', net.dhcp?.['.name'] ?? id, {
+    // rpcd commits dhcp before the network and its label. Identify a
+    // pool we made if the next boot finds only this first file.
+    ...(net.dhcp === undefined && !isGuestNetwork(id) ? { mf_subnet: id } : {}),
     interface: id,
     start: pool.start,
     limit: pool.limit,
@@ -794,7 +902,7 @@ export function vnetWanted(
         name: `Allow-ICMPv6-${suffix(id)}`,
         src: id,
         proto: ['icmp'],
-        icmp_type: ['router-solicitation', 'neighbour-solicitation', 'neighbour-advertisement', 'echo-request'],
+        icmp_type: ['echo-request', 'neighbour-advertisement', 'neighbour-solicitation', 'router-solicitation'],
         family: 'ipv6',
         target: 'ACCEPT',
       });
@@ -868,18 +976,39 @@ export function vnetWanted(
       w('sqm', 'queue', shaper['.name'], limited ? { enabled: '1', ...rates } : bool(shaper, 'enabled') ? { enabled: '0' } : {});
   }
 
-  return { wanted, owned: vnetOwned(id, net, ctx.radios), deleted };
+  // discovery: its rule lets the subnet's mDNS in under its zone's own name, renamed in LuCI or not
+  if (f.mdns) {
+    wanted.push(
+      ...discoveryWanted({
+        id,
+        section: net.links[0],
+        services: f.mdnsServices,
+        custom: f.mdnsCustom,
+        zone: str(net.zone, 'name') ?? id,
+        ruleName: `Allow-mDNS-${suffix(id)}`,
+      }),
+    );
+    // pairing a subnet turns discovery on; one saved paired leaves the switch as it is
+    if (!net.form.mdns || net.iface === undefined) wanted.push(switchWanted(true));
+  }
+
+  // the sheet edits the first pair; one more, written by hand, goes only with discovery itself
+  const links = f.mdns ? net.links.slice(0, 1) : net.links;
+  return { wanted, owned: vnetOwned(id, { ...net, links }, ctx.radios), deleted };
 }
 
 /** Every section a network can have, by name: those not wanted are deleted. None of the firewall's for a zone renamed in LuCI. */
 export function vnetOwned(
   id: ExtraId,
-  net: Pick<VnetData, 'device' | 'dhcp' | 'zone' | 'zoneFixed' | 'aps' | 'shaper'>,
+  net: Pick<VnetData, 'device' | 'dhcp' | 'zone' | 'zoneFixed' | 'aps' | 'shaper' | 'links'>,
   radios: readonly Radio[],
 ): Owned[] {
   const firewall = [net.zone?.['.name'] ?? id, ...extraFirewallSections(id).filter((s) => s !== id), interceptSection(id)];
   return [
     { config: 'milkflint', name: id },
+    ...(net.links.length === 0 ? [linkName(id)] : net.links).map((name) => ({ config: 'milkflint', name })),
+    // discovery's rule goes whatever the zone's name, as it's made under either
+    { config: 'firewall', name: `${id}_mdns` },
     { config: 'network', name: net.device?.['.name'] ?? `${id}_dev` },
     { config: 'network', name: id },
     { config: 'dhcp', name: net.dhcp?.['.name'] ?? id },
@@ -895,9 +1024,11 @@ export function vnetOwned(
  * Everything a network is made of, for Remove: its own sections, its zone
  * and the firewall's others to or from it, any other access point that's only
  * on it (a second one LuCI added on a band), the routing rules for what
- * comes in from it, and its place among a VPN tunnel's networks (or a saved
- * profile's) and Tailscale's, so the next subnet to take its name isn't sent
- * through that tunnel or shared with the tailnet.
+ * comes in from it, any discovery pair naming it, its filtering and blocked
+ * apps, and its place among a VPN
+ * tunnel's networks (or a saved profile's) and Tailscale's, so the next subnet
+ * to take its name isn't found from another, sent through that tunnel or
+ * shared with the tailnet.
  */
 export function vnetRemoval(
   net: VnetData,
@@ -908,6 +1039,47 @@ export function vnetRemoval(
     const nets = list(s, 'network');
     return s['.type'] === 'wifi-iface' && nets.length > 0 && nets.every((n) => n === net.id);
   };
+  const tailscaleExtraDeleted: { config: string; section: string }[] = [];
+  const milkflintChanges = present.milkflint.flatMap((s) => {
+    const naming = ['guests', ...NETWORK_LISTS].filter((option) => list(s, option).includes(net.id));
+    if (naming.length === 0) return [];
+    const values: Record<string, string | string[] | undefined> = Object.fromEntries(
+      naming.map((option) => [option, list(s, option).filter((n) => n !== net.id)]),
+    );
+    // Tailscale blocks whose last network was this one turn off cleanly, and
+    // any block-only sections they owned go with them so the page stays valid and settled.
+    if (s['.type'] === TAILSCALE && s['.name'] === TAILSCALE) {
+      const remaining = (option: string): string[] => {
+        const v = values[option];
+        return Array.isArray(v) ? v : list(s, option);
+      };
+      if (
+        naming.includes('share_net') &&
+        bool(s, 'share') &&
+        remaining('share_net').length === 0 &&
+        list(s, 'share_range').length === 0
+      ) {
+        values['share'] = '0';
+        if (!bool(s, 'offer_exit')) {
+          tailscaleExtraDeleted.push(
+            { config: 'firewall', section: `${TAILSCALE}_nat` },
+            { config: 'firewall', section: `${TAILSCALE}_nat6` },
+          );
+        }
+      }
+      if (naming.includes('reach_net') && bool(s, 'reach') && remaining('reach_net').length === 0) {
+        values['reach'] = '0';
+      }
+      if (naming.includes('exit_net') && bool(s, 'use_exit') && remaining('exit_net').length === 0 && !bool(s, 'exit_router')) {
+        values['use_exit'] = '0';
+        tailscaleExtraDeleted.push(
+          { config: 'network', section: `${TAILSCALE}_rest` },
+          { config: 'network', section: `${TAILSCALE}_rest6` },
+        );
+      }
+    }
+    return sectionChanges({ config: 'milkflint', type: s['.type'], name: s['.name'], values }, s);
+  });
   return {
     owned: vnetOwned(net.id, net, radios),
     deleted: [
@@ -916,17 +1088,28 @@ export function vnetRemoval(
         config: 'firewall',
         section: s['.name'],
       })),
+      ...tailscaleExtraDeleted,
       ...present.wireless.filter(onlyHere).map((s) => ({ config: 'wireless', section: s['.name'] })),
       ...present.network
-        .filter((s) => ['rule', 'rule6'].includes(s['.type']) && str(s, 'in') === net.id)
+        .filter(
+          (s) =>
+            (['rule', 'rule6'].includes(s['.type']) && (str(s, 'in') === net.id || str(s, 'out') === net.id)) ||
+            (['route', 'route6'].includes(s['.type']) && str(s, 'interface') === net.id),
+        )
         .map((s) => ({ config: 'network', section: s['.name'] })),
+      ...present.milkflint
+        .filter(
+          (s) =>
+            (s['.type'] === 'mdns_link' && list(s, 'network').includes(net.id)) ||
+            (s['.type'] === 'dnsfilter_network' && str(s, 'network') === net.id),
+        )
+        .map((s) => ({ config: 'milkflint', section: s['.name'] })),
+      ...controlsOf(present.milkflint, networkTarget(net.id, present.milkflint)).map(({ config, name }) => ({
+        config,
+        section: name,
+      })),
     ],
-    changes: present.milkflint.flatMap((s) => {
-      const naming = ['guests', ...NETWORK_LISTS].filter((option) => list(s, option).includes(net.id));
-      if (naming.length === 0) return [];
-      const values = Object.fromEntries(naming.map((option) => [option, list(s, option).filter((n) => n !== net.id)]));
-      return sectionChanges({ config: 'milkflint', type: s['.type'], name: s['.name'], values }, s);
-    }),
+    changes: [...subnetPasswordRemoval(present.wireless, net.id), ...milkflintChanges],
   };
 }
 
@@ -950,8 +1133,9 @@ export function joinCodesOf(f: Pick<VnetForm, 'wifi'>, radios: readonly Radio[])
 /** More settings' summary: its address, and anything not at its usual value. */
 export function addressSummary(f: VnetForm): string {
   const parts = [`${f.ipaddr}/${f.prefix}`];
-  if (!f.dhcp) parts.push('no DHCP');
-  else if (f.leasetime !== '12h') parts.push(`leases ${LEASE_TIMES.find((l) => l.value === f.leasetime)?.label ?? f.leasetime}`);
+  if (!f.dhcp) parts.push(tx('vlans', 'vnet.noDhcp'));
+  else if (f.leasetime !== '12h')
+    parts.push(tx('vlans', 'vnet.leaseTime', { time: LEASE_TIMES.find((l) => l.value === f.leasetime)?.label ?? f.leasetime }));
   if (f.dns !== '') parts.push(`DNS ${dnsList(f.dns).join(', ')}`);
   if (f.ipv6) parts.push('IPv6');
   return parts.join(' · ');

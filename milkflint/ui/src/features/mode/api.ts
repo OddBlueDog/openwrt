@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LocalizedError, msg } from '@/i18n';
 import type { Change } from '@/lib/api/uci';
 import { call } from '@/lib/ubus';
 import type { ApRequest } from './model';
@@ -23,7 +24,7 @@ const lastSwitch = z
     state: z.enum(['switching', 'done', 'failed']),
     target: mode.optional(),
     from: mode.optional(),
-    mode: mode.optional(),
+    mode: mode.nullish(),
     started: z.number().optional(),
     finished: z.number().optional(),
     error: z.string().optional(),
@@ -83,7 +84,7 @@ const switchResult = z.union([
 export type ModeRequest = ApRequest | (Omit<ApRequest, 'mode'> & { mode: 'address' }) | { mode: 'router' };
 export async function switchMode(request: ModeRequest): Promise<{ at: number; seconds: number }> {
   const res = await call('milkflint.mode', 'switch', { ...request }, switchResult);
-  if ('error' in res) throw new Error(`The router refused: ${res.error}`);
+  if ('error' in res) throw new LocalizedError(msg('mode', 'error.refused', { error: res.error }));
   return { at: res.at, seconds: res.seconds };
 }
 

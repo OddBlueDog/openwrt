@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { z } from 'zod';
-import { stage } from '../src/lib/api/uci.ts';
+import { applyChanges, applyMove, stage } from '../src/lib/api/uci.ts';
+import { UbusError, UbusStatus } from '../src/lib/ubus.ts';
 
 const request = z.object({
   id: z.number(),
@@ -13,14 +14,16 @@ const request = z.object({
 const realFetch = globalThis.fetch;
 
 // rpcd as far as stage() sees it: `staged` is what this session has staged
-function fakeRpcd(staged: Record<string, unknown[]>): string[] {
+function fakeRpcd(staged: Record<string, unknown[]>, fail?: string): string[] {
   const calls: string[] = [];
   globalThis.fetch = (_input, init) => {
     const body: unknown = JSON.parse(typeof init?.body === 'string' ? init.body : 'null');
     const replies = (Array.isArray(body) ? body : [body]).map((item) => {
       const { id, params } = request.parse(item);
       const [, object, method, args] = params;
-      calls.push(`${object}.${method} ${JSON.stringify(args)}`);
+      const name = `${object}.${method} ${JSON.stringify(args)}`;
+      calls.push(name);
+      if (name === fail) return { jsonrpc: '2.0', id, result: [UbusStatus.permissionDenied] };
       const result = object === 'uci' && method === 'changes' ? [0, { changes: staged }] : [0];
       return { jsonrpc: '2.0', id, result };
     });
@@ -31,6 +34,43 @@ function fakeRpcd(staged: Record<string, unknown[]>): string[] {
 
 afterEach(() => {
   globalThis.fetch = realFetch;
+});
+
+test('when the previous rollback cannot be found or cleared, no fresh settings are staged alongside it', async () => {
+  for (const fail of ['uci.changes {}', 'uci.revert {"config":"firewall"}']) {
+    const calls = fakeRpcd({ firewall: [['delete', 'old']] }, fail);
+    await assert.rejects(stage([{ op: 'set', config: 'network', section: 'lan', values: { x: '1' } }]), UbusError);
+    assert.ok(calls.includes(fail));
+    assert.ok(!calls.some((c) => c.startsWith('uci.set')));
+  }
+});
+
+test('a failure partway through a save clears the partial changes before the page can read them back', async () => {
+  const calls = fakeRpcd({}, 'uci.delete {"config":"firewall","section":"old"}');
+  await assert.rejects(
+    stage([
+      { op: 'set', config: 'network', section: 'lan', values: { x: '1' } },
+      { op: 'delete', config: 'firewall', section: 'old' },
+      { op: 'set', config: 'network', section: 'lan', values: { y: '2' } },
+    ]),
+    /uci.delete: permissionDenied/,
+  );
+  assert.equal(calls.filter((c) => c.startsWith('uci.set')).length, 1);
+  assert.deepEqual(calls.slice(-2).sort(), ['uci.revert {"config":"firewall"}', 'uci.revert {"config":"network"}']);
+});
+
+test('when rpcd refuses the apply, ordinary saves and LAN moves clear their pending edits too', async () => {
+  for (const save of [applyChanges, applyMove]) {
+    const calls = fakeRpcd({}, 'uci.apply {"rollback":false}');
+    await assert.rejects(
+      save([
+        { op: 'set', config: 'network', section: 'lan', values: { ipaddr: '192.168.2.1' } },
+        { op: 'set', config: 'dhcp', section: 'lan', values: { start: '40' } },
+      ]),
+      /uci.apply: permissionDenied/,
+    );
+    assert.deepEqual(calls.slice(-2).sort(), ['uci.revert {"config":"dhcp"}', 'uci.revert {"config":"network"}']);
+  }
 });
 
 test('a save drops what this session has staged for other configs too (a rolled-back change)', async () => {

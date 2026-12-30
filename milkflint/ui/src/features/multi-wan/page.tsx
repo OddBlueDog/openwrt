@@ -1,23 +1,29 @@
-import { ArrowDownIcon, ArrowUpIcon, CableIcon, PlusIcon, RefreshCwIcon } from 'lucide-react';
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
+import { ArrowDownIcon, ArrowUpIcon, CableIcon, PlusIcon, RefreshCwIcon, TriangleAlertIcon } from 'lucide-react';
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query';
 import { type ReactElement, useMemo, useState } from 'react';
-import { ApplyStatus } from '@/components/apply-status';
+import { MutationApplyStatus } from '@/components/apply-status';
 import { CardHeading } from '@/components/card-heading';
 import { PageHeader } from '@/components/layout/page-header';
 import { PageBoundary } from '@/components/page-boundary';
 import { Answer, AnswerCell, Figure, GoLink, ChoiceCards } from '@/components/page-kit';
 import { SaveArea } from '@/components/save-area';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import { APPLY_SCOPE, type ApplyState } from '@/hooks/use-apply';
+import { APPLY_SCOPE, refreshAfterApply } from '@/hooks/use-apply';
 import { useSettingsForm, useFormValues } from '@/lib/form/use-settings-form';
 import { liveQuery, settingsQuery } from '@/lib/query/options';
 import { useLive } from '@/lib/query/use-live';
 import { pageLink } from '@/lib/router';
-import { errorMessage } from '@/lib/utils';
+import { getSessionId } from '@/lib/ubus';
 import { SwitchRow } from '../firewall/parts';
+import { BACKUP_LINKS } from '../usb-internet/backup';
+import { UsbBackupCard } from '../usb-internet/backup-card';
 import { activated, applyPlan, loadConfig, readHealth, type Health } from './api';
 import { LinkEditor, RuleEditor } from './editors';
 import {
@@ -39,8 +45,8 @@ export function MultiWanPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Multi-WAN"
-        description="Keep a backup internet connection ready or share new connections across several links."
+        title={tx('multi-wan', 'page.multiWAN')}
+        description={tx('multi-wan', 'page.keepABackupInternetConnectionReadyOr')}
       />
       <PageBoundary>
         <Settings />
@@ -54,19 +60,19 @@ function Settings(): ReactElement {
   if (!data)
     return (
       <Card>
-        <CardHeading title="Multi-WAN isn’t installed" status="This page needs a MilkFlint build with mwan3." />
+        <CardHeading title={tx('multi-wan', 'page.multiWANIsntInstalled')} status={tx('multi-wan', 'page.statusThisPageNeeds')} />
       </Card>
     );
   if (customConfig(data))
     return (
       <Card>
         <CardHeading
-          title="Custom Multi-WAN configuration"
-          status="Existing mwan3 rules are managed outside MilkFlint. They have been left intact."
+          title={tx('multi-wan', 'page.customMultiWANConfiguration')}
+          status={tx('multi-wan', 'page.statusExistingMwanRules')}
         />
         <CardContent>
           <a className="link" href="/cgi-bin/luci/admin/network">
-            Open LuCI
+            {tx('multi-wan', 'page.openLuCI')}
           </a>
         </CardContent>
       </Card>
@@ -100,7 +106,7 @@ function Arrows({
           key={n}
           variant="ghost"
           size="icon"
-          aria-label={'Move ' + name + (n < 0 ? ' up' : ' down')}
+          aria-label={tx('multi-wan', n < 0 ? 'page.moveUp' : 'page.moveDown', { name })}
           disabled={index + n < 0 || index + n >= total}
           onClick={() => {
             onMove(n);
@@ -113,31 +119,27 @@ function Arrows({
   );
 }
 function healthBadge(h: Health | undefined): ReactElement {
-  if (h?.tracking === 'down') return <Badge variant="destructive">Monitor stopped</Badge>;
-  if (h?.running === true && h.status === 'online') return <Badge variant="success">Online</Badge>;
-  if (h?.status === 'offline' || h?.up === false) return <Badge variant="destructive">Offline</Badge>;
-  return <Badge variant="outline">{h?.tracking === 'paused' ? 'Paused' : 'Checking'}</Badge>;
+  if (h?.tracking === 'down') return <Badge variant="destructive">{tx('multi-wan', 'page.monitorStopped')}</Badge>;
+  if (h?.running === true && h.status === 'online') return <Badge variant="success">{tx('multi-wan', 'page.online')}</Badge>;
+  if (h?.status === 'offline' || h?.up === false) return <Badge variant="destructive">{tx('multi-wan', 'page.offline')}</Badge>;
+  return (
+    <Badge variant="outline">
+      {h?.tracking === 'paused' ? tx('multi-wan', 'page.paused') : tx('multi-wan', 'page.checking')}
+    </Badge>
+  );
 }
 function Editor({ config }: { config: Config }): ReactElement {
   const saved = useMemo(() => readPlan(config), [config]);
   const choices = useMemo(() => candidates(config), [config]);
-  const live = useLive({ ...liveQuery(['multi-wan', 'health'], readHealth, 5000), enabled: saved.enabled });
+  const live = useLive({ ...liveQuery(['multi-wan', 'health'], () => readHealth(), 5000), enabled: saved.enabled });
   const client = useQueryClient();
+  const [session] = useState(getSessionId);
   const [editing, setEditing] = useState<Editing>();
   const mutation = useMutation({
     scope: APPLY_SCOPE,
-    mutationFn: (plan: Plan) => applyPlan(plan, config),
-    onSuccess: async () => {
-      await client.invalidateQueries();
-    },
+    mutationFn: (plan: Plan) => applyPlan(plan, config, session),
+    onSuccess: () => refreshAfterApply(client),
   });
-  const state: ApplyState = mutation.isPending
-    ? { phase: 'applying' }
-    : mutation.isError
-      ? { phase: 'failed', message: errorMessage(mutation.error) }
-      : mutation.isSuccess
-        ? { phase: 'done', nothingChanged: false }
-        : { phase: 'idle' };
   const settings = useSettingsForm({
     saved,
     schema: useMemo(() => schema(config), [config]),
@@ -177,11 +179,12 @@ function Editor({ config }: { config: Config }): ReactElement {
   const warnings = [
     ...leaving.map((l) =>
       canReturn(config, l.port)
-        ? 'Unplug the modem from ' + label(l) + ' before saving. This port will rejoin your home network.'
-        : label(l) + ' will stay outside the LAN. Check its bridge and VLAN settings before reusing it.',
+        ? tx('multi-wan', 'page.unplugTheModemFrom') + label(l) + tx('multi-wan', 'page.beforeSavingThisPortWillRejoinYour')
+        : label(l) + tx('multi-wan', 'page.willStayOutsideTheLANCheckIts'),
     ),
     ...joining.map(
-      (l) => 'Set up from Wi-Fi or another port. Connect the modem to ' + label(l) + ' only after this page confirms the change.',
+      (l) =>
+        tx('multi-wan', 'page.setUpFromWiFiOrAnother') + label(l) + tx('multi-wan', 'page.onlyAfterThisPageConfirmsTheChange'),
     ),
   ];
   const linkLabel = (name: string, ls: WanLine[]): string => {
@@ -189,6 +192,7 @@ function Editor({ config }: { config: Config }): ReactElement {
     return l ? label(l) : name;
   };
   const first = links[0];
+  const backupInUse = saved.links.some((l) => BACKUP_LINKS.includes(l.name));
   const close = () => {
     setEditing(undefined);
   };
@@ -214,17 +218,23 @@ function Editor({ config }: { config: Config }): ReactElement {
   };
   return (
     <div className="flex flex-col gap-4">
-      <ApplyStatus state={state} />
-      <Answer columns={3} label="Internet links now">
+      <MutationApplyStatus mutation={mutation} />
+      <Answer columns={3} label={tx('multi-wan', 'page.internetLinksNow')}>
         <AnswerCell
-          title="Multi-WAN"
-          value={<Badge variant={saved.enabled ? 'success' : 'outline'}>{saved.enabled ? 'On' : 'Off'}</Badge>}
-          action={<GoLink to={pageLink('internet')}>Primary internet settings</GoLink>}
+          title={tx('multi-wan', 'page.multiWAN')}
+          value={
+            <Badge variant={saved.enabled ? 'success' : 'outline'}>
+              {saved.enabled ? tx('multi-wan', 'page.on') : tx('multi-wan', 'page.off')}
+            </Badge>
+          }
+          action={<GoLink to={pageLink('internet')}>{tx('multi-wan', 'page.primaryInternetSettings')}</GoLink>}
         >
-          {saved.enabled ? 'Checking reachability through each link.' : 'Normal routing is in use.'}
+          {saved.enabled
+            ? tx('multi-wan', 'page.checkingReachabilityThroughEachLink')
+            : tx('multi-wan', 'page.normalRoutingIsInUse')}
         </AnswerCell>
         <AnswerCell
-          title={saved.enabled ? 'Online now' : 'Links ready'}
+          title={saved.enabled ? tx('multi-wan', 'page.onlineNow') : tx('multi-wan', 'page.linksReady')}
           value={
             <Figure>
               {saved.enabled ? (active ? String(online) + ' / ' + String(saved.links.length) : '—') : saved.links.length}
@@ -234,46 +244,63 @@ function Editor({ config }: { config: Config }): ReactElement {
             saved.enabled && (
               <Button size="sm" variant="ghost" onClick={live.refresh}>
                 <RefreshCwIcon />
-                Refresh
+                {tx('multi-wan', 'page.refresh')}
               </Button>
             )
           }
         >
           {live.error !== undefined
-            ? 'Link status is unavailable.'
+            ? tx('multi-wan', 'page.linkStatusIsUnavailable')
             : saved.enabled
-              ? 'Updated every 5 seconds.'
-              : 'Add another provider or a backup modem below.'}
+              ? tx('multi-wan', 'page.updatedEvery5Seconds')
+              : tx('multi-wan', 'page.addAnotherProviderOrABackupModem')}
         </AnswerCell>
         <AnswerCell
-          title="New connections"
+          title={tx('multi-wan', 'page.newConnections')}
           value={
             <Figure>
               {saved.enabled
-                ? { backup: 'Failover', balance: 'Balanced', custom: 'Priority groups' }[saved.strategy]
-                : 'Default route'}
+                ? {
+                    backup: tx('multi-wan', 'page.failover'),
+                    balance: tx('multi-wan', 'page.balanced'),
+                    custom: tx('multi-wan', 'page.priorityGroups'),
+                  }[saved.strategy]
+                : tx('multi-wan', 'page.defaultRoute')}
             </Figure>
           }
         >
           {shares.length > 0
             ? shares.map((s) => linkLabel(s.interface, saved.links) + ' ' + String(Math.round(s.percent)) + '%').join(' · ')
-            : 'Existing connections may need to reconnect after a failure.'}
+            : tx('multi-wan', 'page.existingConnectionsMayNeedToReconnectAfter')}
         </AnswerCell>
       </Answer>
       {active && !activated(saved, active) && (
-        <p role="alert" className="rounded-lg bg-warning-subtle p-3 text-sm text-warning-foreground">
-          Some routing rules or link monitors are missing. Check mwan3 in <GoLink to={pageLink('startup')}>Startup</GoLink> and
-          the system log.
-        </p>
+        <Alert variant="warning" role="alert">
+          <TriangleAlertIcon />
+          <AlertDescription>
+            <p>
+              {tx('multi-wan', 'page.someRoutingRulesOrLinkMonitorsAre')}{' '}
+              <GoLink to={pageLink('startup')}>{tx('multi-wan', 'page.startup')}</GoLink>
+              {carryOn(tx('multi-wan', 'page.andTheSystemLog'))}
+            </p>
+          </AlertDescription>
+        </Alert>
       )}
+      <PageBoundary>
+        <UsbBackupCard inUse={backupInUse} active={saved.enabled && backupInUse} />
+      </PageBoundary>
       <Card>
         <CardHeading
-          title="Internet links"
-          status={plan.enabled ? 'Choose how to use each connection.' : 'Configure your links before switching on.'}
+          title={tx('multi-wan', 'page.internetLinks')}
+          status={
+            plan.enabled
+              ? tx('multi-wan', 'page.chooseHowToUseEachConnection')
+              : tx('multi-wan', 'page.configureYourLinksBeforeSwitchingOn')
+          }
           action={
             <SwitchRow
               id="multi-wan"
-              title="Enable Multi-WAN"
+              title={tx('multi-wan', 'page.enableMultiWAN')}
               checked={plan.enabled}
               onChange={(on) => {
                 form.setFieldValue('enabled', on);
@@ -283,7 +310,7 @@ function Editor({ config }: { config: Config }): ReactElement {
         />
         <CardContent className="flex flex-col gap-4">
           <ChoiceCards
-            label="Routing strategy"
+            label={tx('multi-wan', 'page.routingStrategy')}
             columns={3}
             value={plan.strategy}
             onChange={(v) => {
@@ -292,11 +319,19 @@ function Editor({ config }: { config: Config }): ReactElement {
             options={[
               {
                 value: 'backup',
-                label: 'Failover',
-                hint: 'Use the first healthy link. New connections return to it when it recovers.',
+                label: tx('multi-wan', 'page.failover'),
+                hint: tx('multi-wan', 'page.useTheFirstHealthyLinkNewConnections'),
               },
-              { value: 'balance', label: 'Balance', hint: 'Split new connections by weight. A single transfer uses one link.' },
-              { value: 'custom', label: 'Priority groups', hint: 'Balance links at the same priority. Lower numbers go first.' },
+              {
+                value: 'balance',
+                label: tx('multi-wan', 'page.balance'),
+                hint: tx('multi-wan', 'page.splitNewConnectionsByWeightASingle'),
+              },
+              {
+                value: 'custom',
+                label: tx('multi-wan', 'page.priorityGroups'),
+                hint: tx('multi-wan', 'page.balanceLinksAtTheSamePriorityLower'),
+              },
             ]}
           />
           <div className="divide-y border-y">
@@ -329,18 +364,26 @@ function Editor({ config }: { config: Config }): ReactElement {
                       {saved.enabled && saved.links.some((x) => x.name === l.name) && live.error === undefined && healthBadge(h)}
                     </div>
                     <p className="text-sm text-muted-foreground">
-                      {plan.strategy === 'backup'
-                        ? tier === 1
-                          ? 'Primary'
-                          : 'Backup ' + String(tier - 1)
-                        : total > 0
-                          ? String(Math.round((100 * Number(l.weight)) / total)) + '% of group'
-                          : 'Check weight'}{' '}
-                      · Checks every {l.interval} s · {l.down} misses to fail over
+                      <T
+                        ns="multi-wan"
+                        k="page.checksEverySMissesToFailOver"
+                        values={{
+                          value:
+                            plan.strategy === 'backup'
+                              ? tier === 1
+                                ? tx('multi-wan', 'page.primary')
+                                : tx('multi-wan', 'page.backup') + String(tier - 1)
+                              : total > 0
+                                ? String(Math.round((100 * Number(l.weight)) / total)) + tx('multi-wan', 'page.ofGroup')
+                                : tx('multi-wan', 'page.checkWeight'),
+                          interval: l.interval,
+                          down: l.down,
+                        }}
+                      />
                     </p>
                     {h && (
                       <details className="text-xs text-muted-foreground">
-                        <summary className="cursor-pointer py-1">Ping results</summary>
+                        <summary className="cursor-pointer py-1">{tx('multi-wan', 'page.pingResults')}</summary>
                         {h.track_ip.map((t) => (
                           <p key={t.ip} className="font-mono wrap-anywhere">
                             {t.ip} · {t.status}
@@ -348,7 +391,7 @@ function Editor({ config }: { config: Config }): ReactElement {
                               ? ' · ' + String(t.latency) + ' ms'
                               : ''}
                             {t.packetloss !== null && t.packetloss !== undefined && (t.packetloss > 0 || (t.latency ?? 0) > 0)
-                              ? ' · ' + String(t.packetloss) + '% loss'
+                              ? ' · ' + String(t.packetloss) + tx('multi-wan', 'page.loss')
                               : ''}
                           </p>
                         ))}
@@ -356,8 +399,8 @@ function Editor({ config }: { config: Config }): ReactElement {
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    {plan.strategy === 'custom' && number('tier', 'Priority')}
-                    {plan.strategy !== 'backup' && number('weight', 'Weight')}
+                    {plan.strategy === 'custom' && number('tier', tx('multi-wan', 'page.priority'))}
+                    {plan.strategy !== 'backup' && number('weight', tx('multi-wan', 'page.weight'))}
                     {plan.strategy === 'backup' && (
                       <Arrows
                         name={label(l)}
@@ -371,12 +414,12 @@ function Editor({ config }: { config: Config }): ReactElement {
                     <Button
                       size="sm"
                       variant="outline"
-                      aria-label={'Edit ' + label(l)}
+                      aria-label={tx('multi-wan', 'editors.edit') + label(l)}
                       onClick={() => {
                         setEditing({ kind: 'link', index: i, value: l });
                       }}
                     >
-                      Edit
+                      {tx('multi-wan', 'editors.edit')}
                     </Button>
                   </div>
                 </div>
@@ -386,23 +429,22 @@ function Editor({ config }: { config: Config }): ReactElement {
           <div className="flex flex-wrap items-center gap-3">
             <Button variant="outline" size="sm" onClick={addLink} disabled={available.length === 0}>
               <PlusIcon />
-              Add link
+              {tx('multi-wan', 'page.addLink')}
             </Button>
             <p className="max-w-prose text-xs text-muted-foreground">
               {available.length > 0
-                ? 'Use a spare LAN port or an existing interface in the WAN firewall zone.'
-                : 'No unused links. Configure another WAN interface in LuCI, then refresh this page.'}
+                ? tx('multi-wan', 'page.useASpareLANPortOrAn')
+                : tx('multi-wan', 'page.noUnusedLinksConfigureAnotherWANInterface')}
             </p>
           </div>
           {plan.enabled && (
             <p className="text-sm text-muted-foreground">
-              Each address family routes independently.{' '}
+              {tx('multi-wan', 'page.eachAddressFamilyRoutesIndependently')}{' '}
               {links.every((l) => l.family === 'ipv4')
-                ? 'IPv6 stays on its usual route, and stops while that line is down. '
-                : 'Devices keep the IPv6 addresses their first line gave them, and another provider usually refuses those: count on IPv4 for failover. '}
-              Smart Queue settings stay on their original interfaces. VPN routing takes priority over these rules. If you use{' '}
-              <GoLink to={pageLink('banip')}>banIP</GoLink>, check all uplinks under Advanced. Automatic detection can miss a
-              backup link.
+                ? tx('multi-wan', 'page.iPv6StaysOnItsUsualRouteAnd')
+                : tx('multi-wan', 'page.devicesKeepTheIPv6AddressesTheirFirst')}
+              {tx('multi-wan', 'page.smartQueueSettingsStayOnTheirOriginal')} <GoLink to={pageLink('banip')}>banIP</GoLink>
+              {tx('multi-wan', 'page.checkAllUplinksUnderAdvancedAutomaticDetection')}
             </p>
           )}
           {issue !== undefined && (
@@ -414,38 +456,38 @@ function Editor({ config }: { config: Config }): ReactElement {
       </Card>
       <Card>
         <CardHeading
-          title="Traffic rules"
-          status="The first match wins. All other connections follow the strategy above."
+          title={tx('multi-wan', 'page.trafficRules')}
+          status={tx('multi-wan', 'page.statusTheFirstMatch')}
           action={
             <Button variant="outline" size="sm" onClick={addRule} disabled={links.length === 0}>
               <PlusIcon />
-              Add rule
+              {tx('multi-wan', 'page.addRule')}
             </Button>
           }
         />
         <CardContent className="divide-y">
           {rules.length === 0 && (
-            <p className="text-sm text-muted-foreground">
-              For example, keep a work laptop on one provider by matching its reserved address.
-            </p>
+            <p className="text-sm text-muted-foreground">{tx('multi-wan', 'page.forExampleKeepAWorkLaptopOn')}</p>
           )}
           {rules.map((r, i) => (
             <div className="flex flex-wrap items-center justify-between gap-2 py-3" key={i}>
               <div className="min-w-0 text-sm wrap-anywhere">
                 <p className="font-medium">
-                  {i + 1}. {r.source !== '' ? r.source : 'Any device'} → {r.destination !== '' ? r.destination : 'Anywhere'}{' '}
+                  {i + 1}. {r.source !== '' ? r.source : tx('multi-wan', 'editors.anyDevice')} →{' '}
+                  {r.destination !== '' ? r.destination : tx('multi-wan', 'editors.anywhere')}{' '}
                   {r.proto === 'all' ? '' : r.proto.toUpperCase() + ' ' + r.port}
                 </p>
                 <p className="text-muted-foreground">
-                  {r.fallback ? 'Prefer' : 'Only'} {linkLabel(r.link, links)} · {r.family === 'ipv4' ? 'IPv4' : 'IPv6'}
-                  {r.sticky ? ' · Sticky sessions' : ''}
+                  {r.fallback ? tx('multi-wan', 'page.prefer') : tx('multi-wan', 'page.only')} {linkLabel(r.link, links)} ·{' '}
+                  {r.family === 'ipv4' ? 'IPv4' : 'IPv6'}
+                  {r.sticky ? tx('multi-wan', 'page.stickySessions') : ''}
                 </p>
               </div>
               <div className="flex items-center gap-1">
                 <Arrows
                   index={i}
                   total={rules.length}
-                  name={'rule ' + String(i + 1)}
+                  name={tx('multi-wan', 'page.ruleNumber', { number: i + 1 })}
                   onMove={(delta) => {
                     setRules(move(rules, i, delta));
                   }}
@@ -453,12 +495,12 @@ function Editor({ config }: { config: Config }): ReactElement {
                 <Button
                   variant="outline"
                   size="sm"
-                  aria-label={'Edit rule ' + String(i + 1)}
+                  aria-label={tx('multi-wan', 'page.editRule') + String(i + 1)}
                   onClick={() => {
                     setEditing({ kind: 'rule', index: i, value: r });
                   }}
                 >
-                  Edit
+                  {tx('multi-wan', 'editors.edit')}
                 </Button>
               </div>
             </div>
@@ -470,14 +512,13 @@ function Editor({ config }: { config: Config }): ReactElement {
         busy={mutation.isPending}
         invalid={issue !== undefined}
         warnings={warnings}
-        warningTitle="Ethernet ports will change"
+        warningTitle={tx('multi-wan', 'page.ethernetPortsWillChange')}
         confirm={
           warnings.length > 0
             ? {
-                title: 'Change Ethernet port roles?',
-                description:
-                  warnings.join(' ') + ' If this page loses contact, the router will undo unconfirmed settings after 60 seconds.',
-                action: 'Apply changes',
+                title: tx('multi-wan', 'page.changeEthernetPortRoles'),
+                description: warnings.join(' ') + tx('multi-wan', 'page.ifThisPageLosesContactTheRouter'),
+                action: tx('multi-wan', 'page.applyChanges'),
               }
             : undefined
         }

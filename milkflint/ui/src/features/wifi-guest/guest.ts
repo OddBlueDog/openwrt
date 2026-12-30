@@ -1,3 +1,4 @@
+import { tx } from '@/i18n';
 // Guest networks as OpenWrt's own guide sets one up, so LuCI shows every
 // part of each in its usual place: an interface on a bridge of its own
 // (Network → Interfaces), a DHCP pool (DHCP and DNS), a firewall zone that
@@ -20,7 +21,7 @@ export function isGuestNetwork(name: string | undefined): name is GuestId {
 /** "Guests", "Guest network 2"…: a guest network's label when it has none of its own. */
 export function defaultGuestLabel(id: GuestId): string {
   const n = GUEST_IDS.indexOf(id) + 1;
-  return n === 1 ? 'Guests' : `Guest network ${String(n)}`;
+  return n === 1 ? tx('wifi-guest', 'label.first') : tx('wifi-guest', 'label.numbered', { n: String(n) });
 }
 
 /** What the Guest Wi-Fi page calls each guest network: its label in /etc/config/milkflint, or the default. */

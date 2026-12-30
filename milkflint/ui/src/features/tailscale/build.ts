@@ -1,7 +1,8 @@
+import { tx } from '@/i18n/core';
 // The blocks put together: every section the settings need, as changes
 // against what the router has. Off, only the settings are left.
-import { type Owned, reconcile, type Values, type Wanted } from '@/lib/api/owned';
-import { bool, type Change, type Section } from '@/lib/api/uci';
+import { type Owned, reconcile, sectionChanges, type Values, type Wanted } from '@/lib/api/owned';
+import { type Change, type Section, str } from '@/lib/api/uci';
 import { listText } from '@/lib/format';
 import { OVPN_SERVER, type RunningVpn, WG_SERVER } from '../vpn-running';
 import { bricks } from './bricks';
@@ -111,18 +112,29 @@ function owned(present: TailscaleData['present']): Owned[] {
 }
 
 /**
- * dnsmasq answers the router's own networks only (`localservice`): off while
- * the tailnet may ask it, and OpenWrt's default again once it no longer may.
+ * Keep the previous localservice on the dnsmasq instance we change. A manual
+ * zero and an absent option must both survive a round trip. Older releases
+ * didn't record it and restored '1' when tailnet DNS was turned off.
  */
 function dnsChanges(form: TailscaleForm, data: TailscaleData): Change[] {
-  const dnsmasq = data.present.dhcp.find((s) => s['.type'] === 'dnsmasq');
+  const instances = data.present.dhcp.filter((s) => s['.type'] === 'dnsmasq');
+  const dnsmasq = instances.find((s) => str(s, 'mf_ts_localservice') !== undefined) ?? instances[0];
   if (dnsmasq === undefined) return [];
-  const set = (localservice: string): Change[] => [
-    { op: 'set', config: 'dhcp', section: dnsmasq['.name'], values: { localservice } },
-  ];
-  const own = bool(dnsmasq, 'localservice', true);
-  if (form.enabled && form.serveDns) return own ? set('0') : [];
-  return !own && data.form.enabled && data.form.serveDns ? set('1') : [];
+  const previous = str(dnsmasq, 'mf_ts_localservice');
+  const wasServing = data.form.enabled && data.form.serveDns;
+  const serving = form.enabled && form.serveDns;
+  if (!serving && !wasServing && previous === undefined) return [];
+  const current = str(dnsmasq, 'localservice');
+  // If someone changed the option while DNS was on, keep that new choice
+  // even when another save re-enables access before they turn DNS off.
+  const saved = current === '0' ? (previous ?? (wasServing ? '1' : '0')) : (current ?? 'unset');
+  const values = serving
+    ? { localservice: '0', mf_ts_localservice: saved }
+    : {
+        localservice: saved === 'unset' ? undefined : saved,
+        mf_ts_localservice: undefined,
+      };
+  return sectionChanges({ config: 'dhcp', type: 'dnsmasq', name: dnsmasq['.name'], values }, dnsmasq);
 }
 
 /** The changes that put `form` in place. */
@@ -144,26 +156,25 @@ export function nextStep(form: TailscaleForm, data: TailscaleData): string | und
   const steps = [
     form.share &&
       (!saved.share || added(form.shareNets, saved.shareNets) || added(form.shareRanges, saved.shareRanges)) &&
-      'the shared networks',
-    form.offerExit && !saved.offerExit && 'the exit node',
+      tx('tailscale', 'build.theSharedNetworks'),
+    form.offerExit && !saved.offerExit && tx('tailscale', 'build.theExitNode'),
   ].filter((x) => x !== false);
-  return steps.length === 0 ? undefined : `Next, approve ${listText(steps)} in your tailnet.`;
+  return steps.length === 0 ? undefined : tx('tailscale', 'build.nextApproveInYourTailnet', { value: listText(steps) });
 }
 
 /** What a save takes away or may break, a sentence each, for the notice above Save. */
 export function consequences(form: TailscaleForm, data: TailscaleData): string[] {
   const saved = data.form;
   const out: string[] = [];
-  if (saved.enabled && !form.enabled)
-    out.push('Nothing at home reaches your tailnet, or the other way round, until it’s on again.');
+  if (saved.enabled && !form.enabled) out.push(tx('tailscale', 'build.nothingAtHomeReachesYourTailnetOr'));
   // none chosen yet: the form says so itself
   if (!form.enabled || !form.useExit || form.exitNode === '') return out;
   const before = saved.enabled && saved.useExit;
   const names = listText(chosen(form.exitNets, data).map((n) => n.label));
   if (names !== '' && (!before || form.exitNode !== saved.exitNode || form.exitNets.join() !== saved.exitNets.join()))
-    out.push(`${names} will use the internet from ${exitLabel(form)}. Port forwards to devices there stop working.`);
+    out.push(tx('tailscale', 'build.willUseTheInternetFromPortForwards', { names, value: exitLabel(form) }));
   if (form.exitRouter && data.otherVpns.some((v) => v.id === WG_SERVER || v.id === OVPN_SERVER) && !(before && saved.exitRouter))
-    out.push('Remote access stops working while the router’s own traffic uses an exit node.');
+    out.push(tx('tailscale', 'build.remoteAccessStopsWorkingWhileTheRouters'));
   return out;
 }
 

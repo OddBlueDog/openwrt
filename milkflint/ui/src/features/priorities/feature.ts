@@ -1,12 +1,10 @@
 import { ListOrderedIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 import { priorityQueries } from './queries';
 
 export const feature = {
   id: 'priorities',
-  title: 'Traffic priorities (DSCP)',
-  description: 'Mark calls and games to go first, and big transfers to wait.',
   icon: ListOrderedIcon,
   group: 'speed',
   order: 15,
@@ -22,4 +20,4 @@ export const feature = {
     if (client.getQueryCache().find(settings)?.isActive() === true) return;
     client.query(settings).catch(() => undefined);
   },
-} satisfies Feature;
+} satisfies FeatureDef;

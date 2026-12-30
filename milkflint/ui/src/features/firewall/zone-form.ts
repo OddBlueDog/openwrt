@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The zone and defaults sheets' forms (fw4 zone, forwarding and defaults
 // sections): their schemas, the forms as the config holds them, and the
 // changes they save. The sheets are in zones.tsx.
@@ -8,7 +9,7 @@ import {
   editSection,
   enabledChange,
   type FirewallConfig,
-  isInternetZone,
+  wanZone,
   synRateError,
   synRateText,
   synRateValues,
@@ -75,16 +76,16 @@ export function zoneFormSchema(zone: Zone | undefined, cfg: FirewallConfig): z.Z
   return zoneFields.superRefine((f, ctx) => {
     if (zone !== undefined) return;
     const message = !/^[A-Za-z][A-Za-z0-9_]{0,10}$/.test(f.name)
-      ? 'Up to 11 letters, digits and _, starting with a letter.'
+      ? tx('firewall', 'zones.error.name')
       : cfg.zones.some((z) => z.name === f.name)
-        ? 'There’s a zone with that name already.'
+        ? tx('firewall', 'zones.error.taken')
         : undefined;
     if (message !== undefined) ctx.addIssue({ code: 'custom', path: ['name'], message });
   });
 }
 
 export function zoneForm(zone: Zone | undefined, data: FirewallData): ZoneForm {
-  const wan = data.cfg.zones.find(isInternetZone)?.name;
+  const wan = wanZone(data.cfg)?.name;
   if (zone === undefined) {
     return {
       name: '',
@@ -113,6 +114,9 @@ export function zoneForm(zone: Zone | undefined, data: FirewallData): ZoneForm {
 }
 
 export function zoneChanges(f: ZoneForm, zone: Zone | undefined, data: FirewallData): Change[] {
+  const section = zone === undefined ? undefined : data.sections.find((s) => s['.name'] === zone.section);
+  // gone since the editor opened (see Opened)
+  if (zone !== undefined && section === undefined) return [];
   const was = zoneForm(zone, data);
   const values: Values = {};
   const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -123,7 +127,6 @@ export function zoneChanges(f: ZoneForm, zone: Zone | undefined, data: FirewallD
   if (zone === undefined || f.forward !== was.forward) values['forward'] = f.forward;
   if (f.masq !== was.masq) values['masq'] = f.masq ? '1' : undefined;
   if (f.mtuFix !== was.mtuFix) values['mtu_fix'] = f.mtuFix ? '1' : undefined;
-  const section = zone === undefined ? undefined : data.sections.find((s) => s['.name'] === zone.section);
   const changes = Object.keys(values).length === 0 ? [] : editSection('zone', section, values);
   const want = new Set([...f.to.map((d) => pairKey(f.name, d)), ...f.from.map((s) => pairKey(s, f.name))]);
   changes.push(...forwardingChanges(data, want, (src, dest) => src === f.name || dest === f.name));

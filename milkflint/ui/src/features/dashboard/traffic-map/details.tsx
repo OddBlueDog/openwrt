@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The traffic map's words and figures: the internet and how far away it is,
 // how full each way of the line is, and what the router's doing about it.
 // Each says a little on the map and the rest to whoever points at it.
@@ -85,7 +87,8 @@ export function InternetPlace({
             </span>
           ) : (
             <span className="text-xs text-muted-foreground tabular">
-              <span className={cn((away?.late ?? 0) > 0.15 && 'font-medium text-warning')}>{ms(now)}</span> away
+              <span className={cn((away?.late ?? 0) > 0.15 && 'font-medium text-warning')}>{ms(now)}</span>{' '}
+              {tx('dashboard', 'details.away')}
             </span>
           )}
         </Link>
@@ -93,22 +96,33 @@ export function InternetPlace({
       <TooltipContent side="bottom" className="text-pretty">
         {away === undefined ? (
           <Figures title={`${way.title}: ${way.value}`} rows={[]}>
-            {way.route === 'internet' && online && unmeasured ? 'Turn on Network quality to see how far away it is.' : undefined}
+            {way.route === 'internet' && online && unmeasured
+              ? tx('dashboard', 'details.turnOnNetworkQualityToSeeHow')
+              : undefined}
           </Figures>
         ) : (
           <Figures
-            title={away.target === undefined ? 'There and back' : `There and back to ${serverName(away.target)}`}
+            title={
+              away.target === undefined
+                ? tx('dashboard', 'details.thereAndBack')
+                : tx('dashboard', 'details.thereAndBackTo', { value: serverName(away.target) })
+            }
             rows={[
-              ['Now', online ? (time(away.now) ?? (away.waiting ? 'Measuring…' : 'No answer')) : 'Offline'],
-              ['Usually', time(away.typical)],
-              ['Slowest 5%', time(away.slowest)],
-              ['Slowest', time(away.peak)],
-              ['Jitter', time(away.jitter)],
-              ['Lost', away.lost === undefined ? undefined : formatPercent(away.lost)],
-              ['DNS lookup', time(away.dns)],
+              [
+                tx('dashboard', 'chart.now'),
+                online
+                  ? (time(away.now) ?? (away.waiting ? tx('dashboard', 'resp.measuring') : tx('dashboard', 'details.noAnswer')))
+                  : tx('dashboard', 'state.offline'),
+              ],
+              [tx('dashboard', 'details.usually'), time(away.typical)],
+              [tx('dashboard', 'resp.slowest'), time(away.slowest)],
+              [tx('dashboard', 'details.slowest'), time(away.peak)],
+              [tx('dashboard', 'resp.jitter'), time(away.jitter)],
+              [tx('dashboard', 'resp.pingLost'), away.lost === undefined ? undefined : formatPercent(away.lost)],
+              [tx('dashboard', 'resp.dns'), time(away.dns)],
             ]}
           >
-            Network quality pings it every few seconds. All but “Now” are the last hour’s.
+            {tx('dashboard', 'details.networkQualityPingsItEveryFewSeconds')}
           </Figures>
         )}
       </TooltipContent>
@@ -138,7 +152,7 @@ export function LineLabels({
     const rate = line[dir];
     if (rate === undefined) return null;
     const use = uses[dir];
-    const name = dir === 'down' ? 'Download' : 'Upload';
+    const name = dir === 'down' ? tx('dashboard', 'tile.internet.spark') : tx('dashboard', 'sqm.upload');
     const Arrow = dir === 'down' ? ArrowDownIcon : ArrowUpIcon;
     const says = (
       <>
@@ -162,7 +176,10 @@ export function LineLabels({
           ) : layout.line.w < OF_W ? (
             <>
               {formatBitrate(use.rate)}
-              <span className="sr-only"> of {formatBitrate(use.limit)}</span>
+              <span className="sr-only">
+                {' '}
+                <T ns="dashboard" k="internetDetailsCard.of" values={{ value: formatBitrate(use.limit) }} />
+              </span>
             </>
           ) : (
             formatBitrateOf(use.rate, use.limit)
@@ -187,18 +204,21 @@ export function LineLabels({
           className={cn('absolute cursor-pointer text-left', FOCUS)}
         >
           {says}
-          <span className="sr-only">. Change the line speed</span>
+          <span className="sr-only">{tx('dashboard', 'details.changeTheLineSpeed')}</span>
         </TooltipTrigger>
         <TooltipContent side={dir === 'down' ? 'top' : 'bottom'} className="text-pretty">
           <Figures
-            title={`${name} ${use.share < 0.01 ? 'under 1%' : formatPercent(use.share)} full`}
+            title={tx('dashboard', 'details.full', {
+              name,
+              value: use.share < 0.01 ? tx('dashboard', 'details.under1') : formatPercent(use.share),
+            })}
             rows={[
-              ['Now', formatBitrate(use.rate)],
-              ['Busiest, last hour', formatBitrate(busiest[dir])],
-              ['Can carry', formatBitrate(use.limit)],
+              [tx('dashboard', 'chart.now'), formatBitrate(use.rate)],
+              [tx('dashboard', 'details.busiestLastHour'), formatBitrate(busiest[dir])],
+              [tx('dashboard', 'details.canCarry'), formatBitrate(use.limit)],
             ]}
           >
-            Press to change the line’s speed.
+            {tx('dashboard', 'details.pressToChangeTheLinesSpeed')}
           </Figures>
         </TooltipContent>
       </Tooltip>
@@ -232,7 +252,9 @@ export function CoreWords({ layout, cores }: { layout: MapLayout; cores: Dashboa
               {busy === undefined ? '—' : formatPercent(busy)}
             </span>
             <br />
-            <span className="text-muted-foreground">Core {i + 1}</span>
+            <span className="text-muted-foreground">
+              {tx('dashboard', 'details.core')} {i + 1}
+            </span>
           </p>
         );
       })}
@@ -273,7 +295,8 @@ function Stat({
 const LONG_WAIT_MS = 40;
 /** From here a wait is there to be explained, ms: one answer is always a little later than another. */
 const SOME_WAIT_MS = 5;
-const wait = (v: number): string => (v < 1 ? 'under 1 ms' : `${formatNumber(v)} ms`);
+const wait = (v: number): string =>
+  v < 1 ? tx('dashboard', 'details.under1Ms') : tx('network-quality', 'unit.ms', { value: formatNumber(v) });
 
 /** Under the stone (beside the stem when narrow): how the line is doing, and the router. */
 export function RouterWords({
@@ -312,14 +335,15 @@ export function RouterWords({
   // Smart Queue measures its own; without it only the pings tell
   const extra = !online || ap ? undefined : queue.on === true ? queue.waitMs : over;
   const [title, detail]: [string, string | undefined] = ap
-    ? ['This access point', `${formatNumber(devices)} ${devices === 1 ? 'device' : 'devices'} on its Wi-Fi`]
+    ? [tx('dashboard', 'details.thisAccessPoint'), tx('dashboard', 'details.onItsWiFi', { count: devices })]
     : online
       ? [words.title, words.detail]
-      : ['Your router', 'No internet'];
+      : [tx('dashboard', 'details.yourRouter'), tx('dashboard', 'details.noInternet')];
   const each = (direction: boolean, what: 'avgDelayUs' | 'peakDelayUs'): string | undefined => {
     const c = d.cake.find((q) => q.download === direction);
     // a quiet way keeps the last delays it measured: they say nothing of now
-    if (c === undefined || measures(c) !== true) return c === undefined || what === 'peakDelayUs' ? undefined : 'Quiet';
+    if (c === undefined || measures(c) !== true)
+      return c === undefined || what === 'peakDelayUs' ? undefined : tx('dashboard', 'details.quiet');
     const us = c[what];
     return us === undefined ? undefined : ms(us / 1000);
   };
@@ -338,65 +362,78 @@ export function RouterWords({
             FOCUS,
           )}
         >
-          Set your line speed
+          {tx('dashboard', 'details.setYourLineSpeed')}
         </button>
       ) : (
         <p className={cn('max-w-full truncate text-sm font-semibold', words.busy && online && !ap && 'text-warning')}>{title}</p>
       )}
       {(!tight || ap || !online) && (asks || detail !== undefined) && (
         <p className="line-clamp-2 text-xs text-pretty text-muted-foreground tabular">
-          {asks ? 'to see how full it is' : detail}
+          {asks ? tx('dashboard', 'details.toSeeHowFullItIs') : detail}
         </p>
       )}
       <div className={cn('flex justify-center', tight ? 'flex-wrap gap-x-3' : 'mt-2 gap-x-5')}>
         {average !== undefined && (
-          <Stat label={tight ? 'CPU' : 'Processor'} value={formatPercent(average)} tight={tight}>
+          <Stat label={tight ? 'CPU' : tx('dashboard', 'details.processor')} value={formatPercent(average)} tight={tight}>
             <Figures
-              title="The router’s processor"
-              rows={d.cores.map((c, i) => [`Core ${String(i + 1)}`, c === null ? '—' : formatPercent(c)] as const)}
+              title={tx('dashboard', 'details.theRoutersProcessor')}
+              rows={d.cores.map(
+                (c, i) => [tx('dashboard', 'cpu.core2', { value: String(i + 1) }), c === null ? '—' : formatPercent(c)] as const,
+              )}
             >
-              All its cores together. Each edge of the stone is one of them, lit as far as it’s busy.
+              {tx('dashboard', 'details.allItsCoresTogetherEachEdgeOf')}
             </Figures>
           </Stat>
         )}
         {extra !== undefined && (
-          <Stat label="Extra wait" value={wait(extra)} tight={tight} warn={extra >= LONG_WAIT_MS}>
+          <Stat label={tx('dashboard', 'details.extraWait')} value={wait(extra)} tight={tight} warn={extra >= LONG_WAIT_MS}>
             {queue.on === true ? (
               <Figures
-                title="How long Smart Queue holds traffic"
+                title={tx('dashboard', 'details.howLongSmartQueueHoldsTraffic')}
                 rows={[
-                  ['Download, on average', each(true, 'avgDelayUs')],
-                  ['Download, at most', each(true, 'peakDelayUs')],
-                  ['Upload, on average', each(false, 'avgDelayUs')],
-                  ['Upload, at most', each(false, 'peakDelayUs')],
+                  [tx('dashboard', 'details.downloadOnAverage'), each(true, 'avgDelayUs')],
+                  [tx('dashboard', 'details.downloadAtMost'), each(true, 'peakDelayUs')],
+                  [tx('dashboard', 'details.uploadOnAverage'), each(false, 'avgDelayUs')],
+                  [tx('dashboard', 'details.uploadAtMost'), each(false, 'peakDelayUs')],
                 ]}
               >
-                What a full line adds to every call and game. Smart Queue keeps it short.
+                {tx('dashboard', 'details.whatAFullLineAddsToEvery')}
               </Figures>
             ) : (
               <Figures
-                title="Longer than usual to the internet and back"
+                title={tx('dashboard', 'details.longerThanUsualToTheInternetAnd')}
                 rows={[
-                  ['Now', time(away?.now)],
-                  ['Usually', time(away?.typical)],
+                  [tx('dashboard', 'chart.now'), time(away?.now)],
+                  [tx('dashboard', 'details.usually'), time(away?.typical)],
                 ]}
               >
                 {words.busy
-                  ? `What a full line adds to every call and game.${queue.on === false ? ' Smart Queue would keep it short.' : ''}`
-                  : `How much later the answer comes than it usually does.${uses.down === undefined || uses.up === undefined || extra < SOME_WAIT_MS ? '' : ' The line isn’t full: the wait is further out, or on the server.'}`}
+                  ? tx('dashboard', 'details.whatAFullLineAddsToEvery2', {
+                      value: queue.on === false ? tx('dashboard', 'details.smartQueueWouldKeepItShort') : '',
+                    })
+                  : tx('dashboard', 'details.howMuchLaterTheAnswerComesThan', {
+                      value:
+                        uses.down === undefined || uses.up === undefined || extra < SOME_WAIT_MS
+                          ? ''
+                          : tx('dashboard', 'details.theLineIsntFullTheWaitIs'),
+                    })}
               </Figures>
             )}
           </Stat>
         )}
         {queue.on === true && online && slowed !== undefined && (
           <Stat
-            label={tight ? 'Slowed' : `Slowed, last ${String(SLOWED_S)} s`}
-            value={slowed === 0 ? 'None' : formatNumber(slowed)}
+            label={
+              tight ? tx('dashboard', 'details.slowed') : tx('dashboard', 'details.slowedLastS', { SLOWED_S: String(SLOWED_S) })
+            }
+            value={slowed === 0 ? tx('dashboard', 'tile.temperature.none') : formatNumber(slowed)}
             tight={tight}
           >
-            <Figures title={`Packets turned back in the last ${String(SLOWED_S)} seconds`} rows={[]}>
-              Smart Queue drops or marks a few when a device sends more than its share, and the sender slows down. That’s how it
-              keeps the wait short: it’s normal on a full line.
+            <Figures
+              title={tx('dashboard', 'details.packetsTurnedBackInTheLastSeconds', { SLOWED_S: String(SLOWED_S) })}
+              rows={[]}
+            >
+              {tx('dashboard', 'details.smartQueueDropsOrMarksAFew')}
             </Figures>
           </Stat>
         )}
@@ -408,23 +445,26 @@ export function RouterWords({
 /** What the picture's colours and shapes mean. */
 export function Legend({ queue }: { queue: boolean | undefined }): ReactElement {
   return (
-    <ul aria-label="What the colours mean" className="hidden items-center gap-4 text-sm text-muted-foreground @5xl:flex">
+    <ul
+      aria-label={tx('dashboard', 'details.whatTheColoursMean')}
+      className="hidden items-center gap-4 text-sm text-muted-foreground @5xl:flex"
+    >
       <li className="flex items-center gap-1.5">
-        <span aria-hidden="true" className="size-2.5 rounded-full bg-chart-2" /> Download
+        <span aria-hidden="true" className="size-2.5 rounded-full bg-chart-2" /> {tx('dashboard', 'tile.internet.spark')}
       </li>
       <li className="flex items-center gap-1.5">
-        <span aria-hidden="true" className="size-2.5 rounded-full bg-chart-1" /> Upload
+        <span aria-hidden="true" className="size-2.5 rounded-full bg-chart-1" /> {tx('dashboard', 'sqm.upload')}
       </li>
       <li>
         <Tooltip>
           <TooltipTrigger className={cn('flex cursor-default items-center gap-1.5', FOCUS)}>
             <span aria-hidden="true" className="size-2.5 rounded-full border-2 border-chart-3" />{' '}
-            {queue === true ? 'Light traffic first' : 'Light traffic'}
+            {queue === true ? tx('dashboard', 'details.lightTrafficFirst') : tx('dashboard', 'details.lightTraffic')}
           </TooltipTrigger>
           <TooltipContent side="bottom" className="max-w-xs text-pretty">
-            A device that uses little right now, as a call or a game does.{' '}
-            {queue === true && 'Smart Queue lets it past the big downloads and uploads, so it doesn’t wait behind them.'}
-            {queue === false && 'Without Smart Queue it waits in line behind big downloads and uploads.'}
+            {tx('dashboard', 'details.aDeviceThatUsesLittleRightNow')}{' '}
+            {queue === true && tx('dashboard', 'details.smartQueueLetsItPastTheBig')}
+            {queue === false && tx('dashboard', 'details.withoutSmartQueueItWaitsInLine')}
           </TooltipContent>
         </Tooltip>
       </li>

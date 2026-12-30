@@ -17,7 +17,6 @@ import {
   knobDefaults,
   knobOptions,
   knobSectionsChanged,
-  lanRpsNow,
   readKnobs,
   retriesLabel,
   rxDelayChoices,
@@ -37,9 +36,6 @@ test('nothing set is the image’s defaults, and writes nothing', () => {
   assert.deepEqual(k, knobDefaults);
   assert.deepEqual(knobOptions(k), {
     steering: {
-      wifi_all: undefined,
-      rings_rt: undefined,
-      lan_rps: undefined,
       pdma_stag: undefined,
       rx_delay: undefined,
       rx_dim_per_ring: undefined,
@@ -53,9 +49,6 @@ test('nothing set is the image’s defaults, and writes nothing', () => {
 test('each setting read back as set', () => {
   const k = readKnobs(
     getter({
-      'steering.wifi_all': '0',
-      'steering.rings_rt': '0',
-      'steering.lan_rps': '0',
       'steering.rx_delay': '100',
       'cake.ecn_drop': '0',
       'cake.l4s': '0',
@@ -64,9 +57,6 @@ test('each setting read back as set', () => {
   );
   assert.deepEqual(k, {
     ...knobDefaults,
-    wifiAll: false,
-    ringsRt: false,
-    lanRps: false,
     rxDelay: '100',
     ecnDrop: '0',
     l4s: '0',
@@ -74,9 +64,6 @@ test('each setting read back as set', () => {
   });
   assert.deepEqual(knobOptions(k), {
     steering: {
-      wifi_all: '0',
-      rings_rt: '0',
-      lan_rps: '0',
       pdma_stag: undefined,
       rx_delay: '100',
       rx_dim_per_ring: undefined,
@@ -103,8 +90,7 @@ test('values the scripts would ignore read as the default', () => {
   }
   // only "0" turns a switch off, as in the scripts
   for (const v of ['1', 'no', 'off', '']) {
-    const k = readKnobs(getter({ 'steering.wifi_all': v, 'steering.rings_rt': v, 'cake.ecn_drop': v, 'cake.l4s': v }));
-    assert.equal(k.wifiAll && k.ringsRt, true, v);
+    const k = readKnobs(getter({ 'cake.ecn_drop': v, 'cake.l4s': v }));
     assert.equal(k.l4s, '', v);
     assert.equal(k.ecnDrop, '', v);
   }
@@ -128,7 +114,7 @@ test('only the sections whose options differ are changed', () => {
   assert.deepEqual([...knobSectionsChanged(knobDefaults, { ...knobDefaults, l4s: '60' })], ['cake']);
   assert.deepEqual([...knobSectionsChanged(knobDefaults, { ...knobDefaults, ecnDrop: '256' })], ['cake']);
   assert.deepEqual([...knobSectionsChanged(knobDefaults, { ...knobDefaults, retries: '4' })], ['wifi']);
-  assert.deepEqual([...knobSectionsChanged(knobDefaults, { ...knobDefaults, wifiAll: false, rxDelay: '20' })].sort(), [
+  assert.deepEqual([...knobSectionsChanged(knobDefaults, { ...knobDefaults, pdmaStag: true, rxDelay: '20' })].sort(), [
     'steering',
   ]);
 });
@@ -238,13 +224,11 @@ test('voice queue aggregation: the choices and their labels', () => {
   assert.equal(voAggrLabel('0'), 'Off, as stock OpenWrt');
 });
 
-test('LAN spreading defaults on, keeps an old "1" on and saves an opt-out as "0"', () => {
-  assert.equal(knobDefaults.lanRps, true);
-  assert.deepEqual(readKnobs(getter({ 'steering.lan_rps': '1' })), knobDefaults);
-  const off = readKnobs(getter({ 'steering.lan_rps': '0' }));
-  assert.deepEqual(off, { ...knobDefaults, lanRps: false });
-  assert.equal(knobOptions(off).steering.lan_rps, '0');
-  assert.deepEqual([...knobSectionsChanged(off, knobDefaults)], ['steering']);
+test('options of older versions that no longer do anything aren’t read, and aren’t written', () => {
+  const old = { wifi_all: '0', rings_rt: '0', lan_rps: '0', dsa_gro: '1' };
+  const k = readKnobs(getter(Object.fromEntries(Object.entries(old).map(([o, v]) => [`steering.${o}`, v]))));
+  assert.deepEqual(k, knobDefaults);
+  for (const o of Object.keys(old)) assert.ok(!(o in knobOptions(k).steering), o);
 });
 
 test('the experimental Ethernet switches: unset is off, only "1" is on, and on writes "1"', () => {
@@ -274,11 +258,6 @@ test('the Ethernet settings’ live readings', () => {
   assert.equal(switchNow(null), 'Not in this image');
   assert.equal(switchNow(true), 'On');
   assert.equal(switchNow(false), 'Off');
-  assert.equal(lanRpsNow(null), 'No switch port in this image');
-  assert.equal(lanRpsNow([]), 'Stays on the CPU it arrives on');
-  assert.equal(lanRpsNow([1, 2, 3]), 'Handed on to CPUs 1–3');
-  assert.equal(lanRpsNow([2]), 'Handed on to CPU 2');
-  assert.equal(lanRpsNow([0, 2, 3]), 'Handed on to CPUs 0, 2–3');
 });
 
 test('the receive interrupt delays offered: 80 (the default), 40 to 160 µs in steps the hardware keeps, and no limit', () => {
@@ -330,5 +309,5 @@ test('the switch tag changes the steering section only', () => {
   assert.deepEqual([...knobSectionsChanged(knobDefaults, on)], ['steering']);
   assert.deepEqual([...knobSectionsChanged(on, knobDefaults)], ['steering']);
   assert.deepEqual([...knobSectionsChanged(on, on)], []);
-  assert.deepEqual([...knobSectionsChanged(on, { ...on, lanRps: false })], ['steering']);
+  assert.deepEqual([...knobSectionsChanged(on, { ...on, qdmaTxDim: true })], ['steering']);
 });

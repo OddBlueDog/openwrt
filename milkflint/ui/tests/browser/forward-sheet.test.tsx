@@ -9,9 +9,11 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { type FirewallData, loadFirewall } from '@/features/firewall/api';
+import { parseFirewall } from '@/features/firewall/model';
 import { ForwardSheet } from '@/features/port-forwards/forward-sheet';
 import type { Change } from '@/lib/api/uci';
 import type * as Ubus from '@/lib/ubus';
+import { section } from '../uci-fixture';
 import { renderWithProviders } from './render';
 import { extraHosts } from './router';
 
@@ -125,6 +127,70 @@ test('an address another device has reserved: no “Keep” for the one using it
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });
   expect((onSubmit.mock.calls[0]?.[0] ?? []).filter((c) => c.config === 'dhcp')).toEqual([]);
+});
+
+/** The household with a forward in a section named `name`, to studio-mac unless told: nothing keeps its address. */
+async function withForward(name: string, dest_ip = '192.168.1.20'): Promise<FirewallData> {
+  const data = await loadFirewall();
+  const values = { name: 'Game', src: 'wan', dest: 'lan', proto: 'tcpudp', src_dport: '3074', dest_ip };
+  const sections = [...data.sections, section('redirect', name, values)];
+  return { ...data, sections, cfg: parseFirewall(sections, data.milkflint) };
+}
+
+test('a forward that’s there: nothing to save until it’s edited, “Keep” only offered', async () => {
+  const data = await withForward('game');
+  const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
+  const forward = data.cfg.redirects.at(-1);
+  const screen = await renderWithProviders(
+    <TooltipProvider>
+      <ForwardSheet forward={forward} data={data} onClose={vi.fn()} onSubmit={onSubmit} />
+    </TooltipProvider>,
+  );
+  const save = screen.getByRole('button', { name: 'Save', exact: true });
+  await expect.element(screen.getByRole('switch', { name: 'Keep 192.168.1.20 for studio-mac' })).not.toBeChecked();
+  await expect.element(save).toBeDisabled();
+  await screen.getByRole('textbox', { name: 'Name' }).fill('Console');
+  await save.click();
+  await vi.waitFor(() => {
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+  expect(onSubmit.mock.calls[0]?.[0]).toEqual([{ op: 'set', config: 'firewall', section: 'game', values: { name: 'Console' } }]);
+});
+
+test('another device chosen for a forward that’s there: “Keep” starts on for it, as for a new forward', async () => {
+  const data = await withForward('game', '192.168.1.60');
+  const screen = await renderWithProviders(
+    <TooltipProvider>
+      <ForwardSheet forward={data.cfg.redirects.at(-1)} data={data} onClose={vi.fn()} onSubmit={vi.fn()} />
+    </TooltipProvider>,
+  );
+  const device = screen.getByRole('textbox', { name: 'Device' });
+  await device.fill('192.168.1.20');
+  await expect.element(screen.getByRole('switch', { name: 'Keep 192.168.1.20 for studio-mac' })).toBeChecked();
+  await expect.element(screen.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+  await device.fill('192.168.1.60');
+  await expect.element(screen.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
+});
+
+test('a forward renamed by UCI while its sheet is open can’t be saved as a second one, and keeps what was typed', async () => {
+  const before = await withForward('cfg0a1234');
+  const forward = before.cfg.redirects.at(-1);
+  const sheet = (data: FirewallData) => (
+    <TooltipProvider>
+      <ForwardSheet forward={forward} data={data} onClose={vi.fn()} onSubmit={vi.fn()} />
+    </TooltipProvider>
+  );
+  const screen = await renderWithProviders(sheet(before));
+  const name = screen.getByRole('textbox', { name: 'Name' });
+  await name.fill('Console');
+  const save = screen.getByRole('button', { name: 'Save', exact: true });
+  await expect.element(save).toBeEnabled();
+  await screen.rerender(sheet(await withForward('cfg09abcd')));
+  await expect.element(save).toBeDisabled();
+  await expect
+    .element(screen.getByText('The firewall has changed since you opened this. Close it and open it again.'))
+    .toBeVisible();
+  await expect.element(name).toHaveValue('Console');
 });
 
 test('a save that goes through hands over the changes once', async () => {

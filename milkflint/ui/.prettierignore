@@ -13,3 +13,5 @@ pnpm-lock.yaml
 public
 # a design plugin's cache (git-ignored locally), rewritten as it runs
 .impeccable
+# written by pnpm i18n from src/locales/en
+src/i18n/messages.generated.ts

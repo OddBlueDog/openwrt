@@ -1,5 +1,6 @@
 import { prefixLength } from '@/lib/api/network';
-import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { bool, getConfig, list, emptyIfMissing, str } from '@/lib/api/uci';
+import { activeZone, fw4Enabled } from '@/lib/api/zones';
 import { call } from '@/lib/ubus';
 import type { MilkflintReply } from '@/lib/ubus-schema.generated';
 import { type AdGuardStatus, getAdGuardStatus } from '../adguardhome/api';
@@ -34,12 +35,13 @@ export const loadAdGuard = (): Promise<AdGuardStatus | null> => getAdGuardStatus
 export async function loadDns(): Promise<DnsData> {
   const [dhcp, milkflint, firewall, proxy, network] = await Promise.all([
     getConfig('dhcp'),
-    getConfig('milkflint').catch((): Section[] => []),
+    getConfig('milkflint').catch(emptyIfMissing),
     getConfig('firewall'),
-    getConfig('dnsproxy').catch((): Section[] => []),
+    getConfig('dnsproxy').catch(emptyIfMissing),
     getConfig('network'),
   ]);
   const lanDhcp = homeDhcp(dhcp);
+  const zones = firewall.filter(activeZone);
   const lan = network.find((s) => s['.name'] === 'lan');
   const ipaddr = str(lan, 'ipaddr');
   const dnsmasq = dhcp.find((s) => s['.type'] === 'dnsmasq');
@@ -90,7 +92,7 @@ export async function loadDns(): Promise<DnsData> {
       quick: mode === 'encrypted' ? bool(cache, 'enabled') && bool(cache, 'cache_optimistic') : stale !== undefined,
       keepHours: mode === 'encrypted' ? keepHoursOf(str(cache, 'optimistic_max_age')) : staleHoursOf(stale),
       intercept: interceptOn(firewall),
-      blockDot: blockDot !== undefined && bool(blockDot, 'enabled', true),
+      blockDot: blockDot !== undefined && fw4Enabled(blockDot),
       rebind: bool(dnsmasq, 'rebind_protection', true),
       domain: str(dnsmasq, 'domain') ?? 'lan',
       records: dhcp
@@ -107,7 +109,7 @@ export async function loadDns(): Promise<DnsData> {
     hasStaleCache: stale !== undefined,
     intercepts: firewall
       .filter((s) => s['.type'] === 'redirect' && INTERCEPT_SECTIONS.includes(s['.name']))
-      .map((s) => ({ section: s['.name'], enabled: bool(s, 'enabled', true) })),
+      .map((s) => ({ section: s['.name'], enabled: fw4Enabled(s) })),
     interceptZones: [
       'lan',
       ...firewall.flatMap((s): ExtraId[] => {
@@ -115,19 +117,14 @@ export async function loadDns(): Promise<DnsData> {
         return s['.type'] === 'zone' && isExtraNetwork(name) ? [name] : [];
       }),
       // Remote access's zones while they're on (off, the page turns its redirects off with the rest)
-      ...firewall.flatMap((s): (typeof SERVER | typeof OVPN)[] => {
-        const name = str(s, 'name');
-        return s['.type'] === 'zone' && (name === SERVER || name === OVPN) && bool(s, 'enabled', true) ? [name] : [];
-      }),
+      ...zones.flatMap(({ name }): (typeof SERVER | typeof OVPN)[] => (name === SERVER || name === OVPN ? [name] : [])),
     ],
-    blockDotRule: blockDot === undefined ? undefined : { enabled: bool(blockDot, 'enabled', true), dest: str(blockDot, 'dest') },
+    blockDotRule: blockDot === undefined ? undefined : { enabled: fw4Enabled(blockDot), dest: str(blockDot, 'dest') },
     // the zone named wan, else one holding wan or wan6 (as the Firewall page finds it)
     wanZone:
-      str(
-        firewall.find((s) => s['.type'] === 'zone' && str(s, 'name') === 'wan') ??
-          firewall.find((s) => s['.type'] === 'zone' && list(s, 'network').some((n) => n === 'wan' || n === 'wan6')),
-        'name',
-      ) ?? 'wan',
+      zones.find((z) => z.name === 'wan')?.name ??
+      zones.find((z) => list(z, 'network').some((n) => n === 'wan' || n === 'wan6'))?.name ??
+      'wan',
     proxyInstalled: proxy.some((s) => s['.name'] === 'global'),
     proxyEnabled: bool(
       proxy.find((s) => s['.name'] === 'global'),

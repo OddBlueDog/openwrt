@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Performance tuning's expert options, each with what it does now beside it:
 // the CPUs' threads and receive interrupts, how the internet port groups
 // what it receives (GRO), how Smart Queue treats ECN and L4S, and the Wi-Fi
@@ -10,8 +12,8 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { formatNumber } from '@/lib/format';
-import type { Whole } from '../sqm/gso';
+import { formatBitrate, formatNumber } from '@/lib/format';
+import { NO_SPLIT_GSO_KBIT, type Whole } from '../sqm/gso';
 import { explain } from '@/components/explain';
 import type { GroPort, TuningStatus } from './api';
 import type { SetForm } from './essentials';
@@ -22,7 +24,6 @@ import {
   ecnDropChoices,
   ecnDropLabel,
   ecnNow,
-  lanRpsNow,
   l4sChoices,
   l4sLabel,
   l4sNow,
@@ -60,7 +61,7 @@ function WedLine({ children }: { children: string }): ReactElement {
   return <p className="py-3 text-sm text-muted-foreground">{children}</p>;
 }
 
-const NOT_YET = 'This image doesn’t have it yet.';
+const notYetText = (): string => tx('tuning', 'expert.thisImageDoesntHaveItYet');
 
 /** An experimental on/off setting: its switch with the label beside it, held off where the image lacks it (one already on can still go off) */
 function ExperimentalSwitch({
@@ -105,70 +106,15 @@ export function CpuCard({
   const qdmaMissing = knobs?.qdma_tx_dim === null;
   return (
     <Card>
-      <CardHeading
-        title="CPUs and interrupts"
-        description="Where the drivers’ threads run, and how long the Ethernet holds back an interrupt to collect more packets."
-      />
+      <CardHeading title={tx('tuning', 'cpu.title')} description={tx('tuning', 'cpu.description')} />
       <CardContent className="divide-y">
         {rss ? (
           <>
             <Field
-              id="wifiAll"
-              label="Wi-Fi threads on every CPU"
-              {...explain(
-                'The Wi-Fi driver’s threads may run on CPU 0 too, so they wait less for a free CPU under load, for a little more CPU in all. Off keeps them on CPUs 1–3, with the receive rings.',
-                [mf('steering', 'wifi_all')],
-              )}
-            >
-              <Switch
-                id="wifiAll"
-                checked={form.wifiAll}
-                onCheckedChange={(v) => {
-                  set('wifiAll', v);
-                }}
-              />
-            </Field>
-            <Field
-              id="ringsRt"
-              label="Internet receive threads first"
-              {...explain(
-                'The receive rings’ threads run as soon as they wake (real-time priority) instead of waiting behind other work on their CPU: shorter delays under load, for a little more CPU.',
-                [mf('steering', 'rings_rt')],
-              )}
-            >
-              <Switch
-                id="ringsRt"
-                checked={form.ringsRt}
-                onCheckedChange={(v) => {
-                  set('ringsRt', v);
-                }}
-              />
-            </Field>
-            <Field
-              id="lanRps"
-              label="Spread what the LAN ports receive"
-              {...explain(
-                'By default, CPU 0 shares wired uploads and traffic from wired devices to Wi-Fi across CPUs 1–3. With RSS, traffic from the LAN ports normally arrives on CPU 0. Software steering (RPS) hands each connection to one of the other CPUs. Turning this off keeps that work on CPU 0. Internet downloads are unaffected.',
-                [mf('steering', 'lan_rps')],
-              )}
-            >
-              <Switch
-                id="lanRps"
-                checked={form.lanRps}
-                onCheckedChange={(v) => {
-                  set('lanRps', v);
-                }}
-              />
-            </Field>
-            {knobs !== undefined && <NowRow label="LAN ports in use now">{lanRpsNow(knobs.lan_rps)}</NowRow>}
-            <Field
               id="pdmaStag"
-              label="Let RSS spread what the LAN ports receive"
-              status={pdmaStagMissing ? NOT_YET : undefined}
-              {...explain(
-                'With RSS, everything the LAN ports receive arrives on one receive ring, on CPU 0, as the hardware’s hash can’t see past the switch’s tag. On, the frame engine reads that tag (its CDMP special tag), so RSS may spread wired traffic from the LAN ports over CPUs 1–3 too: in hardware, where Spread what the LAN ports receive hands it on in software. Never tried on this hardware: it was last on together with another register bug, and then all the internet port’s downloads stayed on ring 0. If downloads from the internet land on CPU 0 again with it on (one CPU busy, the others idle), turn it off. The driver takes it at once (mtk_eth’s pdma_stag).',
-                [mf('steering', 'pdma_stag')],
-              )}
+              label={tx('tuning', 'dialogs.letRSSSpreadWhatTheLANPorts')}
+              status={pdmaStagMissing ? notYetText() : undefined}
+              {...explain(tx('tuning', 'expert.pdmaStagWhy'), [mf('steering', 'pdma_stag')])}
             >
               <ExperimentalSwitch
                 id="pdmaStag"
@@ -180,21 +126,16 @@ export function CpuCard({
               />
             </Field>
             {knobs !== undefined && !pdmaStagMissing && (
-              <NowRow label="Switch tag in use now">{switchNow(knobs.pdma_stag)}</NowRow>
+              <NowRow label={tx('tuning', 'expert.switchTagInUseNow')}>{switchNow(knobs.pdma_stag)}</NowRow>
             )}
           </>
         ) : (
-          <p className="py-3.5 text-sm text-muted-foreground">
-            The Wi-Fi thread, receive thread and LAN port spreading settings are for RSS packet steering, which isn’t in use.
-          </p>
+          <p className="py-3.5 text-sm text-muted-foreground">{tx('tuning', 'expert.lanPortsNeedRss')}</p>
         )}
         <Field
           id="rxDelay"
-          label="Longest receive interrupt delay"
-          {...explain(
-            'Shorter: received packets reach their CPU sooner, so pings and games wait less while something downloads, for more interrupts and a little more CPU under load. The hardware counts the delay in steps of 20 µs, so each choice is a multiple of 20, and under steady load the driver’s own choice usually sits at this limit. One setting for every port.',
-            [mf('steering', 'rx_delay')],
-          )}
+          label={tx('tuning', 'cpu.rxDelay.label')}
+          {...explain(tx('tuning', 'expert.shorterReceivedPacketsReachTheirCPUSooner'), [mf('steering', 'rx_delay')])}
         >
           <Select
             value={form.rxDelay === '' ? 'default' : form.rxDelay}
@@ -209,9 +150,9 @@ export function CpuCard({
               {choices.map((v) => (
                 <SelectItem key={v === '' ? 'default' : v} value={v === '' ? 'default' : v}>
                   {v === ''
-                    ? `${rxDelayLabel('')} (default)`
+                    ? tx('tuning', 'expert.default', { value: rxDelayLabel('') })
                     : v === '0'
-                      ? 'No limit: the driver’s own choice, up to 260 µs'
+                      ? tx('tuning', 'cpu.rxDelay.noLimit')
                       : rxDelayLabel(v)}
                 </SelectItem>
               ))}
@@ -219,16 +160,15 @@ export function CpuCard({
           </Select>
         </Field>
         {status !== undefined && (
-          <NowRow label="In use now">{now === null || now === undefined ? 'Not in this image' : rxDelayLabel(now)}</NowRow>
+          <NowRow label={tx('tuning', 'inUseNow')}>
+            {now === null || now === undefined ? tx('tuning', 'now.notInImage') : rxDelayLabel(now)}
+          </NowRow>
         )}
         <Field
           id="rxDimPerRing"
-          label="Each receive ring picks its own interrupt delay"
-          status={perRingMissing ? NOT_YET : undefined}
-          {...explain(
-            'The Ethernet’s adaptive moderation picks each receive ring’s interrupt delay from that ring’s own traffic, rather than one delay for all of them, so a quiet ring needn’t wait as a busy one does. It matters more with a longer delay limit above: the delay moves in 20 µs steps, so at the default 80 µs the rings can differ by up to three steps. The driver takes it at its next moderation step, within moments under traffic (mtk_eth’s rx_dim_per_ring).',
-            [mf('steering', 'rx_dim_per_ring')],
-          )}
+          label={tx('tuning', 'dialogs.eachReceiveRingPicksItsOwnInterrupt')}
+          status={perRingMissing ? notYetText() : undefined}
+          {...explain(tx('tuning', 'expert.theEthernetsAdaptiveModerationPicksEachReceive'), [mf('steering', 'rx_dim_per_ring')])}
         >
           <ExperimentalSwitch
             id="rxDimPerRing"
@@ -240,16 +180,13 @@ export function CpuCard({
           />
         </Field>
         {knobs !== undefined && !perRingMissing && (
-          <NowRow label="Per-ring delays in use now">{switchNow(knobs.rx_dim_per_ring)}</NowRow>
+          <NowRow label={tx('tuning', 'expert.perRingDelaysInUseNow')}>{switchNow(knobs.rx_dim_per_ring)}</NowRow>
         )}
         <Field
           id="qdmaTxDim"
-          label="Send-complete interrupts follow sending’s own moderation"
-          status={qdmaMissing ? NOT_YET : undefined}
-          {...explain(
-            'The interrupts that say sent packets are done wait as long as sending’s own adaptive moderation picks, as upstream Linux has it, rather than as long as receiving’s, as MediaTek’s code has it. Which of the two the hardware expects isn’t documented, so this tries the other way. The driver takes it at its next moderation step (mtk_eth’s qdma_tx_dim).',
-            [mf('steering', 'qdma_tx_dim')],
-          )}
+          label={tx('tuning', 'dialogs.sendCompleteInterruptsFollowSendingsOwnModeration')}
+          status={qdmaMissing ? notYetText() : undefined}
+          {...explain(tx('tuning', 'expert.theInterruptsThatSaySentPacketsAre'), [mf('steering', 'qdma_tx_dim')])}
         >
           <ExperimentalSwitch
             id="qdmaTxDim"
@@ -261,7 +198,7 @@ export function CpuCard({
           />
         </Field>
         {knobs !== undefined && !qdmaMissing && (
-          <NowRow label="Send-complete moderation in use now">{switchNow(knobs.qdma_tx_dim)}</NowRow>
+          <NowRow label={tx('tuning', 'expert.sendCompleteModerationInUseNow')}>{switchNow(knobs.qdma_tx_dim)}</NowRow>
         )}
       </CardContent>
     </Card>
@@ -279,22 +216,17 @@ export function GroCard({
   port: GroPort | undefined;
   set: SetForm;
 }): ReactElement {
-  const dev = port?.dev ?? 'the internet port';
+  const dev = port?.dev ?? tx('tuning', 'expert.theInternetPort');
   const q = data.sqm;
   const groHint: Record<Gro, string> = {
     auto: automaticGroHint(port, form.groMax),
-    fraglist:
-      'A group keeps its packets, so the Wi-Fi port only has to unchain them again instead of copying and checksumming each group apart. Groups up to 16 KB when Smart Queue keeps grouped packets whole (or the largest GRO packet below), and up to 64 KB otherwise.',
-    plain:
-      'The packets are merged into one, in groups no bigger than the largest GRO packet below. Smaller groups let pings and games through Smart Queue sooner. Forwarded UDP (QUIC) is grouped too, so a ping waits less behind a QUIC download; for a Wi-Fi client it costs some CPU, as the Wi-Fi port copies and checksums each group apart.',
-    off: 'Every packet goes through Smart Queue and the firewall on its own: far more CPU. For troubleshooting.',
+    fraglist: tx('tuning', 'expert.aGroupKeepsItsPacketsSoThe'),
+    plain: tx('tuning', 'expert.thePacketsAreMergedIntoOneIn'),
+    off: tx('tuning', 'gro.hint.off'),
   };
   return (
     <Card>
-      <CardHeading
-        title="Receive grouping (GRO)"
-        description={`How ${dev} groups the packets of each download before Smart Queue and the firewall handle them.`}
-      />
+      <CardHeading title={tx('tuning', 'gro.title')} description={tx('tuning', 'gro.description', { dev })} />
       <CardContent className="divide-y">
         <Field id="gro" label="GRO" {...explain(groHint[form.gro], [mf('gro', 'mode')])}>
           <Select
@@ -307,7 +239,7 @@ export function GroCard({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="auto">Automatic (default)</SelectItem>
+              <SelectItem value="auto">{tx('tuning', 'expert.automaticDefault')}</SelectItem>
               <SelectItem value="fraglist">{groLabels.fraglist}</SelectItem>
               <SelectItem value="plain">{groLabels.plain}</SelectItem>
               <SelectItem value="off">{groLabels.off}</SelectItem>
@@ -316,11 +248,8 @@ export function GroCard({
         </Field>
         <Field
           id="udpFwd"
-          label="UDP GRO forwarding"
-          {...explain(
-            'Lets plain GRO group forwarded UDP too (QUIC, games, VPNs); fraglist GRO groups it anyway. A ping then waits less behind a QUIC download; a Wi-Fi client’s traffic costs some CPU, as the Wi-Fi port copies and checksums each group apart.',
-            [mf('gro', 'udp_fwd')],
-          )}
+          label={tx('tuning', 'gro.udpFwd.label')}
+          {...explain(tx('tuning', 'expert.letsPlainGROGroupForwardedUDPToo'), [mf('gro', 'udp_fwd')])}
         >
           <Select
             value={form.udpFwd}
@@ -332,22 +261,24 @@ export function GroCard({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="auto">Automatic: on with plain GRO (default)</SelectItem>
-              <SelectItem value="on">On</SelectItem>
-              <SelectItem value="off">Off</SelectItem>
+              <SelectItem value="auto">{tx('tuning', 'expert.automaticOnWithPlainGRODefault')}</SelectItem>
+              <SelectItem value="on">{tx('tuning', 'gro.udpFwd.on')}</SelectItem>
+              <SelectItem value="off">{tx('tuning', 'now.offload.off')}</SelectItem>
             </SelectContent>
           </Select>
         </Field>
         <Field
           id="whole"
-          label="Smart Queue keeps grouped packets whole"
-          status={q === undefined || q.download <= 0 ? 'Smart Queue isn’t shaping downloads.' : undefined}
+          label={tx('tuning', 'dialogs.smartQueueKeepsGroupedPacketsWhole')}
+          status={q === undefined || q.download <= 0 ? tx('tuning', 'gro.whole.notShaping') : undefined}
           {...explain(
             q === undefined || q.download <= 0
-              ? 'Whole saves CPU; split lets a ping overtake sooner.'
-              : `Whole saves CPU; split lets a ping overtake sooner. A 64 KB group holds the download queue ${holdMs(65536, q.download)} at your ${formatNumber(
-                  q.download / 1000,
-                )} Mbit/s${q.multiQueue ? ', longer in each multi-queue CAKE queue, which share the speed' : ''}. Smart Queue restarts for a moment when this changes.`,
+              ? tx('tuning', 'gro.whole.text')
+              : tx('tuning', 'expert.wholeSavesCPUSplitLetsAPing', {
+                  value: holdMs(65536, q.download),
+                  value2: formatNumber(q.download / 1000),
+                  value3: q.multiQueue ? tx('tuning', 'expert.longerInEachMultiQueueCAKEQueue') : '',
+                }),
             [mf('gro', 'whole'), `sqm.${q?.section ?? '<queue>'}.iqdisc_opts (no-split-gso)`],
           )}
         >
@@ -362,17 +293,21 @@ export function GroCard({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="auto">Automatic: from 500 Mbit/s (default)</SelectItem>
-              <SelectItem value="on">Always</SelectItem>
-              <SelectItem value="off">Never: split each one up</SelectItem>
+              <SelectItem value="auto">
+                {tx('tuning', 'gro.whole.auto', { value: formatBitrate(NO_SPLIT_GSO_KBIT[form.priority] * 1000) })}
+              </SelectItem>
+              <SelectItem value="on">{tx('tuning', 'gro.whole.on')}</SelectItem>
+              <SelectItem value="off">{tx('tuning', 'expert.neverSplitEachOneUp')}</SelectItem>
             </SelectContent>
           </Select>
         </Field>
         <Field
           id="groMax"
-          label="Largest GRO packet"
+          label={tx('tuning', 'gro.max.label')}
           {...explain(
-            `Plain or fraglist, no group is bigger than this.${form.gro === 'off' ? ' Not in use now.' : ''} Smaller groups hold a Smart Queue queue for less time when it takes them whole, for a little more CPU.`,
+            tx('tuning', 'expert.plainOrFraglistNoGroupIsBigger', {
+              value: form.gro === 'off' ? tx('tuning', 'expert.notInUseNow') : '',
+            }),
             [mf('gro', 'max_size')],
           )}
         >
@@ -388,7 +323,7 @@ export function GroCard({
             <SelectContent>
               {[...groSizes, ...(groSizes.includes(form.groMax) ? [] : [form.groMax])].map((v) => (
                 <SelectItem key={v === '' ? 'default' : v} value={v === '' ? 'default' : v}>
-                  {v === '' ? 'Automatic: 16 KB when Smart Queue takes groups whole, else 64 KB (default)' : sizeLabel(v)}
+                  {v === '' ? tx('tuning', 'gro.max.auto') : sizeLabel(v)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -396,9 +331,13 @@ export function GroCard({
         </Field>
         {port !== undefined && (
           <>
-            <NowRow label={`In use now on ${port.dev}`}>{groNow(port)}</NowRow>
-            <NowRow label="Smart Queue">{port.whole ? 'keeps grouped packets whole' : 'splits grouped packets up'}</NowRow>
-            <NowRow label="Flow offloading">{port.offload ? 'on' : 'off'}</NowRow>
+            <NowRow label={tx('tuning', 'gro.now.inUseOn', { dev: port.dev })}>{groNow(port)}</NowRow>
+            <NowRow label={tx('tuning', 'gro.now.smartQueue')}>
+              {port.whole ? tx('tuning', 'expert.keepsGroupedPacketsWhole') : tx('tuning', 'expert.splitsGroupedPacketsUp')}
+            </NowRow>
+            <NowRow label={tx('tuning', 'now.offload')}>
+              {port.offload ? tx('tuning', 'gro.now.offloadOn') : tx('tuning', 'gro.now.offloadOff')}
+            </NowRow>
           </>
         )}
       </CardContent>
@@ -423,19 +362,13 @@ export function EcnCard({
 }): ReactElement {
   return (
     <Card>
-      <CardHeading
-        title="Smart Queue: ECN"
-        description="How Smart Queue (CAKE) treats traffic that asks to be slowed by marks (ECN) rather than drops."
-      />
+      <CardHeading title={tx('tuning', 'ecn.title')} description={tx('tuning', 'ecn.description')} />
       <CardContent className="divide-y">
-        {wedOn && <WedLine>Hardware offloading (WED) is on and Smart Queue off for it: these wait until it runs again.</WedLine>}
+        {wedOn && <WedLine>{tx('tuning', 'ecn.wed')}</WedLine>}
         <Field
           id="ecnDrop"
-          label="Drop from downloads that ignore the marks"
-          {...explain(
-            'Some servers answer Smart Queue’s marks and keep sending as fast as before, and their queue grows until Smart Queue drops from them instead, as from a download without ECN; then they slow down. Sooner keeps that queue short; the times are at the Standard latency target, half that at Low (Smart Queue page). L4S traffic has its own setting below.',
-            [mf('cake', 'ecn_drop')],
-          )}
+          label={tx('tuning', 'ecn.drop.label')}
+          {...explain(tx('tuning', 'ecn.drop.text'), [mf('cake', 'ecn_drop')])}
         >
           <Select
             value={form.ecnDrop === '' ? 'default' : form.ecnDrop}
@@ -450,24 +383,19 @@ export function EcnCard({
               {[...ecnDropChoices, ...(ecnDropChoices.includes(form.ecnDrop) ? [] : [form.ecnDrop])].map((v) => (
                 <SelectItem key={v === '' ? 'default' : v} value={v === '' ? 'default' : v}>
                   {v === ''
-                    ? `${ecnDropLabel('')} (default)`
+                    ? tx('tuning', 'expert.default', { value: ecnDropLabel('') })
                     : v === '0'
-                      ? `${ecnDropLabel(v)} (as CAKE upstream)`
+                      ? tx('tuning', 'expert.asCAKEUpstream', { value: ecnDropLabel(v) })
                       : ecnDropLabel(v)}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </Field>
-        {status !== undefined && <NowRow label="In use now">{ecnNow(status.knobs.cake_ecn, status.knobs.cake_loaded)}</NowRow>}
-        <Field
-          id="l4s"
-          label="Mark L4S traffic by how long it waited"
-          {...explain(
-            'Some apps and servers (Apple’s, for one) use L4S, a kind of ECN that slows down a little for each mark and needs many of them. Smart Queue marks their packets by how long each waited, more of them the longer, from your Latency target up. Sooner keeps their queue shorter at more of their speed. Off, they get only the few marks other ECN traffic gets and hold a longer queue. Other traffic isn’t affected, and the change takes effect at once.',
-            [mf('cake', 'l4s')],
-          )}
-        >
+        {status !== undefined && (
+          <NowRow label={tx('tuning', 'inUseNow')}>{ecnNow(status.knobs.cake_ecn, status.knobs.cake_loaded)}</NowRow>
+        )}
+        <Field id="l4s" label={tx('tuning', 'ecn.l4s.label')} {...explain(tx('tuning', 'ecn.l4s.text'), [mf('cake', 'l4s')])}>
           <Select
             value={form.l4s === '' ? 'default' : form.l4s}
             onValueChange={(v) => {
@@ -482,13 +410,13 @@ export function EcnCard({
                 <SelectItem key={v === '' ? 'default' : v} value={v === '' ? 'default' : v}>
                   {l4sLabel(v, targetMs)}
                   {v === ''
-                    ? ' (default)'
+                    ? tx('tuning', 'essentials.default')
                     : v === '0'
-                      ? ' (as CAKE upstream)'
+                      ? tx('tuning', 'expert.asCAKEUpstream2')
                       : v === '60'
-                        ? ': shorter queue, less speed'
+                        ? tx('tuning', 'expert.shorterQueueLessSpeed')
                         : v === '200'
-                          ? ': more speed, longer queue'
+                          ? tx('tuning', 'expert.moreSpeedLongerQueue')
                           : ''}
                 </SelectItem>
               ))}
@@ -496,7 +424,9 @@ export function EcnCard({
           </Select>
         </Field>
         {status !== undefined && (
-          <NowRow label="L4S in use now">{l4sNow(status.knobs.cake_l4s, status.knobs.cake_loaded, targetMs)}</NowRow>
+          <NowRow label={tx('tuning', 'ecn.l4s.inUse')}>
+            {l4sNow(status.knobs.cake_l4s, status.knobs.cake_loaded, targetMs)}
+          </NowRow>
         )}
       </CardContent>
     </Card>
@@ -528,25 +458,10 @@ export function AqlCard({
   const tokens = status?.tx_tokens ?? null;
   return (
     <Card>
-      <CardHeading
-        title="Wi-Fi driver queue"
-        description="How much airtime of best-effort traffic each device may have waiting in the Wi-Fi driver (AQL), and how often it sends a frame."
-      />
+      <CardHeading title={tx('tuning', 'aql.title')} description={tx('tuning', 'aql.description')} />
       <CardContent className="divide-y">
-        {wedOn && (
-          <WedLine>
-            Hardware offloading (WED) is on: connections it forwards pass these by. They still apply to what goes through the
-            router’s software.
-          </WedLine>
-        )}
-        <Field
-          id="aql"
-          label="Queue limit (AQL)"
-          {...explain(
-            'Shorter keeps latency down when a device’s Wi-Fi is slower than the download. Every radio takes it at once.',
-            [mf('wifi', 'aql_be')],
-          )}
-        >
+        {wedOn && <WedLine>{tx('tuning', 'aql.wed')}</WedLine>}
+        <Field id="aql" label={tx('tuning', 'aql.label')} {...explain(tx('tuning', 'aql.text'), [mf('wifi', 'aql_be')])}>
           <Select
             value={form.aql}
             onValueChange={(v) => {
@@ -557,20 +472,15 @@ export function AqlCard({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="default">2,500 / 5,000 µs (default)</SelectItem>
-              <SelectItem value="off">5,000 / 12,000 µs (mac80211’s own)</SelectItem>
-              <SelectItem value="custom">Custom</SelectItem>
+              <SelectItem value="default">{tx('tuning', 'expert.25005000SDefault')}</SelectItem>
+              <SelectItem value="off">{tx('tuning', 'expert.500012000SMac80211sOwn')}</SelectItem>
+              <SelectItem value="custom">{tx('tuning', 'aql.custom')}</SelectItem>
             </SelectContent>
           </Select>
         </Field>
         {form.aql === 'custom' && (
           <>
-            <Field
-              id="aqlLow"
-              label="Low limit"
-              hint="µs per device, while the radio has more than its total below waiting: usually two or more busy devices."
-              error={errors.aqlLow}
-            >
+            <Field id="aqlLow" label={tx('tuning', 'aql.low.label')} hint={tx('tuning', 'aql.low.hint')} error={errors.aqlLow}>
               <Input
                 id="aqlLow"
                 inputMode="numeric"
@@ -585,8 +495,8 @@ export function AqlCard({
             </Field>
             <Field
               id="aqlHigh"
-              label="High limit"
-              hint="µs per device, the rest of the time: with one busy device, nearly always."
+              label={tx('tuning', 'aql.high.label')}
+              hint={tx('tuning', 'aql.high.hint')}
               error={errors.aqlHigh}
             >
               <Input
@@ -605,11 +515,8 @@ export function AqlCard({
         )}
         <Field
           id="aqlTotal"
-          label="Radio’s total"
-          {...explain(
-            'Once this much airtime is waiting for all devices together, each is held to its low limit, so several busy devices share this total rather than each keeping the high limit waiting. Smaller keeps latency down when the Wi-Fi is full, at a little speed. It never holds back a device on its own, and every radio takes it at once.',
-            [mf('wifi', 'aql_threshold')],
-          )}
+          label={tx('tuning', 'aql.total.label')}
+          {...explain(tx('tuning', 'aql.total.text'), [mf('wifi', 'aql_threshold')])}
           error={errors.aqlTotal}
         >
           <Select
@@ -624,23 +531,25 @@ export function AqlCard({
             <SelectContent>
               <SelectItem value="auto">
                 {Number.isNaN(high)
-                  ? 'Automatic: 1.2 times the high limit (default)'
+                  ? tx('tuning', 'aql.total.autoFactorDefault')
                   : form.aql === 'off'
-                    ? `${formatNumber(aqlAutoTotal(high, true))} µs (default with mac80211’s limits)`
-                    : `${formatNumber(aqlAutoTotal(high, false))} µs, 1.2 times the high limit (default)`}
+                    ? tx('tuning', 'expert.sDefaultWithMac80211sLimits', { value: formatNumber(aqlAutoTotal(high, true)) })
+                    : tx('tuning', 'expert.s12TimesTheHighLimit', { value: formatNumber(aqlAutoTotal(high, false)) })}
               </SelectItem>
               {(form.aql !== 'off' || form.aqlTotal === 'own') && (
-                <SelectItem value="own">{formatNumber(AQL_OWN_TOTAL)} µs (mac80211’s own)</SelectItem>
+                <SelectItem value="own">
+                  <T ns="tuning" k="expert.sMac80211sOwn" values={{ value: formatNumber(AQL_OWN_TOTAL) }} />
+                </SelectItem>
               )}
-              <SelectItem value="custom">Custom</SelectItem>
+              <SelectItem value="custom">{tx('tuning', 'aql.custom')}</SelectItem>
             </SelectContent>
           </Select>
         </Field>
         {form.aqlTotal === 'custom' && (
           <Field
             id="aqlTotalCustom"
-            label="Custom total"
-            hint={`µs, from the high limit${Number.isNaN(high) ? '' : ` (${formatNumber(high)})`} to 50,000.`}
+            label={tx('tuning', 'aql.total.customLabel')}
+            hint={tx('tuning', 'expert.sFromTheHighLimitTo50', { value: Number.isNaN(high) ? '' : ` (${formatNumber(high)})` })}
           >
             <Input
               id="aqlTotalCustom"
@@ -657,24 +566,25 @@ export function AqlCard({
         {status !== undefined &&
           (same || first === undefined ? (
             <NowRow
-              label={radios.length > 1 ? `Queue limit in use now, ${String(radios.length)} radios` : 'Queue limit in use now'}
+              label={
+                radios.length > 1
+                  ? tx('tuning', 'expert.queueLimitInUseNowRadios', { length: String(radios.length) })
+                  : tx('tuning', 'aql.inUseNow')
+              }
             >
-              {first === undefined ? 'no radios' : aqlInUse(first)}
+              {first === undefined ? tx('tuning', 'aql.noRadios') : aqlInUse(first)}
             </NowRow>
           ) : (
             radios.map((r) => (
-              <NowRow key={r.phy} label={`Queue limit in use now, ${r.phy}`}>
+              <NowRow key={r.phy} label={tx('tuning', 'aql.inUseNowRadio', { phy: r.phy })}>
                 {aqlInUse(r)}
               </NowRow>
             ))
           ))}
         <Field
           id="retries"
-          label="Sends per frame"
-          {...explain(
-            'How many times the driver sends a data frame before it gives up on it. Fewer: when the air is busy, a device’s later frames wait less behind one that keeps failing, and TCP resends what was given up. For a crowded neighbourhood; otherwise leave it.',
-            [mf('wifi', 'retries')],
-          )}
+          label={tx('tuning', 'aql.retries.label')}
+          {...explain(tx('tuning', 'aql.retries.text'), [mf('wifi', 'retries')])}
         >
           <Select
             value={form.retries === '' ? 'default' : form.retries}
@@ -688,20 +598,17 @@ export function AqlCard({
             <SelectContent>
               {[...retryChoices, ...(retryChoices.includes(form.retries) ? [] : [form.retries])].map((v) => (
                 <SelectItem key={v === '' ? 'default' : v} value={v === '' ? 'default' : v}>
-                  {v === '' ? `${retriesLabel('')} (default, as stock)` : retriesLabel(v)}
+                  {v === '' ? tx('tuning', 'expert.defaultAsStock', { value: retriesLabel('') }) : retriesLabel(v)}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </Field>
-        {retriesNow !== null && <NowRow label="Sends in use now">{retriesLabel(retriesNow)}</NowRow>}
+        {retriesNow !== null && <NowRow label={tx('tuning', 'aql.retries.inUse')}>{retriesLabel(retriesNow)}</NowRow>}
         <Field
           id="voAggr"
-          label="Voice queue aggregation"
-          {...explain(
-            'Sends traffic marked as voice in groups of frames, as everything else is sent. Without it, a device that has just joined and gets nothing else can stay at the lowest rate, and even a modest flow then takes the air from everyone. Stock OpenWrt leaves it off: turn it off if a device starts dropping out during calls.',
-            [mf('wifi', 'vo_aggr')],
-          )}
+          label={tx('tuning', 'aql.voAggr.label')}
+          {...explain(tx('tuning', 'aql.voAggr.text'), [mf('wifi', 'vo_aggr')])}
         >
           <Select
             value={form.voAggr === '' ? 'on' : form.voAggr}
@@ -721,14 +628,15 @@ export function AqlCard({
             </SelectContent>
           </Select>
         </Field>
-        {voAggrNow !== null && <NowRow label="Voice queue aggregation in use now">{voAggrNow ? 'On' : 'Off'}</NowRow>}
+        {voAggrNow !== null && (
+          <NowRow label={tx('tuning', 'aql.voAggr.inUse')}>
+            {voAggrNow ? tx('tuning', 'gro.udpFwd.on') : tx('tuning', 'now.offload.off')}
+          </NowRow>
+        )}
         <Field
           id="indexedTokens"
-          label="Indexed Wi-Fi TX tokens"
-          {...explain(
-            'Lets the Wi-Fi driver look up transmitted frames directly. Leave this on unless you’re troubleshooting. The driver reads your choice when the router starts. WED uses its own pool while active.',
-            [mf('wifi', 'indexed_tokens')],
-          )}
+          label={tx('tuning', 'dialogs.indexedWiFiTXTokens')}
+          {...explain(tx('tuning', 'expert.letsTheWiFiDriverLookUp'), [mf('wifi', 'indexed_tokens')])}
         >
           <Switch
             id="indexedTokens"
@@ -739,17 +647,19 @@ export function AqlCard({
           />
         </Field>
         {tokens !== null ? (
-          <NowRow label="Indexed tokens in use now">
+          <NowRow label={tx('tuning', 'expert.indexedTokensInUseNow')}>
             {tokens.mode === 'indexed'
-              ? 'On'
+              ? tx('tuning', 'gro.udpFwd.on')
               : tokens.reason === 'WED active'
-                ? 'Off while WED is active'
-                : `Off (IDR${tokens.reason !== null ? `, ${tokens.reason}` : ''})`}
+                ? tx('tuning', 'expert.offWhileWEDIsActive')
+                : tx('tuning', 'expert.offIDR', { value: tokens.reason !== null ? `, ${tokens.reason}` : '' })}
           </NowRow>
         ) : status?.wed?.active === true ? (
-          <NowRow label="Indexed tokens in use now">Off while WED is active</NowRow>
+          <NowRow label={tx('tuning', 'expert.indexedTokensInUseNow')}>{tx('tuning', 'expert.offWhileWEDIsActive')}</NowRow>
         ) : tokensLoaded !== null ? (
-          <NowRow label="Token setting at driver load">{tokensLoaded ? 'On' : 'Off'}</NowRow>
+          <NowRow label={tx('tuning', 'expert.tokenSettingAtDriverLoad')}>
+            {tokensLoaded ? tx('tuning', 'gro.udpFwd.on') : tx('tuning', 'now.offload.off')}
+          </NowRow>
         ) : null}
       </CardContent>
     </Card>
@@ -768,8 +678,8 @@ export function ForwardingCard({
   return (
     <Card>
       <CardHeading
-        title="Packet forwarding"
-        description="These settings apply as soon as you save. Each switch shows your choice above the kernel’s current setting."
+        title={tx('tuning', 'expert.packetForwarding')}
+        description={tx('tuning', 'expert.theseSettingsApplyAsSoonAsYou')}
       />
       <CardContent className="divide-y">
         {forwardingSettings.map(({ id, section, option, label, hint }) => {
@@ -785,7 +695,9 @@ export function ForwardingCard({
                   }}
                 />
               </Field>
-              <NowRow label="In use now">{live === undefined ? '…' : live === null ? 'Unavailable' : switchNow(live)}</NowRow>
+              <NowRow label={tx('tuning', 'inUseNow')}>
+                {live === undefined ? '…' : live === null ? tx('tuning', 'expert.unavailable') : switchNow(live)}
+              </NowRow>
             </div>
           );
         })}

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { type ComponentProps, lazy, type ReactElement, Suspense } from 'react';
 
 // The priority map and rules need no charts. Load them only on a visit to activity.
@@ -10,7 +11,7 @@ export function TimeChart(props: ComponentProps<typeof History>): ReactElement {
     <Suspense
       fallback={
         <div className={props.className} role="status">
-          Loading chart…
+          {tx('priorities', 'priorityCharts.loadingChart')}
         </div>
       }
     >

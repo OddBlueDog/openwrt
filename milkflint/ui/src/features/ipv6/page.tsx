@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The IPv6 page: whether IPv6 works now (wan6, the router's address, the
 // prefixes, live every 10 s) and how it's set, then the mode, how devices
 // get their addresses and, under More settings, the local (ULA) prefix.
@@ -47,70 +48,72 @@ function Ipv6Answer({ saved }: { saved: Ipv6Form | undefined }): ReactElement {
 
   const state =
     ifaces === undefined ? (
-      <span className="text-sm text-muted-foreground">{error === undefined ? 'Reading…' : 'Couldn’t read it'}</span>
+      <span className="text-sm text-muted-foreground">
+        {error === undefined ? tx('ipv6', 'answer.reading') : tx('ipv6', 'answer.readFailed')}
+      </span>
     ) : wan6 === undefined ? (
-      <Badge variant="outline">Not set up</Badge>
+      <Badge variant="outline">{tx('ipv6', 'answer.notSetUp')}</Badge>
     ) : wan6.up ? (
-      <Badge variant="success">Connected</Badge>
+      <Badge variant="success">{tx('ipv6', 'answer.connected')}</Badge>
     ) : off ? (
-      <Badge variant="outline">Off</Badge>
+      <Badge variant="outline">{tx('ipv6', 'mode.off.label')}</Badge>
     ) : (
-      <Badge variant="destructive">Not connected</Badge>
+      <Badge variant="destructive">{tx('ipv6', 'answer.notConnected')}</Badge>
     );
 
   return (
-    <Answer columns={3} label="IPv6 now">
+    <Answer columns={3} label={tx('ipv6', 'answer.label')}>
       <AnswerCell
-        title="IPv6 from your provider"
+        title={tx('ipv6', 'answer.provider.title')}
         value={state}
         {...(wan6?.up !== true && !off && ifaces !== undefined
-          ? { action: <GoLink to={pageLink('internet')}>Internet connection</GoLink> }
+          ? { action: <GoLink to={pageLink('internet')}>{tx('ipv6', 'answer.provider.internet')}</GoLink> }
           : {})}
       >
         {wan6?.up === true ? (
           <span className="flex flex-col gap-0.5">
             <span>
-              Router <Addr value={addr} className="text-xs" />
+              {tx('ipv6', 'page.router')} <Addr value={addr} className="text-xs" />
             </span>
             <span>
               DNS <Addr value={dns.length > 0 ? dns.join(', ') : undefined} className="text-xs" />
             </span>
           </span>
         ) : off || wan6 === undefined ? (
-          'The router doesn’t ask your provider for IPv6. Choose Native or Pass-through below to turn it on.'
+          tx('ipv6', 'answer.provider.off')
         ) : (
-          'No answer from your provider yet. Check that your plan includes IPv6, and that the internet connection is up.'
+          tx('ipv6', 'answer.provider.noAnswer')
         )}
       </AnswerCell>
       <AnswerCell
-        title="Your network’s prefix"
+        title={tx('ipv6', 'answer.prefix.title')}
         value={
           lanPrefix === undefined ? (
-            <Badge variant="outline">None</Badge>
+            <Badge variant="outline">{tx('ipv6', 'answer.prefix.none')}</Badge>
           ) : prefix === undefined ? (
-            <Badge variant="info">Local only</Badge>
+            <Badge variant="info">{tx('ipv6', 'answer.prefix.localOnly')}</Badge>
           ) : (
-            <Badge variant="success">From your provider</Badge>
+            <Badge variant="success">{tx('ipv6', 'answer.prefix.fromProvider')}</Badge>
           )
         }
       >
         {lanPrefix === undefined ? (
           saved?.mode === 'relay' ? (
-            'None of its own: with pass-through, devices take addresses from your provider’s network.'
+            tx('ipv6', 'answer.prefix.relay')
           ) : off ? (
-            'None while IPv6 is off.'
+            tx('ipv6', 'answer.prefix.off')
           ) : (
-            'None yet.'
+            tx('ipv6', 'answer.prefix.noneYet')
           )
         ) : (
           <span className="flex flex-col gap-0.5">
             <Addr value={lanPrefix} className="text-xs" />
             <span>
               {prefix === undefined ? (
-                'Your provider delegated none, so devices have local addresses only.'
+                tx('ipv6', 'answer.prefix.notDelegated')
               ) : (
                 <>
-                  Delegated: <Addr value={prefix} className="text-xs" />
+                  {tx('ipv6', 'page.delegated')} <Addr value={prefix} className="text-xs" />
                 </>
               )}
             </span>
@@ -118,7 +121,7 @@ function Ipv6Answer({ saved }: { saved: Ipv6Form | undefined }): ReactElement {
         )}
       </AnswerCell>
       <AnswerCell
-        title="Your devices"
+        title={tx('ipv6', 'answer.devices.title')}
         value={
           <span className="text-xl font-semibold tracking-tight">
             {saved === undefined ? '—' : saved.mode === 'native' ? addressing[saved.addressing].label : modes[saved.mode].label}
@@ -126,7 +129,7 @@ function Ipv6Answer({ saved }: { saved: Ipv6Form | undefined }): ReactElement {
         }
       >
         {saved === undefined
-          ? 'Reading the settings…'
+          ? tx('ipv6', 'answer.devices.reading')
           : saved.mode === 'native'
             ? addressing[saved.addressing].hint
             : modes[saved.mode].hint}
@@ -152,7 +155,7 @@ function ChoiceWhy({ lead, why }: { lead: string; why: ReactNode }): ReactElemen
           }}
           className="inline-flex cursor-pointer items-center gap-0.5 rounded-sm font-medium link"
         >
-          Why?
+          {tx('ipv6', 'why')}
           <ChevronDownIcon className={cn('size-3 transition-transform duration-fast', open && 'rotate-180')} />
         </button>
       </p>
@@ -166,7 +169,7 @@ function ChoiceWhy({ lead, why }: { lead: string; why: ReactNode }): ReactElemen
 export function Ipv6Page(): ReactElement {
   return (
     <>
-      <PageHeader title="IPv6" description="IPv6 from your provider, and how devices get their addresses." />
+      <PageHeader title="IPv6" description={tx('ipv6', 'page.iPv6FromYourProviderAndHowDevices')} />
       <PageBoundary>
         <Ipv6Body />
       </PageBoundary>
@@ -184,10 +187,13 @@ function Ipv6Body(): ReactElement {
   });
   const { form } = settings;
   const values = useFormValues(form);
-  const modeWhy = explain(
-    'Native asks your provider for a prefix (DHCPv6-PD) and runs the router’s own IPv6 server for your devices. Pass-through relays your provider’s router adverts, DHCPv6 and neighbour discovery between the WAN and your network instead.',
-    ['network.wan6.disabled', 'dhcp.lan.ra', 'dhcp.lan.dhcpv6', 'dhcp.lan.ndp', 'dhcp.wan6'],
-  );
+  const modeWhy = explain(tx('ipv6', 'mode.why'), [
+    'network.wan6.disabled',
+    'dhcp.lan.ra',
+    'dhcp.lan.dhcpv6',
+    'dhcp.lan.ndp',
+    'dhcp.wan6',
+  ]);
 
   return (
     <>
@@ -195,16 +201,13 @@ function Ipv6Body(): ReactElement {
         <ApplyStatus state={state} />
         <Ipv6Answer saved={data.form} />
         <Card>
-          <CardHeading
-            title="IPv6 settings"
-            description="What the router asks your provider for, and what it passes on to your devices."
-          />
+          <CardHeading title={tx('ipv6', 'settings.title')} description={tx('ipv6', 'settings.description')} />
           <CardContent className="flex flex-col">
             <div className="flex flex-col gap-3 pb-5">
               <form.Field name="mode">
                 {(field) => (
                   <ChoiceCards
-                    label="IPv6 mode"
+                    label={tx('ipv6', 'mode.label')}
                     columns={3}
                     value={field.state.value}
                     options={(Object.keys(modes) as Mode[]).map((m) => ({
@@ -218,7 +221,7 @@ function Ipv6Body(): ReactElement {
                   />
                 )}
               </form.Field>
-              <ChoiceWhy lead="What each mode sets up." why={modeWhy.why} />
+              <ChoiceWhy lead={tx('ipv6', 'mode.lead')} why={modeWhy.why} />
             </div>
             {values.mode === 'native' && (
               <div className="divide-y border-t">
@@ -227,9 +230,9 @@ function Ipv6Body(): ReactElement {
                     <SelectField
                       field={field}
                       id="v6-addr"
-                      label="Device addresses"
+                      label={tx('ipv6', 'addressing.label')}
                       {...explain(
-                        `${addressing[values.addressing].hint} SLAAC: devices make addresses from the router’s adverts; DHCPv6: they ask the router for one.`,
+                        tx('ipv6', 'page.sLAACDevicesMakeAddressesFromTheRouters', { value: addressing[values.addressing].hint }),
                         ['dhcp.lan.ra_slaac', 'dhcp.lan.dhcpv6', 'dhcp.lan.ra_flags'],
                       )}
                       options={(['slaac', 'both', 'dhcpv6'] as const).map((k) => ({ value: k, label: addressing[k].label }))}
@@ -239,17 +242,16 @@ function Ipv6Body(): ReactElement {
               </div>
             )}
             {values.mode !== 'off' && (
-              <MoreSettings summary={values.ula === '' ? 'Local prefix: none' : `Local prefix ${values.ula}`}>
+              <MoreSettings
+                summary={values.ula === '' ? tx('ipv6', 'ula.summary.none') : tx('ipv6', 'page.localPrefix', { ula: values.ula })}
+              >
                 <form.Field name="ula">
                   {(field) => (
                     <TextField
                       field={field}
                       id="v6-ula"
-                      label="Local prefix (ULA)"
-                      {...explain(
-                        "Private IPv6 addresses that keep working if your provider's prefix changes. They work only inside your network.",
-                        ['network.globals.ula_prefix'],
-                      )}
+                      label={tx('ipv6', 'ula.label')}
+                      {...explain(tx('ipv6', 'ula.hint'), ['network.globals.ula_prefix'])}
                       className="font-mono"
                       trim
                     />

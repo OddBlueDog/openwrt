@@ -54,7 +54,7 @@ const catalog: Catalog = { lists: [], own: [] };
 
 function Sheet(): ReactElement {
   const { form } = useSettingsForm({ schema: formSchema(catalog), saved: toForm([], catalog), onSave: () => undefined });
-  return <Lists form={form} catalog={catalog} status={undefined} />;
+  return <Lists form={form} catalog={catalog} status={undefined} theirs={new Map()} />;
 }
 
 test('a list of your own too long to send: said under its text, and not tried', async () => {

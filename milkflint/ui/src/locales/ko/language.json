@@ -1,0 +1,18 @@
+{
+  "choose.title": "이 공유기의 언어",
+  "choose.description": "이 페이지를 여는 모든 기기에 여기서 고른 언어가 표시됩니다. ‘자동’은 각 기기의 브라우저 언어가 아래에 있으면 그 언어로 표시합니다.",
+  "choose.label": "언어",
+  "auto.label": "자동",
+  "auto.hint": "각 기기의 브라우저 언어입니다. 이 기기에서는 {name}입니다.",
+  "partial": "{share, number, percent} 번역됨. 나머지는 영어로 표시됩니다.",
+  "luci.title": "LuCI",
+  "luci.description": "LuCI의 고급 설정도 LuCI에 이 언어가 있으면 이 언어를 따릅니다. LuCI의 언어는 패키지 관리자로 추가하는 언어 팩으로 제공됩니다.",
+  "luci.following": "LuCI 표시 언어는 {name}입니다.",
+  "luci.auto": "LuCI는 설치된 언어 팩 중에서 각 브라우저의 언어로 표시합니다: {list}.",
+  "luci.autoNone": "LuCI에 언어 팩이 없어 영어로 표시됩니다.",
+  "luci.missing": "LuCI에 {name} 언어 팩이 없어 영어로 표시됩니다. 추가하려면 공유기에서 <code>apk update && apk add luci-i18n-base-{pack}</code>를 실행한 뒤 여기에서 {name} 언어를 다시 선택하세요.",
+  "luci.none": "LuCI에는 {name} 번역이 없어 영어로 표시됩니다.",
+  "about.title": "번역 정보",
+  "about.body": "원래 인터페이스는 영어로 작성했습니다. 다른 언어로 옮길 때 AI와 기계 번역을 활용했습니다. 잘못된 표현을 발견하면 알려 주세요. 아직 번역하지 않은 부분은 영어로 표시됩니다.",
+  "error.notSaved": "공유기가 언어를 저장하지 못했습니다({error})."
+}

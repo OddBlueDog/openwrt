@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the worker's status and the queues' figures say together.
 import type { Direction } from '../sqm/cake';
 import { priorityConflict } from '../sqm/managed';
@@ -50,9 +51,14 @@ export function priorityIssue(
   queues: { lines: Lines; settling: Settling | undefined },
   status: PriorityStatus | undefined,
 ): Issue | undefined {
-  if (changed) return { action: 'refresh', evidence: 'Priority rules were reloaded. Outgoing matches are paused.' };
+  if (changed)
+    return { action: 'refresh', evidence: tx('priorities', 'priorityDiagnostics.priorityRulesWereReloadedOutgoingMatchesAre') };
   // the kernel's own switches, which only Smart Queue's queues go by
   if (!restoredByWorker(status?.restored) && (status?.dscp_learn === false || status?.dscp_restore === false))
-    return { side: 'Download', action: 'settings', evidence: 'Reply priority restoration is disabled in the kernel.' };
+    return {
+      side: 'Download',
+      action: 'settings',
+      evidence: tx('priorities', 'priorityDiagnostics.replyPriorityRestorationIsDisabledInThe'),
+    };
   return queues.settling?.confirmed.find((i) => i.side !== undefined) ?? delayIssue(queues.lines);
 }

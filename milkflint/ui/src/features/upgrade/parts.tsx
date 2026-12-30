@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Small parts the Upgrade page's steps share.
 import {
   CheckIcon,
@@ -12,7 +13,7 @@ import type { ReactElement, ReactNode, Ref } from 'react';
 import { Note } from '@/components/note';
 import { CardTitle } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
-import { type Problem, problemText, type Step, STEPS } from './model';
+import { type Problem, problemText, type Step, stepNames } from './model';
 
 /** One screen of the way through. */
 export interface Screen {
@@ -26,8 +27,8 @@ export interface Screen {
 /** The four steps: a bar each that fills as it's done, the current one in ink. */
 export function Steps({ at }: { at: Step }): ReactElement {
   return (
-    <ol aria-label="Upgrade steps" className="grid grid-cols-4 gap-2 border-b px-5 pb-4 sm:gap-3">
-      {STEPS.map((name, i) => {
+    <ol aria-label={tx('upgrade', 'parts.upgradeSteps')} className="grid grid-cols-4 gap-2 border-b px-5 pb-4 sm:gap-3">
+      {stepNames().map((name, i) => {
         const done = i < at;
         const current = i === at;
         return (
@@ -49,7 +50,7 @@ export function Steps({ at }: { at: Step }): ReactElement {
               {/* on a phone the four words need the room: the filled bar says it */}
               {done && <CheckIcon className="size-3.5 shrink-0 max-sm:hidden" aria-hidden />}
               <span className="truncate">{name}</span>
-              {done && <span className="sr-only">(done)</span>}
+              {done && <span className="sr-only">{tx('upgrade', 'parts.done')}</span>}
             </span>
           </li>
         );
@@ -136,7 +137,20 @@ export function Fold({ label, onOpen, children }: { label: string; onOpen?: () =
 
 export type Progressing = 'waiting' | 'working' | 'done' | 'failed';
 
-const stateWords: Record<Progressing, string> = { waiting: 'Waiting', working: 'Working', done: 'Done', failed: 'Failed' };
+const stateWords: Record<Progressing, string> = {
+  get waiting(): string {
+    return tx('upgrade', 'parts.waiting');
+  },
+  get working(): string {
+    return tx('upgrade', 'parts.working');
+  },
+  get done(): string {
+    return tx('upgrade', 'parts.done2');
+  },
+  get failed(): string {
+    return tx('upgrade', 'parts.failed');
+  },
+};
 
 /** How far one package has got, as an icon in its place and a word for screen readers. */
 export function StateIcon({ state, words }: { state: Progressing; words?: Partial<Record<Progressing, string>> }): ReactElement {
@@ -164,7 +178,7 @@ export function StateIcon({ state, words }: { state: Progressing; words?: Partia
 export function Said({ children }: { children: string | null | undefined }): ReactElement | null {
   if (children === null || children === undefined || children === '') return null;
   return (
-    <Fold label="What the router said">
+    <Fold label={tx('upgrade', 'parts.whatTheRouterSaid')}>
       <pre className="max-h-40 overflow-auto rounded-md bg-muted p-3 font-mono text-xs whitespace-pre-wrap text-foreground">
         {children}
       </pre>

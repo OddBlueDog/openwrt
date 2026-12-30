@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
+import { T } from '@/i18n/react';
 // How the last upgrade went: whether the router restarted into it, and how
 // the packages brought along are getting on. It stays until the user has
 // seen it (Done); what an upgrade couldn't bring is still on System > Packages.
@@ -59,13 +62,13 @@ function Brought({ last, installing, retry }: { last: LastUpgrade; installing: b
   const still = retrying || retry.error !== null ? [] : missing.filter((name) => retry.failed.includes(name));
   const title = !last.finished
     ? installing
-      ? `Installing your packages: ${String(installed)} of ${String(total)} done`
-      : 'Your packages are waiting to be installed'
+      ? tx('upgrade', 'result.installingYourPackagesOfDone', { installed: String(installed), total: String(total) })
+      : tx('upgrade', 'result.yourPackagesAreWaitingToBeInstalled')
     : left === 0
-      ? `${count(total, 'package')} ${total === 1 ? 'is' : 'are'} back`
+      ? tx('upgrade', 'result.restored', { count: total })
       : total === 0
-        ? `${count(left, 'package')} couldn’t come along`
-        : `${String(installed)} of ${count(installed + left, 'package')} ${installed + left === 1 ? 'is' : 'are'} back`;
+        ? tx('upgrade', 'result.couldntComeAlong', { value: count(left, 'package') })
+        : tx('upgrade', 'result.installedPackages', { installed, count: installed + left });
   return (
     <div className="flex flex-col gap-4">
       <div role="status">
@@ -83,21 +86,29 @@ function Brought({ last, installing, retry }: { last: LastUpgrade; installing: b
           title={title}
         >
           {!last.finished
-            ? 'The router works as normal meanwhile, and doesn’t need the internet for this. You can leave this page.'
+            ? tx('upgrade', 'result.theRouterWorksAsNormalMeanwhileAnd')
             : left > 0
-              ? 'Trying again downloads them from the internet.'
+              ? tx('upgrade', 'result.tryingAgainDownloadsThemFromTheInternet')
               : undefined}
         </Note>
       </div>
       {!last.finished && (
-        <Progress value={total === 0 ? 0 : ((installed + failed.length) / total) * 100} aria-label="Packages installed" />
+        <Progress
+          value={total === 0 ? 0 : ((installed + failed.length) / total) * 100}
+          aria-label={tx('upgrade', 'result.packagesInstalled')}
+        />
       )}
       <ul className="flex flex-col divide-y border-t text-sm">
         {rowsOf(last, retry.current).map((r) => (
           <li key={r.name} className="flex items-start gap-2.5 py-2.5">
             <StateIcon
               state={r.state}
-              words={{ waiting: 'Waiting', working: 'Installing', done: 'Installed', failed: 'Not installed' }}
+              words={{
+                waiting: tx('upgrade', 'parts.waiting'),
+                working: tx('upgrade', 'result.installing'),
+                done: tx('upgrade', 'result.installed'),
+                failed: tx('upgrade', 'result.notInstalled'),
+              }}
             />
             <span className="flex min-w-0 flex-col gap-0.5">
               <span className="font-medium break-all">{r.name}</span>
@@ -113,17 +124,23 @@ function Brought({ last, installing, retry }: { last: LastUpgrade; installing: b
       )}
       {still.length > 0 && (
         <p role="alert" className="text-sm text-destructive">
-          That didn’t work either: {listText(still)} still {still.length === 1 ? 'isn’t' : 'aren’t'} installed. The reason is
-          under {still.length === 1 ? 'its name' : 'each name'}.
+          <T
+            ns="upgrade"
+            k="result.thatDidntWorkEitherStillInstalledThe"
+            values={{
+              names: listText(still),
+              count: still.length,
+            }}
+          />
         </p>
       )}
       {last.finished && (
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-end">
           {left > 0 && (
             <p className="text-sm text-muted-foreground sm:mr-auto">
-              They stay on{' '}
+              {tx('upgrade', 'result.theyStayOn')}{' '}
               <Link {...pageLink('packages')} className="font-medium link">
-                System → Packages
+                {tx('upgrade', 'result.systemPackages')}
               </Link>
               .
             </p>
@@ -135,7 +152,7 @@ function Brought({ last, installing, retry }: { last: LastUpgrade; installing: b
               dismiss.mutate();
             }}
           >
-            Done
+            {tx('upgrade', 'parts.done2')}
           </Button>
           {left > 0 && (
             <Button
@@ -146,7 +163,11 @@ function Brought({ last, installing, retry }: { last: LastUpgrade; installing: b
               }}
             >
               {retrying ? <LoaderCircleIcon className="animate-spin" /> : <RefreshCwIcon />}
-              {retrying ? 'Installing…' : left === 1 ? 'Try it again' : 'Try them again'}
+              {retrying
+                ? tx('upgrade', 'result.installing2')
+                : left === 1
+                  ? tx('upgrade', 'result.tryItAgain')
+                  : tx('upgrade', 'result.tryThemAgain')}
             </Button>
           )}
         </div>
@@ -174,17 +195,19 @@ export function LastUpgradeCard({
     <Card>
       <CardContent className="flex flex-col gap-4">
         {outcome?.restarted === false ? (
-          <Note tone="warning" icon={<TriangleAlertIcon />} title="The router didn’t restart">
-            So the new firmware wasn’t installed, and nothing was changed. Try again; the{' '}
+          <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'outcome.notRestarted.title')}>
+            {tx('upgrade', 'result.soTheNewFirmwareWasntInstalledAnd')}{' '}
             <Link {...pageLink('logs')} className="font-medium link">
-              system log
-            </Link>{' '}
-            may say what stopped it.
+              {tx('upgrade', 'result.systemLog')}
+            </Link>
+            {carryOn(tx('upgrade', 'result.maySayWhatStoppedIt'))}
           </Note>
         ) : (
-          <Note tone="success" icon={<CheckCircle2Icon />} title="Upgrade finished">
-            {outcome === undefined ? 'The router runs' : `The router restarted ${formatDuration(outcome.uptime)} ago and runs`}{' '}
-            {running ?? 'the new firmware'}.
+          <Note tone="success" icon={<CheckCircle2Icon />} title={tx('upgrade', 'outcome.finished.title')}>
+            {outcome === undefined
+              ? tx('upgrade', 'result.theRouterRuns')
+              : tx('upgrade', 'result.theRouterRestartedAgoAndRuns', { value: formatDuration(outcome.uptime) })}{' '}
+            {running ?? tx('upgrade', 'result.theNewFirmware')}.
           </Note>
         )}
         {last !== undefined && retry !== undefined && <Brought last={last} installing={installing} retry={retry} />}

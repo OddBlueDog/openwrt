@@ -8,6 +8,7 @@
 // This browser keeps a copy of the router's choice and the custom themes' CSS
 // so index.html can paint the right theme before the router has answered.
 import { useSyncExternalStore } from 'react';
+import { tx } from '@/i18n/core';
 import { getThemeSettings, setThemeSettings } from '@/lib/api/themes';
 import type { Theme } from '@/theme/contract';
 import { themeCss } from '@/theme/css';
@@ -181,7 +182,7 @@ export async function addCustomTheme(draft: ThemeDraft): Promise<CustomTheme> {
     added = placed.value;
     return { ...s, custom: [...s.custom, placed.value] };
   });
-  if (added === undefined) throw new Error('The router didn’t save the theme.');
+  if (added === undefined) throw new Error(tx('themes', 'files.notSaved'));
   return added;
 }
 

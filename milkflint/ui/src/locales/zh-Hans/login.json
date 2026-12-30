@@ -1,0 +1,17 @@
+{
+  "tagline": "满载依然流畅。",
+  "title": "登录",
+  "expired": "会话已结束，请重新登录以继续。",
+  "loggedOut": "已退出登录。",
+  "password": "管理员密码",
+  "passwordHint": "路由器的 root 密码，与 LuCI 要求的密码相同。",
+  "error.service": "路由器的登录服务没有响应。请重启路由器后重试。",
+  "error.wrongPassword": "密码错误。",
+  "error.unreachable": "路由器没有响应，请检查连接。",
+  "submit": "登录",
+  "new.title": "全新或刚重置？",
+  "new.body": "路由器还没有密码：密码框留空即可登录。设置密码之前，任何用网线连接路由器的人都能这样登录，所以请先在“安全”下的“路由器访问”中设置密码。",
+  "joinBench": "加入测试台",
+  "luci": "高级（LuCI）",
+  "login.thisIsTheDemoAnyPasswordWorks": "这是演示版，输入任意密码即可登录。"
+}

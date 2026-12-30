@@ -1,11 +1,9 @@
 import { KeyRoundIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 
 export const feature = {
   id: 'admin-password',
-  title: 'Router access',
-  description: 'The admin password, HTTPS and its certificate, SSH and its keys, and the package manager’s keys.',
   icon: KeyRoundIcon,
   group: 'security',
   order: 60,
@@ -13,4 +11,4 @@ export const feature = {
     () => import('./page'),
     (m) => m.RouterAccessPage,
   ),
-} satisfies Feature;
+} satisfies FeatureDef;

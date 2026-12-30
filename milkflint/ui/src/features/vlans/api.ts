@@ -1,7 +1,7 @@
+import { tx } from '@/i18n/core';
 // What Subnets & VLANs reads: OpenWrt's own config (UCI) for the LAN's
 // bridge, its VLANs and each network's parts, MilkFlint's for their labels,
-// the board's port list, and netifd's live view of the ports (link, speed,
-// and the VLANs the bridge really has now).
+// the board's port list, and netifd's live view of the ports (link and speed).
 import {
   ifaceAddress,
   getBuiltinPorts,
@@ -12,16 +12,19 @@ import {
   type NetworkDevice,
   type NetworkInterface,
 } from '@/lib/api/network';
-import { bool, getConfig, list, type Section, str } from '@/lib/api/uci';
+import { getOpenvpnConfig } from '@/lib/api/openvpn';
+import { bool, emptyIfMissing, getConfig, list, missingConfig, type Section, str } from '@/lib/api/uci';
+import { networkZone } from '@/lib/api/zones';
 import { isPrivateIpv4 } from '@/lib/schemas';
 import { localPool } from '../clients/reservations';
 import { interceptOn } from '../dns/intercept';
 import { EXTRA_IDS, type ExtraId, extraBridge, extraLabels, extraZones, isExtraIface, isExtraNetwork } from '../networks';
 import { GUEST_IDS, isGuestNetwork } from '../wifi-guest/guest';
 import type { Radio } from '../wifi-guest/model';
-import { readL2 } from './bridge';
-import { isVnet, VNET_IDS, VNET_META_TYPE, type VnetId } from './ids';
-import { freeVid, type LuciSubnet, MAIN_RANGE, type VlanData, vlanFor } from './model';
+import { readL2, vlanDevice } from './bridge';
+import { readDiscovery } from './discovery';
+import { isVnet, VNET_IDS, type VnetId } from './ids';
+import { freeVid, type LuciSubnet, mainRangeText, type VlanData, vlanFor } from './model';
 import { freeAddress, kinds, poolRange, readVnet, type VnetContext, withAddress } from './vnet';
 
 /** The radios a network can broadcast on: as on Guest Wi-Fi, one that's off with no access point isn't offered. */
@@ -67,33 +70,32 @@ export interface VlanSources {
   builtin: { role: string; device: string }[];
   /** SQM's config, for speed limits; undefined when SQM isn't installed */
   sqm?: Section[] | undefined;
+  /** OpenVPN's config, to keep ovpn_in's pushed routes in sync when a subnet moves or is removed */
+  openvpn?: Section[] | undefined;
 }
 
 export async function loadVlans(): Promise<VlanData> {
-  const [network, wireless, dhcp, firewall, milkflint, interfaces, builtin, sqm] = await Promise.all([
+  const [network, wireless, dhcp, firewall, milkflint, interfaces, builtin, sqm, openvpn] = await Promise.all([
     getConfig('network'),
     getConfig('wireless'),
     getConfig('dhcp'),
     getConfig('firewall'),
-    getConfig('milkflint').catch((): Section[] => []),
+    getConfig('milkflint').catch(emptyIfMissing),
     getInterfaces().catch((): NetworkInterface[] => []),
     getBuiltinPorts().catch(() => []),
-    getConfig('sqm').catch(() => undefined),
+    getConfig('sqm').catch(missingConfig),
+    getOpenvpnConfig(),
   ]);
-  return vlanDataOf({ network, wireless, dhcp, firewall, milkflint, interfaces, builtin, sqm });
+  return vlanDataOf({ network, wireless, dhcp, firewall, milkflint, interfaces, builtin, sqm, openvpn });
 }
 
 /** The page's data from what it fetched: plain, so the tests build it from fixtures. */
 export function vlanDataOf(src: VlanSources): VlanData {
-  const { network, wireless, dhcp, firewall, milkflint, interfaces, builtin, sqm } = src;
+  const { network, wireless, dhcp, firewall, milkflint, interfaces, builtin, sqm, openvpn } = src;
   const radios = radiosOf(wireless);
   const isAp = (s: Section): boolean => s['.type'] === 'wifi-iface' && (str(s, 'mode') ?? 'ap') === 'ap';
   const mainAps = wireless.filter((s) => isAp(s) && !isExtraIface(s) && list(s, 'network').includes('lan'));
-  const zoneOf = (net: string): string | undefined =>
-    str(
-      firewall.find((s) => s['.type'] === 'zone' && list(s, 'network').includes(net)),
-      'name',
-    );
+  const zoneOf = (net: string) => networkZone(firewall, net);
   const ctx: VnetContext = {
     radios,
     wanZone: zoneOf('wan') ?? 'wan',
@@ -115,18 +117,29 @@ export function vlanDataOf(src: VlanSources): VlanData {
   const extraDevices: Partial<Record<ExtraId, string>> = {};
   for (const id of EXTRA_IDS) extraDevices[id] = extraBridge(id);
   // Board labels do not change when a spare socket becomes a WAN.
+  // Follow 802.1q/802.1ad device sections as well as dotted names (lan3.35)
+  // so custom-named VLAN devices on a LAN port are still excluded from VLAN switch ports.
+  const vlanParents = new Map(
+    network
+      .filter((s) => s['.type'] === 'device' && ['8021q', '8021ad'].includes(str(s, 'type') ?? ''))
+      .flatMap((s) => {
+        const name = str(s, 'name');
+        const parent = str(s, 'ifname');
+        return name !== undefined && parent !== undefined ? [[name, parent.split('.')[0] ?? parent] as const] : [];
+      }),
+  );
   const uplinks = new Set(
     network
       .filter((s) => s['.type'] === 'interface' && zoneOf(s['.name']) === ctx.wanZone)
-      .flatMap((s) => list(s, 'device').map((d) => d.split('.')[0])),
+      .flatMap((s) => list(s, 'device').map((d) => vlanParents.get(d) ?? d.split('.')[0])),
   );
   const l2 = readL2(
     network,
     milkflint,
-    builtin.filter((p) => !uplinks.has(p.device)),
+    builtin.filter((p) => p.role === 'wan' || !uplinks.has(p.device)),
     extraDevices,
   );
-  const configs = { network, dhcp, firewall, wireless, milkflint, sqm };
+  const configs = { network, dhcp, firewall, wireless, milkflint, sqm, ...(openvpn === undefined ? {} : { openvpn }) };
   // every subnet, the guest networks first
   const nets = EXTRA_IDS.flatMap((id) => {
     const n = readVnet(id, configs, ctx);
@@ -166,7 +179,7 @@ export function vlanDataOf(src: VlanSources): VlanData {
   const used: VlanData['used'] = [];
   const lanAddr = addressOf(ifaceOf('lan'));
   const lanIp = lanAddr === undefined ? undefined : ipToInt(lanAddr.ip);
-  if (lanIp !== undefined && lanAddr !== undefined) used.push({ ip: lanIp, prefix: lanAddr.prefix, name: MAIN_RANGE });
+  if (lanIp !== undefined && lanAddr !== undefined) used.push({ ip: lanIp, prefix: lanAddr.prefix, name: mainRangeText() });
   used.push(...liveRanges(interfaces, (name) => name === 'lan' || name === 'loopback' || isExtraNetwork(name)));
 
   const countries = wireless.filter((s) => s['.type'] === 'wifi-device').map((s) => str(s, 'country') ?? '');
@@ -191,9 +204,27 @@ export function vlanDataOf(src: VlanSources): VlanData {
     n.form = withAddress(n.form, { ipaddr: freeAddress(kinds[n.form.kind].vid, others) });
   }
 
-  const named = new Set([...network, ...dhcp, ...firewall].map((s) => s['.name']));
-  const metas = new Set(milkflint.filter((s) => s['.type'] === VNET_META_TYPE).map((s) => s['.name']));
-  const freeIds = VNET_IDS.filter((id: VnetId) => !metas.has(id) && !named.has(id) && !named.has(`${id}_dev`));
+  // A power cut can leave just our DHCP pool. Reuse that exact pool on
+  // retry. A differently named LuCI pool, zone or bridge still owns its
+  // interface name, even if its section has an anonymous name.
+  const named = new Set([...network, ...firewall, ...milkflint].map((s) => s['.name']));
+  for (const s of firewall) {
+    if (s['.type'] === 'zone') for (const net of list(s, 'network')) named.add(net);
+  }
+  for (const s of dhcp) {
+    const name = s['.name'];
+    const iface = s['.type'] === 'dhcp' ? str(s, 'interface') : undefined;
+    if (isVnet(name) && iface === name && str(s, 'mf_subnet') === name) continue;
+    named.add(name);
+    if (iface !== undefined) named.add(iface);
+  }
+  const freeIds = VNET_IDS.filter(
+    (id) =>
+      !named.has(id) &&
+      !named.has(`${id}_dev`) &&
+      !ctx.zones.includes(id) &&
+      !network.some((s) => s['.type'] === 'device' && str(s, 'name') === extraBridge(id)),
+  );
   const freeGuestIds = GUEST_IDS.filter((id) => !nets.some((n) => n.id === id));
 
   return {
@@ -208,6 +239,7 @@ export function vlanDataOf(src: VlanSources): VlanData {
     luci,
     elsewhere: portsElsewhere(network, l2, luci, labels),
     ctx,
+    discovery: readDiscovery(milkflint),
     noCountry: countries.length > 0 && countries.every((c) => c === '' || c === '00'),
     used,
     freeIds,
@@ -234,11 +266,7 @@ export function luciSubnets(
 ): LuciSubnet[] {
   const lan = network.find((s) => s['.type'] === 'interface' && s['.name'] === 'lan');
   const lanDevice = str(lan, 'device');
-  const zoneOf = (net: string): string | undefined =>
-    str(
-      firewall.find((s) => s['.type'] === 'zone' && list(s, 'network').includes(net)),
-      'name',
-    );
+  const zoneOf = (net: string) => networkZone(firewall, net);
   return network.flatMap((s): LuciSubnet[] => {
     const name = s['.name'];
     if (s['.type'] !== 'interface' || ['lan', 'wan', 'wan6', 'loopback'].includes(name) || isExtraNetwork(name)) return [];
@@ -250,9 +278,12 @@ export function luciSubnets(
     const a = addressOf(s);
     const ip = a === undefined ? undefined : ipToInt(a.ip);
     if (a === undefined || ip === undefined || !isPrivateIpv4(ip)) return [];
-    const vlan = l2.vlans.find((v) => v.owner.kind === 'iface' && v.owner.name === name);
-    // its own bridge's ports, when it isn't on one of the LAN bridge's VLANs; or the one port it's on
+    // its own bridge's ports (the LAN bridge's VLAN device among them is that VLAN), or the one port it's on
     const bridge = network.find((d) => d['.type'] === 'device' && str(d, 'name') === device && str(d, 'type') === 'bridge');
+    const vidOf = (dev: string): string | undefined =>
+      l2.bridge === undefined ? undefined : vlanDevice(dev, l2.bridge.name, network);
+    const vid = [device, ...list(bridge, 'ports')].map(vidOf).find((x) => x !== undefined);
+    const vlan = vid === undefined ? undefined : l2.vlans.find((v) => v.vid === vid && v.owner.kind === 'iface');
     const bare = vlan === undefined && bridge === undefined && !device.includes('.') ? [device] : [];
     return [
       {
@@ -266,7 +297,7 @@ export function luciSubnets(
         ssids: ssidsOf(name),
         device,
         vlanKey: vlan?.key,
-        ports: vlan === undefined ? [...list(bridge, 'ports'), ...bare] : [],
+        ports: [...list(bridge, 'ports').filter((p) => vidOf(p) === undefined), ...bare],
       },
     ];
   });
@@ -292,7 +323,8 @@ export function portsElsewhere(
   // any other bridge set up in LuCI with no subnet of its own
   for (const s of network) {
     if (s['.type'] !== 'device' || str(s, 'type') !== 'bridge' || str(s, 'name') === l2.bridge?.name) continue;
-    for (const p of list(s, 'ports')) if (ours.has(p) && !bridged.has(p)) out[p] ??= `${str(s, 'name') ?? 'a bridge'} (LuCI)`;
+    for (const p of list(s, 'ports'))
+      if (ours.has(p) && !bridged.has(p)) out[p] ??= `${str(s, 'name') ?? tx('vlans', 'api.aBridge')} (LuCI)`;
   }
   return out;
 }

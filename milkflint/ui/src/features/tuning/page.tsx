@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Performance tuning: how the router handles heavy traffic. It opens on what
 // is in effect now and which settings differ from MilkFlint's defaults, then
 // the essentials (packet steering, flow offloading), the expert options
@@ -48,9 +49,8 @@ import { InEffectNow } from './now';
 import { tuningQueries } from './queries';
 import { WedNotice } from './wed-notice';
 
-const TITLE = 'Performance tuning';
-const DESCRIPTION =
-  'How the router handles heavy traffic. Most changes apply immediately. Hardware offloading (WED) and Wi-Fi TX token settings take effect when the router restarts.';
+const titleText = (): string => tx('tuning', 'header.title');
+const descriptionText = (): string => tx('tuning', 'page.howTheRouterHandlesHeavyTrafficMost');
 
 /** The diagnostics' switches this page edits, of the Logs page's settings. */
 const diagnosticsSchema = z.object({ counters: z.boolean(), snapshot: z.boolean(), kfence: z.boolean() });
@@ -95,7 +95,7 @@ export function TuningPage(): ReactElement {
   if (data !== undefined) return <TuningSettings data={data} />;
   return (
     <>
-      <PageHeader title={TITLE} description={DESCRIPTION} />
+      <PageHeader title={titleText()} description={descriptionText()} />
       <div className="flex flex-col gap-8">
         {error === null ? (
           <FormSkeleton />
@@ -210,22 +210,16 @@ function TuningSettings({ data }: { data: TuningData }): ReactElement {
 
   return (
     <>
-      <PageHeader title={TITLE} description={DESCRIPTION} />
+      <PageHeader title={titleText()} description={descriptionText()} />
       <div className="flex flex-col gap-8">
         <ApplyStatus state={state} />
         {restarting && (
           <Alert variant="info" role="status">
             <LoaderCircleIcon className="animate-spin" />
-            <AlertTitle>Restarting the router…</AlertTitle>
+            <AlertTitle>{tx('tuning', 'page.restarting')}</AlertTitle>
           </Alert>
         )}
-        {data.form.wed && (
-          <WedNotice title="Hardware offloading (WED) is on">
-            Smart Queue and the guest speed limits were turned off for it, and connections the hardware forwards pass by the Wi-Fi
-            queue limits, airtime fairness, packet steering and GRO settings below. Turning it off under Flow offloading puts
-            everything back.
-          </WedNotice>
-        )}
+        {data.form.wed && <WedNotice title={tx('tuning', 'page.wed.title')}>{tx('tuning', 'page.wed.body')}</WedNotice>}
         <>
           <InEffectNow
             data={data}
@@ -239,7 +233,7 @@ function TuningSettings({ data }: { data: TuningData }): ReactElement {
             }}
           />
 
-          <Section title="Essentials" description="The two settings that decide most of how traffic moves through the router.">
+          <Section title={tx('tuning', 'page.essentials.title')} description={tx('tuning', 'page.essentials.description')}>
             <div className="grid items-start gap-4 xl:grid-cols-2">
               <SteeringCard form={values} data={data} live={live.data} set={set} />
               <OffloadCard
@@ -255,15 +249,14 @@ function TuningSettings({ data }: { data: TuningData }): ReactElement {
           </Section>
 
           <Section
-            title="Expert options"
+            title={tx('tuning', 'page.expert.title')}
             description={
               <>
-                Threads and interrupts, receive grouping, ECN, Wi-Fi queues and packet forwarding. Each one’s Why? names the
-                option it writes.{' '}
+                {tx('tuning', 'page.threadsAndInterruptsReceiveGroupingECNWi')}{' '}
                 <span className="text-foreground">
                   {expertChanged.length === 0
-                    ? 'All at their defaults.'
-                    : `Changed: ${expertChanged.map((c) => c.label).join(', ')}.`}
+                    ? tx('tuning', 'page.expert.allDefault')
+                    : tx('tuning', 'page.changed', { value: expertChanged.map((c) => c.label).join(', ') })}
                 </span>
               </>
             }
@@ -277,7 +270,7 @@ function TuningSettings({ data }: { data: TuningData }): ReactElement {
                   setExpertOpen(!expertShown);
                 }}
               >
-                {expertShown ? 'Hide' : 'Show'} expert options
+                {expertShown ? tx('tuning', 'page.hide') : tx('tuning', 'page.show')} {tx('tuning', 'page.expertOptions')}
                 <ChevronDownIcon className={cn('transition-transform duration-fast', expertShown && 'rotate-180')} aria-hidden />
               </Button>
             }
@@ -312,7 +305,7 @@ function TuningSettings({ data }: { data: TuningData }): ReactElement {
             logs !== undefined && <DiagnosticsCard form={{ ...logs, ...diag }} set={setDiag} />
           )}
 
-          <Section title="Live" description="What the settings lead to, read every 2 s.">
+          <Section title={tx('tuning', 'page.live.title')} description={tx('tuning', 'page.live.description')}>
             <WorkCard live={live} />
             <WaitsCard status={status.data} live={live.data} />
           </Section>

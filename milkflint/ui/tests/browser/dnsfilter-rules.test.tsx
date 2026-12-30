@@ -36,11 +36,34 @@ vi.mock('@/features/dnsfilter/api', async (importOriginal) => {
       if (!allowed(name)) router.text = `${router.text}${router.text.endsWith('\n') ? '' : '\n'}@@||${name}^\n`;
       return Promise.resolve();
     },
-    checkName: (name: string, type: string): Promise<Api.Checked> =>
+    loadSettings: () =>
+      Promise.resolve({
+        sections: [
+          {
+            '.type': 'person',
+            '.name': 'devctl_kid1',
+            name: 'Kids',
+            safesearch: '1',
+          },
+        ],
+        catalog: { lists: [], own: [] },
+      }),
+    loadHousehold: () => Promise.resolve({ networks: [], devices: [{ mac: '02:00:00:00:00:09', name: 'printer' }] }),
+    checkName: (name: string, type: string, who?: string): Promise<Api.Checked> =>
       Promise.resolve(
-        allowed(name) || (name === 'typed.example' && type === 'AAAA')
-          ? { name, verdict: 'allowed', cause: 'ownrule', lists: [], labels: 2, action: 'forward' }
-          : { name, verdict: 'blocked', cause: 'list', lists: ['Ads list'], labels: 2, action: 'null' },
+        who === 'devctl_kid1'
+          ? {
+              name,
+              verdict: 'rewritten',
+              cause: 'none',
+              lists: [],
+              labels: 0,
+              action: 'forward',
+              instead: 'forcesafesearch.google.com',
+            }
+          : allowed(name) || (name === 'typed.example' && type === 'AAAA')
+            ? { name, verdict: 'allowed', cause: 'ownrule', lists: [], labels: 2, action: 'forward' }
+            : { name, verdict: 'blocked', cause: 'list', lists: ['Ads list'], labels: 2, action: 'null' },
       ),
   };
 });
@@ -129,4 +152,19 @@ test('saving rules refreshes the verdict for the lookup still on screen', async 
   await screen.getByRole('button', { name: 'Save your rules' }).click();
   await expect.element(screen.getByText('Let through by your own rules.')).toBeVisible();
   await expect.element(screen.getByRole('button', { name: 'Let it through' })).not.toBeInTheDocument();
+});
+
+test('a name checked as a group with its own choice says what it is given instead', async () => {
+  router.text = '';
+  const screen = await renderWithProviders(
+    <Suspense>
+      <Rules />
+    </Suspense>,
+  );
+  await screen.getByRole('combobox', { name: 'As' }).click();
+  await expect.element(page.getByRole('option', { name: 'printer' })).toBeVisible();
+  await page.getByRole('option', { name: 'Kids' }).click();
+  await screen.getByRole('textbox', { name: 'Check a name' }).fill('www.google.com');
+  await screen.getByRole('button', { name: 'Check', exact: true }).click();
+  await expect.element(screen.getByText('It’s answered with forcesafesearch.google.com, for safe results.')).toBeVisible();
 });

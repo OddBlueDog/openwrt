@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { TriangleAlertIcon } from 'lucide-react';
 import { type ReactElement, useCallback, useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -37,7 +39,7 @@ function Cell({ d, pair, onWhy }: { d: DirectionResult; pair: PairResult; onWhy:
     return (
       <span className="flex flex-col items-start gap-1">
         <span className="inline-flex items-center gap-1.5 font-medium text-warning">
-          <TriangleAlertIcon className="size-3.5" /> No direct path
+          <TriangleAlertIcon className="size-3.5" /> {tx('test-bench', 'pair.cell.noPath')}
         </span>
         <Button
           type="button"
@@ -48,12 +50,12 @@ function Cell({ d, pair, onWhy }: { d: DirectionResult; pair: PairResult; onWhy:
             onWhy(pair);
           }}
         >
-          What happened
+          {tx('test-bench', 'pair.whatHappened')}
         </Button>
       </span>
     );
   }
-  if (d.phases === 0) return <span className="text-xs text-muted-foreground">not sent this way</span>;
+  if (d.phases === 0) return <span className="text-xs text-muted-foreground">{tx('test-bench', 'pair.notSent')}</span>;
   const tp = d.throughput;
   return (
     <span className="flex flex-col gap-0.5">
@@ -63,7 +65,7 @@ function Cell({ d, pair, onWhy }: { d: DirectionResult; pair: PairResult; onWhy:
       </span>
       {d.rtt.sent > 0 && (
         <span className="text-xs text-muted-foreground tabular">
-          RTT {ms(d.rtt.median)} / {ms(d.rtt.p95)} ms
+          <T ns="test-bench" k="pairMatrix.rTTMs" values={{ value: ms(d.rtt.median), value2: ms(d.rtt.p95) }} />
         </span>
       )}
       {(d.loss !== undefined || d.lossBack !== undefined) && (
@@ -73,17 +75,17 @@ function Cell({ d, pair, onWhy }: { d: DirectionResult; pair: PairResult; onWhy:
             (d.loss?.lost ?? 0) + (d.lossBack?.lost ?? 0) > 0 ? 'text-warning' : 'text-muted-foreground',
           )}
         >
-          lost {lossText(d.loss)} there, {lossText(d.lossBack)} back
+          <T ns="test-bench" k="pairMatrix.lostThereBack" values={{ value: lossText(d.loss), value2: lossText(d.lossBack) }} />
         </span>
       )}
-      {!pair.bulk.opened && <span className="text-xs text-warning">the bulk connection didn&apos;t open</span>}
+      {!pair.bulk.opened && <span className="text-xs text-warning">{tx('test-bench', 'pair.bulkClosed')}</span>}
     </span>
   );
 }
 
 function candidatesText(r: Record<string, number>): string {
   const entries = Object.entries(r);
-  if (entries.length === 0) return 'none';
+  if (entries.length === 0) return tx('test-bench', 'check.drops.value.none');
   return entries.map(([k, n]) => `${candidateText(k)}${n > 1 ? ` ×${String(n)}` : ''}`).join(', ');
 }
 
@@ -93,34 +95,42 @@ function DiagColumn({ s }: { s: Side }): ReactElement {
     <div className="flex min-w-0 flex-col gap-1.5 border-t pt-3 text-xs">
       <span className="text-sm font-medium">{s.name}</span>
       {d === undefined ? (
-        <span className="text-muted-foreground">Sent nothing about this pair.</span>
+        <span className="text-muted-foreground">{tx('test-bench', 'pair.diag.nothing')}</span>
       ) : (
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-          <dt className="text-muted-foreground">Signalling</dt>
+          <dt className="text-muted-foreground">{tx('test-bench', 'pair.diag.signalling')}</dt>
           <dd>
-            {d.offerer ? 'made the offer' : 'answers'}; {d.offerer ? 'offer' : 'answer'} {d.sent ? 'sent' : 'not sent'};{' '}
-            {d.offerer ? 'answer' : 'offer'} {d.got ? 'arrived' : 'never came'}
+            {d.offerer ? tx('test-bench', 'pairMatrix.madeTheOffer') : tx('test-bench', 'pairMatrix.answers')};{' '}
+            {d.offerer ? tx('test-bench', 'pairMatrix.offer') : tx('test-bench', 'pairMatrix.answer')}{' '}
+            {d.sent ? tx('test-bench', 'pairMatrix.sent') : tx('test-bench', 'pairMatrix.notSent')};{' '}
+            {d.offerer ? tx('test-bench', 'pairMatrix.answer') : tx('test-bench', 'pairMatrix.offer')}{' '}
+            {d.got ? tx('test-bench', 'pairMatrix.arrived') : tx('test-bench', 'pairMatrix.neverCame')}
           </dd>
-          <dt className="text-muted-foreground">States</dt>
+          <dt className="text-muted-foreground">{tx('test-bench', 'pair.diag.states')}</dt>
           <dd>
-            connection {d.pc}, ICE {d.ice}, gathering {d.gathering}
-            {d.dtls !== null && `, DTLS ${d.dtls}`}
+            {tx('test-bench', 'pairMatrix.connection')} {d.pc}
+            {tx('test-bench', 'pairMatrix.iCE')} {d.ice}
+            {tx('test-bench', 'pairMatrix.gathering')} {d.gathering}
+            {d.dtls !== null && tx('test-bench', 'pairMatrix.dTLS', { dtls: d.dtls })}
           </dd>
-          <dt className="text-muted-foreground">Its candidates</dt>
+          <dt className="text-muted-foreground">{tx('test-bench', 'pair.diag.local')}</dt>
           <dd className="break-words">{candidatesText(d.local)}</dd>
-          <dt className="text-muted-foreground">The other&apos;s</dt>
+          <dt className="text-muted-foreground">{tx('test-bench', 'pair.diag.remote')}</dt>
           <dd className="break-words">{candidatesText(d.remote)}</dd>
-          <dt className="text-muted-foreground">Checks</dt>
+          <dt className="text-muted-foreground">{tx('test-bench', 'verdict.checks')}</dt>
           <dd className="tabular">
-            {String(d.requestsSent)} sent, {String(d.requestsReceived)} received, {String(d.responsesReceived)} answered
+            {String(d.requestsSent)} {tx('test-bench', 'pairMatrix.sent2')} {String(d.requestsReceived)}{' '}
+            {tx('test-bench', 'pairMatrix.received')} {String(d.responsesReceived)} {tx('test-bench', 'pairMatrix.answered')}
             {Object.keys(d.pairs).length > 0 &&
-              ` (pairs: ${Object.entries(d.pairs)
-                .map(([k, n]) => `${String(n)} ${k}`)
-                .join(', ')})`}
+              tx('test-bench', 'pairMatrix.pairs', {
+                value: Object.entries(d.pairs)
+                  .map(([k, n]) => `${String(n)} ${k}`)
+                  .join(', '),
+              })}
           </dd>
           {d.error !== null && (
             <>
-              <dt className="text-muted-foreground">Error</dt>
+              <dt className="text-muted-foreground">{tx('test-bench', 'pair.diag.error')}</dt>
               <dd className="break-words text-destructive">{d.error}</dd>
             </>
           )}
@@ -144,7 +154,7 @@ function linkKind(m: RunMember | undefined): string {
   return l === undefined || l === null
     ? ''
     : l.kind === 'wired'
-      ? 'wired'
+      ? tx('test-bench', 'pair.link.wired')
       : `Wi-Fi${l.band === undefined || l.band === null ? '' : ` ${l.band} GHz`}`;
 }
 
@@ -187,8 +197,8 @@ export function PairMatrix({
     const labels = distinctNames(members);
     return [
       {
-        label: 'From (rows), to (columns)',
-        header: heading('From (rows)', 'to (columns)'),
+        label: tx('test-bench', 'pairMatrix.fromRowsToColumns'),
+        header: heading(tx('test-bench', 'pair.from'), tx('test-bench', 'pair.to')),
         cell: (r) => name(r.id),
         className: 'w-32 font-medium',
       },
@@ -231,13 +241,13 @@ export function PairMatrix({
   const whyB = why === undefined ? undefined : side(byId.get(why.b), why.b, why.probe.b ?? why.bulk.b);
   return (
     <section className="flex flex-col gap-3">
-      <h3 className="text-sm font-semibold">Device to device</h3>
+      <h3 className="text-sm font-semibold">{tx('test-bench', 'phase.d2d')}</h3>
       <DataTable
-        label="Device to device"
+        label={tx('test-bench', 'phase.d2d')}
         columns={columns}
         rows={ids.map((id) => ({ id }))}
         rowKey={(r) => r.id}
-        empty="No pairs were planned."
+        empty={tx('test-bench', 'empty.NoPairsWerePlanned')}
         framed={false}
         rowProps={stillRow}
         card={fromCard}
@@ -255,16 +265,23 @@ export function PairMatrix({
                 {opened ? (
                   <>
                     {(p.probe.path ?? p.bulk.path) !== null && ` · ${pathText(p.probe.path ?? p.bulk.path)}`}
-                    {p.probe.ms !== undefined && ` · connected in ${formatNumber(p.probe.ms / 1000, 1)} s`}
-                    {p.quiet.sent > 0 && ` · RTT at rest ${ms(p.quiet.median)} / ${ms(p.quiet.p95)} ms`}
+                    {p.probe.ms !== undefined &&
+                      tx('test-bench', 'pairMatrix.connectedInS', { value: formatNumber(p.probe.ms / 1000, 1) })}
+                    {p.quiet.sent > 0 &&
+                      tx('test-bench', 'pairMatrix.rTTAtRestMs', { value: ms(p.quiet.median), value2: ms(p.quiet.p95) })}
                     {(p.loss.ab !== undefined || p.loss.ba !== undefined) &&
-                      ` · lost over the run ${lossText(p.loss.ab)} from ${name(p.a)}, ${lossText(p.loss.ba)} from ${name(p.b)}`}
+                      tx('test-bench', 'pairMatrix.lostOverTheRunFromFrom', {
+                        value: lossText(p.loss.ab),
+                        value2: name(p.a),
+                        value3: lossText(p.loss.ba),
+                        value4: name(p.b),
+                      })}
                     {(p.probe.dropped || p.bulk.dropped) && (
-                      <span className="text-warning"> · the connection dropped during the run</span>
+                      <span className="text-warning"> {tx('test-bench', 'pairMatrix.theConnectionDroppedDuringTheRun')}</span>
                     )}
                   </>
                 ) : (
-                  ' · no direct path'
+                  tx('test-bench', 'pairMatrix.noDirectPath')
                 )}
               </span>
               {notes.map((n) => (
@@ -276,11 +293,7 @@ export function PairMatrix({
           );
         })}
       </ul>
-      <p className="max-w-prose text-xs text-muted-foreground">
-        Over browsers&apos; data channels: throughput is bounded by each browser&apos;s SCTP stack and CPU, so it can be below
-        what the link carries. RTT and loss come from ten numbered probes a second each way, on a connection of their own that
-        nothing resends.
-      </p>
+      <p className="max-w-prose text-xs text-muted-foreground">{tx('test-bench', 'pair.about')}</p>
       <Dialog
         open={why !== undefined}
         onOpenChange={(open) => {
@@ -290,17 +303,15 @@ export function PairMatrix({
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>
-              No direct path: {whyA?.name ?? ''} and {whyB?.name ?? ''}
+              {tx('test-bench', 'pairMatrix.noDirectPath2')} {whyA?.name ?? ''} {tx('test-bench', 'dir.between')}{' '}
+              {whyB?.name ?? ''}
             </DialogTitle>
-            <DialogDescription>
-              The two browsers looked for a path between them on the home network, with no server in between, and found none.
-              Nothing was relayed through the router.
-            </DialogDescription>
+            <DialogDescription>{tx('test-bench', 'pair.why.description')}</DialogDescription>
           </DialogHeader>
           {whyA !== undefined && whyB !== undefined && (
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
-                <span className="text-sm font-medium">Likely reasons</span>
+                <span className="text-sm font-medium">{tx('test-bench', 'pair.why.reasons')}</span>
                 <ul className="flex list-disc flex-col gap-1 pl-5 text-sm">
                   {noPathCauses(whyA, whyB).map((c) => (
                     <li key={c}>{c}</li>
@@ -311,10 +322,7 @@ export function PairMatrix({
                 <DiagColumn s={whyA} />
                 <DiagColumn s={whyB} />
               </div>
-              <p className="text-xs text-muted-foreground">
-                Candidates are listed by type, protocol and the kind of address (an mDNS name is a browser hiding the
-                device&apos;s address); the addresses themselves aren&apos;t kept.
-              </p>
+              <p className="text-xs text-muted-foreground">{tx('test-bench', 'pair.why.candidates')}</p>
             </div>
           )}
         </DialogContent>

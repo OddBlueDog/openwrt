@@ -82,6 +82,6 @@ export function useBusyDevices(d: Dashboard): {
   waiting: boolean;
 } {
   const filter = busyFilter.use();
-  const wired = useWiredRates(filter !== 'wifi');
+  const wired = useWiredRates(filter !== 'wifi' && d.wifiIncomplete !== true);
   return { filter, rows: busyDevices(d.clients, wired.rows, filter), waiting: wired.waiting };
 }

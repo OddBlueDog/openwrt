@@ -52,12 +52,12 @@ const saved: DnsFilterForm = { ...toForm([], catalog), lists: ['hagezi-pro', 'ha
 
 function TwoOn({ of = catalog, status }: { of?: Catalog; status?: DnsFilterStatus }): ReactElement {
   const { form } = useSettingsForm({ schema: formSchema(of), saved, onSave: () => undefined });
-  return <Lists form={form} catalog={of} status={status} />;
+  return <Lists form={form} catalog={of} status={status} theirs={new Map()} />;
 }
 
 /** The table's rows, by their switches' names. */
 const rows = (): string[] =>
-  [...document.querySelectorAll('table[aria-label="The catalog"] tbody [role="switch"]')].map(
+  [...document.querySelectorAll('table[aria-label="Ads, trackers and content"] tbody [role="switch"]')].map(
     (s) => s.getAttribute('aria-label') ?? '',
   );
 
@@ -139,7 +139,9 @@ test('a list with no size in the catalog: its measured count once it has updated
   await renderWithProviders(<TwoOn of={{ ...catalog, lists: [pol, ...catalog.lists] }} status={status} />);
   const row = (): HTMLElement | null | undefined =>
     document
-      .querySelector('table[aria-label="The catalog"] [role="switch"][aria-label="Use POL: Polish filters for Pi-hole"]')
+      .querySelector(
+        'table[aria-label="Ads, trackers and content"] [role="switch"][aria-label="Use POL: Polish filters for Pi-hole"]',
+      )
       ?.closest('tr');
   await expect.poll(() => row()?.querySelectorAll('td')[2]?.textContent).toBe('380 rules');
   expect(row()?.querySelectorAll('td')[3]?.textContent).toMatch(/^Fetched on .+ at \d\d:\d\d: 380 rules$/);
@@ -172,7 +174,7 @@ function Many(): ReactElement {
   const settings = useSettingsForm({ schema: formSchema(many), saved: savedMany, onSave: () => undefined });
   return (
     <>
-      <Lists form={settings.form} catalog={many} status={undefined} />
+      <Lists form={settings.form} catalog={many} status={undefined} theirs={new Map()} />
       <FormSaveBar settings={settings} busy={false} />
     </>
   );
@@ -216,3 +218,13 @@ test('a list of your own has a switch: off and on again, saved with the catalogâ
   await mine.click();
   await expect.element(screen.getByText('At most 32 lists can be on, your own 2 among them: turn some off.')).toBeVisible();
 });
+
+test('a list only some have says who, under its switch off', async () => {
+  const screen = await renderWithProviders(<Theirs />);
+  await expect.element(screen.getByText('Also on for Kids and Guest').first()).toBeVisible();
+});
+
+function Theirs(): ReactElement {
+  const { form } = useSettingsForm({ schema: formSchema(catalog), saved, onSave: () => undefined });
+  return <Lists form={form} catalog={catalog} status={undefined} theirs={new Map([['adaway', ['Kids', 'Guest']]])} />;
+}

@@ -236,12 +236,17 @@ test('a size becomes literal grid classes, from a fixed list', () => {
   assert.equal(sizeLabel(s(2, 1)), '2×1');
 });
 
-test('every theme’s Home parses as it is, and fills every row at four columns but its last, with or without temperatures', () => {
+test('every theme’s Home parses as it is, and fills every row at four columns but its last, with or without temperatures and a UPS', () => {
   for (const theme of themes) {
+    assert.ok(
+      theme.dashboard.widgets.some((w) => w.id === 'ups'),
+      `${theme.id}: a UPS plugged in has nowhere to show`,
+    );
     const own = theme.dashboard.widgets.map((w) => ({ id: w.id, size: { w: w.size.w, h: w.size.h } }));
     const parsed = entries(parseHome(theme.dashboard.widgets));
     assert.deepEqual(parsed, own, `${theme.id}: a widget Home doesn't know, or a size it doesn't offer`);
-    for (const layout of [parsed, parsed.filter((w) => w.id !== 'temperatures')]) {
+    for (const gone of [[], ['temperatures'], ['ups'], ['temperatures', 'ups']]) {
+      const layout = parsed.filter((w) => !gone.includes(w.id));
       const spots = place(layout, 4);
       const last = Math.max(...spots.map((p) => p.row + p.h)) - 1;
       const holes = gaps(spots, 4).filter((g) => g.row !== last);

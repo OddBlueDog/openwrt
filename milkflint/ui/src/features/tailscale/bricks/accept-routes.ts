@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Other sites' networks: routes other subnet routers share are used here.
 import { listText } from '@/lib/format';
 import { overlaps, parseNet } from '@/lib/ip-prefix';
@@ -22,25 +23,33 @@ export const acceptRoutes: Brick = {
   id: 'accept-routes',
   side: 'out',
   key: 'acceptRoutes',
-  title: 'Reach other sites',
-  description: 'Use the networks other routers in your tailnet share: a second home, the office, a cloud network.',
+  get title(): string {
+    return tx('tailscale', 'acceptRoutes.reachOtherSites');
+  },
+  get description(): string {
+    return tx('tailscale', 'acceptRoutes.useTheNetworksOtherRoutersInYour');
+  },
   // home's devices only get there with the other one
   turnedOn: (f, ground) => ({ reach: true, reachNets: orFirst(f.reachNets, ground) }),
   adds: (f, ground) =>
     homeMay(f, ground)
-      ? `Networks other sites share are reached through your tailnet${f.keepAddresses ? ', with your devices’ own addresses' : ''}.`
-      : 'Networks other sites share are reached from this router only.',
+      ? tx('tailscale', 'acceptRoutes.networksOtherSitesShareAreReachedThrough', {
+          value: f.keepAddresses ? tx('tailscale', 'acceptRoutes.withYourDevicesOwnAddresses') : '',
+        })
+      : tx('tailscale', 'acceptRoutes.networksOtherSitesShareAreReachedFrom'),
   zone: (f) => (f.keepAddresses ? { masq: undefined, masq6: undefined } : {}),
   state: (f, status, ground) => {
-    if (!homeMay(f, ground))
-      return { tone: 'problem', text: 'Devices at home can’t use these: turn on “Reach my tailnet from home” as well.' };
+    if (!homeMay(f, ground)) return { tone: 'problem', text: tx('tailscale', 'acceptRoutes.devicesAtHomeCantUseTheseTurn') };
     const shared = sharedNetworks(status.peers);
-    if (shared.length === 0) return { tone: 'wait', text: 'No other device shares a network yet.' };
+    if (shared.length === 0) return { tone: 'wait', text: tx('tailscale', 'acceptRoutes.noOtherDeviceSharesANetworkYet') };
     const same = clashing(status.peers, ground.networks);
     if (same.length > 0)
       return {
         tone: 'problem',
-        text: `${listText(same.map((n) => n.label))} ${same.length === 1 ? 'has' : 'have'} the same addresses as another site: your own is used. Move one of them to reach both.`,
+        text: tx('tailscale', 'acceptRoutes.theSameAddressesAsAnotherSiteYourByCount', {
+          value: listText(same.map((n) => n.label)),
+          count: same.length,
+        }),
       };
     return { tone: 'ok', text: `${listText(shared.map((r) => `${r.range} (${r.by})`))}.` };
   },

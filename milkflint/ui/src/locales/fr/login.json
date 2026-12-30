@@ -1,0 +1,17 @@
+{
+  "tagline": "Fluide, même sous charge.",
+  "title": "Connexion",
+  "expired": "Votre session a expiré. Reconnectez-vous pour continuer.",
+  "loggedOut": "Déconnexion effectuée.",
+  "password": "Mot de passe administrateur",
+  "passwordHint": "Le mot de passe root du routeur, celui que LuCI demande aussi.",
+  "error.service": "Le service de connexion du routeur ne répond pas. Redémarrez le routeur, puis réessayez.",
+  "error.wrongPassword": "Mot de passe incorrect.",
+  "error.unreachable": "Le routeur ne répond pas. Vérifiez la connexion.",
+  "submit": "Se connecter",
+  "new.title": "Nouveau ou tout juste réinitialisé ?",
+  "new.body": "Il n’a pas encore de mot de passe : laissez le champ vide et connectez-vous. Tant que vous n’en avez pas défini, n’importe qui branché au routeur par un câble peut en faire autant ; définissez-en donc un d’abord, sur la page Accès au routeur, dans Sécurité.",
+  "joinBench": "Rejoindre un banc d’essai",
+  "luci": "Avancé (LuCI)",
+  "login.thisIsTheDemoAnyPasswordWorks": "Dans cette démo, tous les mots de passe sont acceptés."
+}

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Saving a device's settings and forgetting devices, and how the last of
 // either went: for All devices, and for Home's traffic map, which opens the
 // same panel (./device-panel.tsx).
@@ -6,7 +7,6 @@ import { useState } from 'react';
 import { type ApplyState, useApply } from '@/hooks/use-apply';
 import type { Change } from '@/lib/api/uci';
 import { errorMessage } from '@/lib/utils';
-import { plural } from '../firewall/summary';
 import { forgetDevices } from './api';
 import { refreshDevices } from './queries';
 
@@ -26,24 +26,18 @@ export interface DeviceEdits {
 function removedState(asked: number, r: { online: string[]; kept: string[] }, name?: string): ApplyState {
   const gone = asked - r.online.length - r.kept.length;
   const notes = [
-    ...(r.online.length > 0
-      ? [`${plural(r.online.length, 'is', 'are')} online again, so ${r.online.length === 1 ? 'it stays' : 'they stay'}.`]
-      : []),
-    ...(r.kept.length > 0
-      ? [
-          `The router couldn’t release ${r.kept.length === 1 ? 'one address lease' : `${String(r.kept.length)} address leases`}: ${r.kept.length === 1 ? 'that device leaves' : 'those devices leave'} the list when ${r.kept.length === 1 ? 'it expires' : 'they expire'}.`,
-        ]
-      : []),
+    ...(r.online.length > 0 ? [tx('clients', 'remove.online', { count: r.online.length })] : []),
+    ...(r.kept.length > 0 ? [tx('clients', 'remove.kept', { count: r.kept.length })] : []),
   ];
   return {
     phase: 'done',
     nothingChanged: gone === 0,
     title:
       gone === 0
-        ? 'Nothing removed'
+        ? tx('clients', 'useDeviceEdits.nothingRemoved')
         : name !== undefined && asked === 1
-          ? `Removed ${name}`
-          : `Removed ${plural(gone, 'device', 'devices')}`,
+          ? tx('clients', 'useDeviceEdits.removed', { name })
+          : tx('clients', 'useDeviceEdits.removedCountPluralOneOther', { count: gone }),
     note: notes.length === 0 ? undefined : notes.join(' '),
   };
 }
@@ -62,7 +56,7 @@ export function useDeviceEdits(): DeviceEdits {
       if (changes.length > 0 && r.online.length === 0) {
         const end = await apply(changes);
         if (end.phase === 'failed') {
-          setRemoval({ ...end, title: 'Couldn’t remove it' });
+          setRemoval({ ...end, title: tx('clients', 'useDeviceEdits.couldntRemoveIt') });
           return;
         }
       } else {
@@ -70,7 +64,7 @@ export function useDeviceEdits(): DeviceEdits {
       }
       setRemoval(removedState(macs.length, r, name));
     } catch (err) {
-      setRemoval({ phase: 'failed', title: 'Couldn’t remove', message: errorMessage(err) });
+      setRemoval({ phase: 'failed', title: tx('clients', 'useDeviceEdits.couldntRemove'), message: errorMessage(err) });
     }
   };
 

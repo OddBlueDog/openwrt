@@ -63,7 +63,7 @@ function Shell(): ReactElement {
 const snowmen = (): HTMLElement[] =>
   [...document.querySelectorAll<HTMLElement>('[data-slot="snowman"]')].filter((el) => el.getClientRects().length > 0);
 const logo = (): DOMRect => {
-  const svg = document.querySelector('aside a svg');
+  const svg = document.querySelector('aside [data-slot="glance-trigger"] svg');
   if (svg === null) throw new Error('no logo');
   return svg.getBoundingClientRect();
 };
@@ -73,8 +73,8 @@ async function drawn(screen: Awaited<ReturnType<typeof renderWithProviders>>): P
   await expect.poll(() => screen.client.isFetching()).toBe(router.local === undefined ? 1 : 0);
 }
 
-test('in season there’s a snowman, and the logo’s link, name and place stay as they were', async () => {
-  router.local = '2026-11-20T12:00:00';
+test('in season there’s a snowman, and the Home link, MilkGlance button and mark stay put', async () => {
+  router.local = '2026-12-20T12:00:00';
   const before = await renderWithProviders(<Shell />);
   await drawn(before);
   expect(snowmen()).toHaveLength(0);
@@ -82,7 +82,7 @@ test('in season there’s a snowman, and the logo’s link, name and place stay 
   const name = plain.tree.textContent;
   await cleanup();
 
-  router.local = '2026-12-20T12:00:00';
+  router.local = '2026-12-25T12:00:00';
   const screen = await renderWithProviders(<Shell />);
   await drawn(screen);
   await expect.poll(() => snowmen().length).toBe(1);
@@ -104,14 +104,14 @@ test('until the router’s date is known, the usual logo', async () => {
 });
 
 test('the router’s day decides, whatever day it is in UTC', async () => {
-  // half past midnight on 1 December, 14 hours ahead: still 30 November in UTC
-  router.local = '2026-12-01T00:30:00';
+  // half past midnight on 21 December, 14 hours ahead: still 20 December in UTC
+  router.local = '2026-12-21T00:30:00';
   router.zone = 14 * HOUR;
   await drawn(await renderWithProviders(<Shell />));
   await expect.poll(() => snowmen().length).toBe(1);
   await cleanup();
-  // late on 30 November, 11 hours behind: 1 December in UTC
-  router.local = '2026-11-30T23:30:00';
+  // late on 20 December, 11 hours behind: 21 December in UTC
+  router.local = '2026-12-20T23:30:00';
   router.zone = -11 * HOUR;
   await drawn(await renderWithProviders(<Shell />));
   expect(snowmen()).toHaveLength(0);
@@ -120,13 +120,13 @@ test('the router’s day decides, whatever day it is in UTC', async () => {
 test('a tab left open follows the date, and a clock put right later: read again every ten minutes', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
   const minutes = (n: number): Promise<unknown> => vi.advanceTimersByTimeAsync(n * 60_000);
-  router.local = '2026-11-30T23:55:00';
+  router.local = '2026-12-20T23:50:00';
   const shown = renderWithProviders(<Shell />);
   await minutes(1);
   await shown;
   expect(router.reads).toBe(1);
   expect(snowmen()).toHaveLength(0);
-  router.local = '2026-12-01T00:05:00';
+  router.local = '2026-12-21T00:00:00';
   await minutes(8);
   expect(router.reads).toBe(1);
   await minutes(1);
@@ -143,8 +143,23 @@ test('a tab left open follows the date, and a clock put right later: read again 
   });
 });
 
+test('the snow disappears at the router’s midnight on 27 December, even between regular reads', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+  router.local = '2026-12-26T23:59:00';
+  router.zone = -11 * HOUR;
+  const shown = renderWithProviders(<Shell />);
+  await vi.advanceTimersByTimeAsync(59_000);
+  await shown;
+  expect(snowmen()).toHaveLength(1);
+  router.local = '2026-12-27T00:00:00';
+  await vi.advanceTimersByTimeAsync(1_000);
+  await vi.waitFor(() => {
+    expect(snowmen()).toHaveLength(0);
+  });
+});
+
 test('the phone’s bar and its drawer have it too', async () => {
-  router.local = '2026-12-20T12:00:00';
+  router.local = '2026-12-25T12:00:00';
   await page.viewport(390, 800);
   const screen = await renderWithProviders(<Shell />);
   await expect.poll(() => snowmen().length).toBe(1);
@@ -154,7 +169,7 @@ test('the phone’s bar and its drawer have it too', async () => {
 });
 
 test.each(['moss', 'minimamilk'])('and so does %s’s bar along the top', async (theme) => {
-  router.local = '2026-12-20T12:00:00';
+  router.local = '2026-12-25T12:00:00';
   router.theme = theme;
   await syncThemes();
   await renderWithProviders(<Shell />);
@@ -164,7 +179,7 @@ test.each(['moss', 'minimamilk'])('and so does %s’s bar along the top', async 
 });
 
 test('the milk settles to be his snow, with the flakes behind it and him', async () => {
-  router.local = '2026-12-20T12:00:00';
+  router.local = '2026-12-25T12:00:00';
   await drawn(await renderWithProviders(<Shell />));
   await expect.poll(() => snowmen().length).toBe(1);
   const [snowfall, milk, snowman, ...others] = snowmen()[0]?.parentElement?.children ?? [];
@@ -174,11 +189,13 @@ test('the milk settles to be his snow, with the flakes behind it and him', async
 });
 
 test('the snow falls, and under reduced motion nothing moves', async () => {
-  router.local = '2026-12-20T12:00:00';
+  router.local = '2026-12-25T12:00:00';
   const flakes = (): number[] =>
     [...document.querySelectorAll('aside [data-slot="snowfall"] circle')].map((el) => el.getBoundingClientRect().y);
   const running = (): Animation[] =>
-    (document.querySelector('aside a svg')?.getAnimations({ subtree: true }) ?? []).filter((a) => a.playState === 'running');
+    (document.querySelector('aside [data-slot="glance-trigger"] svg')?.getAnimations({ subtree: true }) ?? []).filter(
+      (a) => a.playState === 'running',
+    );
 
   await drawn(await renderWithProviders(<Shell />));
   await expect.poll(() => snowmen().length).toBe(1);

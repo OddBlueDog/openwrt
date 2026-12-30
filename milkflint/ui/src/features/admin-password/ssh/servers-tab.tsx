@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { T, tx } from '@/i18n';
 // The SSH tab: the router's SSH servers (Dropbear's instances), each with
 // LuCI's SSH Access settings, plus a server added or removed as LuCI's "Add
 // instance" does. Saved through UCI; Dropbear restarts its listener on its
@@ -23,6 +25,18 @@ import { accessQueries } from '../queries';
 import type { SshState } from './api';
 import { preferredCurves, signsIn } from './keys';
 import { lockoutError, newServer, portError, serverChanges, serversOf, type SshServer, sshServersSchema } from './model';
+
+// Protocol names and configuration keys are literal, including in the translated help.
+const technical = {
+  rootPasswordAuth: 'RootPasswordAuth',
+  directInterface: 'DirectInterface',
+  interface: 'Interface',
+  gatewayPorts: 'GatewayPorts',
+  sshV: 'ssh -v',
+  mlkem768x25519: 'mlkem768x25519',
+  sntrup761x25519: 'sntrup761x25519',
+  kexAlgorithm: 'kex: algorithm:',
+} as const;
 
 // Radix's Select won't take '' as a value
 const EVERY = '*';
@@ -51,19 +65,28 @@ function ServerCard({
   // a network named in the config that's gone stays a choice, so the page shows what's set
   const choices = server.network === '' || networks.includes(server.network) ? networks : [...networks, server.network];
   const unusual = [
-    !server.rootPasswords && 'root needs a key',
-    server.direct && 'bound to the network',
-    server.gatewayPorts && 'gateway ports on',
+    !server.rootPasswords && tx('admin-password', 'serversTab.rootNeedsAKey'),
+    server.direct && tx('admin-password', 'serversTab.boundToTheNetwork'),
+    server.gatewayPorts && tx('admin-password', 'serversTab.gatewayPortsOn'),
   ].filter((x) => x !== false);
   return (
     <Card>
       <CardHeading
-        title={n === undefined ? 'SSH server' : `SSH server ${String(n)}`}
-        description="Dropbear provides a command line on the router. Use scp -O for file transfers. The router has no SFTP server."
+        title={
+          n === undefined
+            ? tx('admin-password', 'serversTab.sSHServer')
+            : tx('admin-password', 'serversTab.sSHServer2', { n: String(n) })
+        }
+        description={tx('admin-password', 'serversTab.dropbearProvidesACommandLineOnThe')}
         action={
           <Switch
             checked={server.enabled}
-            aria-label={`${n === undefined ? 'SSH server' : `SSH server ${String(n)}`} on`}
+            aria-label={tx('admin-password', 'serversTab.on', {
+              value:
+                n === undefined
+                  ? tx('admin-password', 'serversTab.sSHServer')
+                  : tx('admin-password', 'serversTab.sSHServer2', { n: String(n) }),
+            })}
             onCheckedChange={(v) => {
               set('enabled', v);
             }}
@@ -72,7 +95,12 @@ function ServerCard({
       />
       <CardContent className="flex flex-col">
         <div className="divide-y border-t">
-          <Field id={`${at}-port`} label="Port" hint="22 is SSH’s usual one." error={portProblem}>
+          <Field
+            id={`${at}-port`}
+            label={tx('admin-password', 'model.port')}
+            hint={tx('admin-password', 'serversTab.22IsSSHsUsualOne')}
+            error={portProblem}
+          >
             <Input
               id={`${at}-port`}
               inputMode="numeric"
@@ -87,8 +115,8 @@ function ServerCard({
           </Field>
           <Field
             id={`${at}-network`}
-            label="Answers on"
-            hint="The firewall still decides whether the internet can reach it: by default it can’t."
+            label={tx('admin-password', 'serversTab.answersOn')}
+            hint={tx('admin-password', 'serversTab.theFirewallStillDecidesWhetherTheInternet')}
           >
             <Select
               value={server.network === '' ? EVERY : server.network}
@@ -100,7 +128,7 @@ function ServerCard({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={EVERY}>Every network</SelectItem>
+                <SelectItem value={EVERY}>{tx('admin-password', 'serversTab.everyNetwork')}</SelectItem>
                 {choices.map((name) => (
                   <SelectItem key={name} value={name}>
                     {name}
@@ -111,8 +139,8 @@ function ServerCard({
           </Field>
           <Field
             id={`${at}-passwords`}
-            label="Password logins"
-            hint="Turn this off to require an SSH key. Test your key in a second terminal first."
+            label={tx('admin-password', 'serversTab.passwordLogins')}
+            hint={tx('admin-password', 'serversTab.turnThisOffToRequireAnSSH')}
             error={lockout}
           >
             <Switch
@@ -124,14 +152,15 @@ function ServerCard({
             />
           </Field>
         </div>
-        <MoreSettings summary={unusual.length > 0 ? unusual.join(', ') : 'As OpenWrt sets them'}>
+        <MoreSettings summary={unusual.length > 0 ? unusual.join(', ') : tx('admin-password', 'serversTab.asOpenWrtSetsThem')}>
           <Field
             id={`${at}-root`}
-            label="root with a password"
-            hint="The router’s only account is root. Turning this off requires a key even when password logins are on."
+            label={tx('admin-password', 'serversTab.rootWithAPassword')}
+            hint={tx('admin-password', 'serversTab.theRoutersOnlyAccountIsRootTurning')}
             why={
               <>
-                Dropbear’s <span className="font-mono">RootPasswordAuth</span> option.
+                {tx('admin-password', 'serversTab.dropbears')} <span className="font-mono">{technical.rootPasswordAuth}</span>{' '}
+                {tx('admin-password', 'serversTab.option')}
               </>
             }
           >
@@ -146,12 +175,13 @@ function ServerCard({
           </Field>
           <Field
             id={`${at}-direct`}
-            label="Bound to the network"
-            hint="Listens on the network’s device itself, not only its addresses, so it keeps answering as they change."
+            label={tx('admin-password', 'serversTab.boundToTheNetwork2')}
+            hint={tx('admin-password', 'serversTab.listensOnTheNetworksDeviceItselfNot')}
             why={
               <>
-                Dropbear’s <span className="font-mono">DirectInterface</span> option, in place of{' '}
-                <span className="font-mono">Interface</span>, which listens on up to 10 of the network’s addresses.
+                {tx('admin-password', 'serversTab.dropbears')} <span className="font-mono">{technical.directInterface}</span>{' '}
+                {tx('admin-password', 'serversTab.optionInPlaceOf')} <span className="font-mono">{technical.interface}</span>
+                {tx('admin-password', 'serversTab.whichListensOnUpTo10Of')}
               </>
             }
           >
@@ -166,11 +196,12 @@ function ServerCard({
           </Field>
           <Field
             id={`${at}-gateway`}
-            label="Gateway ports"
-            hint="Ports you forward over SSH (ssh -R) open to other devices too, not only to the router itself."
+            label={tx('admin-password', 'serversTab.gatewayPorts')}
+            hint={tx('admin-password', 'serversTab.portsYouForwardOverSSHSshR')}
             why={
               <>
-                Dropbear’s <span className="font-mono">GatewayPorts</span> option.
+                {tx('admin-password', 'serversTab.dropbears')} <span className="font-mono">{technical.gatewayPorts}</span>{' '}
+                {tx('admin-password', 'serversTab.option')}
               </>
             }
           >
@@ -185,7 +216,7 @@ function ServerCard({
         </MoreSettings>
         <div className="flex justify-end border-t pt-3">
           <Button variant="ghost" size="sm" onClick={onRemove}>
-            <Trash2Icon /> Remove this server
+            <Trash2Icon /> {tx('admin-password', 'serversTab.removeThisServer')}
           </Button>
         </div>
       </CardContent>
@@ -197,15 +228,20 @@ function ServerCard({
 function PostQuantumCard(): ReactElement {
   return (
     <Card>
-      <CardHeading title="Session encryption" />
+      <CardHeading title={tx('admin-password', 'serversTab.sessionEncryption')} />
       <CardContent className="flex flex-col gap-3 text-sm">
-        <p>
-          Your sign-in key proves who you are. Separately, Dropbear and your SSH client can agree on a hybrid post-quantum key
-          exchange to help protect recorded sessions.
-        </p>
+        <p>{tx('admin-password', 'serversTab.yourSignInKeyProvesWhoYou')}</p>
         <p className="text-muted-foreground">
-          To check a connection, sign in with <code>ssh -v</code>. Look for <code>mlkem768x25519</code> or{' '}
-          <code>sntrup761x25519</code> on the <code>kex: algorithm:</code> line.
+          <T
+            ns="admin-password"
+            k="serversTab.checkConnection"
+            values={{
+              command: <code>{technical.sshV}</code>,
+              first: <code>{technical.mlkem768x25519}</code>,
+              second: <code>{technical.sntrup761x25519}</code>,
+              line: <code>{technical.kexAlgorithm}</code>,
+            }}
+          />
         </p>
       </CardContent>
     </Card>
@@ -224,9 +260,7 @@ export function ServersTab({
   const interfaces = useQuery(accessQueries.interfaces());
   const networks = (interfaces.data ?? []).map((i) => i.interface).filter((n) => n !== 'loopback');
   const keys = data.parsedKeys.filter(signsIn).length;
-  const choices = preferredCurves(data.curves)
-    .map((c) => `P-${c}`)
-    .join(' or ');
+  const choices = listFormat({ type: 'disjunction' }).format(preferredCurves(data.curves).map((c) => `P-${c}`));
   const review = data.parsedKeys.filter((k) => k.note !== undefined);
   const warning = review.some((k) => k.fit !== 'review');
   const schema = useMemo(() => sshServersSchema(keys, data.portsTaken), [keys, data.portsTaken]);
@@ -255,8 +289,8 @@ export function ServersTab({
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex flex-col gap-4">
           {servers.length === 0 && (
-            <Note tone="warning" icon={<TriangleAlertIcon />} title="No SSH server">
-              Nothing answers SSH on the router. Add one to sign in with a command line.
+            <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('admin-password', 'serversTab.noSSHServer')}>
+              {tx('admin-password', 'serversTab.nothingAnswersSSHOnTheRouterAdd')}
             </Note>
           )}
           {servers.map((s, i) => (
@@ -283,11 +317,11 @@ export function ServersTab({
               setServers([...servers, newServer(servers, data.portsTaken)]);
             }}
           >
-            <PlusIcon /> Add an SSH server
+            <PlusIcon /> {tx('admin-password', 'serversTab.addAnSSHServer')}
           </Button>
           {servers.length > 0 && !servers.some((s) => s.enabled) && (
             <Note tone="info" icon={<InfoIcon />}>
-              Every SSH server is off: nothing answers SSH. These pages and LuCI work as before.
+              {tx('admin-password', 'serversTab.everySSHServerIsOffNothingAnswers')}
             </Note>
           )}
         </div>
@@ -298,18 +332,18 @@ export function ServersTab({
               icon={warning ? <TriangleAlertIcon /> : <InfoIcon />}
               title={
                 review.length === 0
-                  ? 'Sign in with a key'
+                  ? tx('admin-password', 'serversTab.signInWithAKey')
                   : review.length === 1
-                    ? '1 SSH key to review'
-                    : `${review.length} SSH keys to review`
+                    ? tx('admin-password', 'serversTab.1SSHKeyToReview')
+                    : tx('admin-password', 'serversTab.sSHKeysToReview', { length: review.length })
               }
             >
-              {warning && 'Check key strength and compatibility before turning off password logins. '}
+              {warning && tx('admin-password', 'serversTab.checkKeyStrengthAndCompatibilityBeforeTurning')}
               {choices !== ''
-                ? `For a new key, this router supports ECDSA ${choices}.`
-                : 'Choose a key type this router accepts.'}{' '}
+                ? tx('admin-password', 'serversTab.forANewKeyThisRouterSupports', { choices })
+                : tx('admin-password', 'serversTab.chooseAKeyTypeThisRouterAccepts')}{' '}
               <GoLink to={tabLink('admin-password', 'ssh-keys', 'password')} className="inline-flex">
-                {review.length > 0 ? 'Review SSH keys' : 'Make a key'}
+                {review.length > 0 ? tx('admin-password', 'serversTab.reviewSSHKeys') : tx('admin-password', 'makeKey.makeAKey')}
               </GoLink>
             </Note>
           )}

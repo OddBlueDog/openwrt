@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Each temperature sensor (the CPU, each Wi-Fi radio, the Ethernet ports'
 // PHYs) with its reading now, a graph of the last 10 minutes or hour, and its
 // lowest and highest in that time. The history is recorded on the router
@@ -16,8 +18,24 @@ import { Widget } from './widget';
 import { useWidgetInfo } from './widget-info';
 
 const windows = {
-  '10': { minutes: 10, label: '10 min', description: 'Last 10 minutes' },
-  '60': { minutes: 60, label: '1 hour', description: 'Last hour' },
+  '10': {
+    minutes: 10,
+    get label(): string {
+      return tx('dashboard', 'temps.window.tenLabel');
+    },
+    get description(): string {
+      return tx('dashboard', 'temps.window.tenDescription');
+    },
+  },
+  '60': {
+    minutes: 60,
+    get label(): string {
+      return tx('dashboard', 'deviceControl.choice.hour');
+    },
+    get description(): string {
+      return tx('dashboard', 'temps.window.hourDescription');
+    },
+  },
 } as const;
 type WindowKey = keyof typeof windows;
 const shownWindow = storedValue<WindowKey>(
@@ -28,8 +46,8 @@ const shownWindow = storedValue<WindowKey>(
 /** Warm and hot by how close a chip is to protecting itself (model.ts), said in words too, not by colour alone. */
 function heat(c: number): { tone: string; word?: string } {
   const level = temperatureLevel(c);
-  if (level === 'hot') return { tone: 'text-destructive', word: 'Hot' };
-  if (level === 'warm') return { tone: 'text-warning', word: 'Warm' };
+  if (level === 'hot') return { tone: 'text-destructive', word: tx('dashboard', 'temps.hot') };
+  if (level === 'warm') return { tone: 'text-warning', word: tx('dashboard', 'temps.warm') };
   return { tone: 'text-foreground' };
 }
 
@@ -50,7 +68,7 @@ export function TemperaturesCard({ d }: { d: Dashboard }): ReactElement {
   if (sensors.length === 0) {
     return (
       <Widget>
-        <p className="px-5 text-sm text-muted-foreground">This router doesn’t report any temperature sensors.</p>
+        <p className="px-5 text-sm text-muted-foreground">{tx('dashboard', 'temps.none')}</p>
       </Widget>
     );
   }
@@ -59,18 +77,18 @@ export function TemperaturesCard({ d }: { d: Dashboard }): ReactElement {
     <Widget
       status={
         sample
-          ? 'Sample readings: the dev VM has no sensors (pnpm dev only)'
+          ? tx('dashboard', 'temperaturesCard.sampleReadingsTheDevVMHasNo')
           : recorded
             ? brief
               ? shown.description
-              : `${shown.description}: now, and the lowest to highest`
+              : tx('dashboard', 'temperaturesCard.nowAndTheLowestToHighest', { description: shown.description })
             : history.error !== undefined && history.data === undefined
-              ? 'Now only: this firmware doesn’t record them'
-              : 'Recording: the graphs fill in every 10 s'
+              ? tx('dashboard', 'temps.notRecorded')
+              : tx('dashboard', 'temps.recording')
       }
       aside={
         <Segmented
-          label="Time shown"
+          label={tx('dashboard', 'temps.shown')}
           value={range}
           options={(Object.keys(windows) as WindowKey[]).map((key) => ({ value: key, label: windows[key].label }))}
           onChange={(key) => {
@@ -101,19 +119,19 @@ export function TemperaturesCard({ d }: { d: Dashboard }): ReactElement {
           const span = Math.max(10, hi - lo);
           const floor = (lo + hi - span) / 2;
           const h = heat(t.celsius);
-          const lowHigh = `Lowest ${lo.toFixed(0)} °C, highest ${hi.toFixed(0)} °C`;
+          const lowHigh = tx('dashboard', 'temperaturesCard.lowestCHighestC', { value: lo.toFixed(0), value2: hi.toFixed(0) });
           const reading = (
             <span className={cn('flex items-baseline justify-end gap-2', !brief && '@2xl:justify-start')}>
               <span className={cn('font-semibold tracking-tight tabular', brief ? 'text-base' : 'text-lg @2xl:text-2xl', h.tone)}>
                 {t.celsius.toFixed(0)}
-                <span className="ml-0.5 text-sm font-medium text-muted-foreground">°C</span>
+                <span className="ml-0.5 text-sm font-medium text-muted-foreground">{tx('dashboard', 'unit.celsius.symbol')}</span>
               </span>
               {h.word !== undefined && <span className={cn('text-xs font-medium', h.tone)}>{h.word}</span>}
             </span>
           );
           const graph = values.every((v) => v === undefined) ? (
             <span className={cn('flex items-center text-xs text-muted-foreground', brief ? 'h-5' : 'h-6 @2xl:h-10')}>
-              {brief ? '' : 'No readings recorded yet'}
+              {brief ? '' : tx('dashboard', 'temps.noReadings')}
             </span>
           ) : (
             <Sparkline
@@ -156,10 +174,10 @@ export function TemperaturesCard({ d }: { d: Dashboard }): ReactElement {
               {/* narrow: lowest to highest in short beside the graph; wide: in words under it */}
               <span className="text-xs whitespace-nowrap text-muted-foreground tabular" title={lowHigh}>
                 <span className="@2xl:hidden">
-                  {lo.toFixed(0)}–{hi.toFixed(0)} °C
+                  <T ns="dashboard" k="temperaturesCard.c" values={{ value: lo.toFixed(0), value2: hi.toFixed(0) }} />
                 </span>
                 <span className="hidden @2xl:inline">
-                  Low {lo.toFixed(0)} · High {hi.toFixed(0)} °C
+                  <T ns="dashboard" k="temperaturesCard.lowHighC" values={{ value: lo.toFixed(0), value2: hi.toFixed(0) }} />
                 </span>
               </span>
             </li>
@@ -167,8 +185,10 @@ export function TemperaturesCard({ d }: { d: Dashboard }): ReactElement {
         })}
       </ul>
       <p data-fit className="px-5 text-xs text-muted-foreground">
-        Warm from {WARM_C} °C, hot from {HOT_C} °C. The chips start protecting themselves at {CHIP_LIMIT_C} °C: the Wi-Fi slows
-        its sending, and at {CHIP_LIMIT_C + 5} °C the router turns itself off.
+        {tx('dashboard', 'temperaturesCard.warmFrom')} {WARM_C} {tx('dashboard', 'temperaturesCard.cHotFrom')} {HOT_C}{' '}
+        {tx('dashboard', 'temperaturesCard.cTheChipsStartProtectingThemselvesAt')} {CHIP_LIMIT_C}{' '}
+        {tx('dashboard', 'temperaturesCard.cTheWiFiSlowsItsSending')} {CHIP_LIMIT_C + 5}{' '}
+        {tx('dashboard', 'temperaturesCard.cTheRouterTurnsItselfOff')}
       </p>
     </Widget>
   );

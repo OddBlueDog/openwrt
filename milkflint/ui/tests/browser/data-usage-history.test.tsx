@@ -9,6 +9,7 @@ import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { DataStatisticsPage } from '@/features/data-statistics/page';
 import type * as Ubus from '@/lib/ubus';
+import { section } from '../uci-fixture';
 import { NOW } from './fixtures';
 import { seenRecord, usageHistory } from './router';
 import { renderWithProviders } from './render';
@@ -32,6 +33,8 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
     },
     call: async (object: string, method: string, params: Record<string, unknown>, schema: { parse: (v: unknown) => unknown }) => {
       sent.push(`${object} ${method}`);
+      if (object === 'uci' && method === 'get' && params['config'] === 'nlbwmon')
+        return schema.parse({ values: { meter: section('nlbwmon', 'meter', { database_interval: '29' }) } });
       const { answer } = await import('./router');
       const raw = answer(router.scenario, object, method, params);
       if (raw === undefined) throw new real.UbusError(object, method, real.UbusStatus.methodNotFound);
@@ -113,6 +116,18 @@ test('a device’s view has its four windows and its own chart', async () => {
   });
   // 4 * 40 MB in 24 h; 4 * 40 MB / 10 uploaded
   expect(document.body.textContent).toContain('download 152.6 MB · upload 15.3 MB');
+});
+
+test('a LuCI reset day outside the list is shown as custom and can be replaced', async () => {
+  const screen = await draw('#/data-statistics');
+  const day = screen.getByRole('combobox', { name: /Start counting again on/ });
+  await expect.element(day).toHaveTextContent('Custom (set in LuCI)');
+  await day.click();
+  await screen.getByRole('option', { name: 'Day 28 of each month' }).click();
+  await screen.getByRole('button', { name: /Save/ }).click();
+  await vi.waitFor(() => {
+    expect(written).toEqual(['nlbwmon.meter.database_interval=28']);
+  });
 });
 
 test('the switch saves milkflint.datastats.history: 1 when turned on, 0 when turned off', async () => {

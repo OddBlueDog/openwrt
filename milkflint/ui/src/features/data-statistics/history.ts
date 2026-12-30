@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { formatLocale } from '@/i18n/intl';
 // Data usage's 24-hour history (opt-in): what each device downloaded and
 // uploaded over the last 1, 4, 8 and 24 hours, and a chart of it over the
 // day. The router keeps a sample every 5 minutes, only for the steps where
@@ -9,7 +11,7 @@ import type { TimePoint } from '@/components/charts/time-axis';
 import { Arrowed } from '@/components/dir';
 import { call } from '@/lib/ubus';
 import { formatBytes } from '@/lib/format';
-import { UNNAMED_DEVICE } from '../clients/model';
+import { unnamedDeviceText } from '../clients/model';
 
 /** Seconds between samples. */
 export const STEP = 300;
@@ -18,7 +20,7 @@ export const DAY = 86_400;
 export const HISTORY_POLL_MS = 300_000;
 
 /** An empty history that only just started. */
-export const FIRST_FIGURES = 'Nothing yet. The first figures come about 5 minutes after the history is turned on.';
+export const firstFiguresText = (): string => tx('data-statistics', 'history.nothingYetTheFirstFiguresComeAbout');
 
 const pair = z.tuple([z.number(), z.number()]);
 
@@ -78,13 +80,20 @@ const windowColumn = (label: string, of: (r: WindowRow) => readonly [number, num
   cell: (r) => volumeCell(of(r)),
   sort: (r) => total(of(r)),
   sortDescFirst: true,
-  sortLabel: `Most in ${label} first`,
+  sortLabel: tx('data-statistics', 'history.mostInFirst', { label }),
   className: 'tabular whitespace-nowrap',
   compact,
 });
 
 export const windowColumns: readonly Column<WindowRow>[] = [
-  { label: 'Device', cell: (r) => r.name ?? `${UNNAMED_DEVICE} ${r.mac}`, sort: (r) => r.name, compact: true },
+  {
+    get label(): string {
+      return tx('data-statistics', 'list.column.device');
+    },
+    cell: (r) => r.name ?? `${unnamedDeviceText()} ${r.mac}`,
+    sort: (r) => r.name,
+    compact: true,
+  },
   windowColumn('1 h', (r) => r.h1),
   windowColumn('4 h', (r) => r.h4),
   windowColumn('8 h', (r) => r.h8),
@@ -98,8 +107,8 @@ export const windowColumns: readonly Column<WindowRow>[] = [
  */
 export function sinceText(since: number | null, now: number): string {
   if (since === null || now - since >= DAY - 2 * STEP) return '';
-  const at = new Date(since * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-  return `History since ${at}`;
+  const at = new Date(since * 1000).toLocaleTimeString(formatLocale(), { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return tx('data-statistics', 'history.historySince', { at });
 }
 
 export interface ChartData {

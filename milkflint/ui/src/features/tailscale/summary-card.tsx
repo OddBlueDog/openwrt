@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { carryOn } from '@/i18n/intl';
 // What a save sets up, before and after it: in words, then the sections by
 // name for whoever wants to find them in LuCI.
 import { Link } from '@tanstack/react-router';
@@ -16,7 +18,10 @@ export function SummaryCard({ form, data, dirty }: { form: TailscaleForm; data: 
   const count = kinds.reduce((n, k) => n + k.names.length, 0);
   return (
     <Card>
-      <CardHeading title="What this sets up" status={dirty ? 'Once saved.' : 'As saved.'} />
+      <CardHeading
+        title={tx('tailscale', 'summaryCard.whatThisSetsUp')}
+        status={dirty ? tx('tailscale', 'summaryCard.onceSaved') : tx('tailscale', 'summaryCard.asSaved')}
+      />
       <CardContent className="flex flex-col gap-4">
         <ul className="grid gap-x-8 gap-y-2 lg:grid-cols-2">
           {describe(form, data).map((l) => (
@@ -26,7 +31,11 @@ export function SummaryCard({ form, data, dirty }: { form: TailscaleForm; data: 
           ))}
         </ul>
         {count > 0 && (
-          <MoreSettings title="The sections it writes" layout="stacked" summary={`${String(count)} in OpenWrt’s own config`}>
+          <MoreSettings
+            title={tx('tailscale', 'summaryCard.theSectionsItWrites')}
+            layout="stacked"
+            summary={tx('tailscale', 'summaryCard.inOpenWrtsOwnConfig', { count: String(count) })}
+          >
             <dl className="flex flex-col gap-3 text-sm">
               {kinds.map((k) => (
                 <div key={k.title} className="flex flex-col gap-0.5">
@@ -38,12 +47,11 @@ export function SummaryCard({ form, data, dirty }: { form: TailscaleForm; data: 
           </MoreSettings>
         )}
         <p className="border-t pt-3 text-xs text-muted-foreground">
-          Each comes and goes with its block. If something else changes one, this page offers to put it back; your own rules are
-          never changed. They’re labelled Tailscale on the{' '}
+          {tx('tailscale', 'summaryCard.eachComesAndGoesWithItsBlock')}{' '}
           <Link {...pageLink('firewall', 'zones')} className="font-medium link underline-offset-4">
-            Firewall page
-          </Link>{' '}
-          and shown in LuCI under Network → Firewall and Network → Routing.
+            {tx('tailscale', 'summaryCard.firewallPage')}
+          </Link>
+          {carryOn(tx('tailscale', 'summaryCard.andShownInLuCIUnderNetworkFirewall'))}
         </p>
       </CardContent>
     </Card>

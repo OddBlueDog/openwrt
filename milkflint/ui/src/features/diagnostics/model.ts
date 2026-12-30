@@ -1,9 +1,12 @@
+import { tx } from '@/i18n/core';
 // Pure derivations, input validators and output parsers for Network -> Diagnostics.
 // Kept apart from React so every parser (BusyBox ping/traceroute/nslookup,
 // iputils variants, arp-scan, NUD neighbour states) is thoroughly unit-tested
 // under node --test.
 import { hintName, type HostHints, ipToInt, type Lease, type Lease6, type NetworkInterface } from '@/lib/api/network';
-import { ipv4Error, looksLikeIpv4 } from '@/lib/schemas';
+import { type ResolvedUplinks, resolveUplinks } from '@/lib/api/uplinks';
+import { ipv4Error, isIpv4, isMac, looksLikeIpv4 } from '@/lib/schemas';
+import { isWanPort } from '../multi-wan/sections';
 import type { AddressFamily, DiagnosticNeighbour, DiagnosticsCapabilities, DnsRecordType } from './api';
 
 export const ADDRESS_FAMILY_OPTIONS: readonly { value: AddressFamily; label: string }[] = [
@@ -12,32 +15,122 @@ export const ADDRESS_FAMILY_OPTIONS: readonly { value: AddressFamily; label: str
 ];
 
 export const DNS_RECORD_OPTIONS: readonly { value: DnsRecordType; label: string }[] = [
-  { value: '', label: 'Default (A & AAAA)' },
-  { value: 'A', label: 'A — IPv4 address' },
-  { value: 'AAAA', label: 'AAAA — IPv6 address' },
-  { value: 'CNAME', label: 'CNAME — Alias' },
-  { value: 'MX', label: 'MX — Mail server' },
-  { value: 'NS', label: 'NS — Name server' },
-  { value: 'TXT', label: 'TXT — Text record' },
-  { value: 'PTR', label: 'PTR — Reverse lookup' },
-  { value: 'SOA', label: 'SOA — Start of authority' },
-  { value: 'SRV', label: 'SRV — Service' },
-  { value: 'ANY', label: 'ANY — All records' },
+  {
+    value: '',
+    get label(): string {
+      return tx('diagnostics', 'model.defaultAAAAA');
+    },
+  },
+  {
+    value: 'A',
+    get label(): string {
+      return tx('diagnostics', 'model.aIPv4Address');
+    },
+  },
+  {
+    value: 'AAAA',
+    get label(): string {
+      return tx('diagnostics', 'model.aAAAIPv6Address');
+    },
+  },
+  {
+    value: 'CNAME',
+    get label(): string {
+      return tx('diagnostics', 'model.cNAMEAlias');
+    },
+  },
+  {
+    value: 'MX',
+    get label(): string {
+      return tx('diagnostics', 'model.mXMailServer');
+    },
+  },
+  {
+    value: 'NS',
+    get label(): string {
+      return tx('diagnostics', 'model.nSNameServer');
+    },
+  },
+  {
+    value: 'TXT',
+    get label(): string {
+      return tx('diagnostics', 'model.tXTTextRecord');
+    },
+  },
+  {
+    value: 'PTR',
+    get label(): string {
+      return tx('diagnostics', 'model.pTRReverseLookup');
+    },
+  },
+  {
+    value: 'SOA',
+    get label(): string {
+      return tx('diagnostics', 'model.sOAStartOfAuthority');
+    },
+  },
+  {
+    value: 'SRV',
+    get label(): string {
+      return tx('diagnostics', 'model.sRVService');
+    },
+  },
+  {
+    value: 'ANY',
+    get label(): string {
+      return tx('diagnostics', 'model.aNYAllRecords');
+    },
+  },
 ];
 
 export const PUBLIC_DNS_PRESETS: readonly { value: string; label: string }[] = [
-  { value: '', label: 'Router default' },
-  { value: '1.1.1.1', label: '1.1.1.1 (Cloudflare)' },
-  { value: '9.9.9.9', label: '9.9.9.9 (Quad9)' },
-  { value: '8.8.8.8', label: '8.8.8.8 (Google)' },
+  {
+    value: '',
+    get label(): string {
+      return tx('diagnostics', 'model.routerDefault');
+    },
+  },
+  {
+    value: '1.1.1.1',
+    get label(): string {
+      return tx('diagnostics', 'model.1111Cloudflare');
+    },
+  },
+  {
+    value: '9.9.9.9',
+    get label(): string {
+      return tx('diagnostics', 'model.9999Quad9');
+    },
+  },
+  {
+    value: '8.8.8.8',
+    get label(): string {
+      return tx('diagnostics', 'model.8888Google');
+    },
+  },
 ];
 
 export type NeighbourFamilyFilter = 'all' | 'ipv4' | 'ipv6';
 
 export const NEIGHBOUR_FAMILY_OPTIONS: readonly { value: NeighbourFamilyFilter; label: string }[] = [
-  { value: 'all', label: 'All' },
-  { value: 'ipv4', label: 'IPv4 (ARP)' },
-  { value: 'ipv6', label: 'IPv6 (NDP)' },
+  {
+    value: 'all',
+    get label(): string {
+      return tx('diagnostics', 'model.all');
+    },
+  },
+  {
+    value: 'ipv4',
+    get label(): string {
+      return tx('diagnostics', 'model.iPv4ARP');
+    },
+  },
+  {
+    value: 'ipv6',
+    get label(): string {
+      return tx('diagnostics', 'model.iPv6NDP');
+    },
+  },
 ];
 
 // ---- Input validation ----
@@ -66,17 +159,17 @@ export function resolveAddressFamily(host: string, current: AddressFamily, hasIp
  */
 export function validateHost(raw: string, allowUnderscore = false): string | undefined {
   const s = raw.trim();
-  if (s === '') return 'Enter a hostname or IP address.';
-  if (s.length > 253) return 'Hostnames must be 253 characters or fewer.';
-  if (s.startsWith('-')) return 'A hostname or address cannot start with a hyphen.';
-  if (s.startsWith('.') || s.includes('..')) return 'Enter a valid hostname without empty labels.';
+  if (s === '') return tx('diagnostics', 'model.enterAHostnameOrIPAddress');
+  if (s.length > 253) return tx('diagnostics', 'model.hostnamesMustBe253CharactersOrFewer');
+  if (s.startsWith('-')) return tx('diagnostics', 'model.aHostnameOrAddressCannotStartWith');
+  if (s.startsWith('.') || s.includes('..')) return tx('diagnostics', 'model.enterAValidHostnameWithoutEmptyLabels');
   if (s.includes(':')) {
-    return isIpv6Literal(s) ? undefined : 'Enter a valid IPv6 address.';
+    return isIpv6Literal(s) ? undefined : tx('diagnostics', 'model.enterAValidIPv6Address');
   }
   // four numbers are an address, never a name: ping would read 192.168.1.010 as octal, 192.168.1.8
-  if (looksLikeIpv4(s)) return ipv4Error(s, 'Enter a valid IPv4 address.');
+  if (looksLikeIpv4(s)) return ipv4Error(s, tx('diagnostics', 'model.enterAValidIPv4Address'));
   const pattern = allowUnderscore ? /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ : /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
-  return pattern.test(s) ? undefined : 'Use letters, numbers, dots and hyphens only.';
+  return pattern.test(s) ? undefined : tx('diagnostics', 'model.useLettersNumbersDotsAndHyphensOnly');
 }
 
 /** Optional DNS server address (empty = router's default resolver). */
@@ -85,7 +178,7 @@ export function validateDnsServer(raw: string): string | undefined {
   if (s === '') return undefined;
   const hostError = validateHost(s, false);
   if (hostError !== undefined) return hostError;
-  if (!s.includes(':') && !s.includes('.')) return 'Enter an IP address or full domain name for the DNS server.';
+  if (!s.includes(':') && !s.includes('.')) return tx('diagnostics', 'model.enterAnIPAddressOrFullDomain');
   return undefined;
 }
 
@@ -97,11 +190,12 @@ export interface QuickTarget {
   family?: AddressFamily;
 }
 
-/** One-click targets built from the router's live WAN gateway, DNS servers and LuCI defaults. */
+/** One-click targets built from the router's active WAN gateway, DNS servers and LuCI defaults. */
 export function quickTargets(
   interfaces: readonly NetworkInterface[],
   defaults: DiagnosticsCapabilities['defaults'],
   hasIpv6: boolean,
+  uplinks?: ResolvedUplinks,
 ): QuickTarget[] {
   const targets: QuickTarget[] = [];
   const seen = new Set<string>();
@@ -113,11 +207,13 @@ export function quickTargets(
     targets.push(family === undefined ? { label, host: trimmed } : { label, host: trimmed, family });
   };
 
-  const wan = interfaces.find((i) => i.interface === 'wan' && i.up);
-  const gw = wan?.route?.find((r) => r.target === '0.0.0.0' && r.mask === 0)?.nexthop;
-  if (gw !== undefined && gw !== '0.0.0.0') add('WAN gateway', gw, 'ipv4');
-  const firstDns = wan?.['dns-server']?.[0];
-  if (firstDns !== undefined) add('WAN DNS', firstDns, isIpv6Literal(firstDns) ? 'ipv6' : 'ipv4');
+  const resolved = uplinks ?? resolveUplinks(interfaces);
+  const activeV4 = resolved.primaryV4;
+  const wan = activeV4?.iface?.up === true ? activeV4.iface : undefined;
+  const gw = activeV4?.iface?.up === true ? activeV4.gateway : undefined;
+  if (gw !== undefined && gw !== '0.0.0.0') add(tx('diagnostics', 'model.wanGateway'), gw, 'ipv4');
+  const firstDns = wan?.['dns-server']?.[0] ?? resolved.primaryV6?.iface?.['dns-server']?.[0];
+  if (firstDns !== undefined) add(tx('diagnostics', 'model.wanDns'), firstDns, isIpv6Literal(firstDns) ? 'ipv6' : 'ipv4');
 
   add(defaults.ping, defaults.ping);
   add('1.1.1.1', '1.1.1.1', 'ipv4');
@@ -135,9 +231,21 @@ export interface SourceDevice {
 }
 
 /** Live network devices that ping / traceroute can bind to as a source interface. */
-export function sourceDevices(interfaces: readonly NetworkInterface[]): SourceDevice[] {
+export function sourceDevices(interfaces: readonly NetworkInterface[], uplinks?: ResolvedUplinks): SourceDevice[] {
   const byDev = new Map<string, SourceDevice>();
-  const priority = (iface: string): number => (iface === 'wan' ? 0 : iface === 'wan6' ? 1 : iface === 'lan' ? 2 : 3);
+  const resolved = uplinks ?? resolveUplinks(interfaces);
+  const primaryV4Name = resolved.primaryV4?.name;
+  const primaryV6Name = resolved.primaryV6?.name;
+  const wanOrder = [...resolved.ipv4.map((u) => u.name), ...resolved.ipv6.map((u) => u.name)];
+  const priority = (iface: string): number => {
+    if (iface === primaryV4Name) return 0;
+    if (iface === primaryV6Name) return 1;
+    if (wanOrder.includes(iface)) return 2;
+    if (iface === 'wan') return 3;
+    if (iface === 'wan6') return 4;
+    if (iface === 'lan') return 5;
+    return 6;
+  };
   const sorted = [...interfaces]
     .filter((i) => i.up && i.interface !== 'loopback')
     .sort((a, b) => {
@@ -156,11 +264,12 @@ export function sourceDevices(interfaces: readonly NetworkInterface[]): SourceDe
   return [...byDev.values()];
 }
 
-/** Local devices preferred first for ARP scanning (LAN and guest bridges ahead of WAN). */
-export function localScanDevices(interfaces: readonly NetworkInterface[]): SourceDevice[] {
-  const all = sourceDevices(interfaces);
-  const rank = (d: SourceDevice): number =>
-    d.iface === 'lan' ? 0 : d.iface.startsWith('guest') ? 1 : d.iface.startsWith('wan') ? 3 : 2;
+/** Local devices preferred first for ARP scanning (LAN and guest bridges ahead of WANs). */
+export function localScanDevices(interfaces: readonly NetworkInterface[], uplinks?: ResolvedUplinks): SourceDevice[] {
+  const all = sourceDevices(interfaces, uplinks);
+  const wanSet = new Set([...(uplinks?.ipv4.map((u) => u.name) ?? []), ...(uplinks?.ipv6.map((u) => u.name) ?? [])]);
+  const isWan = (iface: string): boolean => iface.startsWith('wan') || isWanPort(iface) || wanSet.has(iface);
+  const rank = (d: SourceDevice): number => (d.iface === 'lan' ? 0 : d.iface.startsWith('guest') ? 1 : isWan(d.iface) ? 3 : 2);
   return [...all].sort((a, b) => {
     const r = rank(a) - rank(b);
     return r !== 0 ? r : a.label.localeCompare(b.label);
@@ -472,11 +581,13 @@ export function parseNslookupOutput(stdout: string, stderr: string): ParsedNsloo
 
   const allText = `${stdout}\n${stderr}`;
   let errorHint: string | undefined;
-  if (/NXDOMAIN/i.test(allText)) errorHint = 'NXDOMAIN: domain name does not exist';
-  else if (/SERVFAIL/i.test(allText)) errorHint = 'SERVFAIL: DNS server failed to answer';
-  else if (/REFUSED/i.test(allText)) errorHint = 'REFUSED: DNS server refused the query';
-  else if (/timed out|no servers could be reached/i.test(allText)) errorHint = 'DNS server did not respond in time';
-  else if (/can't resolve|No answer/i.test(allText) && records.length === 0) errorHint = 'No DNS records found';
+  if (/NXDOMAIN/i.test(allText)) errorHint = tx('diagnostics', 'model.nXDOMAINDomainNameDoesNotExist');
+  else if (/SERVFAIL/i.test(allText)) errorHint = tx('diagnostics', 'model.sERVFAILDNSServerFailedToAnswer');
+  else if (/REFUSED/i.test(allText)) errorHint = tx('diagnostics', 'model.rEFUSEDDNSServerRefusedTheQuery');
+  else if (/timed out|no servers could be reached/i.test(allText))
+    errorHint = tx('diagnostics', 'model.dNSServerDidNotRespondInTime');
+  else if (/can't resolve|No answer/i.test(allText) && records.length === 0)
+    errorHint = tx('diagnostics', 'model.noDNSRecordsFound');
 
   return { server, canonicalName, records, errorHint };
 }
@@ -487,28 +598,49 @@ export interface ArpScanHost {
   ip: string;
   mac: string;
   vendor: string | undefined;
+  replies: number;
+  rttMs?: number;
+  vlan?: number;
+  sharedIp?: boolean;
 }
 
-/** Parse tab-separated host lines from `arp-scan -l -I <dev>`, deduplicating repeat replies. */
+/** Keep each responding MAC, even if another one answers for the same IP.
+ * Count the actual replies per pair. arp-scan's DUP counter is per IP. */
 export function parseArpScanOutput(stdout: string): ArpScanHost[] {
-  const hosts: ArpScanHost[] = [];
-  const seen = new Set<string>();
+  const hosts = new Map<string, ArpScanHost>();
+  const first = new Map<string, ArpScanHost>();
   for (const line of stdout.split(/\r?\n/)) {
-    const m = /^(\d{1,3}(?:\.\d{1,3}){3})\t([0-9a-fA-F:]{17})(?:\t(.*))?$/.exec(line.trim());
-    if (m?.[1] === undefined || m[2] === undefined) continue;
-    const ip = m[1];
-    const mac = m[2].toLowerCase();
+    const [ip, hardware, ...fields] = line.split('\t');
+    // A different Ethernet source is appended in parentheses.
+    const mac = hardware?.split(' ')[0]?.toLowerCase();
+    if (ip === undefined || !isIpv4(ip) || mac === undefined || !isMac(mac)) continue;
     const key = `${ip}|${mac}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const vendor = m[3]?.trim();
-    hosts.push({
-      ip,
-      mac,
-      vendor: vendor === undefined || vendor === '' ? undefined : vendor,
-    });
+    const seen = hosts.get(key);
+    if (seen) {
+      seen.replies++;
+      continue;
+    }
+    const timing = /^RTT=(\d+(?:\.\d+)?) ms$/.exec(fields.at(-1) ?? '');
+    if (timing) fields.pop();
+    // arp-scan appends framing and protocol details to the vendor field.
+    const details = (fields[0] ?? '')
+      .trim()
+      .replace(/ \(DUP: \d+\)$/, '')
+      .replace(/ \(ARP Proto=0x[\da-f]{4}\)$/i, '');
+    const vlan = / \(802\.1Q VLAN=(\d+)\)$/.exec(details);
+    const name = details.slice(0, vlan?.index).replace(/ \(802\.2 LLC\/SNAP\)$/, '');
+    const vendor = name !== '' && !/^\(Unknown(?:: locally administered)?\)$/i.test(name) ? name : undefined;
+    const host: ArpScanHost = { ip, mac, vendor, replies: 1 };
+    if (timing && Number.isFinite(Number(timing[1]))) host.rttMs = Number(timing[1]);
+    if (vlan) host.vlan = Number(vlan[1]);
+    const other = first.get(ip);
+    if (other) {
+      other.sharedIp = true;
+      host.sharedIp = true;
+    } else first.set(ip, host);
+    hosts.set(key, host);
   }
-  return hosts;
+  return [...hosts.values()];
 }
 
 // ---- Kernel neighbour table (ARP & IPv6 NDP) ----
@@ -530,15 +662,15 @@ export interface NeighbourStateInfo {
 
 /** Decode Linux netlink NUD_* state bitmask into a human label and badge tone. */
 export function neighbourStateInfo(state: number): NeighbourStateInfo {
-  if ((state & NUD_REACHABLE) !== 0) return { label: 'Reachable', tone: 'success', rank: 0 };
-  if ((state & NUD_PERMANENT) !== 0) return { label: 'Permanent', tone: 'success', rank: 1 };
-  if ((state & NUD_DELAY) !== 0) return { label: 'Delay', tone: 'warning', rank: 2 };
-  if ((state & NUD_PROBE) !== 0) return { label: 'Probing', tone: 'warning', rank: 3 };
-  if ((state & NUD_STALE) !== 0) return { label: 'Stale', tone: 'secondary', rank: 4 };
-  if ((state & NUD_INCOMPLETE) !== 0) return { label: 'Incomplete', tone: 'warning', rank: 5 };
-  if ((state & NUD_FAILED) !== 0) return { label: 'Failed', tone: 'destructive', rank: 6 };
-  if ((state & NUD_NOARP) !== 0) return { label: 'No ARP', tone: 'secondary', rank: 7 };
-  return { label: 'Unknown', tone: 'secondary', rank: 8 };
+  if ((state & NUD_REACHABLE) !== 0) return { label: tx('diagnostics', 'model.reachable'), tone: 'success', rank: 0 };
+  if ((state & NUD_PERMANENT) !== 0) return { label: tx('diagnostics', 'model.permanent'), tone: 'success', rank: 1 };
+  if ((state & NUD_DELAY) !== 0) return { label: tx('diagnostics', 'model.delay'), tone: 'warning', rank: 2 };
+  if ((state & NUD_PROBE) !== 0) return { label: tx('diagnostics', 'model.probing'), tone: 'warning', rank: 3 };
+  if ((state & NUD_STALE) !== 0) return { label: tx('diagnostics', 'model.stale'), tone: 'secondary', rank: 4 };
+  if ((state & NUD_INCOMPLETE) !== 0) return { label: tx('diagnostics', 'model.incomplete'), tone: 'warning', rank: 5 };
+  if ((state & NUD_FAILED) !== 0) return { label: tx('diagnostics', 'model.failed'), tone: 'destructive', rank: 6 };
+  if ((state & NUD_NOARP) !== 0) return { label: tx('diagnostics', 'model.noARP'), tone: 'secondary', rank: 7 };
+  return { label: tx('diagnostics', 'model.unknown'), tone: 'secondary', rank: 8 };
 }
 
 export interface NeighbourRow {
@@ -549,6 +681,7 @@ export interface NeighbourRow {
   family: AddressFamily;
   state: number;
   stateInfo: NeighbourStateInfo;
+  vendor?: string | undefined;
   hostname: string | undefined;
 }
 
@@ -616,6 +749,7 @@ export function filterNeighbours(
         r.ip.toLowerCase().includes(q) ||
         (r.mac?.includes(q) ?? false) ||
         (r.hostname?.toLowerCase().includes(q) ?? false) ||
+        (r.vendor?.toLowerCase().includes(q) ?? false) ||
         r.dev.toLowerCase().includes(q) ||
         r.stateInfo.label.toLowerCase().includes(q)),
   );

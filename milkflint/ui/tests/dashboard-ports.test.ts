@@ -126,6 +126,25 @@ test('each port’s state: a link and its speed, and traffic as the household se
   );
 });
 
+test('a LAN port with an internet connection on it, or on a VLAN of it, counts as the internet’s', () => {
+  const rates: Record<string, { rx: number; tx: number }> = { lan1: { rx: 300, tx: 20 }, lan10: { rx: 5, tx: 90 } };
+  const list = ['lan1', 'lan10'].map((device) => ({ role: 'lan', device }));
+  for (const link of [
+    iface('mfwan_lan1', 'lan1'),
+    iface('mfwan_lan1', 'lan1.35'),
+    iface('mfwan_lan1', 'lan1.35', { proto: 'pppoe', l3_device: 'pppoe-mf_lan1' }),
+  ]) {
+    const ports = portsOf(list, devices, [link], (dev, dir) => rates[dev]?.[dir]);
+    assert.deepEqual(
+      ports.map((p) => [p.wan, p.down, p.up, p.networks]),
+      [
+        [true, 300, 20, ['Internet']],
+        [false, 90, 5, []],
+      ],
+    );
+  }
+});
+
 test('what the hover says: the MAC, totals and faults as the household sees them, and the other end’s fastest', () => {
   const more: Record<string, NetworkDevice> = {
     ...devices,
@@ -175,4 +194,25 @@ test('A socket reassigned to Multi-WAN keeps its label but receives downloads', 
   assert.equal(port.down, 42);
   assert.equal(port.up, 7);
   assert.deepEqual(port.networks, ['Internet']);
+});
+
+test('lan3 and lan4 carrying VLAN-tagged mfwan_lan3 or LuCI wan2 are recognised as WAN ports', () => {
+  const [lan3, lan4] = portsOf(
+    [
+      { device: 'lan3', role: 'lan' },
+      { device: 'lan4', role: 'lan' },
+    ],
+    devices,
+    [iface('mfwan_lan3', 'lan3.35'), iface('wan2', 'lan4.40')],
+    (_, dir) => (dir === 'rx' ? 100 : 25),
+    ['wan', 'mfwan_lan3', 'wan2'],
+  );
+  assert.equal(lan3?.wan, true);
+  assert.equal(lan3.down, 100);
+  assert.equal(lan3.up, 25);
+  assert.deepEqual(lan3.networks, ['Internet']);
+  assert.equal(lan4?.wan, true);
+  assert.equal(lan4.down, 100);
+  assert.equal(lan4.up, 25);
+  assert.deepEqual(lan4.networks, ['Internet']);
 });

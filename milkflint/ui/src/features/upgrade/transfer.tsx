@@ -1,10 +1,11 @@
+import { tx } from '@/i18n/core';
 // What's on its way: a file from this device, a release from GitHub, the
 // router's look at the image, and the chosen packages with how each got on.
 import { LoaderCircleIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
 import { Progress } from '@/components/ui/progress';
 import { formatBytes } from '@/lib/format';
-import { count, reasonText, type Transfer } from './model';
+import { reasonText, type Transfer } from './model';
 import { type Progressing, Said, StateIcon } from './parts';
 
 /** A name, how far it has got, and the bar. */
@@ -23,17 +24,24 @@ function Bar({ name, right, value, label }: { name: string; right: string; value
 const share = (part: number, whole: number): number => (whole === 0 ? 0 : (part / whole) * 100);
 
 export function Uploading({ name, progress }: { name: string; progress: number }): ReactElement {
-  return <Bar name={name} right={`${String(Math.round(progress * 100))}%`} value={progress * 100} label="Upload progress" />;
+  return (
+    <Bar
+      name={name}
+      right={`${String(Math.round(progress * 100))}%`}
+      value={progress * 100}
+      label={tx('upgrade', 'uploadProgress')}
+    />
+  );
 }
 
 export function FetchingRelease({ transfer }: { transfer: Transfer | null }): ReactElement {
   const { version, received, total } = transfer ?? { version: null, received: 0, total: 0 };
   return (
     <Bar
-      name={version === null ? 'Starting…' : `MilkFlint ${version}`}
-      right={`${formatBytes(received)} of ${formatBytes(total)}`}
+      name={version === null ? tx('upgrade', 'transfer.starting') : `MilkFlint ${version}`}
+      right={tx('upgrade', 'transfer.byteCount', { received: formatBytes(received), total: formatBytes(total) })}
       value={share(received, total)}
-      label="Download progress"
+      label={tx('upgrade', 'transfer.downloadProgress')}
     />
   );
 }
@@ -41,8 +49,8 @@ export function FetchingRelease({ transfer }: { transfer: Transfer | null }): Re
 /** The router's look at the image: two things, one after the other. */
 export function Checking({ looked }: { looked: boolean }): ReactElement {
   const rows: { what: string; state: Progressing }[] = [
-    { what: 'Does it fit this router, and what’s in it?', state: looked ? 'done' : 'working' },
-    { what: 'Which of your packages can come along?', state: looked ? 'working' : 'waiting' },
+    { what: tx('upgrade', 'transfer.doesItFitThisRouterAndWhats'), state: looked ? 'done' : 'working' },
+    { what: tx('upgrade', 'transfer.whichOfYourPackagesCanComeAlong'), state: looked ? 'working' : 'waiting' },
   ];
   return (
     <ul className="flex flex-col gap-2.5 text-sm">
@@ -69,7 +77,10 @@ export function Loads({ transfer, kernel }: { transfer: Transfer; kernel: string
     <ul className="flex flex-col divide-y border-t text-sm">
       {transfer.packages.map((p) => (
         <li key={p.name} className="flex items-start gap-2.5 py-2.5 last:pb-0">
-          <StateIcon state={loads[p.state]} words={{ working: 'Downloading', done: 'Downloaded and checked' }} />
+          <StateIcon
+            state={loads[p.state]}
+            words={{ working: tx('upgrade', 'transfer.downloading'), done: tx('upgrade', 'transfer.downloadedAndChecked') }}
+          />
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="font-medium break-all">{p.name}</span>
             {p.state === 'failed' && (
@@ -90,10 +101,13 @@ export function Downloading({ transfer, kernel }: { transfer: Transfer; kernel: 
   return (
     <div className="flex flex-col gap-4">
       <Bar
-        name={`${String(done)} of ${count(transfer.packages.length, 'package')}`}
-        right={`${formatBytes(transfer.received)} of ${formatBytes(transfer.total)}`}
+        name={tx('upgrade', 'transfer.packageCount', { done, count: transfer.packages.length })}
+        right={tx('upgrade', 'transfer.byteCount', {
+          received: formatBytes(transfer.received),
+          total: formatBytes(transfer.total),
+        })}
         value={share(transfer.received, transfer.total)}
-        label="Download progress"
+        label={tx('upgrade', 'transfer.downloadProgress')}
       />
       <Loads transfer={transfer} kernel={kernel} />
     </div>

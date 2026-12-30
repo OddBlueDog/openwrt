@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Traceroute tool: maps each network hop from the router to a destination over
 // IPv4 or IPv6, parsing the output into a responsive hop-by-hop table alongside
 // the raw command output.
@@ -36,15 +38,19 @@ const WAIT_OPTIONS = ['1', '2', '3'] as const;
 
 const hopColumns: readonly Column<TracerouteHop>[] = [
   {
-    label: 'Hop',
+    get label(): string {
+      return tx('diagnostics', 'traceroutePanel.hop');
+    },
     cell: (h) => h.hop,
     className: 'w-14 text-right text-muted-foreground tabular',
   },
   {
-    label: 'Host / IP',
+    get label(): string {
+      return tx('diagnostics', 'traceroutePanel.hostIP');
+    },
     cell: (h) =>
       h.timedOut ? (
-        <span className="text-muted-foreground">No reply (*)</span>
+        <span className="text-muted-foreground">{tx('diagnostics', 'traceroutePanel.noReply')}</span>
       ) : (
         <span className="flex min-w-0 flex-col">
           {h.host !== undefined && <span className="truncate font-mono text-xs font-medium">{h.host}</span>}
@@ -58,7 +64,9 @@ const hopColumns: readonly Column<TracerouteHop>[] = [
     className: 'w-full max-w-0',
   },
   {
-    label: 'Round-trip',
+    get label(): string {
+      return tx('diagnostics', 'traceroutePanel.roundTrip');
+    },
     cell: (h) =>
       h.timedOut ? (
         <span className="text-muted-foreground">—</span>
@@ -70,14 +78,16 @@ const hopColumns: readonly Column<TracerouteHop>[] = [
     className: 'text-right whitespace-nowrap tabular',
   },
   {
-    label: 'Note',
+    get label(): string {
+      return tx('diagnostics', 'traceroutePanel.note');
+    },
     cell: (h) =>
       h.annotation !== undefined ? (
         <Badge variant="warning">{h.annotation}</Badge>
       ) : h.timedOut ? (
-        <span className="text-xs text-muted-foreground">Timed out</span>
+        <span className="text-xs text-muted-foreground">{tx('diagnostics', 'commandOutput.timedOut')}</span>
       ) : (
-        <span className="text-xs text-muted-foreground">OK</span>
+        <span className="text-xs text-muted-foreground">{tx('diagnostics', 'traceroutePanel.oK')}</span>
       ),
     className: 'text-right whitespace-nowrap',
   },
@@ -115,12 +125,12 @@ export function TraceroutePanel({
 
   const nonDefaultSummary = useMemo(() => {
     const changed: string[] = [];
-    if (maxHops !== '20') changed.push(`up to ${maxHops} hops`);
-    if (wait !== '1') changed.push(`${wait} s wait`);
-    if (resolve) changed.push('resolve hostnames');
+    if (maxHops !== '20') changed.push(tx('diagnostics', 'traceroutePanel.upToHops', { maxHops }));
+    if (wait !== '1') changed.push(tx('diagnostics', 'traceroutePanel.sWait', { wait }));
+    if (resolve) changed.push(tx('diagnostics', 'traceroutePanel.resolveHostnames'));
     if (activeDevice !== AUTO_DEVICE) {
       const match = devices.find((d) => d.device === activeDevice);
-      changed.push(`via ${match?.label ?? activeDevice}`);
+      changed.push(tx('diagnostics', 'model.viaDevice', { device: match?.label ?? activeDevice }));
     }
     return changed.length === 0 ? undefined : changed.join(' · ');
   }, [maxHops, wait, resolve, activeDevice, devices]);
@@ -155,19 +165,19 @@ export function TraceroutePanel({
   return (
     <Card>
       <CardHeading
-        title="Traceroute"
-        description="Trace each router hop packets cross on the way to a destination and see where delay or drops start."
+        title={tx('diagnostics', 'page.traceroute')}
+        description={tx('diagnostics', 'traceroutePanel.traceEachRouterHopPacketsCrossOn')}
       />
       <CardContent className="flex flex-col gap-4">
         <form onSubmit={submit} className="flex flex-col gap-3">
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex min-w-52 flex-1 flex-col gap-1.5">
-              <Label htmlFor={`${id}-host`}>Destination host or IP</Label>
+              <Label htmlFor={`${id}-host`}>{tx('diagnostics', 'traceroutePanel.destinationHostOrIP')}</Label>
               <Input
                 id={`${id}-host`}
                 type="text"
                 value={host}
-                placeholder="e.g. openwrt.org or 1.1.1.1"
+                placeholder={tx('diagnostics', 'nslookupPanel.eGOpenwrtOrgOr11')}
                 spellCheck={false}
                 autoCapitalize="none"
                 autoCorrect="off"
@@ -185,8 +195,13 @@ export function TraceroutePanel({
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium text-muted-foreground">Protocol</span>
-              <Segmented label="Traceroute protocol" value={family} options={familyOptions} onChange={setFamily} />
+              <span className="text-xs font-medium text-muted-foreground">{tx('diagnostics', 'neighboursPanel.protocol')}</span>
+              <Segmented
+                label={tx('diagnostics', 'traceroutePanel.tracerouteProtocol')}
+                value={family}
+                options={familyOptions}
+                onChange={setFamily}
+              />
             </div>
 
             <Button
@@ -194,7 +209,9 @@ export function TraceroutePanel({
               disabled={traceroute.isPending || (!capabilities.tools.traceroute && !capabilities.tools.traceroute6)}
             >
               {traceroute.isPending ? <LoaderCircleIcon className="animate-spin" aria-hidden /> : <PlayIcon aria-hidden />}
-              {traceroute.isPending ? 'Tracing…' : 'Run traceroute'}
+              {traceroute.isPending
+                ? tx('diagnostics', 'traceroutePanel.tracing')
+                : tx('diagnostics', 'traceroutePanel.runTraceroute')}
             </Button>
           </div>
 
@@ -206,7 +223,7 @@ export function TraceroutePanel({
 
           {targets.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs text-muted-foreground">Quick targets:</span>
+              <span className="text-xs text-muted-foreground">{tx('diagnostics', 'pingPanel.quickTargets')}</span>
               {targets.map((t) => (
                 <Button
                   key={t.host}
@@ -228,7 +245,11 @@ export function TraceroutePanel({
           )}
 
           <MoreSettings summary={nonDefaultSummary}>
-            <Field id={`${id}-hops`} label="Maximum hops" hint="Stops after this many router hops.">
+            <Field
+              id={`${id}-hops`}
+              label={tx('diagnostics', 'traceroutePanel.maximumHops')}
+              hint={tx('diagnostics', 'traceroutePanel.stopsAfterThisManyRouterHops')}
+            >
               <Select value={maxHops} onValueChange={setMaxHops}>
                 <SelectTrigger id={`${id}-hops`}>
                   <SelectValue />
@@ -236,13 +257,17 @@ export function TraceroutePanel({
                 <SelectContent>
                   {HOP_LIMITS.map((h) => (
                     <SelectItem key={h} value={h}>
-                      {h} hops
+                      <T ns="diagnostics" k="traceroutePanel.hops" values={{ h }} />
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </Field>
-            <Field id={`${id}-wait`} label="Wait per hop" hint="Seconds to wait before marking a hop as timed out.">
+            <Field
+              id={`${id}-wait`}
+              label={tx('diagnostics', 'traceroutePanel.waitPerHop')}
+              hint={tx('diagnostics', 'traceroutePanel.secondsToWaitBeforeMarkingAHop')}
+            >
               <Select value={wait} onValueChange={setWait}>
                 <SelectTrigger id={`${id}-wait`}>
                   <SelectValue />
@@ -250,7 +275,7 @@ export function TraceroutePanel({
                 <SelectContent>
                   {WAIT_OPTIONS.map((w) => (
                     <SelectItem key={w} value={w}>
-                      {w} {w === '1' ? 'second' : 'seconds'}
+                      {w} {w === '1' ? tx('diagnostics', 'pingPanel.second') : tx('diagnostics', 'pingPanel.seconds')}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -258,19 +283,23 @@ export function TraceroutePanel({
             </Field>
             <Field
               id={`${id}-resolve`}
-              label="Resolve hop hostnames"
-              hint="Look up reverse DNS names for each router along the path (slower than numeric addresses)."
+              label={tx('diagnostics', 'traceroutePanel.resolveHopHostnames')}
+              hint={tx('diagnostics', 'traceroutePanel.lookUpReverseDNSNamesForEach')}
             >
               <Switch id={`${id}-resolve`} checked={resolve} onCheckedChange={setResolve} />
             </Field>
             {devices.length > 0 && (
-              <Field id={`${id}-device`} label="Source interface" hint="Start the trace from a specific router interface.">
+              <Field
+                id={`${id}-device`}
+                label={tx('diagnostics', 'pingPanel.sourceInterface')}
+                hint={tx('diagnostics', 'traceroutePanel.startTheTraceFromASpecificRouter')}
+              >
                 <Select value={activeDevice} onValueChange={setDevice}>
                   <SelectTrigger id={`${id}-device`}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value={AUTO_DEVICE}>Automatic (routing table)</SelectItem>
+                    <SelectItem value={AUTO_DEVICE}>{tx('diagnostics', 'pingPanel.automaticRoutingTable')}</SelectItem>
                     {devices.map((d) => (
                       <SelectItem key={d.device} value={d.device}>
                         {d.label}
@@ -284,7 +313,11 @@ export function TraceroutePanel({
         </form>
 
         {traceroute.error !== null && (
-          <Note tone="destructive" icon={<TriangleAlertIcon />} title="Traceroute request failed">
+          <Note
+            tone="destructive"
+            icon={<TriangleAlertIcon />}
+            title={tx('diagnostics', 'traceroutePanel.tracerouteRequestFailed')}
+          >
             {errorMessage(traceroute.error)}
           </Note>
         )}
@@ -295,31 +328,43 @@ export function TraceroutePanel({
               <>
                 <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
                   {parsed.reached ? (
-                    <Badge variant="success">Destination reached</Badge>
+                    <Badge variant="success">{tx('diagnostics', 'traceroutePanel.destinationReached')}</Badge>
                   ) : parsed.hops.length > 0 ? (
-                    <Badge variant="warning">Incomplete path</Badge>
+                    <Badge variant="warning">{tx('diagnostics', 'traceroutePanel.incompletePath')}</Badge>
                   ) : (
-                    <Badge variant="destructive">No route traced</Badge>
+                    <Badge variant="destructive">{tx('diagnostics', 'traceroutePanel.noRouteTraced')}</Badge>
                   )}
                   {parsed.targetIp !== undefined && (
                     <span className="text-muted-foreground">
-                      Target <span className="font-mono text-xs font-medium text-foreground">{parsed.targetIp}</span>
+                      {tx('diagnostics', 'traceroutePanel.target')}{' '}
+                      <span className="font-mono text-xs font-medium text-foreground">{parsed.targetIp}</span>
                     </span>
                   )}
                   {parsed.hops.length > 0 && (
                     <span className="text-muted-foreground tabular">
-                      {parsed.hops.length} {parsed.hops.length === 1 ? 'hop' : 'hops'} ({parsed.respondedCount} answered)
+                      <T
+                        ns="diagnostics"
+                        k="traceroutePanel.answered"
+                        values={{
+                          length: parsed.hops.length,
+                          value:
+                            parsed.hops.length === 1
+                              ? tx('diagnostics', 'traceroutePanel.hop2')
+                              : tx('diagnostics', 'traceroutePanel.hops2'),
+                          respondedCount: parsed.respondedCount,
+                        }}
+                      />
                     </span>
                   )}
                 </div>
 
                 {parsed.hops.length > 0 && (
                   <DataTable
-                    label="Traceroute hops"
+                    label={tx('diagnostics', 'traceroutePanel.tracerouteHops')}
                     columns={hopColumns}
                     rows={parsed.hops}
                     rowKey={(h) => String(h.hop)}
-                    empty="No hops recorded."
+                    empty={tx('diagnostics', 'traceroutePanel.emptyNoHopsRecorded')}
                     framed={false}
                     wide="sm"
                     card={(h) => (
@@ -328,7 +373,7 @@ export function TraceroutePanel({
                           <span className="w-6 shrink-0 text-right text-xs text-muted-foreground tabular">{h.hop}</span>
                           <span className="flex min-w-0 flex-col">
                             {h.timedOut ? (
-                              <span className="text-muted-foreground">No reply (*)</span>
+                              <span className="text-muted-foreground">{tx('diagnostics', 'traceroutePanel.noReply')}</span>
                             ) : (
                               <>
                                 {h.host !== undefined && <span className="truncate font-mono text-xs font-medium">{h.host}</span>}
@@ -357,7 +402,7 @@ export function TraceroutePanel({
               </>
             )}
 
-            <CommandOutput result={result} title="Traceroute output" />
+            <CommandOutput result={result} title={tx('diagnostics', 'traceroutePanel.tracerouteOutput')} />
           </div>
         )}
       </CardContent>

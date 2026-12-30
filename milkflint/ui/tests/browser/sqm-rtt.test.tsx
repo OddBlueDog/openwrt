@@ -12,7 +12,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { type SqmData, type SqmForm, sqmData, sqmFormSchema } from '@/features/sqm/model';
-import { RTT_TRACK_LABEL, RWND_LABEL } from '@/features/sqm/rtt-settings';
+import { rttTrackLabelText, rwndLabelText } from '@/features/sqm/rtt';
 import { SettingsCard } from '@/features/sqm/settings';
 import type { Section } from '@/lib/api/uci';
 import { formErrors } from '@/lib/form/errors';
@@ -87,20 +87,20 @@ async function draw(data: SqmData, onSave: (v: SqmForm) => unknown = vi.fn()) {
 test('off: the one under it can’t be changed, and says why; switched on, it comes on at Automatic', async () => {
   const onSave = vi.fn();
   const screen = await draw(load(queue()), onSave);
-  const track = screen.getByRole('switch', { name: RTT_TRACK_LABEL });
-  const rwnd = screen.getByRole('combobox', { name: RWND_LABEL });
+  const track = screen.getByRole('switch', { name: rttTrackLabelText() });
+  const rwnd = screen.getByRole('combobox', { name: rwndLabelText() });
   await expect.element(track).not.toBeChecked();
   await expect.element(rwnd).toBeDisabled();
   await expect.element(rwnd).toHaveTextContent('Off');
-  expect(screen.getByText(`Needs ${RTT_TRACK_LABEL} on.`).elements()).toHaveLength(1);
+  expect(screen.getByText(`Needs ${rttTrackLabelText()} on.`).elements()).toHaveLength(1);
   // indented under it, as its dependent
-  await expect.element(screen.getByRole('group', { name: `The setting that uses ${RTT_TRACK_LABEL}` })).toBeVisible();
+  await expect.element(screen.getByRole('group', { name: `The setting that uses ${rttTrackLabelText()}` })).toBeVisible();
 
   await track.click();
   await expect.element(rwnd).toBeEnabled();
   // Standard's 5 ms latency target: 2 ms
   await expect.element(rwnd).toHaveTextContent('Automatic (2 ms)');
-  expect(screen.getByText(`Needs ${RTT_TRACK_LABEL} on.`).query()).toBeNull();
+  expect(screen.getByText(`Needs ${rttTrackLabelText()} on.`).query()).toBeNull();
 
   // Off picked for the one it turned on, with the measurement on: saved so
   await rwnd.click();
@@ -132,7 +132,7 @@ test('the section isn’t called experimental, and the pace setting is gone', as
 test('every time sch_cake takes is offered, with Automatic naming what it comes to', async () => {
   const onSave = vi.fn();
   const screen = await draw(load(queue(), { rtt_track: '1', rwnd_clamp: 'auto' }), onSave);
-  const rwnd = screen.getByRole('combobox', { name: RWND_LABEL });
+  const rwnd = screen.getByRole('combobox', { name: rwndLabelText() });
   await expect.element(rwnd).toHaveTextContent('Automatic (2 ms)');
   await rwnd.click();
   for (const name of ['Off', 'Automatic (2 ms)', '1 ms', '2 ms', '3 ms', '4 ms'])
@@ -150,7 +150,7 @@ test('a latency target too short for 3 and 4 ms: they can’t be picked, the rea
   await expect
     .element(screen.getByText('3 ms and 4 ms can’t be picked: a set time works only below the latency target, 2.5 ms here.'))
     .toBeVisible();
-  const rwnd = screen.getByRole('combobox', { name: RWND_LABEL });
+  const rwnd = screen.getByRole('combobox', { name: rwndLabelText() });
   await expect.element(rwnd).toHaveTextContent('Automatic (1 ms)');
   await rwnd.click();
   await expect.element(screen.getByRole('option', { name: '4 ms', exact: true })).toHaveAttribute('aria-disabled', 'true');
@@ -160,7 +160,7 @@ test('a latency target too short for 3 and 4 ms: they can’t be picked, the rea
 
 test('Smart Queue off: the switch can’t go on, and says why', async () => {
   const screen = await draw(load(queue({ enabled: '0' })));
-  await expect.element(screen.getByRole('switch', { name: RTT_TRACK_LABEL })).toBeDisabled();
+  await expect.element(screen.getByRole('switch', { name: rttTrackLabelText() })).toBeDisabled();
   await expect.element(screen.getByText('Needs Smart Queue on: it measures at Smart Queue’s queues.')).toBeVisible();
 });
 
@@ -182,6 +182,6 @@ test('on, and sch_cake has another time than the one saved: it says which', asyn
 
 test('a router that doesn’t say: nothing beside them', async () => {
   const screen = await draw(load(queue(), { rtt_track: '1', rwnd_clamp: '2' }));
-  await expect.element(screen.getByRole('switch', { name: RTT_TRACK_LABEL })).toBeChecked();
+  await expect.element(screen.getByRole('switch', { name: rttTrackLabelText() })).toBeChecked();
   expect(screen.getByText(/In use now|Measuring|Holding/).query()).toBeNull();
 });

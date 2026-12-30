@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The page's opening answer: whether the router is connected and to what,
 // what it's called there, how many devices are online and which way the
 // internet goes; and under it whatever needs doing.
@@ -19,30 +20,40 @@ function Cells({ status, saved }: { status: TailscaleStatus; saved: TailscaleFor
   const online = status.peers.filter((p) => p.online).length;
   return (
     <div className="grid divide-y border-t md:grid-cols-3 md:divide-x md:divide-y-0">
-      <Cell title="This router" status={<span className="truncate font-medium">{me?.name}</span>}>
-        {me?.dns_name !== null && me?.dns_name !== undefined && <Copyable value={me.dns_name} label="its name" />}
+      <Cell title={tx('tailscale', 'statusCard.thisRouter')} status={<span className="truncate font-medium">{me?.name}</span>}>
+        {me?.dns_name !== null && me?.dns_name !== undefined && (
+          <Copyable value={me.dns_name} label={tx('tailscale', 'devices.itsName')} />
+        )}
         {me?.addresses.map((a) => (
-          <Copyable key={a} value={a} label="its address" />
+          <Copyable key={a} value={a} label={tx('tailscale', 'devices.itsAddress')} />
         ))}
       </Cell>
       <Cell
-        title="Devices online"
-        status={<span className="font-medium tabular">{`${String(online)} of ${String(status.peers_total)}`}</span>}
-      >
-        <p className="text-muted-foreground">
-          {status.peers_total === 0
-            ? 'Install Tailscale on your phone or laptop and sign in the same way.'
-            : 'Listed below, with a ping for each.'}
-        </p>
-      </Cell>
-      <Cell
-        title="Home’s internet"
+        title={tx('tailscale', 'statusCard.devicesOnline')}
         status={
-          <span className="truncate font-medium">{saved.useExit ? (status.exit_node?.name ?? exitLabel(saved)) : 'Direct'}</span>
+          <span className="font-medium tabular">
+            {tx('tailscale', 'statusCard.of', { online: String(online), peers_total: String(status.peers_total) })}
+          </span>
         }
       >
         <p className="text-muted-foreground">
-          {saved.useExit ? 'For the networks chosen below; the rest goes out as always.' : 'Out through your own connection.'}
+          {status.peers_total === 0
+            ? tx('tailscale', 'statusCard.installTailscaleOnYourPhoneOrLaptop')
+            : tx('tailscale', 'statusCard.listedBelowWithAPingForEach')}
+        </p>
+      </Cell>
+      <Cell
+        title={tx('tailscale', 'statusCard.homesInternet')}
+        status={
+          <span className="truncate font-medium">
+            {saved.useExit ? (status.exit_node?.name ?? exitLabel(saved)) : tx('tailscale', 'statusCard.direct')}
+          </span>
+        }
+      >
+        <p className="text-muted-foreground">
+          {saved.useExit
+            ? tx('tailscale', 'statusCard.forTheNetworksChosenBelowTheRest')
+            : tx('tailscale', 'statusCard.outThroughYourOwnConnection')}
         </p>
       </Cell>
     </div>
@@ -83,31 +94,46 @@ export function StatusCard({
   const problems = (status?.problems ?? []).filter((p) => p.code !== 'routes_off');
   const notes = [
     status?.state === 'needs_approval' && (
-      <Note key="approval" tone="info" icon={<KeyRoundIcon />} title="Your tailnet’s admin has to approve this router">
+      <Note
+        key="approval"
+        tone="info"
+        icon={<KeyRoundIcon />}
+        title={tx('tailscale', 'statusCard.yourTailnetsAdminHasToApproveThis')}
+      >
         {approve === undefined ? (
-          'Approve it on your control server.'
+          tx('tailscale', 'board.approveItOnYourControlServer')
         ) : (
-          <OutLink href={approve}>Approve it in the admin console</OutLink>
+          <OutLink href={approve}>{tx('tailscale', 'board.approveItInTheAdminConsole')}</OutLink>
         )}
       </Note>
     ),
     status?.state === 'stopped' && (
-      <Note key="stopped" tone="warning" icon={<TriangleAlertIcon />} title="Tailscale was stopped in a terminal">
-        {signIn('Connect again')}
+      <Note
+        key="stopped"
+        tone="warning"
+        icon={<TriangleAlertIcon />}
+        title={tx('tailscale', 'statusCard.tailscaleWasStoppedInATerminal')}
+      >
+        {signIn(tx('tailscale', 'statusCard.connectAgain'))}
       </Note>
     ),
     key !== undefined && (
       <Note key="key" tone={key.tone} icon={<KeyRoundIcon />} title={key.text}>
-        {signIn('Sign in again')}
+        {signIn(tx('tailscale', 'statusCard.signInAgain'))}
       </Note>
     ),
     status?.applied?.error !== null && status?.applied?.error !== undefined && (
-      <Note key="refused" tone="warning" icon={<TriangleAlertIcon />} title="Tailscale refused a setting">
+      <Note
+        key="refused"
+        tone="warning"
+        icon={<TriangleAlertIcon />}
+        title={tx('tailscale', 'statusCard.tailscaleRefusedASetting')}
+      >
         {status.applied.error}
       </Note>
     ),
     ...problems.map((p) => (
-      <Note key={p.text} tone="warning" icon={<TriangleAlertIcon />} title="Tailscale says">
+      <Note key={p.text} tone="warning" icon={<TriangleAlertIcon />} title={tx('tailscale', 'statusCard.tailscaleSays')}>
         {p.text}
       </Note>
     )),

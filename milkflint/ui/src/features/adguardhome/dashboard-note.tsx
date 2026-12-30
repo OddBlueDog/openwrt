@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { LoaderCircleIcon, ShieldAlertIcon, WrenchIcon } from 'lucide-react';
 import { Link } from '@tanstack/react-router';
 import { pageLink } from '@/lib/router';
@@ -26,22 +28,23 @@ export function AdGuardHomeNote(): ReactElement | null {
   const [failed, setFailed] = useState<string>();
   const { fallback, blocking, broken } = needsAttention(data);
   if (!fallback && !blocking && broken.length === 0) return null;
-  const down = data?.reason === 'stopped' ? 'has stopped' : 'isn’t answering';
+  const down =
+    data?.reason === 'stopped' ? tx('adguardhome', 'dashboardNote.hasStopped') : tx('adguardhome', 'dashboardNote.isntAnswering');
   return (
     <Alert variant="warning">
       <ShieldAlertIcon />
       <AlertTitle>
         {blocking
-          ? 'AdGuard Home is down: lookups fail'
+          ? tx('adguardhome', 'note.title.blocking')
           : fallback
-            ? 'AdGuard Home isn’t filtering'
-            : 'AdGuard Home’s settings break the DNS chain'}
+            ? tx('adguardhome', 'note.title.fallback')
+            : tx('adguardhome', 'note.title.broken')}
       </AlertTitle>
       <AlertDescription>
         {blocking
-          ? `It ${down}: your devices’ lookups fail until it’s back, so nothing gets through unfiltered.`
+          ? tx('adguardhome', 'dashboardNote.itYourDevicesLookupsFailUntilIts', { down })
           : fallback
-            ? `It ${down}: your devices get answers from the router itself, unfiltered, until it does again.`
+            ? tx('adguardhome', 'dashboardNote.itYourDevicesGetAnswersFromThe', { down })
             : broken.map((b) => b.what).join(' ')}
         {failed !== undefined && <span className="text-destructive">{failed}</span>}
         <div className="mt-2 flex flex-wrap gap-2">
@@ -64,11 +67,15 @@ export function AdGuardHomeNote(): ReactElement | null {
                 );
               }}
             >
-              {busy ? <LoaderCircleIcon className="animate-spin" /> : <WrenchIcon />} Put back
+              <T
+                ns="adguardhome"
+                k="dashboardNote.putBack"
+                values={{ value: busy ? <LoaderCircleIcon className="animate-spin" /> : <WrenchIcon /> }}
+              />
             </Button>
           )}
           <Button size="sm" variant="outline" asChild>
-            <Link {...pageLink('adguardhome')}>AdGuard Home page</Link>
+            <Link {...pageLink('adguardhome')}>{tx('adguardhome', 'note.page')}</Link>
           </Button>
         </div>
       </AlertDescription>

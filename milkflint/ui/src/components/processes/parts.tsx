@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Shared UI parts for the process list, used by both the Processes side sheet
 // and the System -> Processes page so both stay in step with one look and one
 // set of rules.
@@ -41,43 +43,45 @@ export function ProcessDetails({ row, snap, id }: { row: ProcessRow; snap: Snaps
   const age = Math.max(0, snap.uptime - p.start / CLOCK_TICKS);
   return (
     <dl id={id} data-details className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3">
-      <Detail label="Command" wide>
+      <Detail label={tx('components', 'processes.detail.command')} wide>
         {p.kernel ? (
-          <span className="text-muted-foreground">None: a kernel thread runs inside the kernel itself.</span>
+          <span className="text-muted-foreground">{tx('components', 'processes.detail.noCommand')}</span>
         ) : (
           <span className="font-mono text-xs break-all whitespace-pre-wrap">{p.cmd === '' ? p.name : p.cmd}</span>
         )}
       </Detail>
-      <Detail label="User">{p.user}</Detail>
-      <Detail label="Process ID">
+      <Detail label={tx('components', 'processes.column.user')}>{p.user}</Detail>
+      <Detail label={tx('components', 'processes.detail.pid')}>
         <span className="tabular">{p.pid}</span>
       </Detail>
-      <Detail label="Started by">
+      <Detail label={tx('components', 'processes.detail.startedBy')}>
         {p.ppid === 0 ? (
-          <span className="text-muted-foreground">The kernel, at boot</span>
+          <span className="text-muted-foreground">{tx('components', 'processes.detail.startedByKernel')}</span>
         ) : (
           <span className="tabular">
-            {parent ?? 'A process that has ended'} <span className="text-muted-foreground">({p.ppid})</span>
+            {parent ?? tx('components', 'processes.detail.parentEnded')} <span className="text-muted-foreground">({p.ppid})</span>
           </span>
         )}
       </Detail>
-      <Detail label="State">{stateLabel(p.state)}</Detail>
-      <Detail label="Threads">
+      <Detail label={tx('components', 'processes.detail.state')}>{stateLabel(p.state)}</Detail>
+      <Detail label={tx('components', 'processes.detail.threads')}>
         <span className="tabular">{formatNumber(p.threads)}</span>
       </Detail>
-      <Detail label="Memory">
+      <Detail label={tx('components', 'processes.column.memory')}>
         {p.kernel ? (
-          <span className="text-muted-foreground">None (kernel thread)</span>
+          <span className="text-muted-foreground">{tx('components', 'parts.noneKernelThread')}</span>
         ) : (
           <span className="tabular">
             {formatBytes(p.rss)} <span className="text-muted-foreground">({formatShare(row.memory)})</span>
           </span>
         )}
       </Detail>
-      <Detail label="Started">
-        <span className="tabular">{age < 1 ? 'Just now' : `${formatDuration(age)} ago`}</span>
+      <Detail label={tx('components', 'processes.detail.started')}>
+        <span className="tabular">
+          {age < 1 ? tx('components', 'processes.detail.justNow') : tx('components', 'parts.ago', { value: formatDuration(age) })}
+        </span>
       </Detail>
-      <Detail label="CPU time so far">
+      <Detail label={tx('components', 'processes.detail.cpuTime')}>
         <span className="tabular">{formatDuration(p.ticks / CLOCK_TICKS)}</span>
       </Detail>
     </dl>
@@ -119,7 +123,9 @@ export function ProcessSignalActions({
   onSignal: (row: ProcessRow, signal: ProcessSignal) => void;
 }): ReactElement {
   if (!canSignalProcess(row.p)) {
-    const why = row.p.kernel ? 'Kernel threads cannot be signalled' : 'Init (PID 1) cannot be signalled';
+    const why = row.p.kernel
+      ? tx('components', 'parts.kernelThreadsCannotBeSignalled')
+      : tx('components', 'parts.initPID1CannotBeSignalled');
     return (
       <span title={why} className="text-xs text-muted-foreground">
         —
@@ -141,7 +147,7 @@ export function ProcessSignalActions({
             className={cn('h-7 px-2 text-xs', meta.destructive && 'hover:border-destructive/50 hover:text-destructive')}
             disabled={busy}
             title={`${meta.label} (${meta.unix}): ${meta.description}`}
-            aria-label={`${meta.label} ${row.name} (PID ${String(row.p.pid)})`}
+            aria-label={tx('components', 'parts.pID', { label: meta.label, name: row.name, pid: String(row.p.pid) })}
             onClick={() => {
               onSignal(row, signal);
             }}
@@ -186,13 +192,18 @@ export function SignalConfirmDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>
-            {meta?.label ?? 'Signal'} {prompt?.row.name ?? ''}{' '}
-            {prompt !== undefined && <span className="font-normal text-muted-foreground tabular">(PID {prompt.row.p.pid})</span>}?
+            {meta?.label ?? tx('components', 'parts.signal')} {prompt?.row.name ?? ''}{' '}
+            {prompt !== undefined && (
+              <span className="font-normal text-muted-foreground tabular">
+                <T ns="components" k="parts.pID2" values={{ pid: prompt.row.p.pid }} />
+              </span>
+            )}
+            ?
           </DialogTitle>
           <DialogDescription>
             {meta !== undefined && (
               <>
-                Sends <span className="font-mono text-xs">{meta.unix}</span>. {meta.description}
+                {tx('components', 'parts.sends')} <span className="font-mono text-xs">{meta.unix}</span>. {meta.description}
               </>
             )}
             {why !== undefined && <> {why}</>}
@@ -201,7 +212,7 @@ export function SignalConfirmDialog({
         {cmd !== '' && <p className="rounded-md bg-muted px-3 py-2 font-mono text-xs break-all text-foreground">{cmd}</p>}
         <DialogFooter>
           <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>
-            Cancel
+            {tx('common', 'cancel')}
           </Button>
           <Button
             type="button"
@@ -212,7 +223,7 @@ export function SignalConfirmDialog({
             }}
           >
             {busy && <LoaderCircleIcon className="animate-spin" aria-hidden />}
-            {meta !== undefined ? `Send ${meta.unix}` : 'Send signal'}
+            {meta !== undefined ? tx('components', 'parts.send', { unix: meta.unix }) : tx('components', 'parts.sendSignal')}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -224,9 +235,9 @@ export function SignalConfirmDialog({
 export function ProcessesUnsupportedNote({ className }: { className?: string }): ReactElement {
   return (
     <Note tone="info" icon={<TriangleAlertIcon />} {...(className === undefined ? {} : { className })}>
-      This router’s firmware can’t list its processes yet: it comes with a newer MilkFlint.{' '}
+      {tx('components', 'parts.thisRoutersFirmwareCantListItsProcesses')}{' '}
       <Link {...pageLink('upgrade')} className="font-medium link">
-        Upgrade
+        {tx('components', 'parts.upgrade')}
       </Link>
     </Note>
   );
@@ -236,7 +247,7 @@ export function ProcessesUnsupportedNote({ className }: { className?: string }):
 export function ProcessesRefreshWarning({ error }: { error: unknown }): ReactElement {
   return (
     <Note tone="warning" icon={<TriangleAlertIcon />}>
-      Couldn’t read the list again ({errorMessage(error)}); showing the last one and trying again.
+      <T ns="components" k="parts.couldntReadTheListAgainShowingThe" values={{ value: errorMessage(error) }} />
     </Note>
   );
 }
@@ -245,11 +256,16 @@ export function ProcessesRefreshWarning({ error }: { error: unknown }): ReactEle
 export function ProcessesFootnote({ cores, className }: { cores: number; className?: string }): ReactElement {
   return (
     <p className={cn('text-xs text-muted-foreground', className)}>
-      {cores > 1
-        ? `CPU is a share of all ${formatNumber(cores)} cores, so one core fully busy shows as ${formatShare(1 / cores)}. `
-        : ''}
-      Memory is resident RAM held by each process; kernel threads hold none of their own. Passwords on command lines are blanked
-      on the router.
+      <T
+        ns="components"
+        k="parts.memoryIsResidentRAMHeldByEach"
+        values={{
+          value:
+            cores > 1
+              ? tx('components', 'parts.cPUIsAShareOfAllCores', { value: formatNumber(cores), value2: formatShare(1 / cores) })
+              : '',
+        }}
+      />
     </p>
   );
 }

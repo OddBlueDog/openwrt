@@ -1,25 +1,36 @@
-// The sheet that adds a group of devices, against the pretend router's busy
-// household: a time added from a preset and one removed go through the
+// The sheet that adds or edits a group of devices, against the pretend router's
+// busy household: a time added from a preset and one removed go through the
 // form's list, the save is held back until there's a name and a device, and
 // a save that fails keeps the sheet open with the failure while one that
 // goes through hands the changes over once. A device ticked stays where it
-// is in the list, which shows each one's MAC after its address.
+// is in the list, which shows each one's MAC after its address. A group saved
+// with no times opens ready to save, and Filtered Milk is turned on before a
+// save that needs it.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, expect, test, vi } from 'vitest';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { type DcData, loadDeviceControl } from '@/features/device-control/api';
+import { parsePeople } from '@/features/device-control/model';
 import { PersonSheet, type SheetData } from '@/features/device-control/person-sheet';
-import type { Change } from '@/lib/api/uci';
+import { entries } from '@/features/device-control/view';
+import type { Change, Section } from '@/lib/api/uci';
 import type * as Ubus from '@/lib/ubus';
 import { renderWithProviders } from './render';
+
+/** What turning Filtered Milk on is answered with, and what was asked. */
+const filterAnswers = vi.hoisted((): { next: unknown; asked: unknown[] } => ({ next: { ok: true }, asked: [] }));
 
 vi.mock('@/lib/ubus', async (importOriginal) => {
   const real = await importOriginal<typeof Ubus>();
   return {
     ...real,
     call: async (object: string, method: string, params: Record<string, unknown>, schema: { parse: (v: unknown) => unknown }) => {
+      if (object === 'milkflint.dnsfilter' && method === 'enable') {
+        filterAnswers.asked.push(params);
+        return schema.parse(filterAnswers.next);
+      }
       const { answer } = await import('./router');
       const raw = answer('busy', object, method, params);
       if (raw === undefined) throw new real.UbusError(object, method, real.UbusStatus.methodNotFound);
@@ -30,6 +41,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 
 afterEach(async () => {
   await cleanup();
+  filterAnswers.asked.length = 0;
 });
 
 const sheetData = (d: DcData): SheetData => ({
@@ -41,24 +53,31 @@ const sheetData = (d: DcData): SheetData => ({
   guestZones: d.guestZones,
   adguard: 'none',
   intercept: d.intercept,
+  blockDot: d.blockDot,
 });
 
 async function draw(
   onSubmit: (changes: Change[]) => Promise<string | undefined>,
   onClose = vi.fn(),
+  /** what the sheet opens with in place of the busy router's */
+  over: { milkflint?: Section[]; editing?: string; onDelete?: () => void } = {},
 ): Promise<Awaited<ReturnType<typeof renderWithProviders>>> {
-  const data = await loadDeviceControl();
+  const loaded = await loadDeviceControl();
+  const milkflint = over.milkflint ?? loaded.milkflint;
+  const data = { ...loaded, milkflint, people: parsePeople(milkflint) };
   const names = new Map(data.devices.map((d) => [d.mac, d.name]));
+  const deviceName = (mac: string): string | undefined => names.get(mac);
   return renderWithProviders(
     <TooltipProvider>
       <PersonSheet
         data={sheetData(data)}
-        entry={undefined}
+        entry={entries(data.fw.cfg, data.fw.sections, data.people, deviceName).find((e) => e.key === over.editing)}
         kind="person"
         me={undefined}
-        deviceName={(mac) => names.get(mac)}
+        deviceName={deviceName}
         onClose={onClose}
         onSubmit={onSubmit}
+        onDelete={over.onDelete}
       />
     </TooltipProvider>,
   );
@@ -76,7 +95,7 @@ test('times come and go through the form’s list; Add waits for a name, a devic
   await expect.element(add).toBeDisabled();
   await screen.getByLabelText('Group name').fill('Kids');
   await screen.getByRole('checkbox').first().click();
-  await expect.element(screen.getByText('Add a time, or choose Always or Only when paused.')).toBeVisible();
+  await expect.element(screen.getByText('Add a time, or choose Always or No set times.')).toBeVisible();
   const presets = screen.getByRole('group', { name: 'Add a time' }).getByRole('button');
   await presets.first().click();
   await presets.nth(1).click();
@@ -112,6 +131,50 @@ test('a save that goes through hands the changes over once', async () => {
   expect(screen.getByText('The router is not responding').elements()).toHaveLength(0);
 });
 
+/** A group with an app block alone, on a router whose Filtered Milk is off. */
+const KIDS: Section[] = [
+  { '.type': 'person', '.name': 'devctl_k1ds', name: 'Kids', device: ['02:00:00:00:00:01'] },
+  { '.type': 'devctl_apps', '.name': 'devctl_k1ds_a1', target: 'devctl_k1ds', app: ['tiktok'] },
+];
+
+test('a group with only apps blocked opens ready to save; what holds a save back is said beside Delete', async () => {
+  const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
+  const screen = await draw(onSubmit, vi.fn(), { milkflint: KIDS, editing: 'devctl_k1ds', onDelete: vi.fn() });
+  await expect.element(screen.getByRole('radio', { name: 'No set times' })).toBeChecked();
+  const save = screen.getByRole('button', { name: 'Save' });
+  await expect.element(save).toBeEnabled();
+  await screen.getByRole('checkbox', { name: 'TikTok' }).click();
+  await expect.element(save).toBeDisabled();
+  await expect.element(screen.getByRole('button', { name: 'Delete' })).toBeVisible();
+  await expect.element(screen.getByText('Pick at least one app.').last()).toBeVisible();
+  await screen.getByRole('checkbox', { name: 'TikTok' }).click();
+  await expect.element(save).toBeEnabled();
+});
+
+test('Filtered Milk is turned on before the save that needs it; refused, nothing is saved', async () => {
+  const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
+  filterAnswers.next = { error: 'adguardhome_on' };
+  const screen = await draw(onSubmit, vi.fn(), { milkflint: KIDS, editing: 'devctl_k1ds' });
+  await screen.getByRole('switch', { name: 'SafeSearch' }).click();
+  // offered, and not chosen for someone who saved such settings with it off before
+  const offer = screen.getByRole('switch', { name: 'Turn on Filtered Milk' });
+  await expect.element(offer).not.toBeChecked();
+  await expect.element(screen.getByText(/Until then, no app is blocked/)).toBeVisible();
+  await offer.click();
+  const save = screen.getByRole('button', { name: 'Save' });
+  await save.click();
+  await expect.element(screen.getByRole('alert')).toBeVisible();
+  expect(filterAnswers.asked).toEqual([{ on: true, rules_only: true }]);
+  expect(onSubmit).not.toHaveBeenCalled();
+  filterAnswers.next = { ok: true };
+  await save.click();
+  await expect.poll(() => onSubmit.mock.calls.length).toBe(1);
+  // the filter's own call turns it on: the save touches none of its settings
+  expect(onSubmit.mock.calls[0]?.[0].some((c) => c.config === 'milkflint' && c.op === 'set' && c.section === 'dnsfilter')).toBe(
+    false,
+  );
+});
+
 const listed = (): string[] =>
   [...document.querySelectorAll('ul[aria-label="Devices"] li label > span.truncate')].map((s) => s.textContent);
 
@@ -141,5 +204,27 @@ test('a device typed in by its MAC comes first, so it can be seen', async () => 
   await screen.getByRole('button', { name: 'Add', exact: true }).first().click();
   await vi.waitFor(() => {
     expect(listed()[0]).toBe('02:00:00:00:00:99');
+  });
+});
+
+test('a group’s filtering is saved with it', async () => {
+  const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
+  const screen = await draw(onSubmit);
+  await fillIn(screen);
+  await screen.getByRole('radio', { name: 'Security lists only' }).click();
+  await screen.getByRole('switch', { name: 'Gambling' }).click();
+  await screen.getByRole('switch', { name: 'SafeSearch' }).click();
+  await screen.getByRole('radio', { name: 'Strict' }).click();
+  // Filtered Milk is on here, so nothing waits for it
+  await expect.element(screen.getByText(/safe results on these devices, through Filtered Milk/)).toBeVisible();
+  await screen.getByRole('button', { name: 'Add', exact: true }).last().click();
+  await expect.poll(() => onSubmit.mock.calls.length).toBe(1);
+  const person = onSubmit.mock.calls[0]?.[0].find((c) => c.op === 'add' && c.type === 'person');
+  expect(person?.op === 'add' ? person.values : undefined).toMatchObject({
+    name: 'Kids',
+    dns_mode: 'security',
+    dns_list: ['hagezi-gambling-blocklist'],
+    safesearch: '1',
+    youtube: 'strict',
   });
 });

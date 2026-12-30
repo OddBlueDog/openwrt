@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { CircleXIcon, InfoIcon, TriangleAlertIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
 import { niceCeil } from '@/components/charts/scale';
@@ -10,12 +12,24 @@ import type { LatencyRow, LatencyTarget } from './latency';
 const ms = (v: number | undefined): string => (v === undefined ? '—' : formatNumber(v, v < 10 ? 1 : 0));
 
 const targetName: Record<LatencyTarget, string> = {
-  router: 'to the router',
-  internet: 'to the internet',
-  peers: 'to its peers',
-  ping: 'router’s pings to it',
-  wan: 'to its gateway',
-  far: 'to the internet',
+  get router(): string {
+    return tx('test-bench', 'latency.target.router');
+  },
+  get internet(): string {
+    return tx('test-bench', 'latency.target.internet');
+  },
+  get peers(): string {
+    return tx('test-bench', 'latency.target.peers');
+  },
+  get ping(): string {
+    return tx('test-bench', 'latency.target.ping');
+  },
+  get wan(): string {
+    return tx('test-bench', 'latency.target.wan');
+  },
+  get far(): string {
+    return tx('test-bench', 'latency.target.internet');
+  },
 };
 
 const tones = {
@@ -34,9 +48,24 @@ const texts = {
 } as const;
 // what the colour says, in an icon and a word too: nothing for a pass
 const marks = {
-  warn: { icon: TriangleAlertIcon, word: 'warning' },
-  fail: { icon: CircleXIcon, word: 'fail' },
-  info: { icon: InfoIcon, word: 'note' },
+  warn: {
+    icon: TriangleAlertIcon,
+    get word(): string {
+      return tx('test-bench', 'verdict.status.warn');
+    },
+  },
+  fail: {
+    icon: CircleXIcon,
+    get word(): string {
+      return tx('test-bench', 'verdict.status.fail');
+    },
+  },
+  info: {
+    icon: InfoIcon,
+    get word(): string {
+      return tx('test-bench', 'verdict.status.info');
+    },
+  },
 } as const;
 
 function Row({ r, name, scale, t }: { r: LatencyRow; name: string; scale: number; t: Thresholds }): ReactElement {
@@ -54,7 +83,7 @@ function Row({ r, name, scale, t }: { r: LatencyRow; name: string; scale: number
         <div className="truncate text-xs text-muted-foreground">{targetName[r.target]}</div>
       </div>
       {r.silent ? (
-        <span className="col-span-2 text-sm text-muted-foreground">no ping reply (its firewall)</span>
+        <span className="col-span-2 text-sm text-muted-foreground">{tx('test-bench', 'latency.silent')}</span>
       ) : (
         <>
           <div className="relative h-2.5 rounded-full bg-muted" aria-hidden="true">
@@ -92,10 +121,15 @@ function Row({ r, name, scale, t }: { r: LatencyRow; name: string; scale: number
             {r.added === undefined ? '—' : `${r.added >= 0 ? '+' : '−'}${ms(Math.abs(r.added))} ms`}
           </div>
           <div className="col-span-3 text-xs text-muted-foreground tabular sm:col-span-2 sm:col-start-2">
-            idle {ms(r.idle.median)} · under load {ms(r.loaded.median)} / {ms(r.loaded.p95)} / {ms(r.loaded.p99)} · at most{' '}
+            {tx('test-bench', 'latencyReport.idle')} {ms(r.idle.median)} {tx('test-bench', 'latencyReport.underLoad')}{' '}
+            {ms(r.loaded.median)} / {ms(r.loaded.p95)} / {ms(r.loaded.p99)} {tx('test-bench', 'latencyReport.atMost')}{' '}
             {ms(r.loaded.max)} ms
-            {r.loaded.jitter !== undefined && ` · jitter ${ms(r.loaded.jitter)} ms`}
-            {r.loaded.lost > 0 && <span className="text-warning"> · {formatNumber(r.loaded.lost)} unanswered</span>}
+            {r.loaded.jitter !== undefined && tx('test-bench', 'latencyReport.jitterMs', { value: ms(r.loaded.jitter) })}
+            {r.loaded.lost > 0 && (
+              <span className="text-warning">
+                <T ns="test-bench" k="latencyReport.unanswered" values={{ value: formatNumber(r.loaded.lost) }} />
+              </span>
+            )}
           </div>
         </>
       )}
@@ -122,23 +156,20 @@ export function LatencyReport({
   );
   return (
     <section className="flex flex-col gap-3">
-      <h3 className="text-sm font-semibold">Latency, idle and under load</h3>
+      <h3 className="text-sm font-semibold">{tx('test-bench', 'latency.title')}</h3>
       <div className="flex flex-col divide-y">
         {shown.map((r) => (
           <Row
             key={`${r.member ?? 'router'}-${r.target}`}
             r={r}
-            name={r.member === null ? 'The router' : (names.get(r.member) ?? r.member)}
+            name={r.member === null ? tx('test-bench', 'check.theRouter') : (names.get(r.member) ?? r.member)}
             scale={scale}
             t={thresholds}
           />
         ))}
       </div>
       <p className="max-w-prose text-xs text-muted-foreground">
-        The grey bar is the idle median; the coloured one runs from the typical figure under load to its 95th percentile, and the
-        tick is the 99th, all on a scale to {formatNumber(scale)} ms. On the right, what load added: its 95th percentile less the
-        idle median. Under load means the phases that load the network (downloads, uploads, device to device, the busy household),
-        with their first seconds left out.
+        <T ns="test-bench" k="latencyReport.theGreyBarIsTheIdleMedian" values={{ value: formatNumber(scale) }} />
       </p>
     </section>
   );

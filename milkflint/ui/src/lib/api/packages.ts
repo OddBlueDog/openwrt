@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // MilkFlint's package updater (rpcd milkflint.packages): the versions its
 // feed has tested with this release for a package with an update hook
 // (AdGuard Home, banIP), and the Check and Install that run in the background.
@@ -32,14 +33,20 @@ export type UpdateInfo = z.output<typeof updateSchema>;
 const resultSchema = z.object({ ok: z.boolean().optional(), error: z.string().optional() });
 
 const errors: Record<string, string> = {
-  name: 'That package has no updater.',
-  version: 'That version isn’t in MilkFlint’s package feed.',
-  busy: 'An update is running already.',
+  get name(): string {
+    return tx('api', 'packages.thatPackageHasNoUpdater');
+  },
+  get version(): string {
+    return tx('api', 'packages.thatVersionIsntInMilkFlintsPackageFeed');
+  },
+  get busy(): string {
+    return tx('api', 'packages.anUpdateIsRunningAlready');
+  },
 };
 
 async function act(method: string, params: Record<string, unknown>): Promise<void> {
   const r = await call('milkflint.packages', method, params, resultSchema);
-  if (r.error !== undefined) throw new Error(errors[r.error] ?? `The router couldn’t: ${r.error}.`);
+  if (r.error !== undefined) throw new Error(errors[r.error] ?? tx('api', 'packages.theRouterCouldnt', { error: r.error }));
 }
 
 export function getPackageStatus(name: PackageName): Promise<UpdateInfo> {

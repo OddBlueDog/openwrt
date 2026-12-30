@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Files on the router, read and written through rpcd's file object as
 // LuCI's pages do. Each feature's ACL names the files its page may touch.
 import { z } from 'zod';
@@ -18,7 +19,6 @@ export async function readText(path: string): Promise<string> {
  * LuCI or a shell may have changed it since, and that isn't lost.
  */
 export async function writeText(path: string, text: string, before: string, mode: number): Promise<void> {
-  if ((await readText(path)) !== before)
-    throw new Error(`${path} changed on the router since this page read it. Reload the page, then make the change again.`);
+  if ((await readText(path)) !== before) throw new Error(tx('api', 'files.changedOnTheRouterSinceThisPage', { path }));
   await exec('file', 'write', { path, data: text, mode });
 }

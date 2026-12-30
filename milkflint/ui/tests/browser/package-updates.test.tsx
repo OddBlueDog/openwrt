@@ -2,7 +2,7 @@
 // version as it is), what the feed has tested with this release, Check,
 // Update and Go back with what it does to the settings, waiting for another
 // install, plain reasons when one fails; and banIP's license card linking the
-// installed build's source: OpenWrt's package at the commit it names.
+// installed build's source and its OpenWrt base.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -127,19 +127,27 @@ test('a failed install gives a plain reason, not apk’s lines, and says the ver
   expect(screen.container.textContent).not.toContain('ERROR');
 });
 
-test('banIP’s license card: where it comes from, the build number read from the version, and one source link at the build’s commit', async () => {
-  const source = 'https://github.com/openwrt/packages/tree/ccb56eff0a2e/net/banip';
-  const screen = await renderWithProviders(<LicenseCard s={{ installed: true, version: '1.9.2-r1001', source }} />);
-  await expect.element(screen.getByText(/r1001 here is upstream’s r1/)).toBeVisible();
-  await expect.element(screen.getByText(/MilkFlint’s own package feed/)).toBeVisible();
-  await expect.element(screen.getByRole('link', { name: 'Source code (banIP 1.9.2-r1001)' })).toHaveAttribute('href', source);
-  // one link to the source: OpenWrt's package, at that commit
+test('banIP links the installed source and its OpenWrt base without guessing the upstream revision', async () => {
+  const source = 'https://github.com/openwrt/packages/tree/40d6f1daaf7f/net/banip';
+  const screen = await renderWithProviders(<LicenseCard s={{ installed: true, version: '1.9.2-r1007', source }} />);
+  expect(screen.container.textContent).not.toContain('upstream’s r7');
+  await expect.element(screen.getByText(/Multi-WAN/)).toBeVisible();
+  await expect
+    .element(screen.getByRole('link', { name: 'Source code (banIP 1.9.2-r1007)' }))
+    .toHaveAttribute('href', 'https://milkflint-packages.pages.dev/sources/banip/1.9.2-r1007/SOURCE.txt');
+  await expect.element(screen.getByRole('link', { name: 'OpenWrt' })).toHaveAttribute('href', source);
   expect(screen.container.querySelectorAll('a[href*="github.com/openwrt/packages"]')).toHaveLength(1);
 });
 
 test('banIP’s license card: a build that names no source links the package’s history on OpenWrt 25.12', async () => {
   const screen = await renderWithProviders(<LicenseCard s={{ installed: true, version: '1.9.1-r1005' }} />);
   await expect
-    .element(screen.getByRole('link', { name: 'Source code (banIP 1.9.1-r1005)' }))
+    .element(screen.getByRole('link', { name: 'OpenWrt' }))
     .toHaveAttribute('href', 'https://github.com/openwrt/packages/commits/openwrt-25.12/net/banip');
+});
+
+test('a stock banIP build has no MilkFlint package in the feed', async () => {
+  const screen = await renderWithProviders(<LicenseCard s={{ installed: true, version: '1.9.2-r6' }} />);
+  expect(screen.container.querySelectorAll('a[href*="milkflint-packages"]')).toHaveLength(0);
+  await expect.element(screen.getByRole('link', { name: 'OpenWrt' })).toBeVisible();
 });

@@ -32,9 +32,14 @@ export function applied(
   for (const c of changes) {
     const sections = (out[c.config] ??= []);
     if (c.op === 'add') {
-      sections.push(
-        section(c.type, c.name ?? `cfg${String(sections.length)}`, Object.fromEntries(Object.entries(c.values).filter(kept))),
-      );
+      let name = c.name;
+      if (name === undefined) {
+        const taken = new Set(sections.map((s) => s['.name']));
+        let i = sections.length;
+        while (taken.has(`cfg${String(i)}`)) i += 1;
+        name = `cfg${String(i)}`;
+      }
+      sections.push(section(c.type, name, Object.fromEntries(Object.entries(c.values).filter(kept))));
     } else if (c.op === 'delete') {
       // uci refuses deleting a section that isn't there (a second delete of one, say): notFound
       if (!sections.some((s) => s['.name'] === c.section))

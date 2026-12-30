@@ -1,3 +1,5 @@
+import { formatLocale } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // The status card's lower edge: the last day of drops, a bar for every five
 // minutes, the height by how many (on a square-root scale, so one busy spell
 // doesn't flatten the rest), on a baseline: the day goes on whether anything
@@ -5,15 +7,44 @@
 // the whole is also said in words, for screen readers.
 import type { ReactElement } from 'react';
 import { type BarLabel, BarChart } from '@/components/charts/bar-chart';
-import { formatNumber } from '@/lib/format';
 
 const SLOTS = 288;
 const LABELS: readonly BarLabel[] = [
-  { at: 0, text: '24 h ago', align: 'start' },
-  { at: 72, text: '18 h', align: 'start' },
-  { at: 144, text: '12 h', align: 'start' },
-  { at: 216, text: '6 h', align: 'start' },
-  { at: SLOTS - 1, text: 'now', align: 'end' },
+  {
+    at: 0,
+    get text(): string {
+      return tx('banip', 'ribbon.mark.dayAgo');
+    },
+    align: 'start',
+  },
+  {
+    at: 72,
+    get text(): string {
+      return tx('banip', 'ribbon.18H');
+    },
+    align: 'start',
+  },
+  {
+    at: 144,
+    get text(): string {
+      return tx('banip', 'ribbon.12H');
+    },
+    align: 'start',
+  },
+  {
+    at: 216,
+    get text(): string {
+      return tx('banip', 'ribbon.6H');
+    },
+    align: 'start',
+  },
+  {
+    at: SLOTS - 1,
+    get text(): string {
+      return tx('banip', 'ribbon.now');
+    },
+    align: 'end',
+  },
 ];
 const FILL = 'color-mix(in oklab, var(--primary) 78%, transparent)';
 
@@ -51,10 +82,13 @@ export function DropRibbon({
         label={summary}
         card={(at) => {
           const n = count(at);
-          const drops = `${formatNumber(n)} ${n === 1 ? 'drop' : 'drops'}`;
+          const drops = tx('banip', 'ribbon.drops', { count: n });
           if (end === null || end === undefined) return { title: drops, rows: [] };
           const time = new Date((end - (SLOTS - 1 - at) * step) * 1000);
-          return { title: `${time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}, ${drops}`, rows: [] };
+          return {
+            title: `${time.toLocaleTimeString(formatLocale(), { hour: '2-digit', minute: '2-digit' })}, ${drops}`,
+            rows: [],
+          };
         }}
         className="h-17"
       />

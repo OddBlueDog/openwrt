@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Raw output pane shared by Ping, Traceroute, DNS lookup and ARP scan.
 // Shows the exact command the router ran, its elapsed time and exit status,
 // stdout/stderr in monospace, and a plain-HTTP-safe Copy button.
@@ -39,7 +41,13 @@ async function copyText(text: string, host: HTMLElement | null): Promise<boolean
   return ok;
 }
 
-export function CommandOutput({ result, title = 'Command output' }: { result: CommandResult; title?: string }): ReactElement {
+export function CommandOutput({
+  result,
+  title = tx('diagnostics', 'commandOutput.commandOutput'),
+}: {
+  result: CommandResult;
+  title?: string;
+}): ReactElement {
   const [copied, setCopied] = useState(false);
   const hostRef = useRef<HTMLDivElement>(null);
 
@@ -64,7 +72,7 @@ export function CommandOutput({ result, title = 'Command output' }: { result: Co
 
   if (result.error !== undefined && result.command === '') {
     return (
-      <Note tone="destructive" icon={<TriangleAlertIcon />} title="Couldn’t run diagnostic">
+      <Note tone="destructive" icon={<TriangleAlertIcon />} title={tx('diagnostics', 'commandOutput.couldntRunDiagnostic')}>
         {result.error}
       </Note>
     );
@@ -79,18 +87,20 @@ export function CommandOutput({ result, title = 'Command output' }: { result: Co
             {title}
           </span>
           {result.timed_out ? (
-            <Badge variant="warning">Timed out</Badge>
+            <Badge variant="warning">{tx('diagnostics', 'commandOutput.timedOut')}</Badge>
           ) : result.ok ? (
-            <Badge variant="success">Exit 0</Badge>
+            <Badge variant="success">{tx('diagnostics', 'commandOutput.exit0')}</Badge>
           ) : (
-            <Badge variant="destructive">Exit {result.code}</Badge>
+            <Badge variant="destructive">
+              <T ns="diagnostics" k="commandOutput.exit" values={{ code: result.code }} />
+            </Badge>
           )}
           <span className="text-xs text-muted-foreground tabular">{formatDurationMs(result.duration_ms)}</span>
         </div>
         {combined !== '' && (
           <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={copy}>
             {copied ? <CheckIcon aria-hidden /> : <CopyIcon aria-hidden />}
-            {copied ? 'Copied' : 'Copy output'}
+            {copied ? tx('diagnostics', 'commandOutput.copied') : tx('diagnostics', 'commandOutput.copyOutput')}
           </Button>
         )}
       </div>
@@ -103,7 +113,7 @@ export function CommandOutput({ result, title = 'Command output' }: { result: Co
 
       {result.timed_out && (
         <Note tone="warning" icon={<TriangleAlertIcon />}>
-          Stopped at the safety timeout; any output received so far is shown below.
+          {tx('diagnostics', 'commandOutput.stoppedAtTheSafetyTimeoutAnyOutput')}
         </Note>
       )}
 
@@ -118,7 +128,7 @@ export function CommandOutput({ result, title = 'Command output' }: { result: Co
 
       {result.stderr.trim() !== '' && (
         <pre
-          aria-label="Error output"
+          aria-label={tx('diagnostics', 'commandOutput.errorOutput')}
           className="max-h-48 overflow-auto rounded-lg bg-destructive-subtle p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-destructive"
         >
           {result.stderr.trimEnd()}
@@ -126,7 +136,7 @@ export function CommandOutput({ result, title = 'Command output' }: { result: Co
       )}
 
       {result.stdout.trim() === '' && result.stderr.trim() === '' && (
-        <p className="text-xs text-muted-foreground">The command produced no output.</p>
+        <p className="text-xs text-muted-foreground">{tx('diagnostics', 'commandOutput.theCommandProducedNoOutput')}</p>
       )}
     </div>
   );

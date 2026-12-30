@@ -1,4 +1,4 @@
-// Smart Queue's Advanced sheet, Download tab: sparse_ahead's list has
+// Smart Queue's Advanced sheet, sch_cake's and ifb's own settings. sparse_ahead's list has
 // Custom…, which shows a figure to type. Custom stays picked while the figure
 // is typed, through one the list has (100 on the way to 1000); a figure out of
 // range is marked and Save stays off; a preset picked after it hides the box.
@@ -91,4 +91,55 @@ test('one saved by hand opens on Custom… with its figure; a preset picked hide
   await screen.getByRole('option', { name: 'Up to 250 µs ahead' }).click();
   await expect.element(pick).toHaveTextContent('Up to 250 µs ahead');
   expect(screen.getByRole('textbox', { name: 'Microseconds ahead' }).query()).toBeNull();
+});
+
+test('the batching delay: on the Queue tab, 0 µs, 300 µs or a figure, saved without restarting Smart Queue', async () => {
+  const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
+  const screen = await renderWithProviders(
+    <TooltipProvider>
+      <AdvancedSheet data={advancedData(queue, [], false, 'eth1')} tab="queue" onClose={vi.fn()} onSubmit={onSubmit} />
+    </TooltipProvider>,
+  );
+  const pick = screen.getByRole('combobox', { name: 'Batching delay' });
+  await expect.element(pick).toHaveTextContent('0 µs (default)');
+  await pick.click();
+  await screen.getByRole('option', { name: 'Custom…' }).click();
+  const figure = screen.getByRole('textbox', { name: 'Delay in microseconds' });
+  await figure.fill('2000');
+  await expect.element(screen.getByText('Microseconds, 1 to 1000.')).toBeVisible();
+  // the tab with the problem is the Queue tab
+  await expect.element(screen.getByRole('tab', { name: /Queue/ }).getByRole('img')).toBeVisible();
+  await pick.click();
+  await screen.getByRole('option', { name: '300 µs' }).click();
+  expect(figure.query()).toBeNull();
+  await expect.element(screen.getByText('milkflint.cake.wake_slack', { exact: false })).toBeVisible();
+  expect(screen.getByText(/Smart Queue restarts/).elements()).toHaveLength(0);
+  await screen.getByRole('button', { name: /Save/ }).click();
+  await expect.poll(() => onSubmit.mock.calls.length).toBe(1);
+  expect(onSubmit.mock.calls[0]?.[0]).toEqual([
+    { op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { wake_slack: '300' } },
+  ]);
+});
+
+test('ifb’s hand-back: a switch on the Queue tab, on, saved off without restarting Smart Queue', async () => {
+  const onSubmit = vi.fn<(changes: Change[]) => Promise<string | undefined>>(() => Promise.resolve(undefined));
+  const screen = await renderWithProviders(
+    <TooltipProvider>
+      <AdvancedSheet data={advancedData(queue, [], false, 'eth1')} tab="queue" onClose={vi.fn()} onSubmit={onSubmit} />
+    </TooltipProvider>,
+  );
+  const toggle = screen.getByRole('switch', { name: 'Hand what CAKE lets through straight back to the router' });
+  await expect.element(toggle).toBeChecked();
+  // with CAKE's settings, not an experiment
+  const tab = screen.getByRole('tabpanel');
+  await expect.element(tab.getByRole('switch', { name: /^Hand what CAKE/ })).toBeVisible();
+  expect(tab.getByText('Experimental').elements()).toHaveLength(0);
+  await toggle.click();
+  await expect.element(screen.getByText('milkflint.cake.ifb_direct', { exact: false })).toBeVisible();
+  expect(screen.getByText(/Smart Queue restarts/).elements()).toHaveLength(0);
+  await screen.getByRole('button', { name: /Save/ }).click();
+  await expect.poll(() => onSubmit.mock.calls.length).toBe(1);
+  expect(onSubmit.mock.calls[0]?.[0]).toEqual([
+    { op: 'add', config: 'milkflint', type: 'cake', name: 'cake', values: { ifb_direct: '0' } },
+  ]);
 });

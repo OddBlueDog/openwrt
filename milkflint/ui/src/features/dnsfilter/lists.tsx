@@ -1,3 +1,5 @@
+import { formatLocale } from '@/i18n/intl';
+import { formatText, hasText, tx } from '@/i18n/core';
 // The lists: those turned on from the catalog, with the memory they take,
 // each list's last update, and lists of your own, by address or pasted,
 // tried before they're kept.
@@ -18,12 +20,14 @@ import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import type { SettingsFormApi } from '@/lib/form/use-settings-form';
 import { useFormValues } from '@/lib/form/use-settings-form';
+import { listText } from '@/lib/format';
 import { errorMessage } from '@/lib/utils';
 import { type DnsFilterStatus, type ImportChoice, keepList, removeList, type Trial, tryList } from './api';
 import {
   type Catalog,
   type CatalogList,
   type DnsFilterForm,
+  heldLists,
   knownRules,
   type LastRound,
   lastUpdateText,
@@ -35,26 +39,39 @@ import {
   onFirst,
   type OwnList,
   skipText,
+  type Theirs,
   tooLongText,
   unkeepable,
 } from './model';
 import { useFilterWrite } from './queries';
 
+// Match the shipped list by ID, keeping publisher names and any newer router descriptions intact.
+function descriptionOf(list: CatalogList): string {
+  const key = `catalog.${list.id}`;
+  if (!hasText('dnsfilter', key) || formatText('dnsfilter', key, {}, 'en') !== list.description) return list.description;
+  return formatText('dnsfilter', key);
+}
+
+const examples = { id: 'my_list', url: 'https://' } as const;
+
 export function Lists({
   form,
   catalog,
   status,
+  theirs,
 }: {
   form: SettingsFormApi<DnsFilterForm>;
   catalog: Catalog;
   status: DnsFilterStatus | undefined;
+  theirs: Theirs;
 }): ReactElement {
   const f = useFormValues(form);
   const [adding, setAdding] = useState(false);
   const ids = f.lists;
-  const need = neededKb(ids, f.own, catalog);
+  const held = heldLists(ids, theirs);
+  const need = neededKb(held, f.own, catalog);
   // more than the router uses, your own counted: the form's save is held back for it
-  const tooMany = listsError(ids, f.own, catalog);
+  const tooMany = listsError(held, f.own, catalog);
   const free = status === undefined ? undefined : status.memory.available_kb - status.memory.reserve_kb;
   // the lists saved on at the top, so a row doesn't move from under the
   // pointer as its switch is clicked
@@ -63,10 +80,10 @@ export function Lists({
   const sizeOf = (l: CatalogList): number | null => knownRules(l.rules, listUpdate(l, status?.update).result);
   const columns: Column<CatalogList>[] = [
     {
-      label: 'On',
+      label: tx('dnsfilter', 'lists.on'),
       cell: (l) => (
         <Switch
-          aria-label={`Use ${l.name}`}
+          aria-label={tx('dnsfilter', 'lists.use', { name: l.name })}
           checked={ids.includes(l.id)}
           onCheckedChange={(on) => {
             form.setFieldValue('lists', on ? [...f.lists, l.id] : f.lists.filter((x) => x !== l.id));
@@ -75,31 +92,34 @@ export function Lists({
       ),
     },
     {
-      label: 'List',
+      label: tx('dnsfilter', 'lists.list'),
       cell: (l) => (
         <div>
           <div className="font-medium">
-            {l.name} {l.role === 'allow' && <Badge variant="secondary">Lets through</Badge>}
+            {l.name} {l.role === 'allow' && <Badge variant="secondary">{tx('dnsfilter', 'lists.letsThrough')}</Badge>}
           </div>
-          <div className="text-sm text-muted-foreground">{l.description}</div>
+          <div className="text-sm text-muted-foreground">{descriptionOf(l)}</div>
+          {!ids.includes(l.id) && theirs.has(l.id) && (
+            <div className="text-sm">{tx('dnsfilter', 'lists.onFor', { names: listText(theirs.get(l.id) ?? []) })}</div>
+          )}
         </div>
       ),
       sort: (l) => l.name,
     },
     {
-      label: 'Size',
+      label: tx('dnsfilter', 'lists.size'),
       cell: (l) => {
         const rules = sizeOf(l);
         return rules === null ? (
-          <span className="text-muted-foreground">Known after its first update</span>
+          <span className="text-muted-foreground">{tx('dnsfilter', 'lists.knownAfterItsFirstUpdate')}</span>
         ) : (
-          `${rules.toLocaleString('en')} rules`
+          tx('dnsfilter', 'model.ruleCount', { count: rules })
         );
       },
       sort: (l) => sizeOf(l) ?? undefined,
     },
     {
-      label: 'Last update',
+      label: tx('dnsfilter', 'lists.lastUpdate'),
       cell: (l) => {
         const u = listUpdate(l, status?.update);
         return ids.includes(l.id) || u.result !== null ? lastUpdateText(u.result, l.left_out_since, u.at) : '—';
@@ -110,8 +130,8 @@ export function Lists({
     <Card>
       <CardHeading
         icon={ListChecksIcon}
-        title="Lists"
-        description="Choose lists you trust. An @@ exception in one list can let a name through when another list blocks it."
+        title={tx('dnsfilter', 'lists.lists')}
+        description={tx('dnsfilter', 'lists.chooseListsYouTrustAnExceptionIn')}
         action={
           <Button
             size="sm"
@@ -120,7 +140,7 @@ export function Lists({
               setAdding(true);
             }}
           >
-            <PlusIcon /> A list of your own
+            <PlusIcon /> {tx('dnsfilter', 'lists.aListOfYourOwn')}
           </Button>
         }
       />
@@ -139,33 +159,41 @@ export function Lists({
           )}
         </p>
         <div className="text-sm tabular">
-          Needs about {MB(need.kb)} while it updates
-          {free === undefined ? '' : `; the router has ${MB(Math.max(0, free))} to spare`}.
-          {need.unknown > 0 &&
-            ` ${String(need.unknown)} of these lists has no size yet: counted as 100,000 rules until its first update.`}
+          {tx('dnsfilter', 'lists.needsAbout')} {MB(need.kb)} {tx('dnsfilter', 'lists.whileItUpdates')}
+          {free === undefined ? '' : tx('dnsfilter', 'lists.theRouterHasToSpare', { value: MB(Math.max(0, free)) })}.
+          {need.unknown > 0 && tx('dnsfilter', 'lists.ofTheseListsHasNoSizeYet', { unknown: String(need.unknown) })}
         </div>
         {tooMany !== undefined && (
           <Alert variant="destructive">
             <ShieldAlertIcon />
-            <AlertTitle>Too many lists on</AlertTitle>
+            <AlertTitle>{tx('dnsfilter', 'lists.tooManyListsOn')}</AlertTitle>
             <AlertDescription>{tooMany}</AlertDescription>
           </Alert>
         )}
         {free !== undefined && need.kb > free && (
           <Alert variant="warning">
             <ShieldAlertIcon />
-            <AlertTitle>Too much for this router’s memory now</AlertTitle>
-            <AlertDescription>The update would be refused. Turn some lists off, the largest first.</AlertDescription>
+            <AlertTitle>{tx('dnsfilter', 'lists.tooMuchForThisRoutersMemoryNow')}</AlertTitle>
+            <AlertDescription>{tx('dnsfilter', 'lists.theUpdateWouldBeRefusedTurnSome')}</AlertDescription>
           </Alert>
         )}
-        <DataTable
-          label="The catalog"
-          columns={columns}
-          rows={onFirst(catalog.lists, first)}
-          defaultOrder="Switched on first"
-          rowKey={(l) => l.id}
-          empty="The catalog couldn’t be read."
-        />
+        {(['security', 'content'] as const).map((part) => (
+          <section key={part} className="flex flex-col gap-1">
+            <h3 className="font-medium">{tx('dnsfilter', `lists.part.${part}`)}</h3>
+            <p className="text-sm text-muted-foreground">{tx('dnsfilter', `lists.partHint.${part}`)}</p>
+            <DataTable
+              label={tx('dnsfilter', `lists.part.${part}`)}
+              columns={columns}
+              rows={onFirst(
+                catalog.lists.filter((l) => (l.group === 'security') === (part === 'security')),
+                first,
+              )}
+              defaultOrder={tx('dnsfilter', 'lists.defaultOrderSwitchedOnFirst')}
+              rowKey={(l) => l.id}
+              empty={tx('dnsfilter', 'lists.emptyTheCatalogCouldn')}
+            />
+          </section>
+        ))}
         {catalog.own.length > 0 && <OwnLists form={form} own={catalog.own} update={status?.update} />}
       </CardContent>
       {adding && (
@@ -199,10 +227,10 @@ function OwnLists({
   const [failed, setFailed] = useState<string>();
   const columns: Column<OwnList>[] = [
     {
-      label: 'On',
+      label: tx('dnsfilter', 'lists.on'),
       cell: (l) => (
         <Switch
-          aria-label={`Use ${l.id}`}
+          aria-label={tx('dnsfilter', 'lists.use2', { id: l.id })}
           checked={f.own.includes(l.id)}
           onCheckedChange={(on) => {
             form.setFieldValue('own', on ? [...f.own, l.id] : f.own.filter((x) => x !== l.id));
@@ -210,24 +238,30 @@ function OwnLists({
         />
       ),
     },
-    { label: 'Name', cell: (l) => <span className="font-medium">{l.id}</span>, sort: (l) => l.id },
-    { label: 'From', cell: (l) => (l.pasted ? 'Pasted or uploaded' : l.urls.join(', ')) },
-    { label: 'Kind', cell: (l) => (l.role === 'allow' ? 'Lets through' : 'Blocks') },
+    { label: tx('dnsfilter', 'insights.name'), cell: (l) => <span className="font-medium">{l.id}</span>, sort: (l) => l.id },
     {
-      label: 'Last update',
+      label: tx('dnsfilter', 'lists.from'),
+      cell: (l) => (l.pasted ? tx('dnsfilter', 'lists.pastedOrUploaded') : l.urls.join(', ')),
+    },
+    {
+      label: tx('dnsfilter', 'lists.kind'),
+      cell: (l) => (l.role === 'allow' ? tx('dnsfilter', 'lists.letsThrough') : tx('dnsfilter', 'lists.blocks')),
+    },
+    {
+      label: tx('dnsfilter', 'lists.lastUpdate'),
       cell: (l) => {
         const u = listUpdate(l, update);
         return f.own.includes(l.id) || u.result !== null ? lastUpdateText(u.result, l.left_out_since, u.at) : '—';
       },
     },
     {
-      label: 'Remove',
+      label: tx('dnsfilter', 'lists.remove'),
       hidden: true,
       cell: (l) => (
         <Button
           size="icon"
           variant="ghost"
-          aria-label={`Remove ${l.id}`}
+          aria-label={tx('dnsfilter', 'lists.remove2', { id: l.id })}
           disabled={write.isPending}
           onClick={() => {
             setFailed(undefined);
@@ -251,7 +285,13 @@ function OwnLists({
   ];
   return (
     <>
-      <DataTable label="Your own lists" columns={columns} rows={own} rowKey={(l) => l.id} empty="None yet." />
+      <DataTable
+        label={tx('dnsfilter', 'lists.yourOwnLists')}
+        columns={columns}
+        rows={own}
+        rowKey={(l) => l.id}
+        empty={tx('dnsfilter', 'insights.noneYet')}
+      />
       {failed !== undefined && <p className="text-sm text-destructive">{failed}</p>}
     </>
   );
@@ -302,17 +342,17 @@ function ImportSheet({ onKept, onClose }: { onKept: (id: string) => void; onClos
   };
   return (
     <EditorSheet
-      title="A list of your own"
-      description="Its address (https only) or its text. It is tried first; nothing changes until you keep it."
+      title={tx('dnsfilter', 'lists.aListOfYourOwn')}
+      description={tx('dnsfilter', 'lists.itsAddressHttpsOnlyOrItsText')}
       onClose={onClose}
       status={failed !== undefined && <span className="text-destructive">{failed}</span>}
       actions={
         <>
           <Button variant="outline" onClick={tryIt} disabled={busy || choice.id === '' || tooLong !== undefined}>
-            {busy && <LoaderCircleIcon className="animate-spin" />} Try it
+            {busy && <LoaderCircleIcon className="animate-spin" />} {tx('dnsfilter', 'lists.tryIt')}
           </Button>
           <Button onClick={keep} disabled={trial === undefined || unkeepable(trial) !== undefined || write.isPending}>
-            Keep it
+            {tx('dnsfilter', 'lists.keepIt')}
           </Button>
         </>
       }
@@ -321,13 +361,13 @@ function ImportSheet({ onKept, onClose }: { onKept: (id: string) => void; onClos
         <div className="divide-y border-t">
           <Field
             id="dnsfilter-own-id"
-            label="A short name"
-            hint="What this page calls it: up to 32 lower-case letters, digits and _, as my_list."
+            label={tx('dnsfilter', 'lists.aShortName')}
+            hint={tx('dnsfilter', 'lists.whatThisPageCallsItUpTo')}
           >
             <Input
               id="dnsfilter-own-id"
               value={choice.id}
-              placeholder="my_list"
+              placeholder={examples.id}
               onChange={(e) => {
                 setChoice({ ...choice, id: e.target.value.toLowerCase() });
                 setTrial(undefined);
@@ -336,16 +376,16 @@ function ImportSheet({ onKept, onClose }: { onKept: (id: string) => void; onClos
           </Field>
           <Field
             id="dnsfilter-own-from"
-            label="Where it comes from"
-            hint="Its address on the web, or its text: pasted, or from a file on this device."
+            label={tx('dnsfilter', 'lists.whereItComesFrom')}
+            hint={tx('dnsfilter', 'lists.itsAddressOnTheWebOrIts')}
           >
             <Segmented
               id="dnsfilter-own-from"
-              label="Where it comes from"
+              label={tx('dnsfilter', 'lists.whereItComesFrom')}
               value={how}
               options={[
-                { value: 'url', label: 'An address' },
-                { value: 'text', label: 'Pasted or a file' },
+                { value: 'url', label: tx('dnsfilter', 'lists.anAddress') },
+                { value: 'text', label: tx('dnsfilter', 'lists.pastedOrAFile') },
               ]}
               onChange={(v) => {
                 setHow(v);
@@ -354,11 +394,15 @@ function ImportSheet({ onKept, onClose }: { onKept: (id: string) => void; onClos
             />
           </Field>
           {how === 'url' ? (
-            <Field id="dnsfilter-own-url" label="Its address" hint="An address can hold a key: the page shows only its site.">
+            <Field
+              id="dnsfilter-own-url"
+              label={tx('dnsfilter', 'lists.itsAddress')}
+              hint={tx('dnsfilter', 'lists.anAddressCanHoldAKeyThe')}
+            >
               <Input
                 id="dnsfilter-own-url"
                 value={url}
-                placeholder="https://"
+                placeholder={examples.url}
                 onChange={(e) => {
                   setUrl(e.target.value);
                   setTrial(undefined);
@@ -368,8 +412,8 @@ function ImportSheet({ onKept, onClose }: { onKept: (id: string) => void; onClos
           ) : (
             <Field
               id="dnsfilter-own-text"
-              label="Its text"
-              hint="Paste the list here, or choose its file (plain text, about 60 KB at most: a bigger list by its address)."
+              label={tx('dnsfilter', 'lists.itsText')}
+              hint={tx('dnsfilter', 'lists.pasteTheListHereOrChooseIts')}
               error={tooLong}
             >
               <Textarea
@@ -391,7 +435,7 @@ function ImportSheet({ onKept, onClose }: { onKept: (id: string) => void; onClos
                   file.current?.click();
                 }}
               >
-                <UploadIcon /> Choose a file
+                <UploadIcon /> {tx('dnsfilter', 'lists.chooseAFile')}
               </Button>
               <input
                 ref={file}
@@ -412,37 +456,39 @@ function ImportSheet({ onKept, onClose }: { onKept: (id: string) => void; onClos
           )}
           <Field
             id="dnsfilter-own-role"
-            label="What it does"
-            hint="Blocks the names in it, or lets them through even when another list blocks them."
+            label={tx('dnsfilter', 'lists.whatItDoes')}
+            hint={tx('dnsfilter', 'lists.blocksTheNamesInItOrLets')}
           >
             <Segmented
               id="dnsfilter-own-role"
-              label="What it does"
+              label={tx('dnsfilter', 'lists.whatItDoes')}
               value={choice.role}
               options={[
-                { value: 'block', label: 'Blocks names' },
-                { value: 'allow', label: 'Lets names through' },
+                { value: 'block', label: tx('dnsfilter', 'lists.blocksNames') },
+                { value: 'allow', label: tx('dnsfilter', 'lists.letsNamesThrough') },
               ]}
               onChange={(role) => {
                 setChoice({ ...choice, role });
+                setTrial(undefined);
               }}
             />
           </Field>
           <Field
             id="dnsfilter-own-plain"
-            label="A plain name in it"
-            hint="A line with just a name, as example.com: that name alone, or every name under it too, as ads.example.com."
+            label={tx('dnsfilter', 'lists.aPlainNameInIt')}
+            hint={tx('dnsfilter', 'lists.aLineWithJustANameAs')}
           >
             <Segmented
               id="dnsfilter-own-plain"
-              label="A plain name in it"
+              label={tx('dnsfilter', 'lists.aPlainNameInIt')}
               value={choice.plain}
               options={[
-                { value: 'host', label: 'That name only' },
-                { value: 'subtree', label: 'And everything under it' },
+                { value: 'host', label: tx('dnsfilter', 'lists.thatNameOnly') },
+                { value: 'subtree', label: tx('dnsfilter', 'lists.andEverythingUnderIt') },
               ]}
               onChange={(plain) => {
                 setChoice({ ...choice, plain });
+                setTrial(undefined);
               }}
             />
           </Field>
@@ -457,21 +503,26 @@ function TrialResult({ trial }: { trial: Trial }): ReactElement {
   const why = unkeepable(trial);
   if (trial.result === null)
     return (
-      <Note tone="destructive" icon={<ShieldAlertIcon />} title="It couldn’t be read">
+      <Note tone="destructive" icon={<ShieldAlertIcon />} title={tx('dnsfilter', 'lists.itCouldntBeRead')}>
         {why}
       </Note>
     );
   const r = trial.result;
   const notUnderstood =
     r.not_understood > 0
-      ? `${r.not_understood.toLocaleString('en')} lines not understood: ${trial.skipped
-          .map((s) => `${String(s.count)} ${skipText(s.reason)}`)
-          .join('; ')}.`
+      ? tx('dnsfilter', 'lists.linesNotUnderstood', {
+          value: r.not_understood.toLocaleString(formatLocale()),
+          value2: trial.skipped.map((s) => `${String(s.count)} ${skipText(s.reason)}`).join('; '),
+        })
       : undefined;
   // nothing usable: it would fail at every update, so it isn't kept
   if (why !== undefined)
     return (
-      <Note tone="destructive" icon={<ShieldAlertIcon />} title={`No rules in ${r.lines.toLocaleString('en')} lines`}>
+      <Note
+        tone="destructive"
+        icon={<ShieldAlertIcon />}
+        title={tx('dnsfilter', 'lists.noRulesInLines', { value: r.lines.toLocaleString(formatLocale()) })}
+      >
         {why}
         {notUnderstood !== undefined && ` ${notUnderstood}`}
       </Note>
@@ -480,9 +531,13 @@ function TrialResult({ trial }: { trial: Trial }): ReactElement {
     <Note
       tone="success"
       icon={<ListChecksIcon />}
-      title={`${r.rules.toLocaleString('en')} rules in ${r.lines.toLocaleString('en')} lines`}
+      title={tx('dnsfilter', 'lists.rulesInLines', {
+        value: r.rules.toLocaleString(formatLocale()),
+        value2: r.lines.toLocaleString(formatLocale()),
+      })}
     >
-      {notUnderstood ?? 'Every line understood.'} It adds about {MB(trial.memory_kb)} to an update.
+      {notUnderstood ?? tx('dnsfilter', 'lists.everyLineUnderstood')} {tx('dnsfilter', 'lists.itAddsAbout')} {MB(trial.memory_kb)}{' '}
+      {tx('dnsfilter', 'lists.toAnUpdate')}
     </Note>
   );
 }

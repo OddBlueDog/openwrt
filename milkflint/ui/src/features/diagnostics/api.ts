@@ -12,6 +12,7 @@ import {
   type Lease6,
   type NetworkInterface,
 } from '@/lib/api/network';
+import { loadUplinks, type ResolvedUplinks } from '@/lib/api/uplinks';
 import { call, UbusError, UbusStatus } from '@/lib/ubus';
 
 export type AddressFamily = 'ipv4' | 'ipv6';
@@ -61,6 +62,7 @@ export interface DiagnosticsContext {
   /** null when talking to an older image without milkflint.diagnostics */
   capabilities: DiagnosticsCapabilities | null;
   interfaces: NetworkInterface[];
+  uplinks: ResolvedUplinks;
   hints: HostHints;
   leases: { v4: Lease[]; v6: Lease6[] };
 }
@@ -88,7 +90,8 @@ export async function loadDiagnosticsContext(): Promise<DiagnosticsContext> {
     getHostHints().catch((): HostHints => ({})),
     getDhcpLeases().catch((): { v4: Lease[]; v6: Lease6[] } => ({ v4: [], v6: [] })),
   ]);
-  return { capabilities, interfaces, hints, leases };
+  const uplinks = await loadUplinks(interfaces);
+  return { capabilities, interfaces, uplinks, hints, leases };
 }
 
 export interface PingRequest {

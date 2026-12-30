@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The VLAN networks' names. Each one Subnets & VLANs sets up is its own
 // network as OpenWrt's guide makes one, so LuCI shows every part in its
 // usual place: an interface (net1, net2…) on a bridge of its own (br-net1),
@@ -22,7 +23,7 @@ export function vnetBridge(id: VnetId): string {
 
 /** "Network 1"…: a VLAN network's name when it has none of its own. */
 export function defaultVnetLabel(id: VnetId): string {
-  return `Network ${String(VNET_IDS.indexOf(id) + 1)}`;
+  return tx('vlans', 'ids.network', { value: String(VNET_IDS.indexOf(id) + 1) });
 }
 
 /** milkflint.<id>: the section with a VLAN network's label, what it's for and its VLAN ID. */

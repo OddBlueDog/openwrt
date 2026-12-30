@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Subnets & VLANs' form and what a save does. The form holds two things: the
 // VLANs (each with its ID, who it's for and its ports, bridge.ts) and the VLAN
 // networks' settings (vnet.ts). A save asks each part for the sections it
@@ -9,9 +10,13 @@ import { z } from 'zod';
 import { type Owned, reconcile, type Wanted } from '@/lib/api/owned';
 import { ipToInt } from '@/lib/api/network';
 import { listText } from '@/lib/format';
-import type { Change, Section } from '@/lib/api/uci';
+import { type Change, list, type Section } from '@/lib/api/uci';
+import { guestRulesForZones } from '../device-control/model';
 import { type ExtraId, extraBridge } from '../networks';
-import type { GuestId } from '../wifi-guest/guest';
+import { namesLeadingTo, subnetPasswordRemoval, vlanIsolation } from '../ppsk/model';
+import { extraForward, OVPN, ovpnPushRoute } from '../remote-access/sections';
+import { lostTargets, subnetTargets } from '../subnet-targets';
+import { type GuestId, isGuestNetwork } from '../wifi-guest/guest';
 import type { VnetId } from './ids';
 import {
   type ExtraBridge,
@@ -21,9 +26,11 @@ import {
   needsFiltering,
   netKey,
   type Owner,
+  type PortInfo,
   type VlanEntry,
   vlanOf,
 } from './bridge';
+import type { Discovery } from './discovery';
 import { type PortView, portView, withPortView, withRole } from './ports';
 import {
   blankVnet,
@@ -58,17 +65,19 @@ export interface LuciSubnet {
   device: string;
   /** its VLAN's key, when it's on one of the LAN bridge's VLANs */
   vlanKey: string | undefined;
-  /** its own bridge's ports, otherwise */
+  /** its own bridge's ports, besides the LAN bridge's VLAN */
   ports: string[];
 }
 
 /** The main network's name among the ranges others must stay clear of. */
-export const MAIN_RANGE = 'Your main network';
+export const mainRangeText = (): string => tx('vlans', 'model.yourMainNetwork');
 
 export interface VlanData {
   l2: L2Data;
   nets: VnetData[];
   main: MainInfo;
+  /** Discovery between subnets, as saved. */
+  discovery: Discovery;
   /** Subnets set up in LuCI. */
   luci: LuciSubnet[];
   /** LAN ports another bridge has (a LuCI subnet's, say), by port: what has it. */
@@ -85,7 +94,15 @@ export interface VlanData {
   /** What the pages call each extra network. */
   labels: Record<ExtraId, string>;
   /** The configs as loaded, for the save. */
-  present: { network: Section[]; dhcp: Section[]; firewall: Section[]; wireless: Section[]; milkflint: Section[] };
+  present: {
+    network: Section[];
+    dhcp: Section[];
+    firewall: Section[];
+    wireless: Section[];
+    milkflint: Section[];
+    sqm?: Section[] | undefined;
+    openvpn?: Section[] | undefined;
+  };
 }
 
 const member = z.object({ tagged: z.boolean(), pvid: z.boolean() });
@@ -135,7 +152,7 @@ export function rangesBesides(d: VlanData, nets: readonly VnetForm[], id: ExtraI
 export function vlanName(v: VlanEntry, d: Pick<VlanData, 'labels'>, nets: readonly VnetForm[]): string {
   switch (v.owner.kind) {
     case 'lan':
-      return 'Main network';
+      return tx('vlans', 'mainSheet.mainNetwork');
     case 'extra': {
       const id = v.owner.id;
       const label = nets.find((n) => n.id === id)?.label.trim() ?? '';
@@ -149,7 +166,7 @@ export function vlanName(v: VlanEntry, d: Pick<VlanData, 'labels'>, nets: readon
 }
 
 /** Why a network's Wi-Fi can't go on yet. */
-export const NO_COUNTRY = 'Choose the country the router is in first: it sets the channels and power Wi-Fi may use.';
+export const noCountryText = (): string => tx('vlans', 'model.chooseTheCountryTheRouterIsIn');
 
 /**
  * The form's checks against the router as loaded: VLAN IDs (1 to 4094, one
@@ -165,17 +182,23 @@ export function vlanFormSchema(d: VlanData): z.ZodType<VlanForm, VlanForm> {
         ctx.addIssue({
           code: 'custom',
           path: ['vlans', i, 'vid'],
-          message: /^0+\d/.test(v.vid) ? `Without the leading zero: ${String(n)}.` : 'A number from 1 to 4094.',
+          message: /^0+\d/.test(v.vid)
+            ? tx('vlans', 'model.withoutTheLeadingZero', { n: String(n) })
+            : tx('vlans', 'model.aNumberFrom1To4094'),
         });
       else if (vlans.some((o, j) => j !== i && o.vid === v.vid))
-        ctx.addIssue({ code: 'custom', path: ['vlans', i, 'vid'], message: `VLAN ${v.vid} is taken: pick another.` });
+        ctx.addIssue({
+          code: 'custom',
+          path: ['vlans', i, 'vid'],
+          message: tx('vlans', 'model.vLANIsTakenPickAnother', { vid: v.vid }),
+        });
       if (new TextEncoder().encode(v.label).length > 32)
-        ctx.addIssue({ code: 'custom', path: ['vlans', i, 'label'], message: 'Use up to 32 characters.' });
+        ctx.addIssue({ code: 'custom', path: ['vlans', i, 'label'], message: tx('vlans', 'model.useUpTo32Characters') });
       if (v.owner.kind === 'lan' && Object.keys(v.members).length === 0 && d.main.ssids.length === 0)
         ctx.addIssue({
           code: 'custom',
           path: ['vlans', i, 'members'],
-          message: 'Keep at least one port on the main network: with none, and no Wi-Fi on it, nothing could reach the router.',
+          message: tx('vlans', 'model.keepAtLeastOnePortOnThe'),
         });
     });
     nets.forEach((f, i) => {
@@ -184,7 +207,7 @@ export function vlanFormSchema(d: VlanData): z.ZodType<VlanForm, VlanForm> {
       for (const [at, message] of Object.entries(e))
         ctx.addIssue({ code: 'custom', path: ['nets', i, ...at.split('.')], message });
       if (d.noCountry && f.wifi.enabled && d.nets.find((n) => n.id === f.id)?.form.wifi.enabled !== true)
-        ctx.addIssue({ code: 'custom', path: ['nets', i, 'wifi', 'enabled'], message: NO_COUNTRY });
+        ctx.addIssue({ code: 'custom', path: ['nets', i, 'wifi', 'enabled'], message: noCountryText() });
     });
   });
 }
@@ -212,6 +235,14 @@ export function mergeWanted(all: readonly Wanted[]): Wanted[] {
   return out;
 }
 
+function targetsOff(form: VlanForm, saved: VlanForm, d: VlanData): Change[] {
+  return form.nets.flatMap((f) => {
+    const before = saved.nets.find((s) => s.id === f.id);
+    if (!before || (before.ipaddr === f.ipaddr && before.prefix === f.prefix)) return [];
+    return lostTargets(subnetTargets(f.id, d.present.network, d.present.firewall), before, f);
+  });
+}
+
 /** Everything a save writes: the networks that changed, the ones removed, and the switch side when it changed. */
 export function saveChanges(form: VlanForm, saved: VlanForm, d: VlanData): Change[] {
   const wanted: Wanted[] = [];
@@ -233,12 +264,14 @@ export function saveChanges(form: VlanForm, saved: VlanForm, d: VlanData): Chang
     const unchanged = before !== undefined && evaluate(f, before) && vid === vidOf(saved.vlans, f.id);
     if (unchanged && !(bridgeless(f.id) && onPorts(f.id))) continue;
     const part = vnetWanted(f, netOf(d, f), vid, d.ctx);
-    wanted.push(...part.wanted);
+    // devices on its extra passwords are kept from its own Wi-Fi's as those are from each other
+    const hasPpsk = namesLeadingTo(d.present.wireless, f.id).length > 0;
+    wanted.push(...part.wanted, ...vlanIsolation(d.present.wireless, f.id, (f.wifi.enabled || hasPpsk) && f.wifi.isolate));
     owned.push(...part.owned);
     deleted.push(...part.deleted);
   }
   const removed = d.nets.filter((n) => !form.nets.some((f) => f.id === n.id));
-  const changes: Change[] = [];
+  const changes = targetsOff(form, saved, d);
   for (const n of removed) {
     const part = vnetRemoval(n, d.ctx.radios, d.present);
     owned.push(...part.owned);
@@ -246,6 +279,11 @@ export function saveChanges(form: VlanForm, saved: VlanForm, d: VlanData): Chang
     changes.push(...part.changes);
   }
   const added = form.nets.filter((f) => !d.nets.some((n) => n.id === f.id));
+  const addedGuests = added.filter((f) => isGuestNetwork(f.id)).map((f) => f.id);
+  if (addedGuests.length > 0) {
+    const allGuests = form.nets.filter((f) => isGuestNetwork(f.id)).map((f) => f.id);
+    wanted.push(...guestRulesForZones(addedGuests, allGuests, d.present.firewall, d.present.milkflint));
+  }
 
   if (l2Changed(form, saved) || removed.length > 0 || added.length > 0) {
     // the networks' bridges as they'll be: new ones with no ports yet, removed ones gone
@@ -265,7 +303,15 @@ export function saveChanges(form: VlanForm, saved: VlanForm, d: VlanData): Chang
   }
 
   // a section of another type under a wanted name (made in LuCI) is left alone, rather than overwritten
-  const present: Record<string, readonly Section[]> = d.present;
+  const present: Record<string, readonly Section[]> = {
+    network: d.present.network,
+    dhcp: d.present.dhcp,
+    firewall: d.present.firewall,
+    wireless: d.present.wireless,
+    milkflint: d.present.milkflint,
+    ...(d.present.sqm === undefined ? {} : { sqm: d.present.sqm }),
+    ...(d.present.openvpn === undefined ? {} : { openvpn: d.present.openvpn }),
+  };
   const merged = mergeWanted(wanted);
   const clash = (w: Wanted): boolean => {
     const s = present[w.config]?.find((x) => x['.name'] === w.name);
@@ -284,6 +330,30 @@ export function saveChanges(form: VlanForm, saved: VlanForm, d: VlanData): Chang
     gone.add(key);
     changes.push({ op: 'delete', config: x.config, section: x.section });
   }
+  // Keep OpenVPN Remote Access's pushed routes in step when a subnet it can reach is removed or changes range.
+  const ovpnIn = d.present.openvpn?.find((s) => s['.type'] === 'openvpn' && s['.name'] === OVPN);
+  if (ovpnIn !== undefined) {
+    const curPush = list(ovpnIn, 'push');
+    let nextPush = [...curPush];
+    for (const n of removed) {
+      if (!d.present.firewall.some((s) => s['.name'] === extraForward(OVPN, n.id))) continue;
+      const oldRoute = ovpnPushRoute(n.form.ipaddr, Number(n.form.prefix));
+      if (oldRoute !== undefined) nextPush = nextPush.filter((p) => p !== oldRoute);
+    }
+    for (const f of form.nets) {
+      const before = saved.nets.find((s) => s.id === f.id);
+      if (before === undefined || (f.ipaddr === before.ipaddr && f.prefix === before.prefix)) continue;
+      if (!d.present.firewall.some((s) => s['.name'] === extraForward(OVPN, f.id))) continue;
+      const oldRoute = ovpnPushRoute(before.ipaddr, Number(before.prefix));
+      const newRoute = ovpnPushRoute(f.ipaddr, Number(f.prefix));
+      if (oldRoute !== undefined && newRoute !== undefined && oldRoute !== newRoute) {
+        nextPush = nextPush.map((p) => (p === oldRoute ? newRoute : p));
+      }
+    }
+    if (nextPush.length !== curPush.length || nextPush.some((p, i) => p !== curPush[i])) {
+      changes.push({ op: 'set', config: 'openvpn', section: OVPN, values: { push: nextPush } });
+    }
+  }
   return changes;
 }
 
@@ -291,16 +361,18 @@ export function saveChanges(form: VlanForm, saved: VlanForm, d: VlanData): Chang
 export function portText(view: PortView, name: (key: string) => string): string {
   switch (view.mode) {
     case 'off':
-      return 'Not used';
+      return tx('vlans', 'model.notUsed');
     case 'access':
       return name(view.vlan);
     case 'trunk': {
       const tagged = view.tagged.length;
-      const t = `${String(tagged)} tagged`;
-      return view.native === undefined ? `Trunk: ${t}` : `Trunk: ${name(view.native)} + ${t}`;
+      const t = tx('vlans', 'model.taggedCount', { count: tagged });
+      return view.native === undefined
+        ? tx('vlans', 'model.trunk', { t })
+        : tx('vlans', 'model.trunk2', { value: name(view.native), t });
     }
     case 'custom':
-      return 'Set in LuCI';
+      return tx('vlans', 'model.setInLuCI');
   }
 }
 
@@ -336,6 +408,19 @@ export function passThrough(vlans: readonly VlanEntry[]): VlanEntry {
   return { key: `new:${String(n)}`, vid: freeVid(vlans, 100), owner: { kind: 'none' }, local: false, label: '', members: {} };
 }
 
+/** "LAN 3 leaves the main network…": the ports a save takes off it, said on their own so a lockout can say it instead. */
+export function leavingMainText(form: VlanForm, saved: VlanForm, d: VlanData): string | undefined {
+  const leaving = portsLeavingMain(form, saved, d);
+  if (leaving.length === 0) return undefined;
+  return tx('vlans', 'model.leavingMain', { value: listText(leaving.map((p) => p.label)), count: leaving.length });
+}
+
+function portsLeavingMain(form: VlanForm, saved: VlanForm, d: VlanData): PortInfo[] {
+  const was = mainVlan(saved.vlans);
+  const now = mainVlan(form.vlans);
+  return d.l2.ports.filter((p) => was?.members[p.device]?.pvid === true && now?.members[p.device]?.pvid !== true);
+}
+
 /**
  * What saving does to devices, a sentence each, for the warning above the
  * save bar: the main network moving onto a VLAN (or off one), ports whose
@@ -343,33 +428,33 @@ export function passThrough(vlans: readonly VlanEntry[]): VlanEntry {
  */
 export function saveWarnings(form: VlanForm, saved: VlanForm, d: VlanData): string[] {
   const out: string[] = [];
+  if (targetsOff(form, saved, d).length > 0) out.push(tx('lan', 'move.targets'));
+  // pairing a subnet turns discovery on, for the pairs that were waiting too
+  const paired = form.nets.some((f) => f.mdns && saved.nets.find((s) => s.id === f.id)?.mdns !== true);
+  if (paired && !d.discovery.on && d.discovery.links.length > 0) out.push(tx('vlans', 'discovery.savingTurnsItOnForEveryPair'));
   if (d.l2.bridge === undefined) return out;
   const before = needsFiltering(saved.vlans);
   const after = needsFiltering(form.vlans);
   const main = mainVlan(form.vlans);
   if (!before && after && main !== undefined)
     out.push(
-      `Your main network moves onto VLAN ${main.vid} (${d.l2.bridge.name}.${main.vid}): everything on it reconnects within a few seconds.`,
+      tx('vlans', 'model.yourMainNetworkMovesOntoVLANEverything', { vid: main.vid, name: d.l2.bridge.name, vid2: main.vid }),
     );
-  if (before && !after)
-    out.push('No port needs a VLAN any more: the ports go back to one plain network, and everything on it reconnects.');
+  if (before && !after) out.push(tx('vlans', 'model.noPortNeedsAVLANAnyMore'));
   const savedMain = mainVlan(saved.vlans);
   if (before && after && main !== undefined && savedMain !== undefined && main.vid !== savedMain.vid)
-    out.push(
-      `Your main network moves from VLAN ${savedMain.vid} to VLAN ${main.vid}: a switch or access point that carries it tagged needs the same change, and everything on it reconnects.`,
-    );
+    out.push(tx('vlans', 'model.yourMainNetworkMovesFromVLANTo', { vid: savedMain.vid, vid2: main.vid }));
   const changedPorts = d.l2.ports.filter((p) => !evaluate(portView(p.device, form.vlans), portView(p.device, saved.vlans)));
-  const leaving = changedPorts.filter(
-    (p) => savedMain?.members[p.device]?.pvid === true && main?.members[p.device]?.pvid !== true,
-  );
-  if (leaving.length > 0)
-    out.push(
-      `${listText(leaving.map((p) => p.label))} ${leaving.length === 1 ? 'leaves' : 'leave'} the main network: a computer plugged in there loses this page.`,
-    );
+  const leaving = portsLeavingMain(form, saved, d);
+  const leavingText = leavingMainText(form, saved, d);
+  if (leavingText !== undefined) out.push(leavingText);
   const others = changedPorts.filter((p) => !leaving.includes(p));
-  if (others.length > 0) out.push(`Devices on ${listText(others.map((p) => p.label))} reconnect.`);
+  if (others.length > 0) out.push(tx('vlans', 'model.devicesOnReconnect', { value: listText(others.map((p) => p.label)) }));
   for (const n of d.nets) {
-    if (!form.nets.some((f) => f.id === n.id)) out.push(`${n.form.label} goes, with its addresses, Wi-Fi and firewall zone.`);
+    if (form.nets.some((f) => f.id === n.id)) continue;
+    out.push(tx('vlans', 'model.goesWithItsAddressesWiFiAnd', { label: n.form.label }));
+    if (subnetPasswordRemoval(d.present.wireless, n.id).length > 0)
+      out.push(tx('ppsk', 'warning.removed', { label: n.form.label }));
   }
   return out;
 }

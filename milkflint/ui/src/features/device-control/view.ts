@@ -2,15 +2,17 @@
 // a card for each person, and for each device that only an older rule
 // covers (Block a device before Device control, or a rule made in LuCI);
 // each card's state now and next, and its week as spans of time off.
-import type { FirewallConfig } from '../firewall/model';
+import { tx } from '@/i18n';
+import { listFormat } from '@/i18n/intl';
+import { type FirewallConfig, ruleHours } from '../firewall/model';
 import type { Section } from '@/lib/api/uci';
+import { type LimitStatus, stateNow } from './limits-model';
 import {
   type Clock,
   DAYS,
   type DeviceRule,
   deviceRules,
   type DeviceState,
-  deviceState,
   type Overrides,
   type Person,
   type PersonRules,
@@ -45,7 +47,7 @@ export function entries(
   const out: Entry[] = people.map((p) => ({
     key: p.id,
     person: p,
-    title: p.name ?? deviceName(p.devices[0] ?? '') ?? p.devices[0] ?? 'A device',
+    title: p.name ?? deviceName(p.devices[0] ?? '') ?? p.devices[0] ?? tx('device-control', 'entry.aDevice'),
     macs: p.devices,
     own: personRules(cfg, firewall, p),
     older: [],
@@ -63,10 +65,11 @@ export function entries(
     out.push({
       key: `old:${r.section}`,
       person: undefined,
+      // "Block …": the name an older Block a device rule has in the config, as the router has it
       title:
         r.macs.length === 1
-          ? (deviceName(r.macs[0] ?? '') ?? r.name?.replace(/^Block /, '') ?? r.macs[0] ?? 'A device')
-          : (r.name ?? `${String(r.macs.length)} devices`),
+          ? (deviceName(r.macs[0] ?? '') ?? r.name?.replace(/^Block /, '') ?? r.macs[0] ?? tx('device-control', 'entry.aDevice'))
+          : (r.name ?? tx('device-control', 'entry.devices', { n: r.macs.length })),
       macs: r.macs,
       own: undefined,
       older: [r],
@@ -86,8 +89,15 @@ export interface EntryState {
   mac: string | undefined;
 }
 
-export function entryState(e: Entry, rules: readonly DeviceRule[], o: Overrides, clock: Clock): EntryState {
-  const states = e.macs.map((m) => ({ mac: m, s: deviceState(m, rules, o, clock) }));
+export function entryState(
+  e: Pick<Entry, 'macs'>,
+  rules: readonly DeviceRule[],
+  o: Overrides,
+  clock: Clock,
+  /** their time limit as it stands, if they have one */
+  limit?: LimitStatus,
+): EntryState {
+  const states = e.macs.map((m) => ({ mac: m, s: stateNow(m, rules, o, clock, limit) }));
   const off = states.filter((x) => x.s.blocked);
   const shown = off[0] ?? states[0];
   return {
@@ -125,13 +135,7 @@ export function weekSpans(mac: string, rules: readonly DeviceRule[]): Span[][] {
     for (const r of rules) {
       if (!r.macs.includes(mac)) continue;
       if (!ruleBlocks({ ...r, start: undefined, stop: undefined }, day, 0)) continue;
-      const { start, stop } = r;
-      if (start !== undefined && stop !== undefined) {
-        if (start <= stop) spans.push({ from: start, to: stop + 1 });
-        else spans.push({ from: 0, to: stop }, { from: start + 1, to: 86400 });
-      } else if (start !== undefined) spans.push({ from: start, to: 86400 });
-      else if (stop !== undefined) spans.push({ from: 0, to: stop + 1 });
-      else spans.push({ from: 0, to: 86400 });
+      spans.push(...ruleHours(r.start, r.stop));
     }
     return union(spans);
   });
@@ -145,17 +149,17 @@ export function spanTime(sec: number): string {
 
 /** A day's spans in words, for screen readers: "off until 07:00 and from 21:00". */
 export function spansText(spans: readonly Span[]): string {
-  if (spans.length === 0) return 'on all day';
-  if (spans.length === 1 && spans[0]?.from === 0 && spans[0].to >= 86399) return 'off all day';
+  if (spans.length === 0) return tx('device-control', 'spans.onAllDay');
+  if (spans.length === 1 && spans[0]?.from === 0 && spans[0].to >= 86399) return tx('device-control', 'spans.offAllDay');
   // "off" once, at the start: "off until 07:00 and from 21:00"
   const parts = spans.map((s) =>
     s.from === 0
-      ? `until ${spanTime(s.to)}`
+      ? tx('device-control', 'spans.until', { time: spanTime(s.to) })
       : s.to >= 86399
-        ? `from ${spanTime(s.from)}`
-        : `${spanTime(s.from)}–${spanTime(s.to)}`,
+        ? tx('device-control', 'spans.from', { time: spanTime(s.from) })
+        : tx('device-control', 'spans.range', { from: spanTime(s.from), to: spanTime(s.to) }),
   );
-  return `off ${new Intl.ListFormat('en-GB').format(parts)}`;
+  return tx('device-control', 'spans.off', { parts: listFormat().format(parts) });
 }
 
 /** The week a form's times would make, before it's saved. */
@@ -196,4 +200,12 @@ export function blockedByOlder(mac: string, rules: readonly DeviceRule[], o: Ove
   if (o.paused.has(mac)) return false;
   const { day, sec } = localParts(clock.now, clock.offset);
   return rules.some((r) => !r.exempt && r.macs.includes(mac) && ruleBlocks(r, day, sec));
+}
+
+/** When a device last answered, in words: "seen 5 min ago". */
+export function seenText(s: number): string {
+  if (s < 90) return tx('device-control', 'seen.justNow');
+  if (s < 3600) return tx('device-control', 'seen.minutes', { n: Math.round(s / 60) });
+  if (s < 86400 * 2) return tx('device-control', 'seen.hours', { n: Math.round(s / 3600) });
+  return tx('device-control', 'seen.days', { n: Math.round(s / 86400) });
 }

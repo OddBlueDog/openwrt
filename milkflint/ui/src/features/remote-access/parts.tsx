@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Pieces both VPN pages use: a line of what a setting does (a tick or a
 // cross), the data a tunnel has carried each way, an answer cell, and what
 // shows when the image has no WireGuard.
@@ -19,7 +20,11 @@ export function CheckItem({ yes, children }: { yes: boolean; children: ReactNode
           yes ? 'bg-success-subtle text-success' : 'bg-destructive-subtle text-destructive',
         )}
       >
-        {yes ? <CheckIcon className="size-3" aria-label="Yes" /> : <XIcon className="size-3" aria-label="No" />}
+        {yes ? (
+          <CheckIcon className="size-3" aria-label={tx('remote-access', 'check.yes')} />
+        ) : (
+          <XIcon className="size-3" aria-label={tx('remote-access', 'check.no')} />
+        )}
       </span>
       <span>{children}</span>
     </li>
@@ -32,12 +37,12 @@ export function Traffic({ down, up }: { down: number; up: number }): ReactElemen
     <span className="inline-flex items-center gap-2 tabular">
       <span className="inline-flex items-center gap-0.5">
         <ArrowDownIcon className="size-3.5" aria-hidden />
-        <span className="sr-only">Down </span>
+        <span className="sr-only">{tx('remote-access', 'traffic.down')} </span>
         {formatBytes(down)}
       </span>
       <span className="inline-flex items-center gap-0.5">
         <ArrowUpIcon className="size-3.5" aria-hidden />
-        <span className="sr-only">Up </span>
+        <span className="sr-only">{tx('remote-access', 'traffic.up')} </span>
         {formatBytes(up)}
       </span>
     </span>
@@ -59,15 +64,12 @@ export function NoWireGuard(): ReactElement {
   return (
     <Alert>
       <PackageXIcon />
-      <AlertTitle>WireGuard isn’t installed</AlertTitle>
+      <AlertTitle>{tx('remote-access', 'noWireGuard.title')}</AlertTitle>
       <AlertDescription>
-        <p>
-          This router’s image has no WireGuard (kmod-wireguard and wireguard-tools), or not the VPN pages’ part of the web
-          interface. MilkFlint’s releases include both: upgrade to get them.
-        </p>
+        <p>{tx('remote-access', 'noWireGuard.text')}</p>
         <Button size="sm" className="mt-2" asChild>
           <Link {...pageLink('upgrade')}>
-            Upgrade <ChevronRightIcon />
+            {tx('remote-access', 'noWireGuard.upgrade')} <ChevronRightIcon />
           </Link>
         </Button>
       </AlertDescription>

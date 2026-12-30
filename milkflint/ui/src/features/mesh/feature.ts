@@ -1,12 +1,10 @@
 import { WaypointsIcon } from 'lucide-react';
 import { lazyPage } from '../lazy-page';
-import type { Feature } from '../types';
+import type { FeatureDef } from '../types';
 import { meshQueries } from './queries';
 
 export const feature = {
   id: 'mesh',
-  title: 'Mesh',
-  description: 'Wireless 802.11s backhaul between OpenWrt access points (mesh11sd).',
   icon: WaypointsIcon,
   group: 'wifi',
   order: 28,
@@ -17,4 +15,4 @@ export const feature = {
   prefetch: (client) => {
     client.query(meshQueries.settings()).catch(() => undefined);
   },
-} satisfies Feature;
+} satisfies FeatureDef;

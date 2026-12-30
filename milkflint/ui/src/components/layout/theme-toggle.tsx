@@ -1,20 +1,23 @@
 import { MonitorIcon, MoonIcon, SunIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
+import { useT } from '@/i18n';
 import { setTheme, type ThemeChoice, useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 
-const options: readonly { value: ThemeChoice; label: string; icon: typeof SunIcon }[] = [
-  { value: 'light', label: 'Light', icon: SunIcon },
-  { value: 'system', label: 'System', icon: MonitorIcon },
-  { value: 'dark', label: 'Dark', icon: MoonIcon },
-];
+const options: readonly { value: ThemeChoice; label: 'scheme.light' | 'scheme.system' | 'scheme.dark'; icon: typeof SunIcon }[] =
+  [
+    { value: 'light', label: 'scheme.light', icon: SunIcon },
+    { value: 'system', label: 'scheme.system', icon: MonitorIcon },
+    { value: 'dark', label: 'scheme.dark', icon: MoonIcon },
+  ];
 
 export function ThemeToggle({ className }: { className?: string }): ReactElement {
   const { choice } = useTheme();
+  const t = useT('shell');
   return (
     <div
       role="radiogroup"
-      aria-label="Light or dark"
+      aria-label={t('scheme.group')}
       className={cn('grid grid-cols-3 gap-0.5 rounded-lg bg-sidebar-accent p-0.5', className)}
     >
       {options.map(({ value, label, icon: Icon }) => (
@@ -23,7 +26,7 @@ export function ThemeToggle({ className }: { className?: string }): ReactElement
           type="button"
           role="radio"
           aria-checked={choice === value}
-          title={label}
+          title={t(label)}
           onClick={() => {
             setTheme(value);
           }}
@@ -33,7 +36,7 @@ export function ThemeToggle({ className }: { className?: string }): ReactElement
           )}
         >
           <Icon className="size-3.5" />
-          <span className="sr-only">{label}</span>
+          <span className="sr-only">{t(label)}</span>
         </button>
       ))}
     </div>

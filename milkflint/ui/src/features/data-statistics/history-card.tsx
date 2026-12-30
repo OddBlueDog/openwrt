@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The Last 24 hours card (opt-in): each device's download and upload over the
 // last 1, 4, 8 and 24 hours and a chart of the day, from what the router
 // samples every 5 minutes. Off, it only says what the history keeps; the
@@ -12,16 +13,14 @@ import { LoadError } from '@/components/page-states';
 import { Card, CardContent } from '@/components/ui/card';
 import { Answer, AnswerCell } from '@/components/page-kit';
 import { useLive } from '@/lib/query/use-live';
-import { deviceWindows, FIRST_FIGURES, type History, sinceText, volume, windowColumns, windowRows } from './history';
+import { deviceWindows, firstFiguresText, type History, sinceText, volume, windowColumns, windowRows } from './history';
 import { HistoryChart } from './history-chart';
 import { dataUsageQueries } from './queries';
 
 /** What the off card says besides what the history keeps: that it is off, and where the switch is. */
-export const HISTORY_OFF_NOW =
-  'Off. Turn on Keep a 24-hour history per device under Counting to see each device’s last 1, 4, 8 and 24 hours.';
+const historyOffNowText = (): string => tx('data-statistics', 'historyCard.offTurnOnKeepA24Hour');
 
-export const HISTORY_OFF =
-  'Kept for a day: each hour’s figures are deleted 24 hours after that hour ends. Turning this off deletes them all at once.';
+const historyOffText = (): string => tx('data-statistics', 'historyCard.keptForADayEachHoursFigures');
 
 const QUIET: [number, number] = [0, 0];
 
@@ -42,8 +41,8 @@ export function HistoryCard({
   if (!on) {
     return (
       <Card>
-        <CardHeading title="Last 24 hours" description={HISTORY_OFF} />
-        <p className="px-5 pb-5 text-sm">{HISTORY_OFF_NOW}</p>
+        <CardHeading title={tx('data-statistics', 'deviceUsage.last24Hours')} description={historyOffText()} />
+        <p className="px-5 pb-5 text-sm">{historyOffNowText()}</p>
       </Card>
     );
   }
@@ -68,11 +67,11 @@ function HistoryBody({
   return (
     <Card className="gap-0 pb-0">
       <CardHeading
-        title="Last 24 hours"
+        title={tx('data-statistics', 'deviceUsage.last24Hours')}
         description={
           mac === undefined
-            ? 'What each device downloaded and uploaded, busiest first.'
-            : 'What this device downloaded and uploaded.'
+            ? tx('data-statistics', 'historyCard.whatEachDeviceDownloadedAndUploadedBusiest')
+            : tx('data-statistics', 'historyCard.whatThisDeviceDownloadedAndUploaded')
         }
         status={
           <>
@@ -83,14 +82,13 @@ function HistoryBody({
       />
       {h === undefined ? (
         poll.error === undefined ? (
-          <p className="px-5 pb-5 text-sm text-muted-foreground">Loading…</p>
+          <p className="px-5 pb-5 text-sm text-muted-foreground">{tx('data-statistics', 'historyCard.loading')}</p>
         ) : (
           <LoadError error={poll.error} retry={poll.refresh} />
         )
       ) : !h.on ? (
         <p className="px-5 pb-5 text-sm text-muted-foreground">
-          The router isn’t keeping a history right now. It starts a moment after the switch is saved, and it is paused, with
-          nothing kept, while Data usage is off.
+          {tx('data-statistics', 'historyCard.theRouterIsntKeepingAHistoryRight')}
         </p>
       ) : (
         <>
@@ -102,8 +100,10 @@ function HistoryBody({
               columns={windowColumns}
               rows={windowRows(h, names, hide)}
               rowKey={(r) => r.mac}
-              empty={h.since === null ? FIRST_FIGURES : 'Nothing has moved since the history began.'}
-              label="Data used in the last 24 hours"
+              empty={
+                h.since === null ? firstFiguresText() : tx('data-statistics', 'historyCard.nothingHasMovedSinceTheHistoryBegan')
+              }
+              label={tx('data-statistics', 'historyCard.dataUsedInTheLast24Hours')}
             />
           ) : (
             <DeviceWindows h={h} mac={mac} />
@@ -128,15 +128,15 @@ function DeviceWindows({ h, mac }: { h: History; mac: string }): ReactElement {
   );
   return (
     <div className="border-t">
-      <Answer columns={4} label="This device in the last 24 hours">
-        {cell('1 hour', w?.h1)}
-        {cell('4 hours', w?.h4)}
-        {cell('8 hours', w?.h8)}
-        {cell('24 hours', w?.h24)}
+      <Answer columns={4} label={tx('data-statistics', 'historyCard.thisDeviceInTheLast24Hours')}>
+        {cell(tx('data-statistics', 'historyCard.1Hour'), w?.h1)}
+        {cell(tx('data-statistics', 'historyCard.4Hours'), w?.h4)}
+        {cell(tx('data-statistics', 'historyCard.8Hours'), w?.h8)}
+        {cell(tx('data-statistics', 'historyCard.24Hours'), w?.h24)}
       </Answer>
       {w === undefined && (
         <p className="px-5 pb-4 text-sm text-muted-foreground">
-          {h.since === null ? FIRST_FIGURES : 'Nothing moved in the last 24 hours'}
+          {h.since === null ? firstFiguresText() : tx('data-statistics', 'historyCard.nothingMovedInTheLast24Hours')}
         </p>
       )}
     </div>

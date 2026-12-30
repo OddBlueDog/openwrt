@@ -122,12 +122,19 @@ function maskBit(mask: number, x: number, y: number): boolean {
   }
 }
 
+const countBits = (version: number): number => (version < 10 ? 8 : 16);
+const capacityBytes = (version: number): number => dataCodewords(version) - Math.ceil((4 + countBits(version)) / 8);
+
+/** A long VPN profile can still be downloaded when it won't fit in a code. */
+export function fitsQr(text: string): boolean {
+  return new TextEncoder().encode(text).length <= capacityBytes(MAX_VERSION);
+}
+
 /** Rows of modules (true: dark), without the quiet zone; undefined if `text` is too long. */
 export function qrModules(text: string): boolean[][] | undefined {
   const bytes = [...new TextEncoder().encode(text)];
   let version = 1;
-  const countBits = (v: number): number => (v < 10 ? 8 : 16);
-  while (version <= MAX_VERSION && 4 + countBits(version) + 8 * bytes.length > dataCodewords(version) * 8) version++;
+  while (version <= MAX_VERSION && bytes.length > capacityBytes(version)) version++;
   if (version > MAX_VERSION) return undefined;
 
   // the data: byte mode, its length, the bytes, a terminator, then padding

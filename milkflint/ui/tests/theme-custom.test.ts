@@ -16,8 +16,8 @@ import {
   resolveCustom,
   STATUS_COLORS,
   TOKEN_GROUPS,
-  TOKEN_LABELS,
 } from '@/theme/custom';
+import { formatText, hasText } from '@/i18n/core';
 import { DEFAULT_THEME_ID, themes } from '@/theme/themes';
 
 const honey = themes.find((t) => t.id === 'honey-milk');
@@ -132,7 +132,9 @@ test('the editor covers every colour but the scrim, each with a name, once', () 
   const listed = TOKEN_GROUPS.flatMap((g) => g.tokens);
   assert.equal(new Set(listed).size, listed.length);
   assert.deepEqual([...listed].sort(), [...EDITABLE].sort());
-  for (const token of COLOR_TOKENS) assert.ok(TOKEN_LABELS[token].length > 0);
+  // their names are texts: the Themes page's (src/locales/en/themes.json)
+  for (const token of COLOR_TOKENS) assert.ok(hasText('themes', `token.${token}`), token);
+  for (const g of TOKEN_GROUPS) assert.ok(hasText('themes', `tokenGroup.${g.id}`), g.id);
   for (const m of [...MAIN_COLORS, ...STATUS_COLORS]) assert.ok(EDITABLE.includes(m.token));
 });
 
@@ -155,4 +157,14 @@ test('a custom theme from Minimamilk keeps its presentation, dashes, bar and Hom
   assert.deepEqual(t.layout, mm.layout);
   assert.deepEqual(t.dashboard, mm.dashboard);
   assert.equal(t.contrast, mm.contrast);
+});
+
+test('the English catalogue follows the current built-in themes and editor controls', () => {
+  for (const theme of themes) {
+    assert.equal(formatText('themes', `builtin.${theme.id}.name`), theme.name);
+    assert.equal(formatText('themes', `builtin.${theme.id}.description`), theme.description);
+  }
+  for (const m of [...MAIN_COLORS, ...STATUS_COLORS]) {
+    for (const field of ['label', 'hint']) assert.ok(hasText('themes', `main.${m.token}.${field}`), `${m.token} ${field}`);
+  }
 });

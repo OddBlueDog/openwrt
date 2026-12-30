@@ -20,11 +20,14 @@ const dnsLine = z.object({
 });
 export type DnsLookup = z.output<typeof dnsLine>;
 
+/** What the router's lookups go in by. */
+export const viaNames = { dnsmasq: 'dnsmasq', adguardhome: 'AdGuard Home', dnsfilter: 'Filtered Milk' };
+
 export interface RouterDns {
   /** what dnsmasq forwards to: dnsproxy (encrypted DNS), a plain server, or nothing known */
   upstream: 'dnsproxy' | 'server' | null;
-  /** the way in, as the devices' lookups go: AdGuard Home (then dnsmasq) while it filters, else dnsmasq */
-  via: 'dnsmasq' | 'adguardhome';
+  /** the way in, as the devices' lookups go: what filters them, then dnsmasq, else dnsmasq alone */
+  via: keyof typeof viaNames;
   lookups: DnsLookup[];
 }
 
@@ -35,7 +38,7 @@ export function parseDns(lines: readonly string[]): RouterDns {
     try {
       const first = JSON.parse(l) as { upstream?: unknown; via?: unknown };
       if (first.upstream === 'dnsproxy' || first.upstream === 'server') upstream = first.upstream;
-      if (first.via === 'adguardhome') via = 'adguardhome';
+      if (first.via === 'adguardhome' || first.via === 'dnsfilter') via = first.via;
     } catch {
       // not the first line it should be
     }

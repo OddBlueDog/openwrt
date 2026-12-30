@@ -1,8 +1,21 @@
+import { tx } from '@/i18n/core';
 // What the Firewall and Port forwards pages' tables share (rules, port
 // forwards, zones, NAT): their group headers (DataTable draws the row or
 // card section around one), the small cells, and the on/off switch each row
 // has.
-import { ArrowRightIcon, type LucideIcon, RouterIcon } from 'lucide-react';
+import {
+  ArrowRightIcon,
+  CircleCheckIcon,
+  CircleSlashIcon,
+  CircleXIcon,
+  GlobeIcon,
+  GlobeLockIcon,
+  HouseIcon,
+  type LucideIcon,
+  NetworkIcon,
+  RouterIcon,
+  WifiIcon,
+} from 'lucide-react';
 import type { ReactElement, ReactNode } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -10,11 +23,48 @@ import { Switch } from '@/components/ui/switch';
 import { href } from '@/lib/router';
 import { cn } from '@/lib/utils';
 import type { FeatureId } from '../ids';
+import { OVPN, SERVER } from '../remote-access/sections';
+import { TAILSCALE } from '../tailscale/sections';
+import { isTunnelName } from '../vpn-client/sections';
+import { isGuestNetwork } from '../wifi-guest/guest';
+import { verdictLabel } from './model';
+
+export function ZoneIcon({ name }: { name: string }): ReactElement {
+  const Icon =
+    name === ''
+      ? RouterIcon
+      : name === 'lan'
+        ? HouseIcon
+        : name === 'wan' || name === '*'
+          ? GlobeIcon
+          : isGuestNetwork(name)
+            ? WifiIcon
+            : isTunnelName(name) || name === SERVER || name === OVPN || name === TAILSCALE
+              ? GlobeLockIcon
+              : NetworkIcon;
+  return <Icon className="size-4 shrink-0 text-muted-foreground" />;
+}
+
+export function Verdict({ target, off = false }: { target: string; off?: boolean }): ReactElement {
+  const Icon =
+    target === 'ACCEPT' ? CircleCheckIcon : target === 'REJECT' ? CircleXIcon : target === 'DROP' ? CircleSlashIcon : undefined;
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1 text-xs font-medium capitalize',
+        off || Icon === undefined ? 'text-muted-foreground' : target === 'ACCEPT' ? 'text-success' : 'text-destructive',
+      )}
+    >
+      {Icon !== undefined && <Icon className="size-3.5" />}
+      {verdictLabel(target)}
+    </span>
+  );
+}
 
 export function RouterPill(): ReactElement {
   return (
     <span className="rounded inline-flex items-center gap-1 border border-primary/30 bg-primary-subtle px-1.5 py-px text-xs text-primary-subtle-foreground">
-      <RouterIcon className="size-3" /> router
+      <RouterIcon className="size-3" /> {tx('firewall', 'table.routerPill')}
     </span>
   );
 }
@@ -39,28 +89,11 @@ export function Who({
   );
 }
 
-/**
- * fw4's word for what happens (accept, reject, drop, dnat…), coloured by
- * whether it lets things through; neutral while the row is off, so a rule
- * that does nothing doesn't look as if it lets things through.
- */
-export function VerdictBadge({ verdict, off = false }: { verdict: string; off?: boolean }): ReactElement {
-  const v = verdict.toLowerCase();
-  return (
-    <Badge
-      variant={off ? 'secondary' : v === 'accept' ? 'success' : v === 'reject' || v === 'drop' ? 'destructive' : 'secondary'}
-      className="font-normal"
-    >
-      {v}
-    </Badge>
-  );
-}
-
 /** "Off" in words beside a row's name: the row's state never rests on colour or the switch alone. */
 export function OffBadge(): ReactElement {
   return (
     <Badge variant="outline" className="h-5 px-2 font-normal">
-      Off
+      {tx('firewall', 'table.off')}
     </Badge>
   );
 }
@@ -76,7 +109,7 @@ export function OriginMark({
 }): ReactElement {
   if (origin === 'openwrt') {
     return (
-      <Badge variant="secondary" className="h-5 px-2 font-normal" title="One of OpenWrt’s standard rules">
+      <Badge variant="secondary" className="h-5 px-2 font-normal" title={tx('firewall', 'table.origin.openwrt')}>
         OpenWrt
       </Badge>
     );
@@ -85,7 +118,7 @@ export function OriginMark({
     <a
       href={to ?? href(origin.page)}
       className="inline-flex h-5 items-center rounded-full bg-primary-subtle px-2 text-xs whitespace-nowrap text-primary-subtle-foreground underline-offset-4 hover:underline"
-      title={`Made by the ${origin.title} page`}
+      title={tx('firewall', 'tableParts.madeByThePage', { title: origin.title })}
     >
       {origin.title}
     </a>
@@ -97,7 +130,7 @@ export function Path({ from, to }: { from: ReactNode; to: ReactNode }): ReactEle
   return (
     <>
       <span className="font-medium">{from}</span>
-      <ArrowRightIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="to" />
+      <ArrowRightIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label={tx('firewall', 'table.to')} />
       <span className="font-medium">{to}</span>
     </>
   );
@@ -106,25 +139,19 @@ export function Path({ from, to }: { from: ReactNode; to: ReactNode }): ReactEle
 /** A group's header: its title and size on the left, an action on the right. */
 export function GroupHeader({
   title,
-  count,
-  noun,
+  size,
   action,
 }: {
   title: ReactNode;
-  /** how many it holds, with its noun singular and plural; left out for a group of one kind */
-  count?: number;
-  noun?: readonly [string, string];
+  /** The localised count and noun, left out for a group of one kind. */
+  size?: string;
   action?: ReactNode;
 }): ReactElement {
   return (
     <div className="flex min-h-7 items-center justify-between gap-2">
       <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
         {title}
-        {count !== undefined && noun !== undefined && (
-          <span className="text-xs text-muted-foreground">
-            · {count} {count === 1 ? noun[0] : noun[1]}
-          </span>
-        )}
+        {size !== undefined && <span className="text-xs text-muted-foreground">· {size}</span>}
       </span>
       {action}
     </div>
@@ -166,7 +193,9 @@ export function OnSwitch({
   disabled: boolean;
   onToggle: () => void;
 }): ReactElement {
-  return <Switch checked={on} aria-label={`${name} on`} disabled={disabled} onCheckedChange={onToggle} />;
+  return (
+    <Switch checked={on} aria-label={tx('firewall', 'table.onSwitch', { name })} disabled={disabled} onCheckedChange={onToggle} />
+  );
 }
 
 /** A row's icon action (edit, delete). */

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What was set up for Tailscale outside this page: a firewall zone made in
 // LuCI or a terminal, say. fw4 would put such a zone's rules before the
 // page's own, so the tailnet would get in where the page says it can't:
@@ -76,23 +77,27 @@ export function clearByHand({ zones, rules, shared }: ByHand): Change[] {
 const called = (s: Section): string => {
   const name = str(s, 'name');
   if (name !== undefined) return `“${name}”`;
-  return s['.type'] === 'forwarding' ? `${str(s, 'src') ?? '?'} to ${str(s, 'dest') ?? '?'}` : `a ${s['.type']} without a name`;
+  return s['.type'] === 'forwarding'
+    ? tx('tailscale', 'byHand.forwarding', { source: str(s, 'src') ?? '?', target: str(s, 'dest') ?? '?' })
+    : tx('tailscale', 'byHand.aWithoutAName', { value: s['.type'] });
 };
 
 /** What connecting does to them, a sentence each: none when there's nothing. */
 export function byHandText({ zones, rules, shared }: ByHand): string[] {
   const out: string[] = [];
   if (zones.length > 0) {
-    const what = `the firewall zone ${listText(zones.map(called))}`;
+    const what = tx('tailscale', 'byHand.theFirewallZone', { value: listText(zones.map(called)) });
     out.push(
       rules.length === 0
-        ? `Connecting removes ${what}, made for Tailscale before.`
-        : `Connecting removes ${what}, made for Tailscale before, and what names it: ${listText(rules.map(called))}.`,
+        ? tx('tailscale', 'byHand.connectingRemovesMadeForTailscaleBefore', { what })
+        : tx('tailscale', 'byHand.connectingRemovesMadeForTailscaleBeforeAnd', { what, value: listText(rules.map(called)) }),
     );
   } else if (rules.length > 0)
-    out.push(`Connecting removes the firewall’s earlier rules for Tailscale: ${listText(rules.map(called))}.`);
+    out.push(tx('tailscale', 'byHand.connectingRemovesTheFirewallsEarlierRulesFor', { value: listText(rules.map(called)) }));
   if (shared.length > 0)
-    out.push(`Connecting takes Tailscale out of the firewall zone ${listText(shared.map((s) => called(s.zone)))}, which stays.`);
+    out.push(
+      tx('tailscale', 'byHand.connectingTakesTailscaleOutOfTheFirewall', { value: listText(shared.map((s) => called(s.zone))) }),
+    );
   return out;
 }
 

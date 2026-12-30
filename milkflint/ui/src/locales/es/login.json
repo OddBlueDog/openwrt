@@ -1,0 +1,17 @@
+{
+  "tagline": "Fluido incluso a plena carga.",
+  "title": "Iniciar sesión",
+  "expired": "Tu sesión ha terminado. Vuelve a iniciar sesión para continuar.",
+  "loggedOut": "Has cerrado la sesión.",
+  "password": "Contraseña de administrador",
+  "passwordHint": "La contraseña de root del router, la misma que pide LuCI.",
+  "error.service": "El servicio de inicio de sesión del router no responde. Reinicia el router y vuelve a intentarlo.",
+  "error.wrongPassword": "Contraseña incorrecta.",
+  "error.unreachable": "El router no responde. Comprueba la conexión.",
+  "submit": "Iniciar sesión",
+  "new.title": "¿Es nuevo o lo acabas de restablecer?",
+  "new.body": "Aún no tiene contraseña: deja el campo vacío e inicia sesión. Hasta que crees una, cualquiera con un cable conectado al router puede hacer lo mismo, así que créala antes de nada, en Acceso al router, dentro de Seguridad.",
+  "joinBench": "Unirse a un banco de pruebas",
+  "luci": "Avanzado (LuCI)",
+  "login.thisIsTheDemoAnyPasswordWorks": "En esta demo puedes usar cualquier contraseña."
+}

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // The Logs page: one log at a time under its tab, newest at the bottom and
 // followed live every 5 s, with a filter, the number of lines and a
 // download; then what gets logged. The switches that change how the router
@@ -36,25 +38,99 @@ import { logsQueries } from './queries';
 import { LogSettingsCard } from './settings';
 
 const kinds: { id: LogKind; label: string; title: string }[] = [
-  { id: 'system', label: 'System', title: 'System log' },
-  { id: 'kernel', label: 'Kernel', title: 'Kernel log' },
-  { id: 'wifi', label: 'Wi-Fi', title: 'Wi-Fi log' },
-  { id: 'radar', label: 'Radar', title: 'Radar log' },
-  { id: 'debug', label: 'Debug', title: 'Debug log' },
-  { id: 'dns', label: 'DNS', title: 'DNS log' },
-  { id: 'banip', label: 'banIP', title: 'banIP log' },
-  { id: 'crash', label: 'Crashes', title: 'Crash reports' },
+  {
+    id: 'system',
+    get label(): string {
+      return tx('logs', 'kind.system.label');
+    },
+    get title(): string {
+      return tx('logs', 'kind.system.title');
+    },
+  },
+  {
+    id: 'kernel',
+    get label(): string {
+      return tx('logs', 'kind.kernel.label');
+    },
+    get title(): string {
+      return tx('logs', 'kind.kernel.title');
+    },
+  },
+  {
+    id: 'wifi',
+    label: 'Wi-Fi',
+    get title(): string {
+      return tx('logs', 'kind.wifi.title');
+    },
+  },
+  {
+    id: 'radar',
+    get label(): string {
+      return tx('logs', 'kind.radar.label');
+    },
+    get title(): string {
+      return tx('logs', 'kind.radar.title');
+    },
+  },
+  {
+    id: 'debug',
+    get label(): string {
+      return tx('logs', 'kind.debug.label');
+    },
+    get title(): string {
+      return tx('logs', 'kind.debug.title');
+    },
+  },
+  {
+    id: 'dns',
+    label: 'DNS',
+    get title(): string {
+      return tx('logs', 'kind.dns.title');
+    },
+  },
+  {
+    id: 'banip',
+    label: 'banIP',
+    get title(): string {
+      return tx('logs', 'kind.banip.title');
+    },
+  },
+  {
+    id: 'crash',
+    get label(): string {
+      return tx('logs', 'kind.crash.label');
+    },
+    get title(): string {
+      return tx('logs', 'kind.crash.title');
+    },
+  },
 ];
 
 const placeholders: Record<LogKind, string> = {
-  system: 'Filter, e.g. hostapd or error',
-  kernel: 'Filter, e.g. hostapd or error',
-  wifi: 'Filter, e.g. a device name or NO TX',
-  radar: 'Filter, e.g. RADAR-DETECTED or CAC',
-  debug: 'Filter, e.g. snapshot, cake or RESTART',
-  dns: 'Filter, e.g. slow, a device or a site',
-  banip: 'Filter, e.g. failed, a list or err',
-  crash: 'Filter, e.g. Oops, KFENCE or mt7915',
+  get system(): string {
+    return tx('logs', 'kind.system.filter');
+  },
+  get kernel(): string {
+    return tx('logs', 'kind.system.filter');
+  },
+  get wifi(): string {
+    return tx('logs', 'kind.wifi.filter');
+  },
+  get radar(): string {
+    return tx('logs', 'kind.radar.filter');
+  },
+  get debug(): string {
+    return tx('logs', 'kind.debug.filter');
+  },
+  get dns(): string {
+    return tx('logs', 'kind.dns.filter');
+  },
+  get banip(): string {
+    return tx('logs', 'kind.banip.filter');
+  },
+  get crash(): string {
+    return tx('logs', 'kind.crash.filter');
+  },
 };
 
 const DIAGNOSTICS = pageLink('tuning', 'diagnostics');
@@ -66,20 +142,26 @@ function debugOn(status: LogStatus | undefined): boolean {
 // where the log shown comes from, for the line above it
 function source(kind: LogKind, status: LogStatus | undefined): string {
   if (status === undefined) return '';
-  if (kind === 'wifi' && !status.wifi) return 'off';
-  if (kind === 'debug' && !debugOn(status)) return 'off';
-  if (kind === 'dns' && status.dns !== true) return 'off';
+  if (kind === 'wifi' && !status.wifi) return tx('logs', 'source.off');
+  if (kind === 'debug' && !debugOn(status)) return tx('logs', 'source.off');
+  if (kind === 'dns' && status.dns !== true) return tx('logs', 'source.off');
   if (kind === 'radar') {
-    if (status.radar === false) return 'off';
-    if (!status.persist) return 'since the last restart';
+    if (status.radar === false) return tx('logs', 'source.off');
+    if (!status.persist) return tx('logs', 'source.since');
     const bytes = status.radar_bytes ?? null;
-    return `kept across restarts${bytes === null ? '' : `, ${formatBytes(bytes)} saved`}`;
+    return tx('logs', 'page.keptAcrossRestarts', {
+      value: bytes === null ? '' : tx('logs', 'page.saved', { value: formatBytes(bytes) }),
+    });
   }
   if (kind === 'banip')
-    return `banIP’s runs${status.persist ? ', kept across restarts' : ', since the last restart'}; what it blocked is on the banIP page`;
+    return tx('logs', 'page.banIPsRunsWhatItBlockedIsOn', {
+      value: status.persist ? tx('logs', 'page.keptAcrossRestarts2') : tx('logs', 'page.sinceTheLastRestart'),
+    });
   if (kind === 'crash') {
-    if (status.kfence_active === false) return 'crashes kept until the router loses power; the memory error checker is off';
-    return `crashes kept until the router loses power, memory errors ${status.persist ? 'with the saved logs' : 'since the last restart'}`;
+    if (status.kfence_active === false) return tx('logs', 'source.crashNoChecker');
+    return tx('logs', 'page.crashesKeptUntilTheRouterLosesPower', {
+      value: status.persist ? tx('logs', 'page.withTheSavedLogs') : tx('logs', 'source.since'),
+    });
   }
   const bytes =
     kind === 'wifi'
@@ -89,8 +171,11 @@ function source(kind: LogKind, status: LogStatus | undefined): string {
         : kind === 'dns'
           ? (status.dns_bytes ?? null)
           : status.system_bytes;
-  if (status.persist) return `kept across restarts${bytes === null ? '' : `, ${formatBytes(bytes)} saved`}`;
-  return 'since the last restart';
+  if (status.persist)
+    return tx('logs', 'page.keptAcrossRestarts', {
+      value: bytes === null ? '' : tx('logs', 'page.saved', { value: formatBytes(bytes) }),
+    });
+  return tx('logs', 'source.since');
 }
 
 function PageLinkText({ to, children }: { to: PageLink; children: ReactNode }): ReactElement {
@@ -105,32 +190,31 @@ function PageLinkText({ to, children }: { to: PageLink; children: ReactNode }): 
 function OffNote({ kind, status, empty }: { kind: LogKind; status: LogStatus | undefined; empty: boolean }): ReactElement | null {
   if (kind === 'wifi' && status?.wifi === false) {
     return (
-      <Note tone="info" icon={<WifiOffIcon />} title="The Wi-Fi log is off">
-        Turn it on under What gets logged, below. Older lines from when it was on are still shown.
+      <Note tone="info" icon={<WifiOffIcon />} title={tx('logs', 'off.wifi')}>
+        {tx('logs', 'off.below')}
       </Note>
     );
   }
   if (kind === 'radar' && status?.radar === false) {
     return (
-      <Note tone="info" icon={<SatelliteDishIcon />} title="The radar log is off">
-        Turn it on under What gets logged, below. Older lines from when it was on are still shown.
+      <Note tone="info" icon={<SatelliteDishIcon />} title={tx('logs', 'off.radar')}>
+        {tx('logs', 'off.below')}
       </Note>
     );
   }
   if (kind === 'debug' && status !== undefined && !debugOn(status)) {
     return (
-      <Note tone="info" icon={<BugOffIcon />} title="The debug log is off">
-        Turn on its counters or its snapshot on{' '}
-        <PageLinkText to={DIAGNOSTICS}>Performance tuning, under Diagnostics</PageLinkText>, while chasing a dropout. Older lines
-        from when it was on are still shown.
+      <Note tone="info" icon={<BugOffIcon />} title={tx('logs', 'off.debug')}>
+        {tx('logs', 'page.turnOnItsCountersOrItsSnapshot')}{' '}
+        <PageLinkText to={DIAGNOSTICS}>{tx('logs', 'page.performanceTuningUnderDiagnostics')}</PageLinkText>
+        {tx('logs', 'page.whileChasingADropoutOlderLinesFrom')}
       </Note>
     );
   }
   if (kind === 'dns' && status !== undefined && status.dns !== true) {
     return (
-      <Note tone="info" icon={<ServerOffIcon />} title="The DNS log is off">
-        Turn it on under What gets logged, below, while chasing slow pages or apps. Older lines from when it was on are still
-        shown.
+      <Note tone="info" icon={<ServerOffIcon />} title={tx('logs', 'off.dns')}>
+        {tx('logs', 'off.dns.body')}
       </Note>
     );
   }
@@ -138,15 +222,15 @@ function OffNote({ kind, status, empty }: { kind: LogKind; status: LogStatus | u
     return (
       <div className="flex flex-col gap-3">
         {empty && (
-          <Note tone="success" icon={<ShieldCheckIcon />} title="No crash reports">
-            If the kernel crashes, its last lines are kept through the restart that follows and show here, until the router loses
-            power. So do the memory errors its checker (KFENCE) catches while it keeps running, when that’s on.
+          <Note tone="success" icon={<ShieldCheckIcon />} title={tx('logs', 'crash.none')}>
+            {tx('logs', 'crash.none.body')}
           </Note>
         )}
         {status?.kfence_active === false && (
-          <Note tone="info" icon={<ShieldOffIcon />} title="The memory error checker is off">
-            Turn it on on <PageLinkText to={DIAGNOSTICS}>Performance tuning, under Diagnostics</PageLinkText>, while chasing a
-            crash: the kernel then reports memory it misuses here, with the code that did it. Crashes are kept either way.
+          <Note tone="info" icon={<ShieldOffIcon />} title={tx('logs', 'crash.checkerOff')}>
+            {tx('logs', 'page.turnItOnOn')}{' '}
+            <PageLinkText to={DIAGNOSTICS}>{tx('logs', 'page.performanceTuningUnderDiagnostics')}</PageLinkText>
+            {tx('logs', 'page.whileChasingACrashTheKernelThen')}
           </Note>
         )}
       </div>
@@ -189,16 +273,16 @@ export function LogsPage(): ReactElement {
 
   const where = source(kind, status);
   const reports = (status?.crash_reports ?? 0) + (status?.memory_reports ?? 0);
-  const title = kinds.find((k) => k.id === kind)?.title ?? 'Log';
+  const title = kinds.find((k) => k.id === kind)?.title ?? tx('logs', 'tabs.label');
 
   return (
     <>
-      <PageHeader title="Logs" description="What the router has logged, newest at the bottom, followed live." />
+      <PageHeader title={tx('logs', 'page.logs')} description={tx('logs', 'description')} />
       <div className="flex flex-col gap-4">
         <Card className="gap-0 pt-4 pb-5">
           <div className="px-5">
             <Tabs
-              label="Log"
+              label={tx('logs', 'tabs.label')}
               prefix="logs"
               value={kind}
               onChange={setKind}
@@ -210,7 +294,7 @@ export function LogsPage(): ReactElement {
                       {k.label}
                       <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-destructive-subtle px-1.5 text-xs font-medium text-destructive tabular">
                         {String(reports)}
-                        <span className="sr-only"> reports</span>
+                        <span className="sr-only"> {tx('logs', 'page.reports')}</span>
                       </span>
                     </span>
                   ) : (
@@ -225,8 +309,13 @@ export function LogsPage(): ReactElement {
                 <h2 className="text-base font-semibold">{title}</h2>
                 <p className="text-sm text-muted-foreground tabular">
                   {data === undefined
-                    ? 'Loading…'
-                    : `${String(shown.length)} of ${String(data.lines.length)} lines${data.truncated === true ? ', the newest that fit in one reply' : ''}${where === '' ? '' : `, ${where}`}`}
+                    ? tx('logs', 'lines.loading')
+                    : tx('logs', 'page.ofLines', {
+                        length: String(shown.length),
+                        length2: String(data.lines.length),
+                        value: data.truncated === true ? tx('logs', 'page.theNewestThatFitInOneReply') : '',
+                        value2: where === '' ? '' : `, ${where}`,
+                      })}
                 </p>
               </div>
               <OffNote kind={kind} status={status} empty={data?.lines.length === 0} />
@@ -237,7 +326,7 @@ export function LogsPage(): ReactElement {
                     aria-hidden
                   />
                   <Input
-                    aria-label="Filter lines"
+                    aria-label={tx('logs', 'filter.label')}
                     placeholder={placeholders[kind]}
                     className="pl-9"
                     value={query}
@@ -247,13 +336,13 @@ export function LogsPage(): ReactElement {
                   />
                 </div>
                 <Select value={lines} onValueChange={setLines}>
-                  <SelectTrigger className="w-40" aria-label="Lines">
+                  <SelectTrigger className="w-40" aria-label={tx('logs', 'linesShown.label')}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     {['200', '500', '2000', '5000'].map((n) => (
                       <SelectItem key={n} value={n}>
-                        Last {n} lines
+                        <T ns="logs" k="page.lastLines" values={{ n }} />
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -266,10 +355,10 @@ export function LogsPage(): ReactElement {
                   }}
                 >
                   {follow ? <PauseIcon /> : <PlayIcon />}
-                  {follow ? 'Pause' : 'Follow'}
+                  {follow ? tx('logs', 'pause') : tx('logs', 'follow')}
                 </Button>
                 <Button variant="outline" onClick={download} disabled={data === undefined}>
-                  <DownloadIcon /> Download
+                  <DownloadIcon /> {tx('logs', 'download')}
                 </Button>
               </div>
               {error !== undefined && data === undefined ? (
@@ -277,7 +366,7 @@ export function LogsPage(): ReactElement {
               ) : (
                 <pre
                   ref={box}
-                  aria-label={`${title}, ${String(shown.length)} lines`}
+                  aria-label={tx('logs', 'page.lines', { title, length: String(shown.length) })}
                   className="h-[60vh] overflow-auto rounded-lg border bg-background p-3 font-mono text-xs leading-relaxed"
                 >
                   {shown.map((l, i) => {
@@ -297,7 +386,7 @@ export function LogsPage(): ReactElement {
                   })}
                   {data !== undefined && shown.length === 0 && (
                     <div className="text-muted-foreground">
-                      {data.lines.length === 0 ? 'Nothing logged yet.' : 'No lines match the filter.'}
+                      {data.lines.length === 0 ? tx('logs', 'box.empty') : tx('logs', 'box.noMatch')}
                     </div>
                   )}
                 </pre>

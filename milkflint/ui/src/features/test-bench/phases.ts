@@ -1,3 +1,5 @@
+import { listFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // How each kind of phase looks: a colour from the charts' palette (download
 // blue, upload rust, as the CPU lanes use them) for its bar and its icon, an
 // icon and a name.
@@ -17,20 +19,78 @@ import type { Phase, PhaseKind } from './api';
 import { phaseNames } from './phase-names';
 
 export const phaseStyle: Record<PhaseKind, { name: string; icon: LucideIcon; bar: string; tone: string }> = {
-  idle: { name: phaseNames.idle, icon: PauseIcon, bar: 'bg-muted-foreground/35', tone: 'text-muted-foreground' },
-  wan_down: { name: phaseNames.wan_down, icon: ArrowDownIcon, bar: 'bg-chart-2', tone: 'text-chart-2' },
-  wan_up: { name: phaseNames.wan_up, icon: ArrowUpIcon, bar: 'bg-chart-1', tone: 'text-chart-1' },
+  idle: {
+    get name(): string {
+      return phaseNames.idle;
+    },
+    icon: PauseIcon,
+    bar: 'bg-muted-foreground/35',
+    tone: 'text-muted-foreground',
+  },
+  wan_down: {
+    get name(): string {
+      return phaseNames.wan_down;
+    },
+    icon: ArrowDownIcon,
+    bar: 'bg-chart-2',
+    tone: 'text-chart-2',
+  },
+  wan_up: {
+    get name(): string {
+      return phaseNames.wan_up;
+    },
+    icon: ArrowUpIcon,
+    bar: 'bg-chart-1',
+    tone: 'text-chart-1',
+  },
   wan_both: {
-    name: phaseNames.wan_both,
+    get name(): string {
+      return phaseNames.wan_both;
+    },
     icon: ArrowDownUpIcon,
     bar: 'bg-[color-mix(in_oklab,var(--chart-1)_50%,var(--chart-2))]',
     tone: 'text-chart-2',
   },
-  connect: { name: phaseNames.connect, icon: CableIcon, bar: 'bg-chart-3/50', tone: 'text-chart-3' },
-  d2d: { name: phaseNames.d2d, icon: RadioTowerIcon, bar: 'bg-chart-3', tone: 'text-chart-3' },
-  dns: { name: phaseNames.dns, icon: GlobeIcon, bar: 'bg-chart-4', tone: 'text-chart-4' },
-  household: { name: phaseNames.household, icon: HouseIcon, bar: 'bg-primary', tone: 'text-primary' },
-  cooldown: { name: phaseNames.cooldown, icon: SnowflakeIcon, bar: 'bg-muted-foreground/15', tone: 'text-muted-foreground' },
+  connect: {
+    get name(): string {
+      return phaseNames.connect;
+    },
+    icon: CableIcon,
+    bar: 'bg-chart-3/50',
+    tone: 'text-chart-3',
+  },
+  d2d: {
+    get name(): string {
+      return phaseNames.d2d;
+    },
+    icon: RadioTowerIcon,
+    bar: 'bg-chart-3',
+    tone: 'text-chart-3',
+  },
+  dns: {
+    get name(): string {
+      return phaseNames.dns;
+    },
+    icon: GlobeIcon,
+    bar: 'bg-chart-4',
+    tone: 'text-chart-4',
+  },
+  household: {
+    get name(): string {
+      return phaseNames.household;
+    },
+    icon: HouseIcon,
+    bar: 'bg-primary',
+    tone: 'text-primary',
+  },
+  cooldown: {
+    get name(): string {
+      return phaseNames.cooldown;
+    },
+    icon: SnowflakeIcon,
+    bar: 'bg-muted-foreground/15',
+    tone: 'text-muted-foreground',
+  },
 };
 
 /** 65_000 -> "1:05" */
@@ -46,34 +106,35 @@ export function phaseRoles(p: Phase, names: ReadonlyMap<string, string>): string
     Object.entries(p.roles)
       .filter(([, r]) => r === role)
       .map(([id]) => name(id));
-  const list = (xs: string[]): string => (xs.length <= 2 ? xs.join(' and ') : `${String(xs.length)} devices`);
+  const list = (xs: string[]): string =>
+    xs.length <= 2 ? listFormat().format(xs) : tx('test-bench', 'roles.devices', { count: xs.length });
   switch (p.kind) {
     case 'wan_down':
     case 'wan_up':
     case 'wan_both': {
       const role = p.kind === 'wan_down' ? 'down' : p.kind === 'wan_up' ? 'up' : 'both';
       const who = by(role);
-      const verb = p.kind === 'wan_down' ? 'download' : p.kind === 'wan_up' ? 'upload' : 'download and upload';
-      return who.length === 0 ? '' : `${list(who)} ${who.length === 1 ? `${verb}s` : verb}; everyone measures latency`;
+      const key = p.kind === 'wan_down' ? 'roles.download' : p.kind === 'wan_up' ? 'roles.upload' : 'roles.both';
+      return who.length === 0 ? '' : tx('test-bench', key, { who: list(who), count: who.length });
     }
     case 'd2d': {
       const [a, b] = p.pair ?? [];
       if (a === undefined || b === undefined) return '';
       return p.dir === 'ba'
-        ? `${name(b)} sends to ${name(a)}`
+        ? tx('test-bench', 'phases.sendsTo', { value: name(b), value2: name(a) })
         : p.dir === 'both'
-          ? `${name(a)} and ${name(b)} send both ways`
-          : `${name(a)} sends to ${name(b)}`;
+          ? tx('test-bench', 'phases.andSendBothWays', { value: name(a), value2: name(b) })
+          : tx('test-bench', 'phases.sendsTo', { value: name(a), value2: name(b) });
     }
     case 'connect':
-      return 'Devices set up direct connections to each other';
+      return tx('test-bench', 'roles.connect');
     case 'dns':
-      return 'Every device and the router look up and load popular sites';
+      return tx('test-bench', 'roles.dns');
     case 'household':
-      return 'Downloads, uploads, device-to-device traffic and browsing at once';
+      return tx('test-bench', 'roles.household');
     case 'idle':
-      return 'Every device measures latency with nothing else going on';
+      return tx('test-bench', 'roles.idle');
     case 'cooldown':
-      return 'Nothing runs while the queues drain; the router keeps recording';
+      return tx('test-bench', 'roles.cooldown');
   }
 }

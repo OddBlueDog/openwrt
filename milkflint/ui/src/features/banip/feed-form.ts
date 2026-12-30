@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A list of your own, as the feed sheet edits it, and banIP's checks of it
 // (luci-app-banip's custom feed editor's): tests/banip-model.test.ts.
 import { z } from 'zod';
@@ -25,17 +26,16 @@ export type FeedForm = z.infer<typeof feedFields>;
 export function feedFormSchema(taken: readonly string[], editing: boolean): z.ZodType<FeedForm, FeedForm> {
   return feedFields.superRefine((f, ctx) => {
     const e: Partial<Record<keyof FeedForm, string>> = {};
-    if (!/^[a-z0-9]{3,15}$/.test(f.name)) e.name = '3 to 15 small letters or digits.';
-    else if (!editing && taken.includes(f.name)) e.name = 'There’s a list of that name already.';
-    else if (f.name === 'allowlist' || f.name === 'blocklist') e.name = 'That one is banIP’s own.';
-    if (f.descr.trim().length < 3 || f.descr.length > 40 || /["\\]/.test(f.descr))
-      e.descr = '3 to 40 characters, without " or \\.';
-    if (f.url_4 === '' && f.url_6 === '') e.url_4 = 'At least one address, for IPv4 or IPv6.';
-    if (f.url_4 !== '' && !URL.test(f.url_4)) e.url_4 = 'A web address (http or https), without spaces.';
-    if (f.url_6 !== '' && !URL.test(f.url_6)) e.url_6 = 'A web address (http or https), without spaces.';
-    if (!/^(feed|suricata)( [^ "\\]{1,40}| "){1,3}$/.test(f.rule)) e.rule = 'A rule as banIP takes it, e.g. “feed 1”.';
+    if (!/^[a-z0-9]{3,15}$/.test(f.name)) e.name = tx('banip', 'feedSheet.error.name.format');
+    else if (!editing && taken.includes(f.name)) e.name = tx('banip', 'feedSheet.error.name.taken');
+    else if (f.name === 'allowlist' || f.name === 'blocklist') e.name = tx('banip', 'feedSheet.error.name.reserved');
+    if (f.descr.trim().length < 3 || f.descr.length > 40 || /["\\]/.test(f.descr)) e.descr = tx('banip', 'feedSheet.error.descr');
+    if (f.url_4 === '' && f.url_6 === '') e.url_4 = tx('banip', 'feedSheet.error.url.missing');
+    if (f.url_4 !== '' && !URL.test(f.url_4)) e.url_4 = tx('banip', 'feedSheet.error.url.format');
+    if (f.url_6 !== '' && !URL.test(f.url_6)) e.url_6 = tx('banip', 'feedSheet.error.url.format');
+    if (!/^(feed|suricata)( [^ "\\]{1,40}| "){1,3}$/.test(f.rule)) e.rule = tx('banip', 'feedSheet.error.rule');
     if (f.flag !== '' && !/^(gz|tcp|udp|\d{1,5}(-\d{1,5})?)( (gz|tcp|udp|\d{1,5}(-\d{1,5})?))*$/.test(f.flag))
-      e.flag = 'gz, tcp, udp and ports, e.g. “tcp udp 80 443”.';
+      e.flag = tx('banip', 'feedSheet.error.flag');
     for (const [path, message] of Object.entries(e)) ctx.addIssue({ code: 'custom', path: [path], message });
   });
 }

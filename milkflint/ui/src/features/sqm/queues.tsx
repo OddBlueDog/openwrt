@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // How Smart Queue runs, below its settings: each direction's CAKE queues
 // (one, or multi-queue CAKE's one per network-card queue, each with its
 // rate, CPU and delay), each priority tin's delay, and what every CPU does
@@ -17,12 +19,21 @@ import type { LiveDirection, SqmLive } from './live';
 import { classNames } from './priority-classes';
 import { classDelays, queueNumber } from './surface';
 
-const tinNames: Record<string, string[]> = {
-  besteffort: ['All traffic'],
-  diffserv3: ['Background', 'Normal', 'Voice'],
-  diffserv4: [...classNames],
-  diffserv8: ['Tin 0', 'Tin 1', 'Tin 2', 'Tin 3', 'Tin 4', 'Tin 5', 'Tin 6', 'Tin 7'],
-};
+const tinNames = (): Record<string, string[]> => ({
+  besteffort: [tx('sqm', 'queues.tin.all')],
+  diffserv3: [tx('sqm', 'priorityClasses.background'), tx('sqm', 'priorityClasses.normal'), tx('sqm', 'queues.tin.voice')],
+  diffserv4: [classNames[0], classNames[1], classNames[2], classNames[3]],
+  diffserv8: [
+    tx('sqm', 'queues.tin0'),
+    tx('sqm', 'queues.tin1'),
+    tx('sqm', 'queues.tin2'),
+    tx('sqm', 'queues.tin3'),
+    tx('sqm', 'queues.tin4'),
+    tx('sqm', 'queues.tin5'),
+    tx('sqm', 'queues.tin6'),
+    tx('sqm', 'queues.tin7'),
+  ],
+});
 
 function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
   const multi = d.root.kind === 'cake_mq';
@@ -32,22 +43,28 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
   const share = (rate: number | undefined): number =>
     rate === undefined || d.rate === undefined || d.rate <= 0 ? 0 : (rate / d.rate) * 100;
   const tins = classDelays(d.queues);
-  const names = tinNames[d.history.mode ?? ''] ?? [];
+  const names = tinNames()[d.history.mode ?? ''] ?? [];
   const stats = d.summary;
   return (
     <section
       id={d.download ? 'queues-Download' : 'queues-Upload'}
       tabIndex={-1}
       className="flex min-w-0 flex-col gap-3"
-      aria-label={d.download ? 'Download queues' : 'Upload queues'}
+      aria-label={d.download ? tx('sqm', 'queues.downloadLabel') : tx('sqm', 'queues.uploadLabel')}
     >
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
         <h3 className="font-medium">
-          {d.download ? 'Download' : 'Upload'} <span className="font-mono text-xs text-muted-foreground">{d.dev}</span>
+          {d.download ? tx('sqm', 'direction.download') : tx('sqm', 'direction.upload')}{' '}
+          <span className="font-mono text-xs text-muted-foreground">{d.dev}</span>
         </h3>
         <span className="text-xs text-muted-foreground tabular">
-          {multi ? `${String(d.queues.length)} queues (cake_mq) · ${known ? String(inUse) : '—'} carrying traffic` : 'One CAKE'} ·{' '}
-          {d.rate === undefined ? '—' : formatBitrate(d.rate)}
+          {multi
+            ? tx('sqm', 'queues.queuesCakeMqCarryingTraffic', {
+                length: String(d.queues.length),
+                value: known ? String(inUse) : '—',
+              })
+            : tx('sqm', 'queues.single')}{' '}
+          · {d.rate === undefined ? '—' : formatBitrate(d.rate)}
         </span>
       </div>
       {multi ? (
@@ -64,8 +81,12 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
                 className="grid grid-cols-[5.5rem_minmax(0,1fr)_5.5rem] items-center gap-x-3 text-xs"
               >
                 <span className="flex flex-col leading-tight">
-                  <span>Queue {queueNumber(q)}</span>
-                  <span className="text-muted-foreground">{cpu === undefined ? 'any CPU' : `CPU ${String(cpu)}`}</span>
+                  <span>
+                    <T ns="sqm" k="queues.queue2" values={{ value: queueNumber(q) }} />
+                  </span>
+                  <span className="text-muted-foreground">
+                    {cpu === undefined ? tx('sqm', 'queues.anyCpu') : `CPU ${String(cpu)}`}
+                  </span>
                 </span>
                 <div className="h-2 overflow-hidden rounded-full bg-muted">
                   <div
@@ -75,10 +96,14 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
                 </div>
                 <span className="flex flex-col text-right leading-tight tabular">
                   <span>{rate === undefined ? '—' : formatBitrate(rate)}</span>
-                  <span className="text-muted-foreground">Wait {delayMs(child?.avg)}</span>
+                  <span className="text-muted-foreground">
+                    <T ns="sqm" k="queues.wait" values={{ value: delayMs(child?.avg) }} />
+                  </span>
                 </span>
                 {child?.backlog !== undefined && child.backlog > 0 && (
-                  <span className="col-span-3 text-xs text-muted-foreground">Backlog · {formatBytes(child.backlog)}</span>
+                  <span className="col-span-3 text-xs text-muted-foreground">
+                    <T ns="sqm" k="queues.backlog" values={{ value: formatBytes(child.backlog) }} />
+                  </span>
                 )}
               </div>
             );
@@ -87,28 +112,38 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
       ) : null}
       {tins.length > 1 && (
         <table className="w-full table-fixed text-right text-xs wrap-anywhere tabular">
-          <caption className="sr-only">{d.download ? 'Download' : 'Upload'} bytes and queue delay by priority</caption>
+          <caption className="sr-only">
+            <T
+              ns="sqm"
+              k="queues.bytesAndQueueDelayByPriority"
+              values={{ value: d.download ? tx('sqm', 'direction.download') : tx('sqm', 'direction.upload') }}
+            />
+          </caption>
           <thead className="text-muted-foreground">
             <tr className="border-b [&>th]:pb-1.5 [&>th]:font-normal">
               <th scope="col" className="text-left">
-                Priority
+                {tx('sqm', 'queues.priority')}
               </th>
-              <th scope="col">Arrived</th>
-              <th scope="col">Last avg</th>
-              <th scope="col">Last peak</th>
+              <th scope="col">{tx('sqm', 'queues.arrived')}</th>
+              <th scope="col">{tx('sqm', 'queues.lastAvg')}</th>
+              <th scope="col">{tx('sqm', 'queues.lastPeak')}</th>
             </tr>
           </thead>
           <tbody className="divide-y">
             {tins.map((t, i) => (
               <tr key={i} className="[&>*]:py-1.5 [&>td]:pl-2">
                 <th scope="row" className="text-left font-medium">
-                  {names[i] ?? 'Tin ' + String(i)}
+                  {names[i] ?? tx('sqm', 'queues.tin') + String(i)}
                 </th>
                 <td>{d.queues.every((q) => q.tins?.[i]?.sent_bytes !== undefined) ? formatBytes(t.bytes) : '—'}</td>
                 <td>{delayMs(t.avg)}</td>
                 <td>
                   {delayMs(t.peak)}
-                  {t.queue !== undefined && <span className="ml-1 text-muted-foreground">Q{t.queue}</span>}
+                  {t.queue !== undefined && (
+                    <span className="ml-1 text-muted-foreground">
+                      <T ns="sqm" k="queues.q" values={{ queue: t.queue }} />
+                    </span>
+                  )}
                 </td>
               </tr>
             ))}
@@ -117,15 +152,15 @@ function DirectionQueues({ d }: { d: LiveDirection }): ReactElement {
       )}
       <dl className="grid grid-cols-3 gap-2 border-t pt-3 text-xs tabular">
         <div>
-          <dt className="text-muted-foreground">Dropped</dt>
+          <dt className="text-muted-foreground">{tx('sqm', 'now.dropped')}</dt>
           <dd>{formatNumber(stats.drops)}</dd>
         </div>
         <div>
-          <dt className="text-muted-foreground">ECN-marked</dt>
+          <dt className="text-muted-foreground">{tx('sqm', 'now.ecnMarked')}</dt>
           <dd>{formatNumber(stats.ecnMarks)}</dd>
         </div>
         <div>
-          <dt className="text-muted-foreground">Active flows</dt>
+          <dt className="text-muted-foreground">{tx('sqm', 'now.activeFlows')}</dt>
           <dd>{formatNumber(stats.flows)}</dd>
         </div>
       </dl>
@@ -162,19 +197,18 @@ export function QueuesCard({
             aria-hidden
             className="size-4 text-muted-foreground transition-transform group-open/queues:rotate-180"
           />
-          Queues and processors
+          {tx('sqm', 'queues.title')}
           <span className="ml-auto text-xs font-normal text-muted-foreground">
             {live.directions.length === 0
-              ? 'Queue readings unavailable'
+              ? tx('sqm', 'queues.queueReadingsUnavailable')
               : download === undefined
-                ? 'Upload only'
+                ? tx('sqm', 'queues.uploadOnly')
                 : mqDownload
-                  ? 'Multi-queue download'
-                  : 'One download queue'}
+                  ? tx('sqm', 'queues.multiQueueDownload')
+                  : tx('sqm', 'queues.oneDownloadQueue')}
             {net.cpus.some((c) => c.network !== undefined) && (
               <>
-                {' '}
-                · {working} of {net.cpus.length} CPUs active
+                <T ns="sqm" k="queues.ofCPUsActive" values={{ working, length: net.cpus.length }} />
               </>
             )}
           </span>
@@ -186,29 +220,22 @@ export function QueuesCard({
             ))}
           </div>
           {live.directions.some((d) => d.queues.some((q) => (q.tins?.length ?? 0) > 1)) && (
-            <p className="text-xs text-muted-foreground">
-              Arrived counts bytes entering each priority since the queue started, including packets later dropped. Waits show the
-              highest average and peak across queues. Q identifies the queue with the peak. Idle queues can keep their last
-              reading. Traffic priorities shows current averages only for active queues.
-            </p>
+            <p className="text-xs text-muted-foreground">{tx('sqm', 'queues.arrivedCountsBytesEnteringEachPrioritySince')}</p>
           )}
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t pt-4 text-sm">
             <span>
-              <span className="text-muted-foreground">Multi-queue:</span> {multiQueue}
+              <span className="text-muted-foreground">{tx('sqm', 'queues.multiQueue')}</span> {multiQueue}
             </span>
             {advanced.why === undefined ? (
               <Button variant="outline" size="sm" onClick={advanced.open}>
-                Change in Advanced
+                {tx('sqm', 'queues.changeInAdvanced')}
               </Button>
             ) : (
               <span className="text-xs text-muted-foreground">{advanced.why}</span>
             )}
           </div>
           {spread && mqDownload && (
-            <p className="text-xs text-muted-foreground">
-              Downloads use queues 2–4, on CPUs 1–3. Queue 1 stays for CPU 0, which sends everything and handles the interrupts,
-              so it carries little: that’s by design, not a stuck queue.
-            </p>
+            <p className="text-xs text-muted-foreground">{tx('sqm', 'queues.downloadsUseQueues24OnCPUs')}</p>
           )}
           {rssNote !== undefined && mqDownload && (
             <Note tone="warning" icon={<TriangleAlertIcon />}>

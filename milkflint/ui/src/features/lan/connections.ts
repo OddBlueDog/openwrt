@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The Connections tab's model: how long to wait between reads, one device per
 // MAC, what the table's cells say, the search (the same text the router
 // searches) and the cut text.
@@ -23,7 +24,7 @@ export interface DeviceSum {
 
 /** What a device is called wherever connections are listed: its name, else its MAC, else its address. */
 export function connLabel(addr: string, who: AddressName | undefined): string {
-  return addr === 'router' ? 'The router itself' : (who?.name ?? who?.mac ?? addr);
+  return addr === 'router' ? tx('lan', 'connections.theRouterItself') : (who?.name ?? who?.mac ?? addr);
 }
 
 /** One entry per device: a MAC's IPv4 and IPv6 addresses become one, busiest first. */
@@ -46,7 +47,7 @@ export function foldDevices(devices: Connections['devices'], names: Map<string, 
 }
 
 export function cutText(shown: number, cut: number): string {
-  return cut === 0 ? '' : `The ${String(shown)} busiest of ${String(shown + cut)}`;
+  return cut === 0 ? '' : tx('lan', 'connections.theBusiestOf', { shown: String(shown), value: String(shown + cut) });
 }
 
 export interface ConnRow {
@@ -67,7 +68,7 @@ export function connRows(rows: readonly Conn[], names: Map<string, AddressName>)
 
 /** The Protocol cell: "TCP · established · inbound". */
 export function protocolText(c: Conn): string {
-  return `${c.l4.toUpperCase()}${c.state === null ? '' : ` · ${c.state.toLowerCase().replace(/_/g, ' ')}`}${c.inbound ? ' · inbound' : ''}`;
+  return `${c.l4.toUpperCase()}${c.state === null ? '' : ` · ${c.state.toLowerCase().replace(/_/g, ' ')}`}${c.inbound ? tx('lan', 'connections.inbound') : ''}`;
 }
 
 /** The Remote cell: the address and its port, an IPv6 address in brackets. */
@@ -127,37 +128,93 @@ const mono = (text: string) => createElement('span', { className: 'font-mono tex
 
 /** The Connections tab's columns: each sorts but the offloaded flag; the router sends them busiest first. */
 export const connColumns: readonly Column<ConnRow>[] = [
-  { label: 'Net', cell: (r) => (r.c.l3 === 'ipv4' ? 'IPv4' : 'IPv6'), sort: (r) => r.c.l3 },
-  { label: 'Protocol', cell: (r) => protocolText(r.c), sort: (r) => protocolText(r.c) },
-  { label: 'Device', cell: (r) => r.label, sort: (r) => r.label, className: 'break-all' },
-  { label: 'Remote', cell: (r) => mono(remoteText(r.c)), sort: (r) => remoteText(r.c), className: 'break-all' },
   {
-    label: 'Sent',
+    get label(): string {
+      return tx('lan', 'connections.net');
+    },
+    cell: (r) => (r.c.l3 === 'ipv4' ? 'IPv4' : 'IPv6'),
+    sort: (r) => r.c.l3,
+  },
+  {
+    get label(): string {
+      return tx('lan', 'connections.protocol');
+    },
+    cell: (r) => protocolText(r.c),
+    sort: (r) => protocolText(r.c),
+  },
+  {
+    get label(): string {
+      return tx('lan', 'connectionsTab.device');
+    },
+    cell: (r) => r.label,
+    sort: (r) => r.label,
+    className: 'break-all',
+  },
+  {
+    get label(): string {
+      return tx('lan', 'connections.remote');
+    },
+    cell: (r) => mono(remoteText(r.c)),
+    sort: (r) => remoteText(r.c),
+    className: 'break-all',
+  },
+  {
+    get label(): string {
+      return tx('lan', 'connections.sent');
+    },
     cell: (r) => formatBytes(r.c.out_bytes),
     sort: (r) => r.c.out_bytes,
     sortDescFirst: true,
-    sortLabel: 'Most sent first',
+    get sortLabel(): string {
+      return tx('lan', 'connections.mostSentFirst');
+    },
     className: 'tabular text-right',
   },
   {
-    label: 'Received',
+    get label(): string {
+      return tx('lan', 'connections.received');
+    },
     cell: (r) => formatBytes(r.c.in_bytes),
     sort: (r) => r.c.in_bytes,
     sortDescFirst: true,
-    sortLabel: 'Most received first',
+    get sortLabel(): string {
+      return tx('lan', 'connections.mostReceivedFirst');
+    },
     className: 'tabular text-right',
   },
   {
-    label: 'Offloaded',
+    get label(): string {
+      return tx('lan', 'connectionsTab.offloaded');
+    },
     hidden: true,
-    cell: (r) => (r.c.offloaded ? 'Offloaded' : ''),
+    cell: (r) => (r.c.offloaded ? tx('lan', 'connectionsTab.offloaded') : ''),
     className: 'text-xs text-muted-foreground',
   },
 ];
 
 /** The busiest devices, one row each (the Connections widget on Home draws them). */
 export const deviceColumns: readonly Column<DeviceSum>[] = [
-  { label: 'Device', compact: true, cell: (d) => d.label },
-  { label: 'Connections', compact: true, className: 'tabular text-right', cell: (d) => formatNumber(d.n) },
-  { label: 'Data', compact: true, className: 'tabular text-right', cell: (d) => formatBytes(d.bytes) },
+  {
+    get label(): string {
+      return tx('lan', 'connectionsTab.device');
+    },
+    compact: true,
+    cell: (d) => d.label,
+  },
+  {
+    get label(): string {
+      return tx('lan', 'connectionsTab.connections');
+    },
+    compact: true,
+    className: 'tabular text-right',
+    cell: (d) => formatNumber(d.n),
+  },
+  {
+    get label(): string {
+      return tx('lan', 'connections.data');
+    },
+    compact: true,
+    className: 'tabular text-right',
+    cell: (d) => formatBytes(d.bytes),
+  },
 ];

@@ -1,13 +1,16 @@
-// A subnet's sheet, for one made here: what it's for (while it's new), its
-// name, then how devices join it (its own Wi-Fi, the ports they plug into,
-// and a switch or access point on a tagged port), what it may reach, and
-// its addresses folded away (they start right by themselves). Saving writes
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+// A subnet's editor, for one made here: what it's for (while it's new), its
+// name, then the ports devices plug into across the whole width (and a
+// switch or access point on a tagged port), and under them two columns: its
+// own Wi-Fi, and what it may reach, its speed limit and its addresses,
+// folded away (they start right by themselves). Saving writes
 // the network and its VLAN together, as OpenWrt lays a network out, so
 // LuCI shows each part.
 import { Link } from '@tanstack/react-router';
 import { InfoIcon, Trash2Icon, TriangleAlertIcon } from 'lucide-react';
 import type { ReactElement } from 'react';
-import { EditorSheet } from '@/components/editor-sheet';
+import { EditorDialog } from '@/components/editor-sheet';
 import { explain } from '@/components/explain';
 import { Field } from '@/components/field';
 import { MoreSettings } from '@/components/more-settings';
@@ -23,12 +26,15 @@ import { pageLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
 import type { ExtraId } from '../networks';
 import { isGuestNetwork } from '../wifi-guest/guest';
+import { namesLeadingTo } from '../ppsk/model';
+import { SubnetPasswords } from '../ppsk/subnet-passwords';
 import { JoinButton } from '../wifi-guest/join-button';
 import { bandLabel } from '../wifi-guest/model';
 import { BandsField, CredsFields } from '../wifi-guest/creds-fields';
 import { type NetStandard, NET_STANDARDS, standardLabel } from '../wifi/net-standard';
 import type { PortLink } from './api';
 import { netKey, vlanOf } from './bridge';
+import { DiscoveryFields } from './discovery-fields';
 import { freeVid, pluggedPorts, rangesBesides, taggedPorts, type VlanData, type VlanForm, vlanName } from './model';
 import { kindIcons } from './kind-icons';
 import { PortPicker } from './port-picker';
@@ -60,7 +66,11 @@ function kindChoices(id: ExtraId, d: Pick<VlanData, 'freeIds' | 'freeGuestIds'>)
     return {
       value: k,
       label: kinds[k].title,
-      hint: full ? (guests ? 'Three guest networks is the most.' : 'Eight other subnets is the most.') : kinds[k].text,
+      hint: full
+        ? guests
+          ? tx('vlans', 'subnetSheet.threeGuestNetworksIsTheMost')
+          : tx('vlans', 'subnetSheet.eightOtherSubnetsIsTheMost')
+        : kinds[k].text,
       icon: kindIcons[k],
       disabled: full,
     };
@@ -73,13 +83,27 @@ function setsLimit(changes: readonly Change[]): boolean {
 }
 
 const INTERNET = [
-  { value: 'full', label: 'Yes' },
+  {
+    value: 'full',
+    get label(): string {
+      return tx('vlans', 'subnetSheet.yes');
+    },
+  },
   {
     value: 'no-upstream',
-    label: 'Not the modem’s network',
-    title: 'The internet, but not the addresses of the network the router plugs into',
+    get label(): string {
+      return tx('vlans', 'subnetSheet.notTheModemsNetwork');
+    },
+    get title(): string {
+      return tx('vlans', 'subnetSheet.theInternetButNotTheAddressesOf');
+    },
   },
-  { value: 'none', label: 'No' },
+  {
+    value: 'none',
+    get label(): string {
+      return tx('vlans', 'subnetSheet.no');
+    },
+  },
 ] as const satisfies readonly { value: Internet; label: string; title?: string }[];
 
 export function SubnetSheet({
@@ -153,83 +177,102 @@ export function SubnetSheet({
   const aps = data.ctx.radios.map((r) => `${id}_${r.name}`);
   const pool = id;
   const others = data.ctx.zones.filter((z) => z !== id);
-  const allOthers: ExtraId[] = [...new Set([...others, ...values.nets.map((n) => n.id).filter((n) => n !== id)])];
-  const label = f.label.trim() === '' ? 'This subnet' : f.label.trim();
+  const fixedZones = new Set(data.nets.filter((n) => n.zoneFixed).map((n) => n.id));
+  const allOthers: ExtraId[] = [...new Set([...others, ...values.nets.map((n) => n.id).filter((n) => n !== id)])].filter(
+    (z) => !fixedZones.has(z),
+  );
+  const hasPpsk = namesLeadingTo(data.present.wireless, id).length > 0;
+  const label = f.label.trim() === '' ? tx('vlans', 'subnetSheet.thisSubnet') : f.label.trim();
   const isNew = !data.nets.some((n) => n.id === id);
   const order = data.l2.ports.map((p) => p.device);
   const ways =
     (f.wifi.enabled ? 1 : 0) +
+    namesLeadingTo(data.present.wireless, id).length +
     (v === undefined
       ? fixedDevice === undefined
         ? 0
         : 1
       : pluggedPorts(values.vlans, v.key, order).length + taggedPorts(values.vlans, v.key, order).length);
-  const onVlan = v === undefined ? (fixedDevice === undefined ? '' : ` on ${fixedDevice}`) : ` on VLAN ${v.vid}`;
+  const onVlan =
+    v === undefined
+      ? fixedDevice === undefined
+        ? ''
+        : tx('vlans', 'subnetSheet.onDevice', { device: fixedDevice })
+      : tx('vlans', 'subnetSheet.onVlan', { vid: v.vid });
   const range = networkText(f.ipaddr, Number(f.prefix)) ?? `${f.ipaddr}/${f.prefix}`;
   const guest = isGuestNetwork(id);
   const codes = saved === undefined ? [] : joinCodesOf(saved.form, data.ctx.radios);
   const several = data.ctx.radios.length > 1;
 
   return (
-    <EditorSheet
-      title={isNew ? (guest ? 'Add a guest network' : 'Add a subnet') : label}
+    <EditorDialog
+      edited={sheet.changes.length > 0}
+      title={isNew ? (guest ? tx('vlans', 'subnetSheet.addAGuestNetwork') : tx('vlans', 'subnetSheet.addASubnet')) : label}
       description={
         isNew
-          ? `A network of its own, ${range}${onVlan}: its own addresses, firewall zone and, if you like, Wi-Fi.`
-          : `${range}${onVlan}. In LuCI it’s the interface ${id}, with its own zone and DHCP.`
+          ? tx('vlans', 'subnetSheet.aNetworkOfItsOwnItsOwn', { range, onVlan })
+          : tx('vlans', 'subnetSheet.ownZone', { range, onVlan, id })
       }
       onClose={onClose}
       status={
         <SheetStatus sheet={sheet}>
           {!isNew && (
             <Button variant="ghost" className="-ml-2 text-destructive hover:text-destructive" onClick={onRemove}>
-              <Trash2Icon /> Remove
+              <Trash2Icon /> {tx('vlans', 'removeDialog.remove2')}
             </Button>
           )}
         </SheetStatus>
       }
       actions={
-        <SheetActions sheet={sheet} save={isNew ? (guest ? 'Add guest network' : 'Add subnet') : 'Save'} onClose={onClose} />
+        <SheetActions
+          sheet={sheet}
+          save={
+            isNew
+              ? guest
+                ? tx('vlans', 'subnetSheet.addGuestNetwork')
+                : tx('vlans', 'subnetSheet.addSubnet')
+              : tx('common', 'save')
+          }
+          onClose={onClose}
+        />
       }
     >
-      <div className="flex flex-col gap-7 px-6 py-5">
+      <div className="grid grid-cols-1 gap-x-10 gap-y-7 px-6 py-5 lg:grid-cols-2">
         {isNew && (
-          <section className="flex flex-col gap-2" aria-label="What it’s for">
-            <h3 className="text-base font-semibold">What it’s for</h3>
+          <section className="flex flex-col gap-2 lg:col-span-2" aria-label={tx('vlans', 'subnetSheet.whatItsFor')}>
+            <h3 className="text-base font-semibold">{tx('vlans', 'subnetSheet.whatItsFor')}</h3>
             <ChoiceCards
-              label="What it’s for"
+              label={tx('vlans', 'subnetSheet.whatItsFor')}
               value={f.kind}
               options={kindChoices(id, data)}
-              columns={2}
+              columns={3}
               onChange={(k) => {
                 if ((k === 'visitors') !== guest) onKind(k);
                 else sheet.set(start(values, k));
               }}
             />
-            <p className="text-xs text-muted-foreground">Switching starts the settings below again for that kind.</p>
+            <p className="text-xs text-muted-foreground">{tx('vlans', 'subnetSheet.switchingStartsTheSettingsBelowAgainFor')}</p>
           </section>
         )}
 
         {guest && (
-          <Note tone="info" icon={<InfoIcon />} title="A guest network">
+          <Note tone="info" icon={<InfoIcon />} title={tx('vlans', 'subnetSheet.aGuestNetwork')} className="lg:col-span-2">
             <p>
-              It’s on{' '}
+              {tx('vlans', 'subnetSheet.itsOn')}{' '}
               <Link {...pageLink('wifi-guest')} className="font-medium link">
-                Guest Wi-Fi
+                {tx('vlans', 'subnetSheet.guestWiFi')}
               </Link>{' '}
-              and Home’s Guest Wi-Fi card with its join code, and Device control can turn its internet off.
+              {tx('vlans', 'subnetSheet.andHomesGuestWiFiCardWith')}
             </p>
           </Note>
         )}
 
-        <div className="divide-y border-t">
+        <div className={cn('lg:col-span-2', (isNew || guest) && 'border-t')}>
           <Field
             id={`${id}-label`}
-            label="Name"
+            label={tx('vlans', 'subnetSheet.name')}
             error={err('label')}
-            {...explain('What these pages call it, e.g. Cameras. Devices see its Wi-Fi name, not this.', [
-              `milkflint.${id}.label`,
-            ])}
+            {...explain(tx('vlans', 'subnetSheet.whatThesePagesCallItEG'), [`milkflint.${id}.label`])}
           >
             <Input
               id={`${id}-label`}
@@ -243,23 +286,80 @@ export function SubnetSheet({
           </Field>
         </div>
 
-        <section className="flex flex-col gap-3" aria-labelledby={`${id}-join`}>
+        <section className="flex flex-col gap-3 lg:col-span-2" aria-labelledby={`${id}-join`}>
           <div>
             <h3 id={`${id}-join`} className="text-base font-semibold">
-              How devices join
+              {tx('vlans', 'mainSheet.howDevicesJoin')}
             </h3>
-            <p className="text-xs text-muted-foreground">
-              A device is on this subnet when it connects one of these ways, and gets an address from it by itself.
-            </p>
+            <p className="text-xs text-muted-foreground">{tx('vlans', 'subnetSheet.aDeviceIsOnThisSubnetWhen')}</p>
           </div>
 
+          {fixedDevice !== undefined && (
+            <Note tone="info" icon={<InfoIcon />} title={tx('vlans', 'subnetSheet.itsDeviceIsSetInLuCI', { fixedDevice })}>
+              <p>
+                <T ns="vlans" k="subnetSheet.itsPortsAndVLANAreSetThere" values={{ id }} />
+              </p>
+            </Note>
+          )}
+
+          {data.l2.bridge !== undefined && v !== undefined && (
+            <div className="flex flex-col gap-2 border-t pt-3.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                <span className="text-sm font-medium" id={`${id}-ports`}>
+                  {tx('vlans', 'luciSheet.ports')}
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  {tx('vlans', 'subnetSheet.devicesPluggedIntoAChosenPortJoin')}
+                </span>
+              </div>
+              <PortPicker
+                label={tx('vlans', 'subnetSheet.portsFor', { label })}
+                ports={data.l2.ports}
+                vlans={values.vlans}
+                vkey={v.key}
+                name={name}
+                links={links}
+                elsewhere={data.elsewhere}
+                onChange={(vlans) => {
+                  sheet.set({ ...values, vlans });
+                }}
+              />
+              <p className="text-xs text-muted-foreground">{tx('vlans', 'subnetSheet.aPortTakenOffGoesBackTo')}</p>
+            </div>
+          )}
+
+          {data.l2.bridge !== undefined && v !== undefined && (
+            <TrunkFields
+              at={id}
+              ports={data.l2.ports}
+              vlans={values.vlans}
+              vkey={v.key}
+              vidError={errors[`vlans[${String(j)}].vid`]}
+              section={`vlan${v.vid}`}
+              elsewhere={data.elsewhere}
+              onChange={(vlans) => {
+                sheet.set({ ...values, vlans });
+              }}
+            />
+          )}
+
+          {ways === 0 && (
+            <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('vlans', 'subnetSheet.nothingLeadsToItYet')}>
+              <p>{tx('vlans', 'subnetSheet.turnItsWiFiOnOrChoose')}</p>
+            </Note>
+          )}
+        </section>
+
+        <section className="flex flex-col" aria-labelledby={`${id}-wifi-title`}>
+          <h3 id={`${id}-wifi-title`} className="pb-1 text-base font-semibold">
+            {tx('menu', 'group.wifi')}
+          </h3>
           <div className="divide-y border-t">
             <Field
               id={`${id}-wifi`}
-              label="Its own Wi-Fi"
-              {...explain('A Wi-Fi name of its own: phones and laptops that join it are on this subnet.', [
-                ...aps.map((a) => `wireless.${a}.disabled`),
-              ])}
+              trailing
+              label={tx('vlans', 'subnetSheet.itsOwnWiFi')}
+              {...explain(tx('vlans', 'subnetSheet.aWiFiNameOfItsOwn'), [...aps.map((a) => `wireless.${a}.disabled`)])}
             >
               <Switch
                 id={`${id}-wifi`}
@@ -271,11 +371,11 @@ export function SubnetSheet({
             </Field>
             {err('wifi.enabled') !== undefined && (
               <Note tone="destructive" icon={<TriangleAlertIcon />}>
-                {err('wifi.enabled')} It’s on{' '}
+                {err('wifi.enabled')} {tx('vlans', 'subnetSheet.itsOn')}{' '}
                 <Link {...pageLink('wifi')} className="font-medium link">
-                  Networks &amp; radios
+                  {tx('vlans', 'subnetSheet.networksRadios')}
                 </Link>
-                . Or turn this off to add the network without Wi-Fi.
+                {tx('vlans', 'subnetSheet.orTurnThisOffToAddThe')}
               </Note>
             )}
             {f.wifi.enabled && (
@@ -319,7 +419,7 @@ export function SubnetSheet({
                   radios={data.ctx.radios}
                   bands={f.wifi.bands}
                   error={err('wifi.bands')}
-                  why="Which bands it’s on. Each Wi-Fi name adds its own beacons, about 0.5% of a band’s airtime. Many smart-home devices only use 2.4 GHz."
+                  why={tx('vlans', 'subnetSheet.whyWhichBandsIt')}
                   aps={aps}
                   onChange={(bands) => {
                     set({ wifi: { ...f.wifi, bands } });
@@ -328,11 +428,13 @@ export function SubnetSheet({
                 {several && (
                   <Field
                     id={`${id}-same`}
-                    label={data.ctx.radios.length === 2 ? 'Same name on both bands' : 'Same name on every band'}
-                    {...explain(
-                      'One Wi-Fi name, security and password everywhere. Turn it off to give each band its own, e.g. a 2.4 GHz name for devices that can’t use 5 GHz.',
-                      [],
-                    )}
+                    trailing
+                    label={
+                      data.ctx.radios.length === 2
+                        ? tx('vlans', 'subnetSheet.sameNameOnBothBands')
+                        : tx('vlans', 'subnetSheet.sameNameOnEveryBand')
+                    }
+                    {...explain(tx('vlans', 'subnetSheet.oneWiFiNameSecurityAndPassword'), [])}
                   >
                     <Switch
                       id={`${id}-same`}
@@ -364,8 +466,8 @@ export function SubnetSheet({
                 {codes.length > 0 && (
                   <Field
                     id={`${id}-qr`}
-                    label="Join with a camera"
-                    {...explain('A phone pointed at the code joins its Wi-Fi without typing the password: as saved.', [])}
+                    label={tx('vlans', 'subnetSheet.joinWithACamera')}
+                    {...explain(tx('vlans', 'subnetSheet.aPhonePointedAtTheCodeJoins'), [])}
                   >
                     <div className="flex">
                       <JoinButton label={label} codes={codes} />
@@ -374,33 +476,15 @@ export function SubnetSheet({
                 )}
                 <Field
                   id={`${id}-hidden`}
-                  label="Hide the Wi-Fi name"
-                  {...explain(
-                    'Left out of the Wi-Fi networks devices list: one joins by typing the name, or with the QR code. It’s the password that keeps others out, not this.',
-                    [...aps.map((a) => `wireless.${a}.hidden`)],
-                  )}
+                  trailing
+                  label={tx('vlans', 'subnetSheet.hideTheWiFiName')}
+                  {...explain(tx('vlans', 'subnetSheet.leftOutOfTheWiFiNetworks'), [...aps.map((a) => `wireless.${a}.hidden`)])}
                 >
                   <Switch
                     id={`${id}-hidden`}
                     checked={f.wifi.hidden}
                     onCheckedChange={(hidden) => {
                       set({ wifi: { ...f.wifi, hidden } });
-                    }}
-                  />
-                </Field>
-                <Field
-                  id={`${id}-isolate`}
-                  label="Keep Wi-Fi devices apart"
-                  {...explain(
-                    'Its Wi-Fi devices can’t reach each other. Devices on its ports still can: a switch passes their traffic without the router.',
-                    [...aps.map((a) => `wireless.${a}.isolate`)],
-                  )}
-                >
-                  <Switch
-                    id={`${id}-isolate`}
-                    checked={f.wifi.isolate}
-                    onCheckedChange={(isolate) => {
-                      set({ wifi: { ...f.wifi, isolate } });
                     }}
                   />
                 </Field>
@@ -416,402 +500,388 @@ export function SubnetSheet({
                 />
               </>
             )}
+            {(f.wifi.enabled || hasPpsk) && (
+              <Field
+                id={`${id}-isolate`}
+                trailing
+                label={tx('vlans', 'subnetSheet.keepWiFiDevicesApart')}
+                {...explain(tx('vlans', 'subnetSheet.itsWiFiDevicesCantReachEach'), [...aps.map((a) => `wireless.${a}.isolate`)])}
+              >
+                <Switch
+                  id={`${id}-isolate`}
+                  checked={f.wifi.isolate}
+                  onCheckedChange={(isolate) => {
+                    set({ wifi: { ...f.wifi, isolate } });
+                  }}
+                />
+              </Field>
+            )}
+            {!guest && <SubnetPasswords net={id} isNew={isNew} />}
           </div>
-
-          {fixedDevice !== undefined && (
-            <Note tone="info" icon={<InfoIcon />} title={`Its device is set in LuCI: ${fixedDevice}`}>
-              <p>
-                Its ports and VLAN are set there (Network → Interfaces → {id}), so these pages leave them as they are. The rest of
-                its settings are here.
-              </p>
-            </Note>
-          )}
-
-          {data.l2.bridge !== undefined && v !== undefined && (
-            <div className="flex flex-col gap-2 border-t pt-3.5">
-              <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-                <span className="text-sm font-medium" id={`${id}-ports`}>
-                  Ports
-                </span>
-                <span className="text-xs text-muted-foreground">Devices plugged into a chosen port join it.</span>
-              </div>
-              <PortPicker
-                label={`Ports for ${label}`}
-                ports={data.l2.ports}
-                vlans={values.vlans}
-                vkey={v.key}
-                name={name}
-                links={links}
-                elsewhere={data.elsewhere}
-                onChange={(vlans) => {
-                  sheet.set({ ...values, vlans });
-                }}
-              />
-              <p className="text-xs text-muted-foreground">
-                A port taken off goes back to the main network. A plain switch on a chosen port puts everything on it here too.
-              </p>
-            </div>
-          )}
-
-          {data.l2.bridge !== undefined && v !== undefined && (
-            <TrunkFields
-              at={id}
-              ports={data.l2.ports}
-              vlans={values.vlans}
-              vkey={v.key}
-              vidError={errors[`vlans[${String(j)}].vid`]}
-              section={`vlan${v.vid}`}
-              elsewhere={data.elsewhere}
-              onChange={(vlans) => {
-                sheet.set({ ...values, vlans });
-              }}
-            />
-          )}
-
-          {ways === 0 && (
-            <Note tone="warning" icon={<TriangleAlertIcon />} title="Nothing leads to it yet">
-              <p>Turn its Wi-Fi on or choose a port, or no device can join it.</p>
-            </Note>
-          )}
         </section>
 
-        <section className="flex flex-col" aria-labelledby={`${id}-access`}>
-          <h3 id={`${id}-access`} className="pb-1 text-base font-semibold">
-            What it can reach
-          </h3>
-          {data.ctx.forwardAll && (
-            <Note
-              tone="warning"
-              icon={<TriangleAlertIcon />}
-              title="Your firewall lets every network reach every other"
-              className="mb-3"
-            >
-              <p>
-                Its defaults forward everything (
-                <Link {...pageLink('firewall')} className="font-medium link">
-                  Firewall
-                </Link>
-                , Zones: Forward is accept), so these limits don’t hold. Set Forward to reject there to have them.
-              </p>
-            </Note>
-          )}
-          {fixedZone !== undefined ? (
-            <Note tone="info" icon={<InfoIcon />} title={`Its firewall zone is named in LuCI: ${fixedZone}`}>
-              <p>
-                What it can reach is set there (Network → Firewall), under that name, so these pages leave its zone, forwardings
-                and rules as they are. The rest of its settings are here.
-              </p>
-            </Note>
-          ) : (
-            <div className="divide-y border-t">
-              <Field
-                id={`${id}-internet`}
-                label="Internet"
-                {...explain(
-                  'Not the modem’s network: the internet, but not the private addresses (10.x, 172.16–31.x, 192.168.x) on the router’s internet side, such as your modem’s or an upstream router’s pages.',
-                  [`firewall.${id}_wan`, `firewall.${id}_upstream`],
-                )}
-              >
-                <Segmented
-                  id={`${id}-internet`}
-                  label="Internet"
-                  value={f.internet}
-                  options={INTERNET}
-                  onChange={(internet) => {
-                    set({ internet });
-                  }}
-                />
-              </Field>
-              <Field
-                id={`${id}-from-lan`}
-                label="Your devices can reach it"
-                status={
-                  f.fromLan
-                    ? 'Casting and AirPlay won’t find its devices: keep speakers and TVs on your main network.'
-                    : undefined
-                }
-                {...explain(
-                  'Your main network’s devices can open its devices’ pages, and apps that connect to them by address, such as a camera’s. Its devices still can’t start connections back, so they can’t reach yours. Casting, AirPlay and apps that find devices by themselves use discovery (mDNS, SSDP), which stays inside a subnet: a phone on your main network won’t see a speaker or TV here.',
-                  [`firewall.lan_${id}`],
-                )}
-              >
-                <Switch
-                  id={`${id}-from-lan`}
-                  checked={f.fromLan}
-                  onCheckedChange={(fromLan) => {
-                    set({ fromLan });
-                  }}
-                />
-              </Field>
-              <Field
-                id={`${id}-to-lan`}
-                label="It can reach your devices"
-                {...explain(
-                  'Its devices can start connections to your main network’s devices. Off, replies to your devices’ own connections still come back; only new connections from here are stopped.',
-                  [`firewall.${id}_lan`],
-                )}
-              >
-                <Switch
-                  id={`${id}-to-lan`}
-                  checked={f.toLan}
-                  onCheckedChange={(toLan) => {
-                    set({ toLan });
-                  }}
-                />
-              </Field>
-              {f.toLan && (
-                <div className="py-3.5">
-                  <Note
-                    tone="warning"
-                    icon={<TriangleAlertIcon />}
-                    title={f.fromLan ? 'It’s as open to your devices as your main network' : 'It no longer protects your devices'}
-                  >
-                    <p>
-                      {f.fromLan
-                        ? 'With both ways on, what’s left of the subnet is its own addresses and what it may reach on the internet and the router. Turn “It can reach your devices” off to have its protection back.'
-                        : 'Its devices can start connections to your computers and phones, so a hacked plug or camera could reach them. Turn it on only for something that needs it, such as a hub that controls devices on your main network.'}
-                    </p>
-                  </Note>
-                </div>
-              )}
-              {allOthers.length > 0 && (
-                <Field
-                  id={`${id}-others`}
-                  label="Other subnets it can reach"
-                  {...explain(
-                    'Its devices can open connections to these guest networks and subnets.',
-                    allOthers.map((o) => `firewall.${id}_to_${o}`),
-                  )}
-                >
-                  <div className="flex flex-wrap gap-2" role="group" aria-label="Other subnets it can reach">
-                    {allOthers.map((o) => {
-                      const on = f.others.includes(o);
-                      const title = values.nets.find((n) => n.id === o)?.label.trim() ?? data.labels[o];
-                      return (
-                        <button
-                          key={o}
-                          type="button"
-                          aria-pressed={on}
-                          onClick={() => {
-                            set({ others: on ? f.others.filter((x) => x !== o) : [...f.others, o] });
-                          }}
-                          className={cn(
-                            'h-9 cursor-pointer rounded-lg border px-3 text-sm transition-colors duration-fast',
-                            on
-                              ? 'border-primary bg-primary-subtle font-medium text-primary-subtle-foreground'
-                              : 'bg-card text-muted-foreground hover:bg-accent hover:text-foreground',
-                          )}
-                        >
-                          {title === '' ? data.labels[o] : title}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </Field>
-              )}
-              <Field
-                id={`${id}-router`}
-                label="The router’s pages and SSH"
-                {...explain(
-                  'Its devices can open these pages and the router’s other services. Off, they get only what a network needs: DNS and DHCP.',
-                  [`firewall.${id}.input`, `firewall.${id}_dns`, `firewall.${id}_dhcp`],
-                )}
-              >
-                <Switch
-                  id={`${id}-router`}
-                  checked={f.router}
-                  onCheckedChange={(router) => {
-                    set({ router });
-                  }}
-                />
-              </Field>
-            </div>
-          )}
-        </section>
-
-        {data.ctx.sqm && fixedDevice === undefined && (
-          <section className="flex flex-col" aria-labelledby={`${id}-speed`}>
-            <h3 id={`${id}-speed`} className="pb-1 text-base font-semibold">
-              Speed
+        <div className="flex min-w-0 flex-col gap-7">
+          <section className="flex flex-col" aria-labelledby={`${id}-access`}>
+            <h3 id={`${id}-access`} className="pb-1 text-base font-semibold">
+              {tx('vlans', 'subnetSheet.whatItCanReach')}
             </h3>
+            {data.ctx.forwardAll && (
+              <Note
+                tone="warning"
+                icon={<TriangleAlertIcon />}
+                title={tx('vlans', 'subnetSheet.yourFirewallLetsEveryNetworkReachEvery')}
+                className="mb-3"
+              >
+                <p>
+                  {tx('vlans', 'subnetSheet.itsDefaultsForwardEverything')}
+                  <Link {...pageLink('firewall')} className="font-medium link">
+                    {tx('vlans', 'subnetSheet.firewall')}
+                  </Link>
+                  {tx('vlans', 'subnetSheet.zonesForwardIsAcceptSoTheseLimits')}
+                </p>
+              </Note>
+            )}
+            {fixedZone !== undefined ? (
+              <Note
+                tone="info"
+                icon={<InfoIcon />}
+                title={tx('vlans', 'subnetSheet.itsFirewallZoneIsNamedInLuCI', { fixedZone })}
+              >
+                <p>{tx('vlans', 'subnetSheet.whatItCanReachIsSetThere')}</p>
+              </Note>
+            ) : (
+              <div className="divide-y border-t">
+                <Field
+                  id={`${id}-internet`}
+                  label={tx('vlans', 'subnetSheet.internet')}
+                  {...explain(tx('vlans', 'subnetSheet.notTheModemsNetworkTheInternetBut'), [
+                    `firewall.${id}_wan`,
+                    `firewall.${id}_upstream`,
+                  ])}
+                >
+                  <Segmented
+                    id={`${id}-internet`}
+                    label={tx('vlans', 'subnetSheet.internet')}
+                    value={f.internet}
+                    options={INTERNET}
+                    onChange={(internet) => {
+                      set({ internet });
+                    }}
+                  />
+                </Field>
+                <Field
+                  id={`${id}-from-lan`}
+                  trailing
+                  label={tx('vlans', 'subnetSheet.yourDevicesCanReachIt')}
+                  status={f.fromLan && !f.mdns ? tx('vlans', 'subnetSheet.castingAndAirPlayWontFindItsDevices') : undefined}
+                  {...explain(tx('vlans', 'subnetSheet.yourMainNetworksDevicesCanOpenIts'), [`firewall.lan_${id}`])}
+                >
+                  <Switch
+                    id={`${id}-from-lan`}
+                    checked={f.fromLan}
+                    onCheckedChange={(fromLan) => {
+                      set({ fromLan });
+                    }}
+                  />
+                </Field>
+                <Field
+                  id={`${id}-to-lan`}
+                  trailing
+                  label={tx('vlans', 'subnetSheet.itCanReachYourDevices')}
+                  {...explain(tx('vlans', 'subnetSheet.itsDevicesCanStartConnectionsToYour'), [`firewall.${id}_lan`])}
+                >
+                  <Switch
+                    id={`${id}-to-lan`}
+                    checked={f.toLan}
+                    onCheckedChange={(toLan) => {
+                      set({ toLan });
+                    }}
+                  />
+                </Field>
+                {f.toLan && (
+                  <div className="py-3.5">
+                    <Note
+                      tone="warning"
+                      icon={<TriangleAlertIcon />}
+                      title={
+                        f.fromLan
+                          ? tx('vlans', 'subnetSheet.itsAsOpenToYourDevicesAs')
+                          : tx('vlans', 'subnetSheet.itNoLongerProtectsYourDevices')
+                      }
+                    >
+                      <p>
+                        {f.fromLan
+                          ? tx('vlans', 'subnetSheet.withBothWaysOnWhatsLeftOf')
+                          : tx('vlans', 'subnetSheet.itsDevicesCanStartConnectionsToYour2')}
+                      </p>
+                    </Note>
+                  </div>
+                )}
+                {allOthers.length > 0 && (
+                  <Field
+                    id={`${id}-others`}
+                    label={tx('vlans', 'subnetSheet.otherSubnetsItCanReach')}
+                    {...explain(
+                      tx('vlans', 'subnetSheet.itsDevicesCanOpenConnectionsToThese'),
+                      allOthers.map((o) => `firewall.${id}_to_${o}`),
+                    )}
+                  >
+                    <div
+                      className="flex flex-wrap gap-2"
+                      role="group"
+                      aria-label={tx('vlans', 'subnetSheet.otherSubnetsItCanReach')}
+                    >
+                      {allOthers.map((o) => {
+                        const on = f.others.includes(o);
+                        const title = values.nets.find((n) => n.id === o)?.label.trim() ?? data.labels[o];
+                        return (
+                          <button
+                            key={o}
+                            type="button"
+                            aria-pressed={on}
+                            onClick={() => {
+                              set({ others: on ? f.others.filter((x) => x !== o) : [...f.others, o] });
+                            }}
+                            className={cn(
+                              'h-9 cursor-pointer rounded-lg border px-3 text-sm transition-colors duration-fast',
+                              on
+                                ? 'border-primary bg-primary-subtle font-medium text-primary-subtle-foreground'
+                                : 'bg-card text-muted-foreground hover:bg-accent hover:text-foreground',
+                            )}
+                          >
+                            {title === '' ? data.labels[o] : title}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </Field>
+                )}
+                <Field
+                  id={`${id}-router`}
+                  trailing
+                  label={tx('vlans', 'subnetSheet.theRoutersPagesAndSSH')}
+                  {...explain(tx('vlans', 'subnetSheet.itsDevicesCanOpenThesePagesAnd'), [
+                    `firewall.${id}.input`,
+                    `firewall.${id}_dns`,
+                    `firewall.${id}_dhcp`,
+                  ])}
+                >
+                  <Switch
+                    id={`${id}-router`}
+                    checked={f.router}
+                    onCheckedChange={(router) => {
+                      set({ router });
+                    }}
+                  />
+                </Field>
+              </div>
+            )}
             <div className="divide-y border-t">
-              <SpeedFields
-                at={id}
-                down={f.downMbit}
-                up={f.upMbit}
-                error={err('downMbit') ?? err('upMbit')}
-                queue={saved?.shaper?.['.name'] ?? id}
-                wedOn={wed.on}
-                onChange={(speed) => {
-                  set(speed);
-                }}
+              <DiscoveryFields
+                f={f}
+                label={label}
+                // what a zone renamed in LuCI lets through isn't known here
+                blocked={!f.fromLan && !data.ctx.forwardAll && fixedZone === undefined}
+                paused={!data.discovery.on && saved?.form.mdns === true}
+                error={err('mdnsCustom')}
+                onChange={set}
               />
             </div>
           </section>
-        )}
 
-        <MoreSettings
-          title="Addresses and DHCP"
-          summary={addressSummary(f)}
-          forceOpen={['ipaddr', 'dhcpFrom', 'dhcpTo', 'dns'].some((k) => err(k) !== undefined)}
-        >
-          <Field
-            id={`${id}-ip`}
-            label="Router address"
-            error={err('ipaddr')}
-            {...explain(
-              'The router’s address on this subnet, its devices’ gateway; they get addresses beside it. Chosen to clash with no other network.',
-              [`network.${id}.ipaddr`],
-            )}
-          >
-            <Input
-              id={`${id}-ip`}
-              className="font-mono"
-              value={f.ipaddr}
-              aria-invalid={err('ipaddr') !== undefined}
-              onChange={(e) => {
-                set(withAddress(f, { ipaddr: e.target.value.trim() }));
-              }}
-            />
-          </Field>
-          <Field id={`${id}-prefix`} label="Size" {...explain('How many devices it has room for.', [`network.${id}.ipaddr`])}>
-            <Select
-              value={f.prefix}
-              onValueChange={(prefix) => {
-                set(withAddress(f, { prefix }));
-              }}
-            >
-              <SelectTrigger id={`${id}-prefix`}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {PREFIXES.map((p) => (
-                  <SelectItem key={p.value} value={p.value}>
-                    {p.label}
-                  </SelectItem>
-                ))}
-                {!PREFIXES.some((p) => p.value === f.prefix) && (
-                  <SelectItem value={f.prefix}>/{f.prefix} (set elsewhere)</SelectItem>
-                )}
-              </SelectContent>
-            </Select>
-          </Field>
-          <Field
-            id={`${id}-dhcp`}
-            label="Hand out addresses"
-            {...explain('The router gives its devices their addresses (DHCP). Off, each device needs one set by hand.', [
-              `dhcp.${pool}.ignore`,
-            ])}
-          >
-            <Switch
-              id={`${id}-dhcp`}
-              checked={f.dhcp}
-              onCheckedChange={(dhcp) => {
-                set({ dhcp });
-              }}
-            />
-          </Field>
-          {f.dhcp && (
-            <>
-              <Field
-                id={`${id}-from`}
-                label="Addresses from"
-                error={err('dhcpFrom') ?? err('dhcpTo')}
-                {...explain('The first and last address it hands out.', [`dhcp.${pool}.start`, `dhcp.${pool}.limit`])}
-              >
-                <div className="flex items-center gap-2">
-                  <Input
-                    id={`${id}-from`}
-                    className="font-mono"
-                    value={f.dhcpFrom}
-                    aria-label="First address"
-                    aria-invalid={err('dhcpFrom') !== undefined}
-                    onChange={(e) => {
-                      set({ dhcpFrom: e.target.value.trim() });
-                    }}
-                  />
-                  <span className="text-sm text-muted-foreground">to</span>
-                  <Input
-                    id={`${id}-to`}
-                    className="font-mono"
-                    value={f.dhcpTo}
-                    aria-label="Last address"
-                    aria-invalid={err('dhcpTo') !== undefined}
-                    onChange={(e) => {
-                      set({ dhcpTo: e.target.value.trim() });
-                    }}
-                  />
-                </div>
-              </Field>
-              <Field
-                id={`${id}-lease`}
-                label="Address lease"
-                {...explain('How long a device keeps its address before it asks again.', [`dhcp.${pool}.leasetime`])}
-              >
-                <Select
-                  value={f.leasetime}
-                  onValueChange={(leasetime) => {
-                    set({ leasetime });
-                  }}
-                >
-                  <SelectTrigger id={`${id}-lease`}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {LEASE_TIMES.map((l) => (
-                      <SelectItem key={l.value} value={l.value}>
-                        {l.label}
-                      </SelectItem>
-                    ))}
-                    {!LEASE_TIMES.some((l) => l.value === f.leasetime) && (
-                      <SelectItem value={f.leasetime}>{f.leasetime} (set elsewhere)</SelectItem>
-                    )}
-                  </SelectContent>
-                </Select>
-              </Field>
-              <Field
-                id={`${id}-dns`}
-                label="DNS servers"
-                error={err('dns')}
-                {...explain(
-                  'Empty: the router, with your DNS page’s settings and blocklists. Up to two addresses send its devices elsewhere.',
-                  [`dhcp.${pool}.dhcp_option`],
-                )}
-              >
-                <Input
-                  id={`${id}-dns`}
-                  className="font-mono"
-                  placeholder="The router"
-                  value={f.dns}
-                  aria-invalid={err('dns') !== undefined}
-                  onChange={(e) => {
-                    set({ dns: e.target.value });
+          {data.ctx.sqm && fixedDevice === undefined && (
+            <section className="flex flex-col" aria-labelledby={`${id}-speed`}>
+              <h3 id={`${id}-speed`} className="pb-1 text-base font-semibold">
+                {tx('vlans', 'subnetSheet.speed')}
+              </h3>
+              <div className="divide-y border-t">
+                <SpeedFields
+                  at={id}
+                  down={f.downMbit}
+                  up={f.upMbit}
+                  error={err('downMbit') ?? err('upMbit')}
+                  queue={saved?.shaper?.['.name'] ?? id}
+                  wedOn={wed.on}
+                  onChange={(speed) => {
+                    set(speed);
                   }}
                 />
-              </Field>
-            </>
+              </div>
+            </section>
           )}
-          <Field
-            id={`${id}-ipv6`}
-            label="IPv6"
-            {...explain('Its devices get IPv6 addresses from your internet connection’s range, as your main network’s do.', [
-              `network.${id}.ip6assign`,
-              `dhcp.${pool}.ra`,
-            ])}
-          >
-            <Switch
-              id={`${id}-ipv6`}
-              checked={f.ipv6}
-              onCheckedChange={(ipv6) => {
-                set({ ipv6 });
-              }}
-            />
-          </Field>
-        </MoreSettings>
 
-        <SaveNote warnings={sheet.warnings} lockouts={sheet.lockouts} />
+          <MoreSettings
+            title={tx('vlans', 'subnetSheet.addressesAndDHCP')}
+            summary={addressSummary(f)}
+            forceOpen={['ipaddr', 'dhcpFrom', 'dhcpTo', 'dns'].some((k) => err(k) !== undefined)}
+          >
+            <Field
+              id={`${id}-ip`}
+              label={tx('vlans', 'luciSheet.routerAddress')}
+              error={err('ipaddr')}
+              {...explain(tx('vlans', 'subnetSheet.theRoutersAddressOnThisSubnetIts'), [`network.${id}.ipaddr`])}
+            >
+              <Input
+                id={`${id}-ip`}
+                className="font-mono"
+                disabled={saved?.addressFixed === true}
+                value={f.ipaddr}
+                aria-invalid={err('ipaddr') !== undefined}
+                onChange={(e) => {
+                  set(withAddress(f, { ipaddr: e.target.value.trim() }));
+                }}
+              />
+            </Field>
+            <Field
+              id={`${id}-prefix`}
+              label={tx('vlans', 'mainSheet.size')}
+              {...explain(tx('vlans', 'subnetSheet.howManyDevicesItHasRoomFor'), [`network.${id}.ipaddr`])}
+            >
+              <Select
+                disabled={saved?.addressFixed === true}
+                value={f.prefix}
+                onValueChange={(prefix) => {
+                  set(withAddress(f, { prefix }));
+                }}
+              >
+                <SelectTrigger id={`${id}-prefix`}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PREFIXES.map((p) => (
+                    <SelectItem key={p.value} value={p.value}>
+                      {p.label}
+                    </SelectItem>
+                  ))}
+                  {!PREFIXES.some((p) => p.value === f.prefix) && (
+                    <SelectItem value={f.prefix}>
+                      <T ns="vlans" k="subnetSheet.setElsewhere" values={{ prefix: f.prefix }} />
+                    </SelectItem>
+                  )}
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field
+              id={`${id}-dhcp`}
+              trailing
+              label={tx('vlans', 'mainSheet.handOutAddresses')}
+              {...explain(tx('vlans', 'subnetSheet.theRouterGivesItsDevicesTheirAddresses'), [`dhcp.${pool}.ignore`])}
+            >
+              <Switch
+                id={`${id}-dhcp`}
+                checked={f.dhcp}
+                onCheckedChange={(dhcp) => {
+                  set({ dhcp });
+                }}
+              />
+            </Field>
+            {f.dhcp && (
+              <>
+                <Field
+                  id={`${id}-from`}
+                  label={tx('vlans', 'subnetSheet.addressesFrom')}
+                  error={err('dhcpFrom') ?? err('dhcpTo')}
+                  {...explain(tx('vlans', 'subnetSheet.theFirstAndLastAddressItHands'), [
+                    `dhcp.${pool}.start`,
+                    `dhcp.${pool}.limit`,
+                  ])}
+                >
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id={`${id}-from`}
+                      className="font-mono"
+                      value={f.dhcpFrom}
+                      aria-label={tx('vlans', 'mainSheet.firstAddress')}
+                      aria-invalid={err('dhcpFrom') !== undefined}
+                      onChange={(e) => {
+                        set({ dhcpFrom: e.target.value.trim() });
+                      }}
+                    />
+                    <span className="text-sm text-muted-foreground">{tx('vlans', 'subnetSheet.to')}</span>
+                    <Input
+                      id={`${id}-to`}
+                      className="font-mono"
+                      value={f.dhcpTo}
+                      aria-label={tx('vlans', 'subnetSheet.lastAddress')}
+                      aria-invalid={err('dhcpTo') !== undefined}
+                      onChange={(e) => {
+                        set({ dhcpTo: e.target.value.trim() });
+                      }}
+                    />
+                  </div>
+                </Field>
+                <Field
+                  id={`${id}-lease`}
+                  label={tx('vlans', 'mainSheet.addressLease')}
+                  {...explain(tx('vlans', 'subnetSheet.howLongADeviceKeepsItsAddress'), [`dhcp.${pool}.leasetime`])}
+                >
+                  <Select
+                    value={f.leasetime}
+                    onValueChange={(leasetime) => {
+                      set({ leasetime });
+                    }}
+                  >
+                    <SelectTrigger id={`${id}-lease`}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {LEASE_TIMES.map((l) => (
+                        <SelectItem key={l.value} value={l.value}>
+                          {l.label}
+                        </SelectItem>
+                      ))}
+                      {!LEASE_TIMES.some((l) => l.value === f.leasetime) && (
+                        <SelectItem value={f.leasetime}>
+                          <T ns="vlans" k="subnetSheet.setElsewhere2" values={{ leasetime: f.leasetime }} />
+                        </SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field
+                  id={`${id}-dns`}
+                  label={tx('vlans', 'subnetSheet.dNSServers')}
+                  error={err('dns')}
+                  {...explain(tx('vlans', 'subnetSheet.emptyTheRouterWithYourDNSPages'), [`dhcp.${pool}.dhcp_option`])}
+                >
+                  <Input
+                    id={`${id}-dns`}
+                    className="font-mono"
+                    placeholder={tx('vlans', 'subnetSheet.theRouter')}
+                    value={f.dns}
+                    aria-invalid={err('dns') !== undefined}
+                    onChange={(e) => {
+                      set({ dns: e.target.value });
+                    }}
+                  />
+                </Field>
+              </>
+            )}
+            <Field
+              id={`${id}-ipv6`}
+              trailing
+              label="IPv6"
+              {...explain(tx('vlans', 'subnetSheet.itsDevicesGetIPv6AddressesFromYour'), [
+                `network.${id}.ip6assign`,
+                `dhcp.${pool}.ra`,
+              ])}
+            >
+              <Switch
+                id={`${id}-ipv6`}
+                checked={f.ipv6}
+                onCheckedChange={(ipv6) => {
+                  set({ ipv6 });
+                }}
+              />
+            </Field>
+          </MoreSettings>
+        </div>
+
+        <div className="empty:hidden lg:col-span-2">
+          <SaveNote warnings={sheet.warnings} lockouts={sheet.lockouts} />
+        </div>
       </div>
-    </EditorSheet>
+    </EditorDialog>
   );
 }
 
@@ -836,14 +906,18 @@ function StandardField({
   // Wi-Fi 5 is 5 GHz's: on 2.4 GHz alone it's Wi-Fi 4
   const offered = NET_STANDARDS.filter((s) => s !== 'ac' || bands.some((b) => b !== '2g') || value === 'ac');
   const label = (s: NetStandard): string =>
-    s === 'ax' ? 'Same as the band (up to Wi-Fi 6)' : s === 'ac' && has2g ? 'Wi-Fi 5 (Wi-Fi 4 on 2.4 GHz)' : standardLabel(s);
+    s === 'ax'
+      ? tx('vlans', 'subnetSheet.sameAsTheBandUpToWi')
+      : s === 'ac' && has2g
+        ? tx('vlans', 'subnetSheet.wiFi5WiFi4On')
+        : standardLabel(s);
   return (
     <Field
       id={id}
-      label="Wi-Fi standard"
+      label={tx('vlans', 'subnetSheet.wiFiStandard')}
       error={error}
       {...explain(
-        'The newest Wi-Fi it shows. Some older devices (cameras, printers, smart plugs) won’t join a network that shows Wi-Fi 6: Wi-Fi 4 suits them. Devices that can do more still join it, at that standard’s speeds. The band’s other networks keep its own Wi-Fi mode.',
+        tx('vlans', 'subnetSheet.theNewestWiFiItShowsSome'),
         aps.map((a) => `wireless.${a}.hostapd_bss_options`),
       )}
     >

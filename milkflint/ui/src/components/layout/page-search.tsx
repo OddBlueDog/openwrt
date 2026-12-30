@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { CornerDownLeftIcon, SearchIcon } from 'lucide-react';
 import { useNavigate } from '@tanstack/react-router';
 import { addressLink } from '@/lib/router';
@@ -9,6 +10,7 @@ import type { Feature } from '@/features/types';
 import { useRouterMode } from '@/lib/router-mode';
 import { cn } from '@/lib/utils';
 import { useDecorativeIcons } from '@/lib/presentation';
+import { useT } from '@/i18n';
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -30,6 +32,7 @@ export function PageSearch({
   const navigate = useNavigate();
   const menu = menuFor(useRouterMode());
   const icons = useDecorativeIcons();
+  const t = useT('shell');
   const pages = useMemo(() => menu.flatMap((e): Feature[] => (e.kind === 'page' ? [e.feature] : [...e.group.features])), [menu]);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
@@ -78,11 +81,11 @@ export function PageSearch({
         ref={input}
         type="search"
         role="combobox"
-        aria-label="Find a page"
+        aria-label={t('search.label')}
         aria-expanded={open}
         aria-controls={list}
         aria-activedescendant={open && results[active] !== undefined ? `${list}-${String(active)}` : undefined}
-        placeholder="Find a page"
+        placeholder={t('search.label')}
         value={query}
         onChange={(e) => {
           setQuery(e.target.value);
@@ -114,16 +117,18 @@ export function PageSearch({
         )}
       />
       <kbd className="rounded pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 border border-sidebar-border px-1.5 font-sans text-xs text-sidebar-muted-foreground">
-        {isMac ? '⌘K' : 'Ctrl K'}
+        {isMac ? tx('shell', 'pageSearch.k') : tx('shell', 'pageSearch.ctrlK')}
       </kbd>
       {open && (
         <div
           id={list}
           role="listbox"
-          aria-label="Pages"
+          aria-label={t('search.results')}
           className="absolute inset-x-0 top-full z-50 mt-1 max-h-80 animate-[mf-pop-in_var(--mf-duration-base)_var(--mf-ease-enter)] overflow-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
         >
-          {results.length === 0 && <p className="px-2.5 py-2 text-sm text-muted-foreground">No page matches “{query.trim()}”</p>}
+          {results.length === 0 && (
+            <p className="px-2.5 py-2 text-sm text-muted-foreground">{t('search.none', { query: query.trim() })}</p>
+          )}
           {results.map((r, i) => (
             <div
               key={r.href}

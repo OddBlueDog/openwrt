@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A device's speed right now: from its Wi-Fi station counters every 2 s, or, wired, from the byte sums of its
 // connections (what passes through the router) every few seconds.
 import { type ReactElement, useRef } from 'react';
@@ -6,7 +7,7 @@ import { pollDelay } from '@/features/lan/connections';
 import { getConnections } from '@/features/lan/connections-api';
 import { useByteRates } from '@/hooks/use-byte-rates';
 import { loadAddressNames } from '@/lib/api/names';
-import { getStations, getWirelessStatus } from '@/lib/api/wireless';
+import { apInterfaces, getStations, getWirelessStatus } from '@/lib/api/wireless';
 import { formatBitrate } from '@/lib/format';
 import type { ByteSample } from '@/lib/rates';
 
@@ -33,9 +34,7 @@ function Live({ mac, link }: { mac: string; link: Link }): ReactElement {
     const now = Date.now();
     if (aps.current === undefined || now - aps.current.at >= NAMES_MS) {
       const status = await getWirelessStatus();
-      const ifnames = Object.values(status).flatMap((r) =>
-        (r.interfaces ?? []).flatMap((i) => (i.ifname !== undefined && (i.config?.mode ?? 'ap') === 'ap' ? [i.ifname] : [])),
-      );
+      const ifnames = apInterfaces(status).flatMap((ap) => [ap.ifname, ...ap.vlans.map((v) => v.ifname)]);
       aps.current = { at: now, ifnames };
     }
     const lists = await Promise.all(aps.current.ifnames.map((n) => getStations(n)));
@@ -83,7 +82,7 @@ function Live({ mac, link }: { mac: string; link: Link }): ReactElement {
   return (
     <div className="py-2 text-sm" data-device-live="">
       <p>
-        <span className="text-muted-foreground">Now</span>{' '}
+        <span className="text-muted-foreground">{tx('components', 'deviceLive.now')}</span>{' '}
         <span className="tabular-nums">
           <Dir d="down" /> {show(rates.down)}
         </span>{' '}
@@ -92,9 +91,7 @@ function Live({ mac, link }: { mac: string; link: Link }): ReactElement {
         </span>
       </p>
       {rates.kind === 'wired' && (
-        <p className="text-xs text-muted-foreground">
-          Through the router: traffic to other devices on your network isn&apos;t counted.
-        </p>
+        <p className="text-xs text-muted-foreground">{tx('components', 'deviceLive.throughTheRouterTrafficToOtherDevices')}</p>
       )}
     </div>
   );

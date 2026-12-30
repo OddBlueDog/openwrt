@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 // Under the blocks: how good the connection is, and the settings few people
 // change, signing out among them.
 import { GaugeIcon, LoaderCircleIcon, LogOutIcon } from 'lucide-react';
@@ -27,30 +29,30 @@ function CheckResult({ found }: { found: CheckReply }): ReactElement {
       <ul className="flex flex-col gap-2">
         <CheckItem yes={found.udp}>
           {found.udp
-            ? 'UDP gets out, so direct connections are possible.'
-            : 'UDP doesn’t get out: every connection is relayed, which is slower. Something before this router blocks it.'}
+            ? tx('tailscale', 'more.uDPGetsOutSoDirectConnectionsAre')
+            : tx('tailscale', 'more.uDPDoesntGetOutEveryConnectionIs')}
         </CheckItem>
         {found.hard_nat !== null && (
           <CheckItem yes={!found.hard_nat}>
             {found.hard_nat
-              ? 'Your provider changes the port for each device you reach, so some connections have to be relayed.'
-              : 'Devices can find a direct way in.'}
+              ? tx('tailscale', 'more.yourProviderChangesThePortForEach')
+              : tx('tailscale', 'more.devicesCanFindADirectWayIn')}
           </CheckItem>
         )}
         <CheckItem yes={found.ipv6 !== null}>
           {found.ipv6 === null
-            ? 'No IPv6 to the internet. Fine: IPv4 is enough.'
-            : 'IPv6 works too, often the easiest direct way.'}
+            ? tx('tailscale', 'more.noIPv6ToTheInternetFineIPv4')
+            : tx('tailscale', 'more.iPv6WorksTooOftenTheEasiestDirect')}
         </CheckItem>
       </ul>
       <div className="flex flex-col">
         {found.ipv4 !== null && (
-          <InfoRow label="Seen from outside as">
-            <Copyable value={found.ipv4} label="the outside address" />
+          <InfoRow label={tx('tailscale', 'more.seenFromOutsideAs')}>
+            <Copyable value={found.ipv4} label={tx('tailscale', 'more.theOutsideAddress')} />
           </InfoRow>
         )}
         {nearest !== undefined && (
-          <InfoRow label="Nearest relays">
+          <InfoRow label={tx('tailscale', 'more.nearestRelays')}>
             {found.relays
               .slice(0, 3)
               .map((r) => `${r.name} ${String(Math.round(r.ms))} ms`)
@@ -67,8 +69,8 @@ export function CheckCard(): ReactElement {
   return (
     <Card>
       <CardHeading
-        title="Connection check"
-        description="Whether your devices can reach this router directly, or only through one of Tailscale’s relays."
+        title={tx('tailscale', 'more.connectionCheck')}
+        description={tx('tailscale', 'more.whetherYourDevicesCanReachThisRouter')}
         action={
           <Button
             variant="outline"
@@ -79,7 +81,7 @@ export function CheckCard(): ReactElement {
             }}
           >
             {check.isPending ? <LoaderCircleIcon className="animate-spin" /> : <GaugeIcon />}
-            {check.isPending ? 'Checking' : 'Check now'}
+            {check.isPending ? tx('tailscale', 'more.checking') : tx('tailscale', 'more.checkNow')}
           </Button>
         }
       />
@@ -117,19 +119,16 @@ export function MoreCard({ form, data, status, errors, set, busy }: PartProps & 
         <MoreSettings className="border-t-0" summary={unusual(form)} forceOpen={wrong !== undefined}>
           <Field
             id={`${id}-hostname`}
-            label="Name in your tailnet"
+            label={tx('tailscale', 'more.nameInYourTailnet')}
             error={errors['hostname']}
-            {...explain('What this router is called there. Empty: the router’s own name.', [uciOption('hostname')])}
+            {...explain(tx('tailscale', 'more.whatThisRouterIsCalledThereEmpty'), [uciOption('hostname')])}
           >
             <Input {...field('hostname')} placeholder={data.routerName} className="max-w-xs" autoComplete="off" />
           </Field>
           <Field
             id={`${id}-direct`}
-            label="Open a port for direct connections"
-            {...explain(
-              'Devices away from home connect straight to this router more often, rather than through a slower relay. Tailscale only answers devices of your tailnet there.',
-              [uciOption('direct')],
-            )}
+            label={tx('tailscale', 'more.openAPortForDirectConnections')}
+            {...explain(tx('tailscale', 'more.devicesAwayFromHomeConnectStraightTo'), [uciOption('direct')])}
           >
             <Switch
               id={`${id}-direct`}
@@ -141,12 +140,9 @@ export function MoreCard({ form, data, status, errors, set, busy }: PartProps & 
           </Field>
           <Field
             id={`${id}-port`}
-            label="UDP port"
+            label={tx('tailscale', 'more.uDPPort')}
             error={errors['port']}
-            {...explain(
-              'The port Tailscale listens on. Changing it restarts Tailscale, which drops connections for a few seconds.',
-              ['tailscale.settings.port'],
-            )}
+            {...explain(tx('tailscale', 'more.thePortTailscaleListensOnChangingIt'), ['tailscale.settings.port'])}
           >
             <Input
               {...field('port')}
@@ -158,11 +154,8 @@ export function MoreCard({ form, data, status, errors, set, busy }: PartProps & 
           </Field>
           <Field
             id={`${id}-snat`}
-            label="Use the router’s address at home"
-            {...explain(
-              'Home devices see tailnet devices at this router’s own address, so their firewalls let them in. Off, they see each device’s tailnet address, which some of them refuse.',
-              [uciOption('snat')],
-            )}
+            label={tx('tailscale', 'more.useTheRoutersAddressAtHome')}
+            {...explain(tx('tailscale', 'more.homeDevicesSeeTailnetDevicesAtThis'), [uciOption('snat')])}
           >
             <Switch
               id={`${id}-snat`}
@@ -174,8 +167,10 @@ export function MoreCard({ form, data, status, errors, set, busy }: PartProps & 
           </Field>
           <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 py-4 text-sm">
             <p className="min-w-0 [overflow-wrap:anywhere] text-muted-foreground">
-              {isTailscaleCom(form) ? 'Tailscale’s control server' : form.loginServer}
-              {status?.version !== null && status?.version !== undefined && ` · Tailscale ${status.version}`}
+              {isTailscaleCom(form) ? tx('tailscale', 'more.tailscalesControlServer') : form.loginServer}
+              {status?.version !== null &&
+                status?.version !== undefined &&
+                tx('tailscale', 'more.tailscale', { version: status.version })}
             </p>
             {signedIn && (
               <Button
@@ -186,8 +181,11 @@ export function MoreCard({ form, data, status, errors, set, busy }: PartProps & 
                   setAsking(true);
                 }}
               >
-                {logout.isPending ? <LoaderCircleIcon className="animate-spin" /> : <LogOutIcon />}
-                Sign out
+                <T
+                  ns="tailscale"
+                  k="more.signOut"
+                  values={{ value: logout.isPending ? <LoaderCircleIcon className="animate-spin" /> : <LogOutIcon /> }}
+                />
               </Button>
             )}
           </div>
@@ -200,8 +198,8 @@ export function MoreCard({ form, data, status, errors, set, busy }: PartProps & 
       </CardContent>
       {asking && (
         <ConfirmDialog
-          title="Sign this router out?"
-          action="Sign out"
+          title={tx('tailscale', 'more.signThisRouterOut')}
+          action={tx('tailscale', 'more.actionSignOut')}
           onClose={() => {
             setAsking(false);
           }}
@@ -210,9 +208,7 @@ export function MoreCard({ form, data, status, errors, set, busy }: PartProps & 
             logout.mutate();
           }}
         >
-          Your tailnet’s devices can’t reach home until you sign it in again. To take a break, turn Tailscale off instead: it
-          stays signed in. Signed out, Tailscale stays on until you turn it off. Your blocks are kept either way, and count for
-          whichever tailnet you sign in to next.
+          {tx('tailscale', 'more.yourTailnetsDevicesCantReachHomeUntil')}
         </ConfirmDialog>
       )}
     </Card>

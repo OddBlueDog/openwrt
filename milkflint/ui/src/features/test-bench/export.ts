@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // A run as one JSON file (format milkflint-bench/1): what it was (the plan,
 // the members as they joined, the router and its settings), everything the
 // devices and the router recorded, the figures the report shows, and the
@@ -221,10 +222,10 @@ export function parseExport(text: string): { data: RunData; thresholds: Threshol
   try {
     v = JSON.parse(text);
   } catch {
-    throw new Error('not a JSON file');
+    throw new Error(tx('test-bench', 'export.error.notJson'));
   }
   const f = fileSchema.safeParse(v);
-  if (!f.success) throw new Error(`not a ${EXPORT_FORMAT} file`);
+  if (!f.success) throw new Error(tx('test-bench', 'export.notAFile', { EXPORT_FORMAT }));
   const x = f.data;
   const lines = (vs: readonly unknown[]): string[] => vs.map((l) => JSON.stringify(l));
   const records = new Map<string, RunRecord[]>();

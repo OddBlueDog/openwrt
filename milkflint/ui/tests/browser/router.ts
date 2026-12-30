@@ -28,8 +28,8 @@ const GUESTS = [
 ] as const;
 
 const PEERS = [
-  { key: 'pTq1Y2l8wK0cB3vX9mN4rS6tU7vW8xY9zA0bC1dE2fG=', name: 'Sam’s iPhone 15 Pro Max', handshake: NOW - 45 },
-  { key: 'hJ3kL5mN7pQ9rS1tU3vW5xY7zA9bC1dE3fG5hJ7kL9m=', name: 'Work laptop', handshake: NOW - 3_600 },
+  { key: 'pTq1Y2l8wK0cB3vX9mN4rS6tU7vW8xY9zA0bC1dE2fE=', name: 'Sam’s iPhone 15 Pro Max', handshake: NOW - 45 },
+  { key: 'hJ3kL5mN7pQ9rS1tU3vW5xY7zA9bC1dE3fG5hJ7kL9o=', name: 'Work laptop', handshake: NOW - 3_600 },
   { key: 'aB2cD4eF6gH8iJ0kL2mN4oP6qR8sT0uV2wX4yZ6aB8c=', name: 'Alex’s Pixel', handshake: 0 },
 ];
 
@@ -114,8 +114,24 @@ function deviceControl(s: Scenario): unknown {
     seen: { [SAM.devices[1]]: 7_200 },
     clock: { ntp: true, synced: true, stratum: 2, at: NOW - 600, uptime: 90_000 },
     adguard: { installed: true, enabled: false, state: null },
+    // Sam: an hour a day, 25 minutes of it used, and YouTube blocked
+    blockedApps: s === 'busy' ? { [SAM.id]: ['youtube'] } : {},
+    limits:
+      s === 'busy'
+        ? { [SAM.id]: { limit: 3600, used: 1500, left: 2100, out: false, session: 0, sessions: false, internet: true } }
+        : {},
+    blockNow: {},
+    allow: {},
   };
 }
+
+/** The apps the pretend router can block: a few of the real catalogue's. */
+const APPS = [
+  { id: 'facebook', name: 'Facebook', category: 'social' },
+  { id: 'tiktok', name: 'TikTok', category: 'social' },
+  { id: 'youtube', name: 'YouTube', category: 'video' },
+  { id: 'roblox', name: 'Roblox', category: 'games' },
+];
 
 /** Two DHCPv6 leases on the busy router: one that ends, one that never does. */
 function dhcp6Leases(): unknown[] {
@@ -232,8 +248,15 @@ function network(s: Scenario): unknown {
             [`${g.id}_dev`, 'device', { type: 'bridge', name: `br-${g.id}` }] as const,
             [g.id, 'interface', { device: `br-${g.id}`, proto: 'static', ipaddr: `192.168.${String(g.subnet)}.1/24` }] as const,
           ]),
-          ['wg_in', 'interface', { proto: 'wireguard', listen_port: '51820' }] as const,
-          ...PEERS.map((p, i) => [`peer${String(i)}`, 'wireguard_wg_in', { public_key: p.key, description: p.name }] as const),
+          ['wg_in', 'interface', { proto: 'wireguard', listen_port: '51820', addresses: '10.7.0.1/24' }] as const,
+          ...PEERS.map(
+            (p, i) =>
+              [
+                `peer${String(i)}`,
+                'wireguard_wg_in',
+                { public_key: p.key, description: p.name, allowed_ips: `10.7.0.${String(i + 2)}/32` },
+              ] as const,
+          ),
         ]
       : []),
   ]);
@@ -682,10 +705,10 @@ function vpn(s: Scenario): unknown {
         public_key: 'Bnh2O2q4FUNSl9D2IYv6PyLUeGBkxLdFKrh7Z0loFhg=',
         listen_port: 51_820,
         fwmark: null,
-        peers: PEERS.map((p) => ({
+        peers: PEERS.map((p, i) => ({
           public_key: p.key,
           endpoint: p.handshake === 0 ? null : '203.0.113.86:51820',
-          allowed_ips: ['10.7.0.2/32'],
+          allowed_ips: [`10.7.0.${String(i + 2)}/32`],
           latest_handshake: p.handshake,
           rx_bytes: 12_345_678,
           tx_bytes: 98_765_432,
@@ -743,15 +766,21 @@ export function answer(s: Scenario, object: string, method: string, params: Reco
     case 'milkflint.themes set':
       themeSettings = { theme: typeof params['theme'] === 'string' ? params['theme'] : '', custom: [] };
       return { saved: true };
+    case 'uci changes':
+      return { changes: {} };
     case 'uci get': {
       const config = params['config'];
       if (config === 'milkflint') return milkflint(s);
       if (config === 'network') return network(s);
       if (config === 'wireless') return wireless(s);
       if (config === 'firewall') return firewall(s);
+      if (config === 'mwan3') return uci([['globals', 'globals', { enabled: '0', mmx_mask: '0x3F00' }]]);
+      if (config === 'openvpn' || config === 'ddns' || config === 'upnpd') return uci([]);
       if (config === 'dhcp') return dhcp(s);
-      if (config === 'sqm' && s === 'busy')
-        return uci([['eth1', 'queue', { enabled: '1', interface: 'eth1', download: '500000', upload: '50000' }]]);
+      if (config === 'sqm')
+        return s === 'busy'
+          ? uci([['eth1', 'queue', { enabled: '1', interface: 'eth1', download: '500000', upload: '50000' }]])
+          : uci([]);
       return undefined;
     }
     case 'file read':
@@ -811,6 +840,8 @@ export function answer(s: Scenario, object: string, method: string, params: Reco
       return homeHistory(s);
     case 'milkflint.devicecontrol status':
       return deviceControl(s);
+    case 'milkflint.devicecontrol apps':
+      return { apps: APPS };
     case 'milkflint.devices seen':
       return seenRecord;
     case 'milkflint neighbors':

@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Each processor core's use now as a small ring, its share drawn round it
 // and the figure inside: the CPU tile and the CPU widget one row tall, where
 // a bar per core won't fit. A busy core is drawn in the warning colour and
@@ -29,11 +30,15 @@ export function CoreRings({
   className?: string;
 }): ReactElement {
   return (
-    <ul aria-label="Each core" className={cn('flex flex-wrap gap-1 @sm:gap-2', className)}>
+    <ul aria-label={tx('dashboard', 'cores.label')} className={cn('flex flex-wrap gap-1 @sm:gap-2', className)}>
       {cores.map((c, i) => {
         const share = Math.round(Math.max(0, Math.min(1, c ?? 0)) * 100);
         const busy = c !== null && c >= CORE_BUSY;
-        const name = `Core ${String(i + 1)}: ${c === null ? 'No reading' : formatPercent(c)}${busy ? ', busy' : ''}`;
+        const name = tx('dashboard', 'coreRings.core', {
+          value: String(i + 1),
+          value2: c === null ? tx('dashboard', 'coreRings.noReading') : formatPercent(c),
+          value3: busy ? tx('dashboard', 'coreRings.busy') : '',
+        });
         return (
           <li
             key={i}

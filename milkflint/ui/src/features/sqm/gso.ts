@@ -3,11 +3,16 @@
 // (split-gso, CAKE's default). The Smart Queue page writes it with the speed,
 // the Performance Tuning page when its setting changes; both decide it here.
 //
-// Automatic is from 500 Mbit/s: a 64 KB GRO packet holds a CAKE queue ~1 ms
-// at 500 Mbit/s, and taking it whole saves CPU at those speeds.
-// milkflint.gro.whole "1" or "0" overrides it.
+// Taking them whole saves CPU, the most for downloads to Wi-Fi. Split up, a
+// drop costs a connection one packet rather than the group, and no other
+// packet waits for a whole group to go. So Automatic goes with the priority
+// (@/lib/steering-priority): from 500 Mbit/s with Wi-Fi first, the default
+// and so first boot's too (uci-defaults.sh), and from 1 Gbit/s with Ethernet
+// first. milkflint.gro.whole "1" or "0" overrides it.
+import type { Priority } from '@/lib/steering-priority';
 
-export const NO_SPLIT_GSO_KBIT = 500_000;
+/** The download speed (kbit/s) from which Automatic takes GRO packets whole */
+export const NO_SPLIT_GSO_KBIT: Readonly<Record<Priority, number>> = { ethernet: 1_000_000, wifi: 500_000 };
 
 /** CAKE's two keywords for it, managed together in iqdisc_opts */
 export const GSO = ['split-gso', 'no-split-gso'];
@@ -25,8 +30,8 @@ export function wholeValue(whole: Whole): string | undefined {
 }
 
 /** Whether CAKE takes GRO packets whole at this download speed (kbit/s). */
-export function takesWhole(downloadKbit: number, whole: Whole): boolean {
-  return whole === 'auto' ? downloadKbit >= NO_SPLIT_GSO_KBIT : whole === 'on';
+export function takesWhole(downloadKbit: number, whole: Whole, priority: Priority): boolean {
+  return whole === 'auto' ? downloadKbit >= NO_SPLIT_GSO_KBIT[priority] : whole === 'on';
 }
 
 /**
@@ -35,11 +40,16 @@ export function takesWhole(downloadKbit: number, whole: Whole): boolean {
  * LuCI, say), which then shows as it is, as multi-queue does. A speed change
  * leaves such a queue as it is. iqdiscOpts null: no queue.
  */
-export function wholeOf(setting: string | undefined, iqdiscOpts: string | undefined | null, downloadKbit: number): Whole {
+export function wholeOf(
+  setting: string | undefined,
+  iqdiscOpts: string | undefined | null,
+  downloadKbit: number,
+  priority: Priority,
+): Whole {
   const choice = wholeSetting(setting);
   if (iqdiscOpts === null) return choice;
   const whole = words(iqdiscOpts).includes('no-split-gso');
-  if (takesWhole(downloadKbit, choice) === whole) return choice;
+  if (takesWhole(downloadKbit, choice, priority) === whole) return choice;
   return whole ? 'on' : 'off';
 }
 

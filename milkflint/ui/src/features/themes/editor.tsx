@@ -1,3 +1,6 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
+import { themeName, tokenLabel, tokenLabelInSentence, tokenGroupTitle, mainLabel, mainHint } from './texts';
 // Changing a theme's colours: a few main colours (each bringing the ones that
 // go with it) or every colour one at a time, for light and dark, with the
 // draft drawn beside it and checked against WCAG 2.2 AA as you go. Saved on
@@ -34,7 +37,6 @@ import {
   type SchemeName,
   STATUS_COLORS,
   TOKEN_GROUPS,
-  TOKEN_LABELS,
 } from '@/theme/custom';
 import { themes as builtIn } from '@/theme/themes';
 import { themeFormSchema } from './model';
@@ -87,7 +89,9 @@ function ColorRow({
       <div className="flex min-w-0 flex-col">
         <label htmlFor={id} className="text-sm font-medium">
           {label}
-          {changed && <span className="ml-2 text-xs font-normal text-muted-foreground">changed</span>}
+          {changed && (
+            <span className="ml-2 text-xs font-normal text-muted-foreground">{tx('themes', 'editor.color.changed')}</span>
+          )}
         </label>
         {hint !== undefined && <span className="text-xs text-muted-foreground">{hint}</span>}
       </div>
@@ -95,7 +99,7 @@ function ColorRow({
         <input
           type="color"
           value={value}
-          aria-label={`${label}: pick a colour`}
+          aria-label={tx('themes', 'editor.color.pick', { label })}
           onChange={(e) => {
             onPick(e.target.value);
           }}
@@ -106,7 +110,7 @@ function ColorRow({
           value={text}
           spellCheck={false}
           maxLength={7}
-          aria-label={`${label}: hex value`}
+          aria-label={tx('themes', 'editor.color.hex', { label })}
           onChange={(e) => {
             setText(e.target.value);
             if (HEX.test(e.target.value.trim())) commit(e.target.value);
@@ -119,8 +123,8 @@ function ColorRow({
         <Button
           size="icon"
           variant="ghost"
-          aria-label={`Put ${label} back`}
-          title="Put back"
+          aria-label={tx('themes', 'editor.color.reset.label', { label })}
+          title={tx('themes', 'editor.color.reset.title')}
           disabled={!changed}
           onClick={onReset}
           className={cn('size-8', !changed && 'invisible')}
@@ -143,20 +147,19 @@ function Contrast({
   return (
     <section aria-labelledby="theme-contrast" className="flex flex-col gap-2">
       <h3 id="theme-contrast" className="text-sm font-semibold">
-        Contrast
+        {tx('themes', 'editor.contrast.title')}
       </h3>
       {total === 0 ? (
         <p className="flex items-start gap-2 text-sm">
           <CheckCircle2Icon className="mt-0.5 size-4 shrink-0 text-success" aria-hidden />
-          Every pair meets WCAG 2.2 AA, in light and in dark.
+          {tx('themes', 'editor.contrast.ok')}
         </p>
       ) : (
         <>
           <p className="flex items-start gap-2 text-sm">
             <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
             <span>
-              {total} {total === 1 ? 'pair is' : 'pairs are'} below WCAG 2.2 AA: text needs 4.5:1, form borders, focus rings and
-              chart lines 3:1.
+              <T ns="themes" k="editor.pairsBelowAndWhatTheyNeed" values={{ count: total }} />
             </span>
           </p>
           <ul className="flex flex-col divide-y text-sm">
@@ -164,9 +167,17 @@ function Contrast({
               failures[s].map((f) => (
                 <li key={`${s}-${f.fg}-${f.bg}`} className="flex items-center gap-3 py-1.5">
                   <span className="min-w-0 flex-1">
-                    {TOKEN_LABELS[f.fg]} on {TOKEN_LABELS[f.bg].toLowerCase()}
+                    {tokenLabel(f.fg)} {tx('themes', 'editor.on')} {tokenLabelInSentence(f.bg)}
                     <span className="block text-xs text-muted-foreground tabular">
-                      {s === 'light' ? 'Light' : 'Dark'}: {f.ratio.toFixed(1)}:1, needs {f.min}:1
+                      <T
+                        ns="themes"
+                        k="editor.1Needs1"
+                        values={{
+                          value: s === 'light' ? tx('themes', 'page.scheme.light') : tx('themes', 'page.scheme.dark'),
+                          value2: f.ratio.toFixed(1),
+                          min: f.min,
+                        }}
+                      />
                     </span>
                   </span>
                   <Button
@@ -176,7 +187,7 @@ function Contrast({
                       onShow(s, f.fg);
                     }}
                   >
-                    Change
+                    {tx('themes', 'editor.contrast.change')}
                   </Button>
                 </li>
               )),
@@ -223,7 +234,7 @@ export function ThemeEditor({
   const base = source.base;
 
   const draft = useMemo(
-    () => resolveCustom({ id: DRAFT_ID, name: name === '' ? base.name : name, base: base.id, colors: changes }, builtIn),
+    () => resolveCustom({ id: DRAFT_ID, name: name === '' ? themeName(base) : name, base: base.id, colors: changes }, builtIn),
     [name, base, changes],
   );
   useEffect(() => {
@@ -247,7 +258,7 @@ export function ThemeEditor({
   );
   const total = failures.light.length + failures.dark.length;
   const trimmed = name.trim();
-  const nameError = trimmed === '' ? 'Give it a name.' : undefined;
+  const nameError = trimmed === '' ? tx('themes', 'editor.name.error') : undefined;
   const dirty = !editing || settings.dirty;
 
   const setScheme1 = (next: ColorChanges): void => {
@@ -273,13 +284,13 @@ export function ThemeEditor({
     try {
       if (source.id !== undefined) {
         await saveTheme.mutateAsync({ theme: { id: source.id, name: named, base: base.id, colors }, use: false });
-        onStatus({ phase: 'done', nothingChanged: false, note: `${named} is saved.` });
+        onStatus({ phase: 'done', nothingChanged: false, note: tx('themes', 'editor.isSaved', { named }) });
       } else {
         await saveTheme.mutateAsync({
           theme: { id: newCustomId(named, takenIds), name: named, base: base.id, colors },
           use: true,
         });
-        onStatus({ phase: 'done', nothingChanged: false, note: `${named} is saved and in use.` });
+        onStatus({ phase: 'done', nothingChanged: false, note: tx('themes', 'editor.isSavedAndInUse', { named }) });
       }
       void navigate(pageLink('themes'));
     } catch (e) {
@@ -293,8 +304,8 @@ export function ThemeEditor({
         <ColorRow
           key={m.token}
           id={`theme-main-${m.token}`}
-          label={m.label}
-          hint={m.hint}
+          label={mainLabel(m.token)}
+          hint={mainHint(m.token)}
           value={hex(m.token)}
           changed={m.token in changes[scheme]}
           onPick={(v) => {
@@ -311,13 +322,17 @@ export function ThemeEditor({
   return (
     <>
       <PageHeader
-        title={editing ? `Edit ${source.name}` : `Customise ${base.name}`}
-        description="Change its colours for light and dark; the preview shows them as you go."
+        title={
+          editing
+            ? tx('themes', 'editor.title.edit', { name: source.name })
+            : tx('themes', 'editor.title.customise', { name: themeName(base) })
+        }
+        description={tx('themes', 'editor.description')}
         actions={
           <Button variant="outline" asChild>
             <Link {...pageLink('themes')}>
               <ArrowLeftIcon />
-              All themes
+              {tx('themes', 'editor.allThemes')}
             </Link>
           </Button>
         }
@@ -328,9 +343,9 @@ export function ThemeEditor({
           <CardContent>
             <Field
               id="theme-name"
-              label="Name"
+              label={tx('themes', 'editor.name.label')}
               className="py-0"
-              hint={`From ${base.name}. Light or dark stays each device’s own choice.`}
+              hint={tx('themes', 'editor.fromLightOrDarkStaysEachDevices', { name: themeName(base) })}
               error={nameError}
             >
               <Input
@@ -349,11 +364,13 @@ export function ThemeEditor({
         <div className="flex flex-col gap-4 lg:sticky lg:top-6 lg:col-start-2 lg:row-span-2 lg:row-start-1">
           <Card>
             <CardContent className="flex flex-col gap-4">
-              <CardTitle>{scheme === 'light' ? 'Preview, light' : 'Preview, dark'}</CardTitle>
+              <CardTitle>
+                {scheme === 'light' ? tx('themes', 'editor.preview.light') : tx('themes', 'editor.preview.dark')}
+              </CardTitle>
               <ThemeSample
                 themeId={DRAFT_ID}
                 dark={scheme === 'dark'}
-                label={`${trimmed === '' ? base.name : trimmed}, ${scheme}`}
+                label={`${trimmed === '' ? themeName(base) : trimmed}, ${scheme}`}
               />
               <Contrast failures={failures} onShow={show} />
             </CardContent>
@@ -362,46 +379,46 @@ export function ThemeEditor({
         <Card className="lg:col-start-1">
           <CardContent className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle>{scheme === 'light' ? 'Light colours' : 'Dark colours'}</CardTitle>
+              <CardTitle>
+                {scheme === 'light' ? tx('themes', 'editor.colours.light') : tx('themes', 'editor.colours.dark')}
+              </CardTitle>
               <Segmented
-                label="Colours changed"
+                label={tx('themes', 'editor.colours.label')}
                 value={scheme}
                 options={[
-                  { value: 'light', label: 'Light' },
-                  { value: 'dark', label: 'Dark' },
+                  { value: 'light', label: tx('themes', 'page.scheme.light') },
+                  { value: 'dark', label: tx('themes', 'page.scheme.dark') },
                 ]}
                 onChange={setScheme}
               />
             </div>
             <Tabs
-              label="Which colours"
+              label={tx('themes', 'editor.tabs.label')}
               prefix="theme-colors"
               items={[
-                { id: 'main', label: 'Main colours' },
-                { id: 'all', label: 'Every colour' },
+                { id: 'main', label: tx('themes', 'editor.tabs.main') },
+                { id: 'all', label: tx('themes', 'editor.tabs.all') },
               ]}
               value={tab}
               onChange={setTab}
             />
             <TabPanel prefix="theme-colors" id="main" value={tab} className="flex flex-col gap-4">
-              <p className="text-xs text-muted-foreground">
-                Each also sets the colours that go with it: a new accent brings its hover, tints and focus rings.
-              </p>
+              <p className="text-xs text-muted-foreground">{tx('themes', 'editor.main.hint')}</p>
               {mainRows(MAIN_COLORS)}
-              <h3 className="pt-2 text-sm font-semibold">States</h3>
+              <h3 className="pt-2 text-sm font-semibold">{tx('themes', 'editor.states')}</h3>
               {mainRows(STATUS_COLORS)}
             </TabPanel>
             <TabPanel prefix="theme-colors" id="all" value={tab} className="flex flex-col gap-4">
-              <p className="text-xs text-muted-foreground">One colour at a time, nothing else moves with it.</p>
+              <p className="text-xs text-muted-foreground">{tx('themes', 'editor.all.hint')}</p>
               {TOKEN_GROUPS.map((g) => (
-                <section key={g.title} aria-label={g.title} className="flex flex-col">
-                  <h3 className="text-sm font-semibold">{g.title}</h3>
+                <section key={g.id} aria-label={tokenGroupTitle(g.id)} className="flex flex-col">
+                  <h3 className="text-sm font-semibold">{tokenGroupTitle(g.id)}</h3>
                   <ul className="flex flex-col divide-y">
                     {g.tokens.map((token) => (
                       <ColorRow
                         key={token}
                         id={`theme-color-${token}`}
-                        label={TOKEN_LABELS[token]}
+                        label={tokenLabel(token)}
                         value={hex(token)}
                         changed={token in changes[scheme]}
                         onPick={(v) => {
@@ -423,14 +440,8 @@ export function ThemeEditor({
         visible={dirty}
         busy={busy}
         invalid={nameError !== undefined}
-        warnings={
-          total === 0
-            ? []
-            : [
-                `${String(total)} colour ${total === 1 ? 'pair is' : 'pairs are'} below WCAG 2.2 AA (see Contrast). It saves anyway.`,
-              ]
-        }
-        warningTitle="Some text or lines are hard to see"
+        warnings={total === 0 ? [] : [tx('themes', 'editor.pairsBelowSavesAnyway', { count: total })]}
+        warningTitle={tx('themes', 'editor.warningTitle')}
         confirm={undefined}
         onSave={settings.save}
         onRevert={() => {

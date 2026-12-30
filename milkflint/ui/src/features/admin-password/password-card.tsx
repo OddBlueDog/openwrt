@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // The admin (root) password: set, or changed, for these pages, LuCI and
 // SSH's password logins. A fresh install has none.
 import { LoaderCircleIcon } from 'lucide-react';
@@ -32,7 +33,11 @@ export function PasswordCard({
       try {
         await change.mutateAsync(pw);
         settings.discard();
-        onResult({ phase: 'done', nothingChanged: false, note: `Use it the next time you sign in ${where}.` });
+        onResult({
+          phase: 'done',
+          nothingChanged: false,
+          note: tx('admin-password', 'passwordCard.useItTheNextTimeYouSign', { where }),
+        });
       } catch (err) {
         onResult({ phase: 'failed', message: errorMessage(err) });
       }
@@ -46,8 +51,8 @@ export function PasswordCard({
   return (
     <Card>
       <CardHeading
-        title={none ? 'Set the admin password' : 'Change the admin password'}
-        description={`The root account’s password, for signing in ${where}. A few random words work well.`}
+        title={none ? tx('admin-password', 'password.title.set') : tx('admin-password', 'password.title.change')}
+        description={tx('admin-password', 'passwordCard.theRootAccountsPasswordForSigningIn', { where })}
       />
       <form
         className="flex flex-col gap-4"
@@ -69,8 +74,8 @@ export function PasswordCard({
               <TextField
                 field={field}
                 id="pw-new"
-                label="New password"
-                hint="At least 8 characters."
+                label={tx('admin-password', 'password.new.label')}
+                hint={tx('admin-password', 'password.new.hint')}
                 showError={pw !== ''}
                 type="password"
                 autoComplete="new-password"
@@ -82,7 +87,7 @@ export function PasswordCard({
               <TextField
                 field={field}
                 id="pw-again"
-                label="Type it again"
+                label={tx('admin-password', 'password.again.label')}
                 showError={again !== ''}
                 type="password"
                 autoComplete="new-password"
@@ -93,7 +98,7 @@ export function PasswordCard({
         <CardFooter className="justify-end">
           <Button type="submit" disabled={pw.length < 8 || again !== pw || busy}>
             {busy && <LoaderCircleIcon className="animate-spin" />}
-            {none ? 'Set password' : 'Change password'}
+            {none ? tx('admin-password', 'password.button.set') : tx('admin-password', 'password.button.change')}
           </Button>
         </CardFooter>
       </form>

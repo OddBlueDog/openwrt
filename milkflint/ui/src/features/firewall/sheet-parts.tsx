@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // What the side sheets share (the Firewall and Port forwards pages', Smart
 // Queue's advanced one): the sheet's frame, labels that name the UCI option
 // a field sets, and the section as the file will hold it.
@@ -64,12 +65,12 @@ export function UciPreview({
   return (
     <div className="overflow-hidden rounded-lg border bg-card">
       <div className="flex items-center justify-between border-b px-3 py-1.5">
-        <span className="font-mono text-xs text-muted-foreground">/etc/config/{config}</span>
+        <span className="font-mono text-xs text-muted-foreground">{'/etc/config/' + config}</span>
         <Button
           variant="ghost"
           size="icon"
           className="size-7"
-          aria-label="Copy"
+          aria-label={tx('firewall', 'preview.copy')}
           onClick={(e) => {
             if (!copyText(lines.join('\n'), e.currentTarget.parentElement ?? document.body)) return;
             setCopied(true);

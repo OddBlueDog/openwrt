@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { formatNumber } from '@/lib/format';
 
 export interface Bounds {
@@ -21,8 +22,9 @@ export function readDraft(text: string, bounds: Bounds): Draft {
 
 /** The range in words, for a hint under the box. */
 export function boundsText({ min, max }: Bounds): string {
-  if (min !== undefined && max !== undefined) return `${formatNumber(min)} to ${formatNumber(max)}`;
-  if (min !== undefined) return `at least ${formatNumber(min)}`;
-  if (max !== undefined) return `at most ${formatNumber(max)}`;
+  if (min !== undefined && max !== undefined)
+    return tx('components', 'number.between', { min: formatNumber(min), max: formatNumber(max) });
+  if (min !== undefined) return tx('components', 'number.min', { min: formatNumber(min) });
+  if (max !== undefined) return tx('components', 'number.max', { max: formatNumber(max) });
   return '';
 }

@@ -1,3 +1,5 @@
+import { tx } from '@/i18n/core';
+import { T } from '@/i18n/react';
 import { evaluate } from '@tanstack/react-form';
 import { useBlocker } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
@@ -34,25 +36,55 @@ import { priorityQueries } from './queries';
 import { usePriorityReadings } from './use-priority-readings';
 import { WithoutQueue } from './without-queue';
 
-const TITLE = 'Traffic priorities (DSCP)';
-const DESCRIPTION = 'Mark calls and games to go first, and big transfers to wait.';
+const titleText = (): string => tx('priorities', 'page.trafficPrioritiesDSCP');
+const descriptionText = (): string => tx('priorities', 'page.markCallsAndGamesToGoFirst');
 
 const labels: Record<keyof PriorityForm, string> = {
-  automatic: 'Automatic priorities',
-  custom: 'Custom rules',
-  rules: 'Priority rules',
-  presets: 'Application presets',
-  p2p: 'P2P transfers',
-  downloads: 'Large downloads',
-  p2pPeers: 'Peers in a swarm',
-  p2pMinMbit: 'Minimum swarm speed',
-  lineMbit: 'Download speed',
-  trustDevices: 'Device trust',
-  trustExceptions: 'Trust exceptions',
-  watchPriority: 'Priority alerts',
-  repair: 'Repair queue settings',
-  multiQueue: 'Smart Queue’s multi-queue',
-  offloadOff: 'Turn off hardware offloading',
+  get automatic(): string {
+    return tx('priorities', 'page.automaticPriorities');
+  },
+  get custom(): string {
+    return tx('priorities', 'page.customRules');
+  },
+  get rules(): string {
+    return tx('priorities', 'page.priorityRules');
+  },
+  get presets(): string {
+    return tx('priorities', 'page.applicationPresets');
+  },
+  get p2p(): string {
+    return tx('priorities', 'page.p2PTransfers');
+  },
+  get downloads(): string {
+    return tx('priorities', 'page.largeDownloads');
+  },
+  get p2pPeers(): string {
+    return tx('priorities', 'page.peersInASwarm');
+  },
+  get p2pMinMbit(): string {
+    return tx('priorities', 'page.minimumSwarmSpeed');
+  },
+  get lineMbit(): string {
+    return tx('priorities', 'page.downloadSpeed');
+  },
+  get trustDevices(): string {
+    return tx('priorities', 'page.deviceTrust');
+  },
+  get trustExceptions(): string {
+    return tx('priorities', 'page.trustExceptions');
+  },
+  get watchPriority(): string {
+    return tx('priorities', 'page.priorityAlerts');
+  },
+  get repair(): string {
+    return tx('priorities', 'page.repairQueueSettings');
+  },
+  get multiQueue(): string {
+    return tx('priorities', 'page.smartQueuesMultiQueue');
+  },
+  get offloadOff(): string {
+    return tx('priorities', 'page.turnOffHardwareOffloading');
+  },
 };
 const automaticFields: readonly (keyof PriorityForm)[] = ['downloads', 'p2p', 'p2pMinMbit', 'p2pPeers', 'lineMbit'];
 
@@ -64,7 +96,7 @@ export function PrioritiesPage(): ReactElement {
   if (data !== undefined) return <Priorities data={data} version={dataUpdatedAt} failed={error !== null} refresh={refresh} />;
   return (
     <>
-      <PageHeader title={TITLE} description={DESCRIPTION} />
+      <PageHeader title={titleText()} description={descriptionText()} />
       {error === null ? <FormSkeleton /> : <LoadError error={error} retry={refresh} />}
     </>
   );
@@ -94,11 +126,11 @@ function Priorities({
   ];
   const problemWith = ({ sqm }: PriorityData, draft: PriorityForm): string | undefined =>
     failed
-      ? 'Saved settings could not be refreshed. Reload before saving.'
+      ? tx('priorities', 'page.savedSettingsCouldNotBeRefreshedReload')
       : (sqm.loadIssue ??
         sqm.priorities.issue ??
         severalIssue(sqm, draft) ??
-        (wed.known ? undefined : 'Waiting for hardware offloading settings.'));
+        (wed.known ? undefined : tx('priorities', 'page.waitingForHardwareOffloadingSettings')));
   const [base, setBase] = useState(data.form.rules);
   // The list this page last saved itself. When the saved list comes back as
   // that, nobody else changed it, whatever has been edited here since.
@@ -168,22 +200,22 @@ function Priorities({
         form.setFieldValue('offloadOff', true);
       }}
     >
-      Turn hardware offloading off when I save
+      {tx('priorities', 'page.turnHardwareOffloadingOffWhenISave')}
     </Button>
   );
   const managed = active && sqm.queue !== undefined && !sqm.priorities.several && (!sqm.priorities.attached || values.repair);
 
   return (
     <>
-      <PageHeader title={TITLE} description={DESCRIPTION} />
+      <PageHeader title={titleText()} description={descriptionText()} />
       {blocker.status === 'blocked' && (
         <ConfirmDialog
-          title="Discard your changes?"
-          action="Discard and continue"
+          title={tx('priorities', 'page.discardYourChanges')}
+          action={tx('priorities', 'page.actionDiscardAndContinue')}
           onClose={blocker.reset}
           onConfirm={blocker.proceed}
         >
-          <p>Leaving Traffic priorities discards your edits. Cancel to keep editing.</p>
+          <p>{tx('priorities', 'page.leavingTrafficPrioritiesDiscardsYourEditsCancel')}</p>
         </ConfirmDialog>
       )}
       <div className="flex flex-col gap-4">
@@ -191,7 +223,7 @@ function Priorities({
         {unavailable !== undefined && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Check saved settings</AlertTitle>
+            <AlertTitle>{tx('priorities', 'page.checkSavedSettings')}</AlertTitle>
             <AlertDescription>
               {unavailable}{' '}
               <Button
@@ -202,7 +234,7 @@ function Priorities({
                   wed.reload();
                 }}
               >
-                Retry
+                {tx('priorities', 'page.retry')}
               </Button>
             </AlertDescription>
           </Alert>
@@ -210,9 +242,9 @@ function Priorities({
         {conflict && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Priority rules changed elsewhere</AlertTitle>
+            <AlertTitle>{tx('priorities', 'page.priorityRulesChangedElsewhere')}</AlertTitle>
             <AlertDescription>
-              Check the saved list before replacing it. Other edits are kept.
+              {tx('priorities', 'page.checkTheSavedListBeforeReplacingIt')}
               <div className="flex flex-wrap gap-3">
                 <Button
                   variant="outline"
@@ -223,7 +255,7 @@ function Priorities({
                     workspace.current?.forget();
                   }}
                 >
-                  Use saved rules
+                  {tx('priorities', 'page.useSavedRules')}
                 </Button>
                 <Button
                   variant="outline"
@@ -232,24 +264,26 @@ function Priorities({
                     setBase(saved.rules);
                   }}
                 >
-                  Keep my rule list
+                  {tx('priorities', 'page.keepMyRuleList')}
                 </Button>
               </div>
               <details>
-                <summary className="cursor-pointer">Saved rules in order</summary>
+                <summary className="cursor-pointer">{tx('priorities', 'page.savedRulesInOrder')}</summary>
                 <pre className="font-mono text-xs wrap-anywhere whitespace-pre-wrap">{JSON.stringify(saved.rules, null, 2)}</pre>
               </details>
             </AlertDescription>
           </Alert>
         )}
         {wed.on && (
-          <WedNotice title="Traffic priorities is paused: hardware offloading (WED) is on" turningOff={values.offloadOff}>
+          <WedNotice
+            title={tx('priorities', 'page.trafficPrioritiesIsPausedHardwareOffloadingWED')}
+            turningOff={values.offloadOff}
+          >
             {values.offloadOff ? (
-              'The router’s chip forwards the connections WED takes over by itself, and they never reach these rules.'
+              tx('priorities', 'page.theRoutersChipForwardsTheConnectionsWED')
             ) : (
               <>
-                The router’s chip forwards established connections by itself, and they never reach these rules, so nothing is
-                marked. Your settings are kept. {active && offloadOff}
+                {tx('priorities', 'page.theRoutersChipForwardsEstablishedConnectionsBy')} {active && offloadOff}
               </>
             )}
           </WedNotice>
@@ -257,11 +291,9 @@ function Priorities({
         {!wed.on && offloaded && active && !values.offloadOff && (
           <Alert variant="warning">
             <TriangleAlertIcon />
-            <AlertTitle>Hardware flow offloading skips these rules</AlertTitle>
+            <AlertTitle>{tx('priorities', 'page.hardwareFlowOffloadingSkipsTheseRules')}</AlertTitle>
             <AlertDescription>
-              Once a connection is offloaded, the Ethernet forwards its packets itself, so nothing is marked while it&apos;s on.
-              Software offloading is fine.
-              {offloadOff}
+              <T ns="priorities" k="page.onceAConnectionIsOffloadedTheEthernet" values={{ offloadOff }} />
             </AlertDescription>
           </Alert>
         )}
@@ -288,15 +320,18 @@ function Priorities({
         saved={saved}
         labels={labels}
         errors={errors}
-        problem={conflict ? 'Resolve the changed rule list before saving.' : unavailable}
+        problem={conflict ? tx('priorities', 'page.resolveTheChangedRuleListBeforeSaving') : unavailable}
         blocked={omitted.length > 0}
         issues={(close) =>
           omitted.length > 0 && (
             <section className="grid gap-2">
-              <h3 className="font-semibold">Pausing would leave these edits unsaved</h3>
+              <h3 className="font-semibold">{tx('priorities', 'page.pausingWouldLeaveTheseEditsUnsaved')}</h3>
               <p>
-                {omitted.map((k) => labels[k]).join(', ')}. Keep editing turns the relevant switch back on in this draft.
-                Discarding only these edits keeps the saved settings for later.
+                <T
+                  ns="priorities"
+                  k="page.keepEditingTurnsTheRelevantSwitchBack"
+                  values={{ value: omitted.map((k) => labels[k]).join(', ') }}
+                />
               </p>
               <div className="flex flex-wrap gap-2">
                 <Button
@@ -310,7 +345,7 @@ function Priorities({
                     close();
                   }}
                 >
-                  Keep editing
+                  {tx('priorities', 'page.keepEditing')}
                 </Button>
                 <Button
                   type="button"
@@ -321,7 +356,7 @@ function Priorities({
                     close();
                   }}
                 >
-                  Discard these edits and pause
+                  {tx('priorities', 'page.discardTheseEditsAndPause')}
                 </Button>
               </div>
             </section>
@@ -329,25 +364,15 @@ function Priorities({
         }
         effects={
           <>
-            {managed && (
-              <p>
-                Sets Smart Queue’s queue to CAKE Diffserv4 on upload and download, enables download wash and restores marks on
-                replies. Later LuCI changes can affect these settings.
-              </p>
-            )}
+            {managed && <p>{tx('priorities', 'page.setsSmartQueuesQueueToCAKEDiffserv4')}</p>}
             {!active && wasActive && (
               <p>
-                Pauses classification
-                {sqm.queue !== undefined && ' and restores the queue settings still managed by traffic priorities'}. Saved rules
-                and presets stay available.
+                {tx('priorities', 'page.pausesClassification')}
+                {sqm.queue !== undefined && tx('priorities', 'page.andRestoresTheQueueSettingsStillManaged')}
+                {tx('priorities', 'page.savedRulesAndPresetsStayAvailable')}
               </p>
             )}
-            {wed.on && values.offloadOff && (
-              <p>
-                Turning off WED also restores previously enabled queues and remembered firewall offload settings. Device limits
-                apply again. Restart the router for the Wi-Fi driver change.
-              </p>
-            )}
+            {wed.on && values.offloadOff && <p>{tx('priorities', 'page.turningOffWEDAlsoRestoresPreviouslyEnabled')}</p>}
           </>
         }
         changes={() => changes(schema.parse(values))}

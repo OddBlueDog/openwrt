@@ -213,6 +213,8 @@ export class FakeRouter {
   private readonly shift: number;
   /** answers kept from the app's own saves (Home's layout, the themes...) */
   private readonly kept = new Map<string, unknown>();
+  // The recording has no LuCI language packs. English is built in.
+  private language = 'auto';
   /** while a pretend restart lasts: calls fail as if the router were away */
   private awayUntil = 0;
 
@@ -244,6 +246,14 @@ export class FakeRouter {
   answer(object: string, method: string, args: Record<string, unknown>): Reply {
     const name = `${object}.${method}`;
     switch (name) {
+      case 'milkflint.language.get':
+        return [OK, { language: this.language, luci: { lang: this.language === 'en' ? 'en' : 'auto', languages: [] } }];
+      case 'milkflint.language.set': {
+        const language = text(args['language']);
+        if (language === '') return [OK, { error: 'language' }];
+        this.language = language;
+        return [OK, { saved: true, luci: this.language === 'en' ? 'en' : 'auto' }];
+      }
       case 'mwan3.status': {
         const interfaces = Object.fromEntries(
           this.uci

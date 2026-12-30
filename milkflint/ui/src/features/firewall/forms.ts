@@ -1,13 +1,15 @@
+import { numberFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // What the Firewall page's dialogs share that isn't a component: schedules,
 // device labels, lists typed into a field, and the actions the tabs call.
 import type { MouseEvent } from 'react';
 import { z } from 'zod';
 import type { Change } from '@/lib/api/uci';
 import type { Device } from './api';
-import { normalizeDay, type NatRule, type Redirect, type Rule, type Schedule, type Values, WEEKDAYS } from './model';
+import { type NatRule, type Redirect, type Rule, type Schedule, scheduleDays, type Values, WEEKDAYS } from './model';
 
 export function deviceLabel(d: Device): string {
-  return `${d.name ?? 'Unnamed device'} · ${d.ip ?? d.mac}`;
+  return `${d.name ?? tx('firewall', 'device.unnamed')} · ${d.ip ?? d.mac}`;
 }
 
 /** Addresses typed with spaces or commas between them. */
@@ -31,19 +33,24 @@ export const bedtime: ScheduleForm = { start: '22:00', stop: '07:00', days: [...
 
 export function scheduleError(s: ScheduleForm): string | undefined {
   const time = /^([01]\d|2[0-3]):[0-5]\d$/;
-  if (!time.test(s.start) || !time.test(s.stop)) return 'Times as hh:mm, e.g. 22:00.';
-  if (s.start === s.stop) return 'Start and end can’t be the same.';
-  if (s.days.length === 0) return 'At least one day.';
+  if (!time.test(s.start) || !time.test(s.stop)) return tx('firewall', 'schedule.error.format');
+  if (s.start === s.stop) return tx('firewall', 'schedule.error.same');
+  if (s.days.length === 0) return tx('firewall', 'schedule.error.noDays');
   return undefined;
+}
+
+/** The hh:mm of a time as fw4 takes it: 7, 7:30 and 07:30:15 too. */
+function hourMinute(time: string): string {
+  const [h = '', m = ''] = time.split(':');
+  return `${h.padStart(2, '0')}:${m.padStart(2, '0')}`;
 }
 
 export function scheduleForm(s: Schedule | undefined): ScheduleForm {
   if (s === undefined) return bedtime;
-  const days = s.weekdays.map(normalizeDay).filter((d) => d !== undefined);
   return {
-    start: s.start?.slice(0, 5) ?? '00:00',
-    stop: s.stop?.slice(0, 5) ?? '23:59',
-    days: days.length === 0 ? [...WEEKDAYS] : days,
+    start: hourMinute(s.start ?? '00:00'),
+    stop: hourMinute(s.stop ?? '23:59'),
+    days: scheduleDays(s.weekdays),
   };
 }
 
@@ -82,11 +89,11 @@ export interface Actions {
   confirm: (c: { title: string; body: string; action: string; changes: Change[] }) => void;
 }
 
-const compact = new Intl.NumberFormat('en-GB', { notation: 'compact', maximumFractionDigits: 1 });
+const compact = () => numberFormat({ notation: 'compact', maximumFractionDigits: 1 });
 
 /** A counter for a table cell: 3.4k, 222.9k. */
 export function hitsText(n: number | undefined): string {
-  return n === undefined ? '–' : compact.format(n).toLowerCase();
+  return n === undefined ? '–' : compact().format(n).toLowerCase();
 }
 
 /**

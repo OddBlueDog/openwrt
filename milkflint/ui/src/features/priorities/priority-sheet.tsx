@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 import { type ReactElement, type ReactNode, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent } from '@/components/ui/sheet';
@@ -39,7 +40,7 @@ export function PrioritySheet({
         {draft && (
           <div className="mt-auto flex justify-end border-t p-4">
             <Button type="button" onClick={close}>
-              Done
+              {tx('priorities', 'prioritySheet.done')}
             </Button>
           </div>
         )}

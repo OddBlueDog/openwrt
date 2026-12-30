@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Target Wake Time on each band now: which devices can ask for it, the agreements
 // the radio has, and how requests have gone. Its settings are above it, on the
 // Wi-Fi driver page's Target Wake Time card.
@@ -18,12 +19,14 @@ function requests(t: TwtStatus): string | undefined {
   if (c === null) return undefined;
   const offered = c.alternate + c.dictate;
   const parts = [
-    c.accepted > 0 ? `${String(c.accepted)} agreed` : undefined,
-    offered > 0 ? `${String(offered)} offered other terms` : undefined,
-    c.rejected > 0 ? `${String(c.rejected)} turned down` : undefined,
-    c.lost > 0 ? `${String(c.lost)} ended by a radio restart` : undefined,
+    c.accepted > 0 ? tx('wifi', 'twt.agreed', { count: c.accepted }) : undefined,
+    offered > 0 ? tx('wifi', 'twtCard.offeredOtherTerms', { offered: String(offered) }) : undefined,
+    c.rejected > 0 ? tx('wifi', 'twtCard.turnedDown', { rejected: String(c.rejected) }) : undefined,
+    c.lost > 0 ? tx('wifi', 'twtCard.endedByARadioRestart', { lost: String(c.lost) }) : undefined,
   ].filter((p) => p !== undefined);
-  return parts.length === 0 ? 'No device has asked since the radio started.' : `Since the radio started: ${parts.join(', ')}.`;
+  return parts.length === 0
+    ? tx('wifi', 'twt.requests.none')
+    : tx('wifi', 'twtCard.sinceTheRadioStarted', { value: parts.join(', ') });
 }
 
 function BandStatus({ band, names }: { band: Band; names: ReadonlyMap<string, string> }): ReactElement {
@@ -31,15 +34,10 @@ function BandStatus({ band, names }: { band: Band; names: ReadonlyMap<string, st
   const t = band.twt;
 
   if (t === undefined || band.device === undefined) {
-    return <p className="text-sm text-muted-foreground">Unknown: this firmware doesn’t report it.</p>;
+    return <p className="text-sm text-muted-foreground">{tx('wifi', 'unknownFirmware')}</p>;
   }
-  if (!t.running) return <p className="text-sm text-muted-foreground">Off while this band’s network is off.</p>;
-  if (!t.offered)
-    return (
-      <p className="text-sm text-muted-foreground">
-        Not offered: it’s off for this band above, or the band’s Wi-Fi mode is older than Wi-Fi 6.
-      </p>
-    );
+  if (!t.running) return <p className="text-sm text-muted-foreground">{tx('wifi', 'twt.off')}</p>;
+  if (!t.offered) return <p className="text-sm text-muted-foreground">{tx('wifi', 'twt.notOffered')}</p>;
 
   const device = band.device;
   const end = (mac: string, flow: number): void => {
@@ -49,7 +47,7 @@ function BandStatus({ band, names }: { band: Band; names: ReadonlyMap<string, st
     endAgreement.error === null
       ? undefined
       : endAgreement.error.message === ''
-        ? 'The radio didn’t end it.'
+        ? tx('wifi', 'twt.endFailed')
         : endAgreement.error.message;
   const line = requests(t);
 
@@ -57,8 +55,12 @@ function BandStatus({ band, names }: { band: Band; names: ReadonlyMap<string, st
     <>
       <p className="text-sm">
         {t.stations === 0
-          ? 'No devices connected.'
-          : `${String(t.capable.length)} of ${String(t.stations)} connected ${t.stations === 1 ? 'device says it' : 'devices say they'} can ask for it.`}
+          ? tx('wifi', 'twt.noDevices')
+          : tx('wifi', 'twtCard.ofConnectedCanAskForIt', {
+              length: String(t.capable.length),
+              stations: String(t.stations),
+              value: t.stations === 1 ? tx('wifi', 'twtCard.deviceSaysIt') : tx('wifi', 'twtCard.devicesSayThey'),
+            })}
       </p>
       {t.agreements.length > 0 && (
         <ul className="flex flex-col gap-2">
@@ -68,8 +70,8 @@ function BandStatus({ band, names }: { band: Band; names: ReadonlyMap<string, st
                 <span className="truncate font-medium">{names.get(a.sta) ?? a.sta}</span>
                 <span className="text-xs text-muted-foreground">
                   {twtScheduleLabel(a.interval_us, a.wake_us)}
-                  {a.announced === 1 ? ', says when it’s awake' : ''}
-                  {a.trigger === 1 ? ', sends when asked' : ''}
+                  {a.announced === 1 ? tx('wifi', 'twtCard.saysWhenItsAwake') : ''}
+                  {a.trigger === 1 ? tx('wifi', 'twtCard.sendsWhenAsked') : ''}
                 </span>
               </div>
               <Button
@@ -79,7 +81,7 @@ function BandStatus({ band, names }: { band: Band; names: ReadonlyMap<string, st
                   end(a.sta, a.id);
                 }}
               >
-                End
+                {tx('wifi', 'twt.end')}
               </Button>
             </li>
           ))}
@@ -94,7 +96,7 @@ function BandStatus({ band, names }: { band: Band; names: ReadonlyMap<string, st
 /** Target Wake Time on each band now, for the card on the Wi-Fi driver page, under its settings. */
 export function TwtLive(): ReactElement {
   const { data } = useLive(wifiQueries.twt());
-  if (data === undefined) return <p className="text-sm text-muted-foreground">Reading the radios…</p>;
+  if (data === undefined) return <p className="text-sm text-muted-foreground">{tx('wifi', 'twt.reading')}</p>;
   const order = (band: string): number => ['2g', '5g', '6g'].indexOf(band);
   const bands = [...data.bands].sort((a, b) => order(a.band) - order(b.band));
   return (

@@ -1,71 +1,61 @@
-// Traffic rules as a table, one group per chain they land in: from a zone to
-// the router, from a zone on through it, from the router out. fw4 checks a
-// chain's rules in order and the first that matches decides, so order
-// matters within a group and nothing sorts: drag a rule's grip (or focus it
-// and use the arrow keys) to move it. On a phone each rule is a card with up
-// and down buttons. OpenWrt's standard rules fold into one row per run unless
-// "Show OpenWrt's rules" is on (remembered in this browser); a click on a
-// row, or its edit button, opens the rule's side sheet, which also deletes it.
+// One ordered list per fw4 chain, with the same rows on a phone. Search
+// reveals standard rules without changing the saved folding preference.
+// Reordering is only available with the full chain in view.
 import { useNavigate } from '@tanstack/react-router';
-import { addressLink } from '@/lib/router';
 import {
   ArrowDownIcon,
-  ArrowRightIcon,
   ArrowUpIcon,
-  GlobeIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   GripVerticalIcon,
-  MonitorIcon,
+  LayersIcon,
   PlusIcon,
-  ShieldBanIcon,
-  ShieldIcon,
-  SquarePenIcon,
 } from 'lucide-react';
-import { type ComponentProps, type ReactElement, type ReactNode, useCallback, useId, useMemo, useRef, useState } from 'react';
-import { type Column, DataTable } from '@/components/data-table';
+import { type ComponentProps, type ReactElement, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { tx } from '@/i18n/core';
+import type { Section } from '@/lib/api/uci';
+import { easing, motionMs } from '@/lib/motion';
+import { addressLink } from '@/lib/router';
 import { cn } from '@/lib/utils';
+import { type DevctlRow, devctlRows } from '../device-control/model';
 import type { Counters, FirewallData } from './api';
-import { type Actions, hitsText, rowClick } from './forms';
+import { type Actions, hitsText } from './forms';
 import {
-  builtInRules,
+  builtInRule,
   enabledChange,
   type FirewallConfig,
+  isInternetZone,
   managerOf,
   moveTo,
   portsText,
   type Rule,
   scheduleText,
+  verdictLabel,
   zoneTitle,
 } from './model';
-import { foldOpenWrt, moveTarget, namesText, plural, ruleOrigin, type RuleRow } from './summary';
-import { type DevctlRow, devctlRows } from '../device-control/model';
-import {
-  GroupHeader,
-  HeaderButton,
-  OffBadge,
-  OnSwitch,
-  OriginMark,
-  Path,
-  RouterPill,
-  RowButton,
-  VerdictBadge,
-  Who,
-} from './table-parts';
+import { foldOpenWrt, type Inbound, inboundPath, moveTarget, namesText, ruleOrigin, type RuleRow } from './summary';
+import { OffBadge, OnSwitch, OriginMark, Verdict, ZoneIcon } from './table-parts';
+
+export type RuleMode = 'all' | 'reorder' | Inbound;
 
 interface Chain {
-  /** the chain in words, by its zones' names: unique, and its section's name on a phone */
+  /** Stable across translations and duplicate display names. */
   key: string;
   from: string;
   to: string;
-  /** what "Add rule" in its header starts with: '' is the router */
+  /** The initial path when adding a rule here. An empty string is the router. */
   src: string;
   dest: string;
   rules: Rule[];
 }
 
 function zoneName(name: string, cfg: FirewallConfig): string {
-  return name === '*' ? 'Any zone' : zoneTitle(name, cfg);
+  if (name === '*') return tx('firewall', 'rules.chain.anyZone');
+  const title = zoneTitle(name, cfg);
+  // VLANs and tunnels can have identical display names.
+  return title === name || name === 'lan' || name === 'wan' ? title : `${title} (${name})`;
 }
 
 // (a zone's name has no spaces, so "any zone" is never one)
@@ -75,14 +65,26 @@ function chainOf(r: Rule, cfg: FirewallConfig): Omit<Chain, 'rules'> {
   if (r.src === undefined)
     return {
       key: r.dest === undefined ? 'the router out' : `the router to ${keyName(r.dest)}`,
-      from: 'Router',
-      to: r.dest === undefined ? 'Anywhere' : zoneName(r.dest, cfg),
+      from: tx('firewall', 'rules.chain.router'),
+      to: r.dest === undefined ? tx('firewall', 'rules.chain.anywhere') : zoneName(r.dest, cfg),
       src: '',
       dest: r.dest ?? '',
     };
   if (r.dest === undefined)
-    return { key: `${keyName(r.src)} to the router`, from: zoneName(r.src, cfg), to: 'Router', src: r.src, dest: '' };
-  return { key: `${keyName(r.src)} forwarded`, from: zoneName(r.src, cfg), to: 'Forwarded traffic', src: r.src, dest: r.dest };
+    return {
+      key: `${keyName(r.src)} to the router`,
+      from: zoneName(r.src, cfg),
+      to: tx('firewall', 'rules.chain.router'),
+      src: r.src,
+      dest: '',
+    };
+  return {
+    key: `${keyName(r.src)} forwarded`,
+    from: zoneName(r.src, cfg),
+    to: tx('firewall', 'rules.chain.forwarded'),
+    src: r.src,
+    dest: r.dest,
+  };
 }
 
 /** Rules grouped by chain, in the order each chain first appears. */
@@ -97,55 +99,11 @@ function chains(rules: readonly Rule[], cfg: FirewallConfig): Chain[] {
   return [...byKey.values()];
 }
 
-function more(items: readonly string[]): string {
-  return items.length > 1 ? `${items[0] ?? ''} +${String(items.length - 1)}` : (items[0] ?? '');
-}
-
-/** Addresses as their devices' names where known: the first, and how many more; in mono while the first is still an address. */
-function Devices({ items, names }: { items: readonly string[]; names: ReadonlyMap<string, string> }): ReactElement {
-  return (
-    <Who icon={MonitorIcon} title={items.join(', ')} mono={!names.has(items[0] ?? '')}>
-      {more(items.map((x) => names.get(x) ?? x))}
-    </Who>
-  );
-}
-
-function FromCell({ r, data }: { r: Rule; data: FirewallData }): ReactElement {
-  if (r.srcMac.length > 0) return <Devices items={r.srcMac} names={data.names.byMac} />;
-  if (r.srcIp.length > 0) return <Devices items={r.srcIp} names={data.names.byIp} />;
-  if (r.src === undefined) return <RouterPill />;
-  if (r.src === '*') return <Who icon={GlobeIcon}>any</Who>;
-  return (
-    <Who icon={ShieldIcon} mono>
-      {r.src}
-    </Who>
-  );
-}
-
-function ToCell({ r, data }: { r: Rule; data: FirewallData }): ReactElement {
-  if (r.destIp.length > 0) return <Devices items={r.destIp} names={data.names.byIp} />;
-  if (r.dest === undefined) return <RouterPill />;
-  if (r.dest === '*') return <Who icon={GlobeIcon}>any</Who>;
-  return (
-    <Who icon={ShieldIcon} mono>
-      {r.dest}
-    </Who>
-  );
-}
-
-/** Where the rule's traffic comes from and goes, with the arrow read out as "to". */
-function Traffic({ r, data }: { r: Rule; data: FirewallData }): ReactElement {
-  return (
-    <>
-      <FromCell r={r} data={data} />
-      <ArrowRightIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="to" />
-      <ToCell r={r} data={data} />
-    </>
-  );
-}
-
 function protoText(r: Rule): string {
-  if (r.proto.includes('all')) return r.family === 'any' ? 'any' : `any · ${r.family === 'ipv4' ? 'v4' : 'v6'}`;
+  if (r.proto.includes('all'))
+    return r.family === 'any'
+      ? tx('firewall', 'rules.any')
+      : tx('firewall', 'rulesTable.any', { value: r.family === 'ipv4' ? 'v4' : 'v6' });
   const icmp6 = r.family === 'ipv6' && r.proto.length === 1 && r.proto[0] === 'icmp';
   const p = icmp6 ? 'icmpv6' : r.proto.join('/');
   return r.family === 'any' || icmp6 ? p : `${p} · ${r.family === 'ipv4' ? 'v4' : 'v6'}`;
@@ -154,8 +112,11 @@ function protoText(r: Rule): string {
 function matchText(r: Rule): string {
   const parts: string[] = [protoText(r)];
   if (r.destPort.length > 0) parts.push(r.destPort.join(' '));
-  if (r.srcPort.length > 0) parts.push(`from ${portsText(r.srcPort)}`);
-  if (r.icmpTypes.length > 0) parts.push(r.icmpTypes.length <= 2 ? r.icmpTypes.join(' ') : `${String(r.icmpTypes.length)} types`);
+  if (r.srcPort.length > 0) parts.push(tx('firewall', 'rules.match.fromPorts', { ports: portsText(r.srcPort) }));
+  if (r.icmpTypes.length > 0)
+    parts.push(
+      r.icmpTypes.length <= 2 ? r.icmpTypes.join(' ') : tx('firewall', 'rules.match.icmpTypes', { count: r.icmpTypes.length }),
+    );
   if (r.limit !== undefined) parts.push(`≤${r.limit.replace(/\/(sec|second)$/, '/s').replace(/\/(minute|min)$/, '/min')}`);
   const when = scheduleText(r.schedule);
   if (when !== undefined) parts.push(when);
@@ -166,82 +127,8 @@ function matchText(r: Rule): string {
 function why(r: Rule, dc: DevctlRow | undefined): string | undefined {
   if (dc !== undefined) return dc.text;
   const managed = managerOf(r.section);
-  if (managed !== undefined) return `Made by the ${managed.title} page.`;
-  return r.name === undefined ? undefined : builtInRules[r.name];
-}
-
-/** The rule's name with its marks: who made it, and Off in words while it's off. */
-function NameCell({ r, wide, dc }: { r: Rule; wide: boolean; dc?: DevctlRow | undefined }): ReactElement {
-  const origin = ruleOrigin(r);
-  const managed = managerOf(r.section);
-  const description = why(r, dc);
-  return (
-    <span className="flex min-w-0 flex-col gap-0.5">
-      <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span className={cn('truncate font-medium', r.enabled ? 'text-foreground' : 'text-muted-foreground')}>
-          {r.name ?? r.label}
-        </span>
-        {origin === 'openwrt' && <OriginMark origin="openwrt" />}
-        {managed !== undefined && <OriginMark origin={managed} {...(dc === undefined ? {} : { to: dc.href })} />}
-        {!r.enabled && <OffBadge />}
-      </span>
-      {description !== undefined && (origin !== 'page' || dc !== undefined) && (
-        <span
-          className={cn('text-xs text-muted-foreground', wide ? 'max-w-md truncate' : 'line-clamp-2')}
-          title={wide ? description : undefined}
-        >
-          {description}
-        </span>
-      )}
-    </span>
-  );
-}
-
-/** A chain's header: from → to, how many rules, and adding one to it. */
-function ChainHeader({ chain, actions }: { chain: Chain; actions: Actions }): ReactElement {
-  return (
-    <GroupHeader
-      title={<Path from={chain.from} to={chain.to} />}
-      count={chain.rules.length}
-      noun={['rule', 'rules']}
-      action={
-        <HeaderButton
-          disabled={actions.applying}
-          onClick={() => {
-            actions.editRule(undefined, {
-              name: '',
-              target: 'ACCEPT',
-              src: chain.src,
-              dest: chain.dest,
-              proto: 'tcp udp',
-              ports: '',
-            });
-          }}
-        >
-          <PlusIcon /> Add rule
-        </HeaderButton>
-      }
-    />
-  );
-}
-
-/** A run of OpenWrt's standard rules, folded: how many, which, and a way to show them. */
-function Folded({ rules, onShow }: { rules: readonly Rule[]; onShow: () => void }): ReactElement {
-  const off = rules.filter((r) => !r.enabled).length;
-  return (
-    <span className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-      <span className="flex min-w-0 flex-col gap-0.5">
-        <span className="text-sm">
-          <span className="font-medium">{plural(rules.length, 'standard rule')} from OpenWrt</span>
-          {off > 0 && <span className="text-muted-foreground"> · {off} off</span>}
-        </span>
-        <span className="text-xs text-muted-foreground">{namesText(rules, 3)}</span>
-      </span>
-      <Button variant="ghost" size="sm" className="h-7 text-xs text-primary" onClick={onShow}>
-        Show them
-      </Button>
-    </span>
-  );
+  if (managed !== undefined) return tx('firewall', 'rulesTable.madeByThePage', { title: managed.title });
+  return builtInRule(r)?.description();
 }
 
 const SHOW_KEY = 'milkflint.firewall.show-openwrt-rules';
@@ -266,221 +153,429 @@ function useShowOpenWrt(): [boolean, (v: boolean) => void] {
   return [show, set];
 }
 
-/** A row of the table: a rule, or a folded run of OpenWrt's, with its chain's rows (a move steps over a folded run whole). */
-interface Entry {
-  row: RuleRow;
-  chain: Chain['key'];
-  rows: readonly RuleRow[];
+/** The chain already gives the source zone. Keep specific devices and the
+ * actual destination in the row, including the address behind a device name. */
+function trafficText(r: Rule, data: FirewallData): string {
+  const devices = (values: readonly string[], names: ReadonlyMap<string, string>): string => {
+    const [first] = values;
+    if (first === undefined) return '';
+    const name = names.get(first);
+    const value = name === undefined ? first : `${name} (${first})`;
+    return values.length > 1 ? `${value} +${String(values.length - 1)}` : value;
+  };
+  const from = [devices(r.srcMac, data.names.byMac), devices(r.srcIp, data.names.byIp)].filter(Boolean).join(' · ');
+  const to =
+    r.dest !== undefined
+      ? zoneName(r.dest, data.cfg)
+      : r.src === undefined
+        ? tx('firewall', 'rules.chain.anywhere')
+        : tx('firewall', 'rules.chain.router');
+  const end = [to, devices(r.destIp, data.names.byIp)].filter(Boolean).join(' · ');
+  return from === '' ? end : `${from} → ${end}`;
 }
 
-const entryKey = (e: Entry): string => (e.row.kind === 'rule' ? e.row.rule.section : `fold-${e.row.rules[0]?.section ?? ''}`);
+function matches(r: Rule, chain: Chain, data: FirewallData, dc: DevctlRow | undefined, words: string[]): boolean {
+  const text = [
+    r.name,
+    r.label,
+    r.section,
+    r.src,
+    r.dest,
+    chain.from,
+    chain.to,
+    r.target,
+    verdictLabel(r.target),
+    r.family,
+    ...r.srcMac,
+    ...r.srcIp,
+    ...r.destIp,
+    ...r.icmpTypes,
+    ...r.proto,
+    ...r.srcPort,
+    ...r.destPort,
+    ...r.srcMac.map((m) => data.names.byMac.get(m)),
+    ...[...r.srcIp, ...r.destIp].map((ip) => data.names.byIp.get(ip)),
+    r.dest === undefined ? undefined : zoneName(r.dest, data.cfg),
+    matchText(r),
+    why(r, dc),
+    managerOf(r.section)?.title,
+    ruleOrigin(r) === 'openwrt' ? 'OpenWrt' : undefined,
+    r.enabled ? tx('firewall', 'rules.column.on') : tx('firewall', 'table.off'),
+  ]
+    .join(' ')
+    .toLowerCase();
+  return words.every((word) => text.includes(word));
+}
 
-/** What the rows' cells and cards work with. */
-interface Ctx {
+function Folded({ rules, onShow }: { rules: readonly Rule[]; onShow: () => void }): ReactElement {
+  const off = rules.filter((r) => !r.enabled).length;
+  return (
+    <button
+      type="button"
+      className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-4 py-3.5 text-left hover:bg-accent"
+      onClick={onShow}
+    >
+      <LayersIcon className="size-5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1 text-sm wrap-anywhere">
+        <span className="font-medium">
+          {tx('firewall', 'rulesTable.countPluralOneOtherFromOpenWrt', { count: rules.length })}
+        </span>
+        {off > 0 && <span className="text-muted-foreground"> {tx('firewall', 'rulesTable.off', { off })}</span>}
+        <span className="mt-0.5 block text-xs text-muted-foreground">{namesText(rules, 3)}</span>
+      </span>
+      <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium link">
+        <span className="sr-only @md:not-sr-only">{tx('firewall', 'rules.folded.show')}</span>
+        <ChevronDownIcon className="size-4" />
+      </span>
+    </button>
+  );
+}
+
+// UCI reallocates anonymous section IDs by position when it commits. Key
+// those rows by their options so focus and motion follow the actual rule.
+// Names alone can be missing or repeated. Writes always use the live ID.
+function anonymousKeys(sections: readonly Section[]): Map<string, string> {
+  const keys = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const section of sections) {
+    if (section['.type'] !== 'rule' || section['.anonymous'] !== true) continue;
+    const options = JSON.stringify(Object.entries(section).filter(([key]) => !key.startsWith('.')));
+    const n = counts.get(options) ?? 0;
+    counts.set(options, n + 1);
+    keys.set(section['.name'], `${options}:${n}`);
+  }
+  return keys;
+}
+
+interface ListContext {
   data: FirewallData;
   counters: Counters | undefined;
   actions: Actions;
   dc: ReadonlyMap<string, DevctlRow>;
-  /** each rule's place in the whole list */
-  number: ReadonlyMap<string, number>;
+  keys: ReadonlyMap<string, string>;
+  reordering: boolean;
+  show: boolean;
   showAll: () => void;
-  /** to another page (Device control, for its rules) */
-  goTo: (address: string) => void;
 }
 
-/** Device control's rules open there, unless they were changed by hand. */
-function open(ctx: Ctx, r: Rule): void {
-  const row = ctx.dc.get(r.section);
-  if (row !== undefined && !row.byHand) ctx.goTo(row.href);
-  else ctx.actions.editRule(r);
+// Measure only when a move is requested. Offsets relative to the chain
+// ignore scrolling and the apply banner. Wait for the router's new order
+// before sliding either row, so a rejected change never looks successful.
+function useRuleMove(rules: readonly Rule[], { data, actions, reordering }: ListContext) {
+  const order = data.cfg.order;
+  const list = useRef<HTMLOListElement>(null);
+  const pending = useRef<
+    { rules: readonly Rule[]; positions: { row: HTMLLIElement; top: number; lifted: boolean }[] } | undefined
+  >(undefined);
+  const refocus = useRef<HTMLButtonElement | null>(null);
+
+  const move = (from: string, to: string): void => {
+    if (!reordering || actions.applying || from === to || !order.includes(from) || !order.includes(to)) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLButtonElement && list.current?.contains(active) === true) refocus.current = active;
+    const positions = Array.from(list.current?.querySelectorAll<HTMLLIElement>(':scope > li') ?? [], (row) => ({
+      row,
+      top: row.offsetTop,
+      lifted: row.dataset['section'] === from,
+    }));
+    pending.current = { rules, positions };
+    actions.apply([moveTo(order, from, to)]);
+  };
+
+  useLayoutEffect(() => {
+    // Disabling the controls while saving drops focus. Let a keyboard user
+    // move again after a save or a rollback without stealing focus back.
+    if (!actions.applying && refocus.current !== null) {
+      const button = refocus.current;
+      refocus.current = null;
+      if (reordering && button.isConnected && document.activeElement === document.body) {
+        const next = button.disabled
+          ? Array.from(button.parentElement?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? []).find(
+              (b) => b.offsetWidth > 0,
+            )
+          : button;
+        next?.focus();
+      }
+    }
+    const before = pending.current;
+    if (before === undefined || (actions.applying && before.rules === rules)) return;
+    pending.current = undefined;
+    if (!reordering || before.rules === rules) return;
+    const duration = motionMs('slow');
+    if (duration === 0) return;
+    const timing = { duration, easing: easing() };
+    for (const { row, top, lifted } of before.positions) {
+      if (!row.isConnected) continue;
+      const dy = top - row.offsetTop;
+      if (dy === 0) continue;
+      row.animate(
+        [
+          {
+            transform: `translateY(${dy}px)`,
+            backgroundColor: lifted ? 'var(--primary-subtle)' : 'var(--card)',
+            zIndex: lifted ? 1 : 0,
+          },
+          { transform: 'none', backgroundColor: 'var(--card)', zIndex: lifted ? 1 : 0 },
+        ],
+        timing,
+      );
+    }
+  }, [rules, reordering, actions.applying]);
+  return { list, move };
 }
 
-function move(ctx: Ctx, rows: readonly RuleRow[], r: Rule, dir: 'up' | 'down'): void {
-  const to = moveTarget(rows, r.section, dir);
-  if (to !== undefined && !ctx.actions.applying) ctx.actions.apply([moveTo(ctx.data.cfg.order, r.section, to)]);
-}
-
-const movable = (rows: readonly RuleRow[], r: Rule): boolean =>
-  moveTarget(rows, r.section, 'up') !== undefined || moveTarget(rows, r.section, 'down') !== undefined;
-
-function Toggle({ r, actions }: { r: Rule; actions: Actions }): ReactElement {
-  return (
-    <OnSwitch
-      on={r.enabled}
-      name={r.name ?? r.label}
-      disabled={actions.applying}
-      onToggle={() => {
-        actions.apply([enabledChange(r.section, !r.enabled)]);
-      }}
-    />
-  );
-}
-
-function EditButton({ r, ctx }: { r: Rule; ctx: Ctx }): ReactElement {
-  const row = ctx.dc.get(r.section);
-  return (
-    <RowButton
-      label={row !== undefined && !row.byHand ? `Edit ${r.name ?? r.label} on Device control` : `Edit ${r.name ?? r.label}`}
-      icon={SquarePenIcon}
-      onClick={() => {
-        open(ctx, r);
-      }}
-    />
-  );
-}
-
-/** The grip a rule drags by (its row arms on a press there) or moves by, focused, with the arrow keys; and its number. */
-function Grip({ r, rows, ctx }: { r: Rule; rows: readonly RuleRow[]; ctx: Ctx }): ReactElement {
-  const { actions } = ctx;
-  return (
-    <span className="flex items-center gap-1.5 text-xs text-muted-foreground tabular">
-      <button
-        type="button"
-        className="rounded flex size-6 cursor-grab items-center justify-center hover:bg-accent active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-40"
-        aria-label={`Move ${r.name ?? r.label}: drag, or use the up and down arrow keys`}
-        title="Drag to move, or focus and use ↑ ↓"
-        disabled={actions.applying || !movable(rows, r)}
-        data-grip
-        onKeyDown={(e) => {
-          const dir = e.key === 'ArrowUp' ? 'up' : e.key === 'ArrowDown' ? 'down' : undefined;
-          if (dir === undefined || moveTarget(rows, r.section, dir) === undefined || actions.applying) return;
-          e.preventDefault();
-          move(ctx, rows, r, dir);
-        }}
-      >
-        <GripVerticalIcon className="size-3.5" />
-      </button>
-      {ctx.number.get(r.section)}
-    </span>
-  );
-}
-
-/** A cell drawn for a rule; a folded run's row leaves it empty. */
-const forRule =
-  (cell: (r: Rule) => ReactNode) =>
-  (e: Entry): ReactNode =>
-    e.row.kind === 'rule' ? cell(e.row.rule) : null;
-
-function ruleColumns(ctx: Ctx): Column<Entry>[] {
-  return [
-    {
-      label: '#',
-      className: 'w-16',
-      cell: (e) =>
-        e.row.kind === 'rule' ? (
-          <Grip r={e.row.rule} rows={e.rows} ctx={ctx} />
-        ) : (
-          // a run's numbers, under the rules' numbers (past the grip)
-          <span className="pl-7.5 text-xs whitespace-nowrap text-muted-foreground tabular">
-            {ctx.number.get(e.row.rules[0]?.section ?? '')}
-            {e.row.rules.length > 1 && `–${String(ctx.number.get(e.row.rules.at(-1)?.section ?? '') ?? '')}`}
-          </span>
-        ),
+function ChainList({ chain, ctx }: { chain: Chain & { visible: Rule[] }; ctx: ListContext }): ReactElement {
+  const id = useId();
+  const navigate = useNavigate();
+  const { actions, dc, reordering, show } = ctx;
+  const { list, move } = useRuleMove(chain.rules, ctx);
+  const rows = foldOpenWrt(chain.visible, show);
+  const dragging = useRef<string | undefined>(undefined);
+  const [over, setOver] = useState<string>();
+  const number = new Map(chain.rules.map((r, i) => [r.section, i + 1]));
+  // Only the grip starts a drag. The source belongs to this chain, never to
+  // another chain or to the text of an external drop.
+  const endDrag = (): void => {
+    dragging.current = undefined;
+    setOver(undefined);
+  };
+  const dropProps = (r: Rule): ComponentProps<'li'> => ({
+    onDragOver: (event) => {
+      if (!reordering || actions.applying || dragging.current === undefined || dragging.current === r.section) return;
+      event.preventDefault();
+      setOver(r.section);
     },
-    {
-      label: 'Rule',
-      className: 'max-w-80',
-      cell: (e) =>
-        e.row.kind === 'rule' ? (
-          <NameCell r={e.row.rule} wide dc={ctx.dc.get(e.row.rule.section)} />
-        ) : (
-          <Folded rules={e.row.rules} onShow={ctx.showAll} />
-        ),
+    onDrop: (event) => {
+      event.preventDefault();
+      const from = dragging.current;
+      endDrag();
+      if (!reordering || actions.applying || from === undefined || from === r.section || !number.has(from)) return;
+      move(from, r.section);
     },
-    {
-      label: 'Traffic',
-      cell: forRule((r) => (
-        <span className="flex items-center gap-1.5">
-          <Traffic r={r} data={ctx.data} />
+  });
+
+  const add = `${tx('firewall', 'rules.add')} · ${chain.from} → ${chain.to}`;
+  return (
+    <div className="grid min-w-0 items-start gap-2 @3xl:grid-cols-[minmax(10rem,20%)_minmax(0,1fr)] @3xl:gap-4">
+      <div className="group flex min-w-0 items-center gap-2 @3xl:items-start @3xl:pt-4">
+        <span className="@3xl:mt-0.5">
+          <ZoneIcon name={chain.src} />
         </span>
-      )),
-    },
-    {
-      label: 'Match',
-      className: 'max-w-56 truncate text-xs',
-      cell: forRule((r) => <span title={matchText(r)}>{matchText(r)}</span>),
-    },
-    { label: 'Action', cell: forRule((r) => <VerdictBadge verdict={r.target} off={!r.enabled} />) },
-    {
-      label: 'Hits',
-      className: 'text-right text-xs tabular',
-      cell: forRule((r) => {
-        const hits = ctx.counters?.rules.get(r.label);
-        return (
-          <span title={hits === undefined ? undefined : `${String(hits)} packets since the firewall last started`}>
-            {hitsText(hits)}
-          </span>
-        );
-      }),
-    },
-    { label: 'On', className: 'w-14', cell: forRule((r) => <Toggle r={r} actions={ctx.actions} />) },
-    {
-      label: 'Edit',
-      className: 'w-12 py-1 text-right',
-      hidden: true,
-      cell: forRule((r) => <EditButton r={r} ctx={ctx} />),
-    },
-  ];
+        <h3
+          id={id}
+          className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm font-semibold wrap-anywhere @3xl:flex-col"
+        >
+          <span>{chain.from}</span>
+          <span className="text-xs font-normal text-muted-foreground">{chain.to}</span>
+        </h3>
+        {!reordering && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="ml-auto size-8 text-muted-foreground @3xl:-mt-1.5"
+            aria-label={add}
+            title={add}
+            disabled={actions.applying}
+            onClick={() => {
+              actions.editRule(undefined, {
+                name: '',
+                target: 'ACCEPT',
+                src: chain.src,
+                dest: chain.visible[0]?.dest ?? chain.dest,
+                proto: 'tcp udp',
+                ports: '',
+              });
+            }}
+          >
+            <PlusIcon />
+          </Button>
+        )}
+      </div>
+      <ol ref={list} aria-labelledby={id} className="relative min-w-0 rounded-xl border bg-card text-card-foreground shadow-xs">
+        {rows.map((row) => {
+          if (row.kind === 'openwrt') {
+            const first = row.rules[0]?.section ?? '';
+            return (
+              <li key={`fold-${ctx.keys.get(first) ?? first}`} className="relative border-t first:border-t-0">
+                <Folded rules={row.rules} onShow={ctx.showAll} />
+              </li>
+            );
+          }
+          const r = row.rule;
+          const who = dc.get(r.section);
+          const open = (): void => {
+            if (who !== undefined && !who.byHand) void navigate(addressLink(who.href));
+            else actions.editRule(r);
+          };
+          const label = r.name ?? r.label;
+          const edit =
+            who !== undefined && !who.byHand
+              ? tx('firewall', 'rulesTable.editOnDeviceControl', { value: label })
+              : tx('firewall', 'nat.edit', { value: label });
+          return (
+            <li
+              key={ctx.keys.get(r.section) ?? r.section}
+              data-section={r.section}
+              value={number.get(r.section)}
+              {...dropProps(r)}
+              className={cn(
+                'relative flex min-w-0 items-center gap-2 pr-2 pl-3 first:rounded-t-xl last:rounded-b-xl hover:bg-accent/50 @lg:gap-3 @lg:pr-3 @lg:pl-4',
+                'before:absolute before:inset-x-3 before:top-0 before:left-12 before:border-t before:border-border first:before:hidden @lg:before:left-14',
+                over === r.section && 'bg-primary-subtle outline -outline-offset-1 outline-primary',
+              )}
+            >
+              <span
+                aria-hidden
+                className="relative flex w-6 shrink-0 items-center justify-center self-stretch before:absolute before:inset-y-0 before:w-px before:bg-rule in-[li:first-child]:before:top-1/2 in-[li:last-child]:before:bottom-1/2"
+              >
+                <span className="relative flex size-6 items-center justify-center rounded-full border bg-card text-xs text-muted-foreground tabular">
+                  {number.get(r.section)}
+                </span>
+              </span>
+              <RuleDetails r={r} ctx={ctx} edit={edit} onOpen={open} />
+              {reordering ? (
+                <MoveControls
+                  r={r}
+                  rows={rows}
+                  actions={actions}
+                  onMove={move}
+                  onDrag={() => {
+                    dragging.current = r.section;
+                  }}
+                  onEnd={endDrag}
+                />
+              ) : (
+                <span className="flex shrink-0 items-center gap-2 pr-1 @lg:gap-4 [&_button]:relative [&_button]:z-10">
+                  <OnSwitch
+                    on={r.enabled}
+                    name={label}
+                    disabled={actions.applying}
+                    onToggle={() => {
+                      actions.apply([enabledChange(r.section, !r.enabled)]);
+                    }}
+                  />
+                  <ChevronRightIcon aria-hidden className="size-4 text-muted-foreground" />
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
 }
 
-/** A rule's card on a phone or in a narrow window, or a folded run's. */
-function RuleCard({ e, ctx }: { e: Entry; ctx: Ctx }): ReactElement {
-  if (e.row.kind === 'openwrt') {
-    return (
-      <div className="px-4 py-3">
-        <Folded rules={e.row.rules} onShow={ctx.showAll} />
-      </div>
-    );
-  }
-  const r = e.row.rule;
-  const title = r.name ?? r.label;
+function RuleDetails({ r, ctx, edit, onOpen }: { r: Rule; ctx: ListContext; edit: string; onOpen: () => void }): ReactElement {
+  const dc = ctx.dc.get(r.section);
+  const origin = ruleOrigin(r);
+  const managed = managerOf(r.section);
+  const description = why(r, dc);
   const hits = ctx.counters?.rules.get(r.label);
+  return (
+    <div className="flex min-w-0 flex-1 flex-col gap-x-3 gap-y-1 py-3.5 @lg:flex-row @lg:items-center">
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm [&_a]:relative [&_a]:z-10">
+          <Verdict target={r.target} off={!r.enabled} />
+          <button
+            type="button"
+            aria-label={edit}
+            disabled={ctx.actions.applying}
+            onClick={onOpen}
+            className={cn(
+              'min-w-0 cursor-pointer text-left font-medium wrap-anywhere disabled:cursor-wait',
+              !ctx.reordering && 'after:absolute after:inset-0',
+              !r.enabled && 'text-muted-foreground',
+            )}
+          >
+            {r.name ?? r.label}
+          </button>
+          {origin === 'openwrt' && <OriginMark origin="openwrt" />}
+          {managed !== undefined && <OriginMark origin={managed} {...(dc === undefined ? {} : { to: dc.href })} />}
+          {!r.enabled && <OffBadge />}
+        </div>
+        <div className="text-xs wrap-anywhere text-muted-foreground tabular">
+          {trafficText(r, ctx.data)} · {matchText(r)}
+        </div>
+        {description !== undefined && (origin !== 'page' || dc !== undefined) && (
+          <span className="text-xs wrap-anywhere text-muted-foreground">{description}</span>
+        )}
+      </div>
+      <span
+        className={cn('text-xs text-muted-foreground tabular @lg:text-right', hits === undefined && 'hidden @lg:inline')}
+        title={hits === undefined ? undefined : tx('firewall', 'rulesTable.packetsSinceStart', { count: hits })}
+      >
+        {hits === undefined ? (
+          <>
+            <span className="sr-only">{tx('firewall', 'rules.column.hits')}</span>–
+          </>
+        ) : (
+          tx('firewall', 'rulesTable.matches', { count: hits, total: hitsText(hits) })
+        )}
+      </span>
+    </div>
+  );
+}
+
+function MoveControls({
+  r,
+  rows,
+  actions,
+  onMove,
+  onDrag,
+  onEnd,
+}: {
+  r: Rule;
+  rows: readonly RuleRow[];
+  actions: Actions;
+  onMove: (from: string, to: string) => void;
+  onDrag: () => void;
+  onEnd: () => void;
+}): ReactElement {
+  const title = r.name ?? r.label;
+  const move = (dir: 'up' | 'down'): void => {
+    const to = moveTarget(rows, r.section, dir);
+    if (to !== undefined) onMove(r.section, to);
+  };
   const arrow = (dir: 'up' | 'down', Icon: typeof ArrowUpIcon): ReactElement => (
     <Button
       variant="ghost"
       size="icon"
-      className="size-8"
-      aria-label={`Move ${title} ${dir}`}
-      disabled={moveTarget(e.rows, r.section, dir) === undefined || ctx.actions.applying}
+      aria-label={tx('firewall', 'rulesTable.moveUpOrDown', { title, dir })}
+      disabled={actions.applying || moveTarget(rows, r.section, dir) === undefined}
       onClick={() => {
-        move(ctx, e.rows, r, dir);
+        move(dir);
       }}
     >
       <Icon />
     </Button>
   );
+  const canDrag = !actions.applying && rows.length > 1;
   return (
-    <div className="flex flex-col gap-2 px-4 py-3">
-      <span className="flex items-start justify-between gap-3">
-        <span className="flex min-w-0 gap-2">
-          <span className="pt-px text-xs text-muted-foreground tabular">{ctx.number.get(r.section)}</span>
-          <NameCell r={r} wide={false} dc={ctx.dc.get(r.section)} />
-        </span>
-        <VerdictBadge verdict={r.target} off={!r.enabled} />
-      </span>
-      <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-        <Traffic r={r} data={ctx.data} />
-      </span>
-      <span className="flex flex-wrap items-baseline justify-between gap-x-3 text-xs text-muted-foreground tabular">
-        <span className="min-w-0 break-words">{matchText(r)}</span>
-        {hits !== undefined && (
-          <span>
-            {hitsText(hits)} {hits === 1 ? 'hit' : 'hits'}
-          </span>
-        )}
-      </span>
-      <span className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Toggle r={r} actions={ctx.actions} />
-          <span aria-hidden="true">{r.enabled ? 'On' : 'Off'}</span>
-        </span>
-        <span className="flex items-center">
-          {arrow('up', ArrowUpIcon)}
-          {arrow('down', ArrowDownIcon)}
-          <EditButton r={r} ctx={ctx} />
-        </span>
-      </span>
-    </div>
+    <span className="flex flex-col items-center py-1 @md:flex-row">
+      <button
+        type="button"
+        className="hidden size-9 cursor-grab items-center justify-center rounded-lg text-muted-foreground hover:bg-accent active:cursor-grabbing disabled:cursor-not-allowed @md:flex"
+        aria-label={tx('firewall', 'rulesTable.moveDragOrUseTheUpAnd', { value: title })}
+        title={tx('firewall', 'rules.grip.title')}
+        disabled={!canDrag}
+        draggable={canDrag}
+        onDragStart={(event) => {
+          event.dataTransfer.effectAllowed = 'move';
+          event.dataTransfer.setData('text/plain', r.section);
+          onDrag();
+        }}
+        onDragEnd={onEnd}
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+          event.preventDefault();
+          move(event.key === 'ArrowUp' ? 'up' : 'down');
+        }}
+      >
+        <GripVerticalIcon className="size-4" />
+      </button>
+      {arrow('up', ArrowUpIcon)}
+      {arrow('down', ArrowDownIcon)}
+    </span>
   );
 }
 
@@ -488,154 +583,89 @@ export function RulesTable({
   data,
   counters,
   actions,
+  mode = 'all',
+  search = '',
 }: {
   data: FirewallData;
   counters: Counters | undefined;
   actions: Actions;
+  mode?: RuleMode;
+  search?: string;
 }): ReactElement {
   const id = useId();
-  const [show, setShow] = useShowOpenWrt();
+  const normal = useShowOpenWrt();
+  // Reveal every possible move on entry without changing the normal list.
+  const moving = useState(true);
   const dc = useMemo(() => devctlRows(data.cfg, data.sections, data.milkflint, (mac) => data.names.byMac.get(mac)), [data]);
-  const armed = useRef<string | undefined>(undefined);
-  const navigate = useNavigate();
-  const ctx = useMemo(
-    (): Ctx => ({
-      data,
-      counters,
-      actions,
-      dc,
-      number: new Map(data.cfg.rules.map((r, i) => [r.section, i + 1])),
-      showAll: () => {
-        setShow(true);
-      },
-      goTo: (address) => {
-        void navigate(addressLink(address));
-      },
-    }),
-    [data, counters, actions, dc, setShow, navigate],
-  );
-  const columns = useMemo(() => ruleColumns(ctx), [ctx]);
-  const groups = useMemo(
-    () =>
-      chains(data.cfg.rules, data.cfg).map((chain) => {
-        const rows = foldOpenWrt(chain.rules, show);
-        return {
-          key: chain.key,
-          header: <ChainHeader chain={chain} actions={actions} />,
-          rows: rows.map((row): Entry => ({ row, chain: chain.key, rows })),
-        };
-      }),
-    [data, show, actions],
-  );
-  const openwrt = data.cfg.rules.filter((r) => ruleOrigin(r) === 'openwrt').length;
-  const [dragging, setDragging] = useState<Chain['key']>();
-  const [over, setOver] = useState<string>();
-  // a row drags (within its chain) and opens on a click; a folded run does neither
-  const rowProps = (e: Entry): ComponentProps<'tr'> => {
-    if (e.row.kind !== 'rule') return {};
-    const r = e.row.rule;
-    return {
-      draggable: !actions.applying && movable(e.rows, r),
-      // only a press on the grip arms the row to drag
-      onPointerDown: (ev) => {
-        armed.current = ev.target instanceof Element && ev.target.closest('[data-grip]') !== null ? r.section : undefined;
-      },
-      onPointerUp: () => {
-        armed.current = undefined;
-      },
-      onDragStart: (ev) => {
-        if (armed.current !== r.section) {
-          ev.preventDefault();
-          return;
-        }
-        ev.dataTransfer.effectAllowed = 'move';
-        ev.dataTransfer.setData('text/plain', r.section);
-        setDragging(e.chain);
-      },
-      onDragEnd: () => {
-        armed.current = undefined;
-        setDragging(undefined);
-        setOver(undefined);
-      },
-      onDragOver: (ev) => {
-        if (dragging !== e.chain) return;
-        ev.preventDefault();
-        setOver(r.section);
-      },
-      onDrop: (ev) => {
-        ev.preventDefault();
-        const from = ev.dataTransfer.getData('text/plain');
-        setOver(undefined);
-        if (dragging === e.chain && from !== '' && from !== r.section) actions.apply([moveTo(data.cfg.order, from, r.section)]);
-      },
-      onClick: rowClick(() => {
-        open(ctx, r);
-      }),
-      className: cn(
-        'cursor-pointer',
-        !r.enabled && 'text-muted-foreground',
-        over === r.section && 'bg-primary-subtle outline outline-1 -outline-offset-1 outline-primary',
-      ),
-    };
+  const keys = useMemo(() => anonymousKeys(data.sections), [data.sections]);
+  const term = search.toLowerCase().trim();
+  const reviewing = mode === 'router' || mode === 'devices';
+  const filtered = term !== '' || reviewing;
+  const reordering = mode === 'reorder' && !filtered;
+  const [show, setShow] = reordering ? moving : normal;
+  const groups = useMemo(() => {
+    const words = term === '' ? [] : term.split(/\s+/);
+    const internet = new Set(data.cfg.zones.filter(isInternetZone).map((z) => z.name));
+    return chains(data.cfg.rules, data.cfg).flatMap((chain) => {
+      const visible = filtered
+        ? chain.rules.filter(
+            (r) =>
+              (!reviewing || inboundPath(r, internet) === mode) &&
+              (words.length === 0 || matches(r, chain, data, dc.get(r.section), words)),
+          )
+        : chain.rules;
+      return visible.length === 0 ? [] : [{ ...chain, visible }];
+    });
+  }, [data, term, dc, reviewing, mode, filtered]);
+  const ctx: ListContext = {
+    data,
+    counters,
+    actions,
+    dc,
+    keys,
+    reordering,
+    show: filtered || show,
+    showAll: () => {
+      setShow(true);
+    },
   };
-
+  const hasStandard = data.cfg.rules.some((r) => ruleOrigin(r) === 'openwrt');
   return (
-    // a container, so the hints below switch with the table's own cards
-    <div className="@container flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-          <p className="text-sm text-muted-foreground">
-            {plural(data.cfg.rules.length, 'rule')} in {plural(groups.length, 'chain')}
-          </p>
-          {openwrt > 0 && (
-            <span className="flex items-center gap-2">
-              <Switch id={`${id}-openwrt`} checked={show} onCheckedChange={setShow} />
-              <label htmlFor={`${id}-openwrt`} className="text-sm">
-                Show OpenWrt’s rules
-              </label>
-            </span>
-          )}
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={actions.applying}
-            onClick={() => {
-              actions.blockDevice();
-            }}
-          >
-            <ShieldBanIcon /> Block a device
-          </Button>
-          <Button
-            size="sm"
-            disabled={actions.applying}
-            onClick={() => {
-              actions.editRule(undefined);
-            }}
-          >
-            <PlusIcon /> Add rule
-          </Button>
-        </div>
+    <section className="@container flex min-w-0 flex-col gap-4" aria-label={tx('firewall', 'rulesTable.trafficRules')}>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs text-muted-foreground">
+        {filtered ? (
+          <span role="status">
+            {reviewing && (
+              <>
+                {tx('firewall', 'zone.title.wan')} →{' '}
+                {tx('firewall', mode === 'devices' ? 'answer.devices.title' : 'rules.chain.router')} ·{' '}
+              </>
+            )}
+            {tx('firewall', 'rules.chain.size', { count: groups.reduce((n, g) => n + g.visible.length, 0) })}
+            {term !== '' && <> · {tx('firewall', 'rules.clearToReorder')}</>}
+          </span>
+        ) : reordering ? (
+          <span role="status" className="font-medium text-foreground">
+            {tx('firewall', 'rules.autosave')}
+          </span>
+        ) : (
+          <span>{tx('firewall', 'answer.rules.order')}</span>
+        )}
+        {hasStandard && !filtered && (
+          <span className="inline-flex items-center gap-2">
+            <Switch id={id} checked={show} onCheckedChange={setShow} />
+            <label htmlFor={id}>{tx('firewall', 'rules.showOpenWrt')}</label>
+          </span>
+        )}
       </div>
-      <DataTable
-        label="Traffic rules"
-        columns={columns}
-        groups={groups}
-        rowKey={entryKey}
-        empty="No traffic rules."
-        wide="lg"
-        card={(e) => <RuleCard e={e} ctx={ctx} />}
-        rowProps={rowProps}
-      />
-      <p className="hidden max-w-prose text-xs text-muted-foreground @min-[60rem]:block">
-        Within a chain the first matching rule wins: drag the grip to reorder (or focus it and use ↑ ↓). Click a rule to edit or
-        delete it. Hits count since the firewall last started.
-      </p>
-      <p className="text-xs text-muted-foreground @min-[60rem]:hidden">
-        Within a chain the first matching rule wins: move a rule with its arrows. Its edit button opens it, to change or delete
-        it. Hits count since the firewall last started.
-      </p>
-    </div>
+      {groups.map((chain) => (
+        <ChainList key={chain.key} chain={chain} ctx={ctx} />
+      ))}
+      {groups.length === 0 && (
+        <p className="rounded-xl border border-dashed p-5 text-center text-sm text-muted-foreground">
+          {filtered ? tx('firewall', 'rules.noMatches') : tx('firewall', 'rules-table.empty')}
+        </p>
+      )}
+    </section>
   );
 }

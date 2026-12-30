@@ -1,3 +1,4 @@
+import { tx } from '@/i18n/core';
 // Connection observations are ephemeral. Only the ordinary rule returned by
 // ruleFromConnection or expandPreset can enter the settings form.
 import type { AddressName } from '@/lib/api/names';
@@ -16,6 +17,10 @@ import { type AppPreset, type PriorityRule, type Service, ruleProblem, rulesProb
 
 const validPort = (value: number | null): value is number =>
   value !== null && Number.isInteger(value) && value >= 1 && value <= 65535;
+
+export function sourceLabel(source: Source): string {
+  return source.label === 'Unknown device' ? tx('priorities', 'priorityCandidates.unknownDevice') : source.label;
+}
 
 export interface Source {
   key: string;
@@ -137,7 +142,7 @@ export function sourcesIn(sample: Snapshot | undefined, index: DeviceIndex): Sou
   for (const [key, d] of index.known) if (!result.has(key)) result.set(key, d);
   return [...result.values()].sort((a, b) => {
     const active = Number((b.n ?? 0) > 0) - Number((a.n ?? 0) > 0);
-    const label = a.label.localeCompare(b.label);
+    const label = sourceLabel(a).localeCompare(sourceLabel(b));
     return active !== 0 ? active : label !== 0 ? label : a.key.localeCompare(b.key);
   });
 }
@@ -275,10 +280,11 @@ type Candidate = { value: PriorityRule; error?: never } | { error: string; value
 export function ruleFromConnection(draft: Proposed, index: DeviceIndex, context?: PriorityContext): Candidate {
   const { connection: c, priority, name, source, match } = draft;
   const problem = connectionProblem(c, context);
-  if (problem !== undefined || (c.l4 !== 'udp' && c.l4 !== 'tcp')) return { error: problem ?? 'Use TCP or UDP.' };
+  if (problem !== undefined || (c.l4 !== 'udp' && c.l4 !== 'tcp'))
+    return { error: problem ?? tx('priorities', 'priorityCandidates.useTCPOrUDP') };
   if (sourceOf(c.owner, index).key !== source.key || !source.ips.includes(deviceKey(c.owner)))
-    return { error: 'The device linked to this address changed. Review the current owner before adding.' };
-  if (priority === undefined) return { error: 'Choose a priority.' };
+    return { error: tx('priorities', 'priorityCandidates.theDeviceLinkedToThisAddressChanged') };
+  if (priority === undefined) return { error: tx('priorities', 'priorityCandidates.chooseAPriority') };
   const rule: PriorityRule = {
     enabled: true,
     device: source.key,
@@ -348,7 +354,8 @@ export function reviewRules(
   const blocked = shadowedRules(next, ignoresMarks, owners);
   const blockers = additions.flatMap((_, i) => blocked.get(existing.length + i) ?? []);
   const earlier = blockers.length > 0 ? Math.min(...blockers) : undefined;
-  const problem = duplicate >= 0 ? 'This rule already exists. Check disabled rules too.' : rulesProblem(next);
+  const problem =
+    duplicate >= 0 ? tx('priorities', 'priorityCandidates.thisRuleAlreadyExistsCheckDisabledRules') : rulesProblem(next);
   const moved =
     earlier !== undefined
       ? shadowedRules([...existing.slice(0, earlier), ...additions, ...existing.slice(earlier)], ignoresMarks, owners)

@@ -1,3 +1,5 @@
+import { dateTimeFormat, listFormat } from '@/i18n/intl';
+import { tx } from '@/i18n/core';
 // The firewall's configuration (fw4, /etc/config/firewall) as the Firewall
 // page shows it: zones and what may go between them, port forwards, traffic
 // rules and NAT, each read from its UCI section. Edits set or unset only the
@@ -9,6 +11,7 @@
 import { devctlPart } from '../device-control/names';
 import { isIpv4, isPortOrRange } from '@/lib/schemas';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
+import { activeZone, fw4Enabled } from '@/lib/api/zones';
 import { BLOCK_DOT, INTERCEPT_SECTIONS } from '../dns/intercept';
 import type { FeatureId } from '../ids';
 import { OVPN, SERVER, SERVER_FIREWALL } from '../remote-access/sections';
@@ -54,6 +57,7 @@ export interface Zone {
   output: Policy;
   forward: Policy;
   masq: boolean;
+  masq6: boolean;
   mtuFix: boolean;
   family: Family;
 }
@@ -87,6 +91,8 @@ export interface Rule {
   dest: string | undefined;
   srcIp: string[];
   srcMac: string[];
+  /** A device exception set, or a custom match kept in extra. */
+  ipset?: string | string[];
   srcPort: string[];
   destIp: string[];
   destPort: string[];
@@ -117,6 +123,8 @@ export interface Redirect {
   destPort: string | undefined;
   proto: string[];
   reflection: boolean;
+  /** the zones that reach it by the internet address; none: `dest` alone */
+  reflectionZones: string[];
   family: Family;
   extra: string[];
 }
@@ -189,6 +197,7 @@ const REDIRECT_OPTIONS = [
   'dest_port',
   'proto',
   'reflection',
+  'reflection_zone',
   'family',
 ];
 const NAT_OPTIONS = [
@@ -209,10 +218,23 @@ function extraOptions(s: Section, known: readonly string[]): string[] {
   return Object.keys(s).filter((k) => !k.startsWith('.') && !known.includes(k));
 }
 
+const PROTO_NAMES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['tcpudp', ['tcp', 'udp']],
+  ['6', ['tcp']],
+  ['17', ['udp']],
+  ['any', ['all']],
+  ['*', ['all']],
+]);
+
+/** Protocols by the names the pages use, for every way fw4 takes TCP, UDP and any protocol ("tcpudp" was fw3's). */
+export function protoNames(proto: readonly string[]): string[] {
+  return [...new Set(proto.map((p) => p.toLowerCase()).flatMap((p) => PROTO_NAMES.get(p) ?? [p]))];
+}
+
 function protocols(s: Section, fallback: string[]): string[] {
-  const p = list(s, 'proto').map((x) => x.toLowerCase());
+  const p = protoNames(list(s, 'proto'));
   if (p.length === 0) return fallback;
-  return p.some((x) => x === 'all' || x === 'any' || x === '*') ? ['all'] : p;
+  return p.includes('all') ? ['all'] : p;
 }
 
 /** fw4's name for a section without one: @rule[2] for the third anonymous-or-not rule. */
@@ -265,7 +287,7 @@ export function parseFirewall(sections: readonly Section[], milkflint: readonly 
   for (const s of sections) {
     const index = next(s['.type']);
     const section = s['.name'];
-    const enabled = bool(s, 'enabled', true);
+    const enabled = fw4Enabled(s);
     const family = toFamily(str(s, 'family'));
     switch (s['.type']) {
       case 'zone': {
@@ -274,7 +296,7 @@ export function parseFirewall(sections: readonly Section[], milkflint: readonly 
         cfg.zones.push({
           section,
           name,
-          enabled,
+          enabled: activeZone(s),
           networks: list(s, 'network'),
           devices: list(s, 'device'),
           subnets: list(s, 'subnet'),
@@ -282,6 +304,7 @@ export function parseFirewall(sections: readonly Section[], milkflint: readonly 
           output: toPolicy(str(s, 'output'), defaults.output),
           forward: toPolicy(str(s, 'forward'), defaults.forward),
           masq: bool(s, 'masq'),
+          masq6: bool(s, 'masq6'),
           mtuFix: bool(s, 'mtu_fix'),
           family,
         });
@@ -307,6 +330,7 @@ export function parseFirewall(sections: readonly Section[], milkflint: readonly 
           dest: str(s, 'dest'),
           srcIp: list(s, 'src_ip'),
           srcMac: list(s, 'src_mac').map((m) => m.toLowerCase()),
+          ...(s['ipset'] === undefined ? {} : { ipset: s['ipset'] }),
           srcPort: list(s, 'src_port'),
           destIp: list(s, 'dest_ip'),
           destPort: list(s, 'dest_port'),
@@ -334,6 +358,7 @@ export function parseFirewall(sections: readonly Section[], milkflint: readonly 
           destPort: str(s, 'dest_port'),
           proto: protocols(s, ['tcp', 'udp']),
           reflection: bool(s, 'reflection', true),
+          reflectionZones: list(s, 'reflection_zone'),
           family,
           extra: extraOptions(s, REDIRECT_OPTIONS),
         });
@@ -378,19 +403,29 @@ export function isInternetZone(z: Zone): boolean {
 
 /** The internet zone the page's simple settings work on. */
 export function wanZone(cfg: FirewallConfig): Zone | undefined {
-  return cfg.zones.find((z) => z.name === 'wan') ?? cfg.zones.find(isInternetZone);
+  const active = cfg.zones.filter((z) => z.enabled);
+  return active.find((z) => z.name === 'wan') ?? active.find(isInternetZone);
 }
 
 export function lanZone(cfg: FirewallConfig): Zone | undefined {
-  return cfg.zones.find((z) => z.name === 'lan') ?? cfg.zones.find((z) => z.networks.includes('lan'));
+  const active = cfg.zones.filter((z) => z.enabled);
+  return active.find((z) => z.name === 'lan') ?? active.find((z) => z.networks.includes('lan'));
 }
 
 /** What the pages call the networks they all know by name (Interfaces & devices too). */
 export const zoneTitles: Readonly<Record<string, string>> = {
-  wan: 'Internet',
-  lan: 'Home network',
-  [SERVER]: 'Remote access (WireGuard)',
-  [OVPN]: 'Remote access (OpenVPN)',
+  get wan(): string {
+    return tx('firewall', 'zone.title.wan');
+  },
+  get lan(): string {
+    return tx('firewall', 'zone.title.lan');
+  },
+  get [SERVER](): string {
+    return tx('firewall', 'model.remoteAccessWireGuard');
+  },
+  get [OVPN](): string {
+    return tx('firewall', 'model.remoteAccessOpenVPN');
+  },
   [TAILSCALE]: 'Tailscale',
 };
 
@@ -399,44 +434,74 @@ export function zoneTitle(name: string, cfg: FirewallConfig): string {
   if (isExtraNetwork(name)) return cfg.labels[name] ?? defaultExtraLabel(name);
   // a VPN tunnel: the name its page gave it
   if (isTunnelName(name)) return cfg.labels[name] === undefined ? 'VPN' : `VPN: ${cfg.labels[name]}`;
-  return zoneTitles[name] ?? name;
+  return Object.hasOwn(zoneTitles, name) ? (zoneTitles[name] ?? name) : name;
 }
 
 /** The zone as part of a sentence: "the internet", "your home network". */
 export function zonePhrase(name: string | undefined, end: 'src' | 'dest', cfg: FirewallConfig): string {
-  if (name === undefined) return 'the router';
-  if (name === '*') return end === 'src' ? 'anywhere' : 'any network';
-  if (name === 'wan') return 'the internet';
-  if (name === 'lan') return 'your home network';
+  if (name === undefined) return tx('firewall', 'zone.phrase.router');
+  if (name === '*') return end === 'src' ? tx('firewall', 'zone.phrase.anySrc') : tx('firewall', 'zone.phrase.anyDest');
+  if (name === 'wan') return tx('firewall', 'zone.phrase.wan');
+  if (name === 'lan') return tx('firewall', 'zone.phrase.lan');
   if (isExtraNetwork(name)) return zoneTitle(name, cfg);
-  if (name === SERVER || name === OVPN) return 'devices on remote access';
-  if (name === TAILSCALE) return 'your tailnet';
-  if (isTunnelName(name)) return cfg.labels[name] === undefined ? 'the VPN' : `the VPN “${cfg.labels[name]}”`;
-  return `zone “${name}”`;
+  if (name === SERVER || name === OVPN) return tx('firewall', 'zone.phrase.remoteAccess');
+  if (name === TAILSCALE) return tx('firewall', 'model.yourTailnet');
+  if (isTunnelName(name))
+    return cfg.labels[name] === undefined
+      ? tx('firewall', 'zone.phrase.vpn')
+      : tx('firewall', 'model.theVPN', { value: cfg.labels[name] });
+  return tx('firewall', 'zone.phrase.other', { name });
 }
 
 // ---- Rules in plain words ----
 
-/** OpenWrt's own rules, what each is for. */
-export const builtInRules: Record<string, string> = {
-  'Allow-DHCP-Renew': 'Lets your internet provider give the router its IPv4 address (DHCP).',
-  'Allow-Ping': 'Answers pings from the internet (IPv4). MilkFlint turns it off, so the router stays quiet.',
-  'Allow-IGMP': 'Lets the router join multicast streams on the internet side, which some providers use for TV.',
-  'Allow-DHCPv6': 'Lets your provider give the router its IPv6 address and your network’s IPv6 prefix (DHCPv6).',
-  'Allow-MLD': 'IPv6 multicast listening on the internet side (MLD), from the provider’s link only.',
-  'Allow-ICMPv6-Input':
-    'The control messages IPv6 needs to work (neighbour discovery, “packet too big”, errors), rate-limited. Pings only with echo-request listed: MilkFlint takes it out.',
-  'Allow-ICMPv6-Forward':
-    'The same IPv6 control messages on to your devices, rate-limited. Pings only with echo-request listed: MilkFlint takes it out.',
-  'Allow-IPSec-ESP': 'Lets IPsec VPN traffic from the internet reach a VPN server on your home network.',
-  'Allow-ISAKMP': 'Lets IPsec VPNs from the internet set up their connection to your home network (UDP 500).',
-};
-
-export function isBuiltIn(r: Rule): boolean {
-  return r.name !== undefined && r.name in builtInRules;
+// A LuCI or custom rule can have any name. Never fold an open TCP port
+// under “Allow-Ping”, or call the router closed because of that name.
+interface StandardRule {
+  proto: string;
+  family?: Family;
+  dest?: string;
+  port?: string;
+  description: () => string;
 }
 
-const CLIENT_PAGE = { page: 'vpn-client', title: 'Send through a VPN' } as const;
+const standardRules = new Map<string, StandardRule>([
+  ['Allow-DHCP-Renew', { proto: 'udp', port: '68', family: 'ipv4', description: () => tx('firewall', 'builtIn.dhcpRenew') }],
+  ['Allow-Ping', { proto: 'icmp', family: 'ipv4', description: () => tx('firewall', 'builtIn.ping') }],
+  ['Allow-IGMP', { proto: 'igmp', family: 'ipv4', description: () => tx('firewall', 'builtIn.igmp') }],
+  ['Allow-DHCPv6', { proto: 'udp', port: '546', family: 'ipv6', description: () => tx('firewall', 'builtIn.dhcpv6') }],
+  ['Allow-MLD', { proto: 'icmp', family: 'ipv6', description: () => tx('firewall', 'builtIn.mld') }],
+  ['Allow-ICMPv6-Input', { proto: 'icmp', family: 'ipv6', description: () => tx('firewall', 'builtIn.icmpv6Input') }],
+  [
+    'Allow-ICMPv6-Forward',
+    { proto: 'icmp', family: 'ipv6', dest: '*', description: () => tx('firewall', 'builtIn.icmpv6Forward') },
+  ],
+  ['Allow-IPSec-ESP', { proto: 'esp', dest: 'lan', description: () => tx('firewall', 'builtIn.ipsecEsp') }],
+  ['Allow-ISAKMP', { proto: 'udp', dest: 'lan', port: '500', description: () => tx('firewall', 'builtIn.isakmp') }],
+]);
+
+export function builtInRule(r: Rule): StandardRule | undefined {
+  if (r.name === undefined || r.src !== 'wan' || r.target !== 'ACCEPT' || r.schedule !== undefined) return undefined;
+  const expected = standardRules.get(r.name);
+  if (
+    expected === undefined ||
+    r.dest !== expected.dest ||
+    r.proto.length !== 1 ||
+    r.proto[0] !== expected.proto ||
+    r.destPort.length > 1 ||
+    r.destPort[0] !== expected.port ||
+    r.family !== (expected.family ?? 'any')
+  )
+    return undefined;
+  return expected;
+}
+
+const CLIENT_PAGE = {
+  page: 'vpn-client',
+  get title(): string {
+    return tx('firewall', 'model.sendThroughAVPN');
+  },
+} as const;
 
 /** Sections another MilkFlint page made and keeps up. */
 export const managedBy: Record<string, { page: FeatureId; title: string }> = {
@@ -445,7 +510,17 @@ export const managedBy: Record<string, { page: FeatureId; title: string }> = {
   // the DNS page's intercept, one per zone, and its block on devices' own DNS over TLS and QUIC
   ...Object.fromEntries([...INTERCEPT_SECTIONS, BLOCK_DOT].map((section) => [section, { page: 'dns', title: 'DNS' }])),
   // the VPN pages' zones, open port, forwardings, marks and kill switch
-  ...Object.fromEntries(SERVER_FIREWALL.map((section) => [section, { page: 'remote-access', title: 'Remote access' }])),
+  ...Object.fromEntries(
+    SERVER_FIREWALL.map((section) => [
+      section,
+      {
+        page: 'remote-access',
+        get title(): string {
+          return tx('firewall', 'zone.title.remoteAccess');
+        },
+      },
+    ]),
+  ),
   ...Object.fromEntries(SHARED_FIREWALL.map((section) => [section, CLIENT_PAGE])),
 };
 
@@ -456,11 +531,11 @@ export const managedBy: Record<string, { page: FeatureId; title: string }> = {
  */
 export function managerOf(section: string): { page: FeatureId; title: string } | undefined {
   return (
-    managedBy[section] ??
+    (Object.hasOwn(managedBy, section) ? managedBy[section] : undefined) ??
     // each VPN tunnel's zone, forwardings, marks and kill switch, known by its name
     (tunnelOfSection(section) === undefined ? undefined : CLIENT_PAGE) ??
     (isTailscaleSection(section) ? { page: 'tailscale', title: 'Tailscale' } : undefined) ??
-    (devctlPart(section) === undefined ? undefined : { page: 'device-control', title: 'Device control' })
+    (devctlPart(section) === undefined ? undefined : { page: 'device-control', title: tx('firewall', 'model.deviceControl') })
   );
 }
 
@@ -470,83 +545,121 @@ export interface Names {
   byIp: ReadonlyMap<string, string>;
 }
 
+export function verdictLabel(target: string): string {
+  switch (target) {
+    case 'ACCEPT':
+      return tx('firewall', 'ruleSheet.accept');
+    case 'REJECT':
+      return tx('firewall', 'ruleSheet.reject');
+    case 'DROP':
+      return tx('firewall', 'ruleSheet.drop');
+    default:
+      return target;
+  }
+}
+
 export function ruleVerb(target: string): { verb: string; tone: 'allow' | 'block' | 'other' } {
   switch (target) {
     case 'ACCEPT':
-      return { verb: 'Allow', tone: 'allow' };
+      return { verb: tx('firewall', 'verb.accept'), tone: 'allow' };
     case 'REJECT':
-      return { verb: 'Block', tone: 'block' };
+      return { verb: tx('firewall', 'verb.reject'), tone: 'block' };
     case 'DROP':
-      return { verb: 'Silently block', tone: 'block' };
+      return { verb: tx('firewall', 'verb.drop'), tone: 'block' };
     case 'NOTRACK':
-      return { verb: 'Don’t track', tone: 'other' };
+      return { verb: tx('firewall', 'verb.notrack'), tone: 'other' };
     case 'MARK':
-      return { verb: 'Mark', tone: 'other' };
+      return { verb: tx('firewall', 'verb.mark'), tone: 'other' };
     case 'DSCP':
-      return { verb: 'Set DSCP on', tone: 'other' };
+      return { verb: tx('firewall', 'verb.dscp'), tone: 'other' };
     case 'HELPER':
-      return { verb: 'Use a helper on', tone: 'other' };
+      return { verb: tx('firewall', 'verb.helper'), tone: 'other' };
     default:
       return { verb: target, tone: 'other' };
   }
 }
 
-const protoNames: Record<string, string> = {
-  tcp: 'TCP',
-  udp: 'UDP',
-  icmp: 'ICMP',
-  icmpv6: 'ICMPv6',
-  esp: 'ESP',
-  ah: 'AH',
-  gre: 'GRE',
-  igmp: 'IGMP',
-};
-
 export function protoText(proto: readonly string[]): string {
-  if (proto.includes('all')) return 'all traffic';
-  return proto.map((p) => protoNames[p] ?? p.toUpperCase()).join(' and ');
+  if (proto.includes('all')) return tx('firewall', 'proto.all');
+  return listFormat().format(proto.map((p) => (p === 'icmpv6' ? 'ICMPv6' : p.toUpperCase())));
 }
 
 /** "port 80", "ports 80, 443 and 8000–8010" */
 export function portsText(ports: readonly string[]): string {
   const shown = ports.map((p) => p.replace(/[-:]/, '–'));
   const plural = shown.length > 1 || shown.some((p) => p.includes('–'));
-  const joined = shown.length > 1 ? `${shown.slice(0, -1).join(', ')} and ${shown.at(-1) ?? ''}` : (shown[0] ?? '');
-  return `${plural ? 'ports' : 'port'} ${joined}`;
+  return tx('firewall', 'ports.text', { count: plural ? 'other' : 'one', list: listFormat().format(shown) });
 }
 
 export const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
+type Weekday = (typeof WEEKDAYS)[number];
 
 /** fw4 takes any prefix of a day's name ("mon", "Monday"): back to Mon … Sun. */
-export function normalizeDay(day: string): string | undefined {
+export function normalizeDay(day: string): Weekday | undefined {
   const d = day.toLowerCase();
   return WEEKDAYS.find((w) => d.startsWith(w.toLowerCase()));
 }
 
-function hhmm(t: string): string {
-  return t.split(':').slice(0, 2).join(':');
+/** fw4 inverts the whole weekday list when it starts with "!". Device
+ * control also needs to know whether a rule was inverted or malformed. */
+export function parseWeekdays(values: readonly string[]): { days: Weekday[]; invert: boolean; valid: boolean } {
+  const invert = values[0]?.startsWith('!') === true;
+  const names = values.map((v, i) => (i === 0 && invert ? v.slice(1) : v)).filter((v) => v !== '');
+  const set = new Set(names.map(normalizeDay));
+  return { days: WEEKDAYS.filter((d) => set.has(d)), invert, valid: !set.has(undefined) };
+}
+
+/** Actual days checked in the editor and shown in the rule list. */
+export function scheduleDays(values: readonly string[]): Weekday[] {
+  const { days, invert } = parseWeekdays(values);
+  if (invert) return WEEKDAYS.filter((d) => !days.includes(d));
+  return days.length === 0 ? [...WEEKDAYS] : days;
+}
+
+export function shortDay(d: string): string {
+  const index = WEEKDAYS.findIndex((w) => w === d);
+  return index < 0 ? d : dateTimeFormat({ weekday: 'short', timeZone: 'UTC' }).format(Date.UTC(2024, 0, 1 + index));
+}
+
+/** Hours matched on each selected day, in seconds from midnight, end exclusive.
+ * fw4 includes both ends of a normal range and excludes both on a wrap. */
+export function ruleHours(start: number | undefined, stop: number | undefined): { from: number; to: number }[] {
+  const from = start ?? 0;
+  const end = stop ?? 86399;
+  if (from <= end) return [{ from, to: end + 1 }];
+  return [
+    { from: 0, to: end },
+    { from: from + 1, to: 86400 },
+  ].filter((s) => s.to > s.from);
+}
+
+function timeText(t: string): string {
+  return t.replace(/^(\d{1,2}:\d{2}):00$/, '$1');
 }
 
 export function scheduleText(s: Schedule | undefined): string | undefined {
   if (s === undefined) return undefined;
-  const days = s.weekdays.map((d) => (d.startsWith('!') ? undefined : normalizeDay(d))).filter((d) => d !== undefined);
+  const days = scheduleDays(s.weekdays);
+  if (days.length === 0) return tx('firewall', 'schedule.never');
   const dayText =
-    days.length === 0 || days.length === 7
-      ? 'every day'
+    days.length === 7
+      ? tx('firewall', 'schedule.days.every')
       : days.join(' ') === 'Mon Tue Wed Thu Fri'
-        ? 'Mon–Fri'
+        ? tx('firewall', 'schedule.days.weekdays', { first: shortDay('Mon'), last: shortDay('Fri') })
         : days.join(' ') === 'Sat Sun'
-          ? 'weekends'
-          : days.join(', ');
-  const time =
-    s.start !== undefined && s.stop !== undefined
-      ? `${hhmm(s.start)}–${hhmm(s.stop)}`
-      : s.start !== undefined
-        ? `from ${hhmm(s.start)}`
-        : s.stop !== undefined
-          ? `until ${hhmm(s.stop)}`
-          : 'all day';
-  return `${time}, ${dayText}`;
+          ? tx('firewall', 'schedule.days.weekends')
+          : days.map(shortDay).join(', ');
+  return tx('firewall', 'schedule.text', { time: scheduleTime(s), days: dayText });
+}
+
+export function scheduleTime(s: Schedule): string {
+  return s.start !== undefined && s.stop !== undefined
+    ? `${timeText(s.start)}–${timeText(s.stop)}`
+    : s.start !== undefined
+      ? tx('firewall', 'schedule.time.from', { start: timeText(s.start) })
+      : s.stop !== undefined
+        ? tx('firewall', 'schedule.time.until', { stop: timeText(s.stop) })
+        : tx('firewall', 'schedule.time.allDay');
 }
 
 // ---- Rules with a meaning of their own ----
@@ -557,7 +670,7 @@ export function scheduleText(s: Schedule | undefined): string | undefined {
  * zone is its own.
  */
 export function toInternet(dest: string | undefined, cfg: FirewallConfig): boolean {
-  return dest === '*' || cfg.zones.some((z) => z.name === dest && isInternetZone(z));
+  return dest === '*' || cfg.zones.some((z) => z.enabled && z.name === dest && isInternetZone(z));
 }
 
 /** A rule that keeps one device off the internet (what "Block a device" makes). */
@@ -575,8 +688,17 @@ export function isDeviceBlock(r: Rule, cfg: FirewallConfig): boolean {
 
 /** A port forward from the internet (DNAT from an internet zone). */
 export function isInternetForward(r: Redirect, cfg: FirewallConfig): boolean {
-  const wan = cfg.zones.filter(isInternetZone).map((z) => z.name);
-  return r.target === 'DNAT' && r.src !== undefined && wan.includes(r.src);
+  return r.target === 'DNAT' && cfg.zones.some((z) => z.name === r.src && isInternetZone(z));
+}
+
+/** fw4 skips a whole redirect if any of its zone references is absent,
+ * including a reflection zone. Keep it available to edit in the table. */
+export function activeInternetForward(r: Redirect, cfg: FirewallConfig): boolean {
+  if (!r.enabled || r.target !== 'DNAT') return false;
+  if (!cfg.zones.some((z) => z.enabled && z.name === r.src && isInternetZone(z))) return false;
+  return [r.dest, ...r.reflectionZones].every(
+    (name) => name === undefined || name === '*' || cfg.zones.some((z) => z.enabled && z.name === name),
+  );
 }
 
 /** Forwards every port: a DMZ host. */
@@ -617,6 +739,22 @@ export function editSection(type: string, section: Section | undefined, values: 
   if (Object.keys(set).length > 0) changes.push({ op: 'set', config: 'firewall', section: section['.name'], values: set });
   if (unset.length > 0) changes.push({ op: 'unset', config: 'firewall', section: section['.name'], options: unset });
   return changes;
+}
+
+/**
+ * What an editor was opened on: its form then, and its section now, which is
+ * undefined once it has gone. UCI names an unnamed section after its place
+ * and contents, so a change to another can rename it. There's nothing to
+ * save to then: adding a section instead would leave two.
+ */
+export interface Opened<F> {
+  saved: F;
+  section: Section | undefined;
+}
+
+/** The options an edit changed. A form can't hold every value as it's stored, so the rest aren't written. */
+export function changedValues(values: Values, before: Values): Values {
+  return Object.fromEntries(Object.entries(values).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[k])));
 }
 
 /** The whole config's order with `section` moved to where `target` is (after it when moving down). */
@@ -661,15 +799,17 @@ export function synRateText(value: string | undefined): string {
 /** The rule in a few words for the zones table: "200/s per address", or what's set if it's in other units. */
 export function synRateLabel(value: string | undefined): string {
   const n = synRatePerSecond(value ?? String(SYN_RATE_FW4));
-  return n !== undefined && Number.isInteger(n) ? `${String(n)}/s per address` : `${value ?? ''} per address`;
+  return n !== undefined && Number.isInteger(n)
+    ? tx('firewall', 'synRate.label.perSecond', { n: String(n) })
+    : tx('firewall', 'synRate.label.other', { value: value ?? '' });
 }
 
 /** Why the field's text isn't a rate the page can set; '' (fw4's own) is one. */
 export function synRateError(text: string): string | undefined {
   if (text === '') return undefined;
-  if (!/^\d+$/.test(text)) return 'A whole number of new connections a second.';
+  if (!/^\d+$/.test(text)) return tx('firewall', 'synRate.error.number');
   const n = Number(text);
-  return n < 1 || n > SYN_RATE_MAX ? `From 1 to ${String(SYN_RATE_MAX)} a second.` : undefined;
+  return n < 1 || n > SYN_RATE_MAX ? tx('firewall', 'model.from1ToASecond', { SYN_RATE_MAX: String(SYN_RATE_MAX) }) : undefined;
 }
 
 /** The options for the field's text: N a second and 2N at once, or both unset (fw4's own). */
@@ -738,7 +878,12 @@ export function fw4Warnings(output: string, code: number, sections: readonly Sec
       .map((l) => l.replace(/^\[!\]\s*/, '')),
     sections,
   );
-  if (code !== 0) warnings.push(`The ruleset fails nftables’ check: ${lines.filter((l) => l !== '').at(-1) ?? 'no details'}`);
+  if (code !== 0)
+    warnings.push(
+      tx('firewall', 'model.theRulesetFailsNftablesCheck', {
+        value: lines.filter((l) => l !== '').at(-1) ?? tx('firewall', 'warnings.noDetails'),
+      }),
+    );
   return warnings;
 }
 
@@ -746,7 +891,7 @@ export function fw4Warnings(output: string, code: number, sections: readonly Sec
 export function zoneUsers(cfg: FirewallConfig, name: string): string[] {
   return [
     ...cfg.rules.filter((r) => r.src === name || r.dest === name).map((r) => r.label),
-    ...cfg.redirects.filter((r) => r.src === name || r.dest === name).map((r) => r.label),
+    ...cfg.redirects.filter((r) => [r.src, r.dest, ...r.reflectionZones].includes(name)).map((r) => r.label),
     ...cfg.nats.filter((r) => r.src === name).map((r) => r.label),
   ];
 }
@@ -768,7 +913,7 @@ export { isIpv4, isMac } from '@/lib/schemas';
 
 /** A port or range (8000-8010, as fw4 also takes 8000:8010); undefined when fine. */
 export function portError(value: string): string | undefined {
-  return isPortOrRange(value) ? undefined : 'A port (1–65535) or a range like 8000-8010.';
+  return isPortOrRange(value) ? undefined : tx('firewall', 'port.error');
 }
 
 /** Two port ranges ("25565", "8000-8010") overlap. */
@@ -820,10 +965,7 @@ export function logPrefixError(log: string, name: string): string | undefined {
     : ['', '0', 'off', 'false', 'no'].includes(v)
       ? ''
       : v;
-  if (prefix.includes('$'))
-    return prefix === v
-      ? 'No “$”: nftables can’t log with one.'
-      : 'The name has a “$”, which nftables can’t log with: type a prefix instead.';
-  if (/\p{Cc}/u.test(prefix) || bytes(prefix) > 127) return 'Up to 127 characters (accents and symbols count as two or more).';
+  if (prefix.includes('$')) return prefix === v ? tx('firewall', 'log.error.dollar') : tx('firewall', 'log.error.nameDollar');
+  if (/\p{Cc}/u.test(prefix) || bytes(prefix) > 127) return tx('firewall', 'log.error.long');
   return undefined;
 }

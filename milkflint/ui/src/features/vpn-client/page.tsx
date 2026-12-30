@@ -1,3 +1,5 @@
+import { T } from '@/i18n/react';
+import { tx } from '@/i18n';
 // Send through a VPN: chosen devices' internet traffic goes through a VPN
 // provider's server, by WireGuard or OpenVPN, with a kill switch. Several
 // tunnels can run at once, in an order: a device two of them name goes
@@ -55,8 +57,8 @@ export function VpnClientPage(): ReactElement {
   return (
     <>
       <PageHeader
-        title="Send through a VPN"
-        description="Send chosen devices’ internet traffic through a VPN provider’s server, by WireGuard or OpenVPN, with a kill switch."
+        title={tx('vpn-client', 'page.title')}
+        description={tx('vpn-client', 'page.sendChosenDevicesInternetTrafficThroughA')}
       />
       <PageBoundary>
         <VpnClient />
@@ -135,11 +137,13 @@ function VpnClient(): ReactElement {
     const first = labelOf(dir < 0 ? t : other);
     applyList(
       next,
-      `Moved ${labelOf(t)} ${dir < 0 ? 'up' : 'down'}: ${
-        t.enabled && other.enabled
-          ? `a device it and ${labelOf(other)} both name now goes through ${first}.`
-          : `while it and ${labelOf(other)} are both on, a device they both name goes through ${first}.`
-      }`,
+      tx('vpn-client', dir < 0 ? 'page.movedUp' : 'page.movedDown', {
+        tunnel: labelOf(t),
+        effect:
+          t.enabled && other.enabled
+            ? tx('vpn-client', 'page.aDeviceItAndBothNameNow', { value: labelOf(other), first })
+            : tx('vpn-client', 'page.whileItAndAreBothOnA', { value: labelOf(other), first }),
+      }),
     );
   };
   const full = tunnels.length >= MAX_TUNNELS;
@@ -148,13 +152,13 @@ function VpnClient(): ReactElement {
       variant={tunnels.length === 0 ? 'default' : 'outline'}
       size="sm"
       disabled={working || full}
-      title={full ? `At most ${String(MAX_TUNNELS)} tunnels` : undefined}
+      title={full ? tx('vpn-client', 'page.atMostTunnels', { MAX_TUNNELS: String(MAX_TUNNELS) }) : undefined}
       onClick={() => {
         setOpen({ adding: true });
       }}
     >
       <PlusIcon />
-      Add a tunnel
+      {tx('vpn-client', 'page.addATunnel')}
     </Button>
   );
 
@@ -197,7 +201,7 @@ function VpnClient(): ReactElement {
               )}
               {tunnels.length > 1 && (
                 <p className="border-t px-5 py-3 text-xs text-muted-foreground">
-                  A device two tunnels name goes through the higher one; the arrows change the order.
+                  {tx('vpn-client', 'page.aDeviceTwoTunnelsNameGoesThrough')}
                 </p>
               )}
             </Card>
@@ -205,13 +209,17 @@ function VpnClient(): ReactElement {
             {showFix && (
               <Alert variant={legacy ? 'default' : 'warning'}>
                 {legacy ? <InfoIcon /> : <TriangleAlertIcon />}
-                <AlertTitle>{legacy ? 'Set up by an earlier MilkFlint' : 'Settings changed outside this page'}</AlertTitle>
+                <AlertTitle>
+                  {legacy
+                    ? tx('vpn-client', 'page.setUpByAnEarlierMilkFlint')
+                    : tx('vpn-client', 'page.settingsChangedOutsideThisPage')}
+                </AlertTitle>
                 <AlertDescription>
                   {legacy
-                    ? 'Its parts are kept the way they were when there was one tunnel. They work as they are; updating them lets other tunnels share its devices. Nothing changes for your devices.'
-                    : `Some of its parts were edited in LuCI or on another page (${[
-                        ...new Set(fix.map((c) => ('section' in c ? c.section : c.config))),
-                      ].join(', ')}). Saving here puts them back as this page sets them.`}
+                    ? tx('vpn-client', 'page.itsPartsAreKeptTheWayThey')
+                    : tx('vpn-client', 'page.someOfItsPartsWereEditedIn', {
+                        value: [...new Set(fix.map((c) => ('section' in c ? c.section : c.config)))].join(', '),
+                      })}
                   <Button
                     variant="outline"
                     size="sm"
@@ -219,14 +227,12 @@ function VpnClient(): ReactElement {
                     disabled={working}
                     onClick={() => {
                       void apply(fix, {
-                        note: legacy
-                          ? 'Updated the tunnel’s parts to the new layout.'
-                          : 'Put its parts back as this page sets them.',
+                        note: legacy ? tx('vpn-client', 'page.updatedTheTunnelsPartsToTheNew') : tx('vpn-client', 'drift.note'),
                       });
                     }}
                   >
                     {legacy ? <RefreshCwIcon /> : <Undo2Icon />}
-                    {legacy ? 'Update' : 'Put back'}
+                    {legacy ? tx('vpn-client', 'page.update') : tx('vpn-client', 'drift.button')}
                   </Button>
                 </AlertDescription>
               </Alert>
@@ -235,12 +241,10 @@ function VpnClient(): ReactElement {
             {roomMib !== undefined && !direct.dirty && (
               <Alert>
                 <GaugeIcon />
-                <AlertTitle>OpenVPN needs more room in Smart Queue</AlertTitle>
+                <AlertTitle>{tx('vpn-client', 'page.openVPNNeedsMoreRoomInSmartQueue')}</AlertTitle>
                 <AlertDescription>
-                  OpenVPN hands Smart Queue a tunnel’s uploads in whole bursts. A burst can fill the upload queue’s usual memory,
-                  and Smart Queue then drops from the tunnel for a while: uploads through it slow to a crawl. While an OpenVPN
-                  tunnel is on, the internet port’s upload queue gets {roomMib} MiB; any save here gives it, or this does now (the
-                  queue restarts once). A memory limit of your own, in Smart Queue’s advanced settings, is kept.
+                  {tx('vpn-client', 'page.openVPNHandsSmartQueueATunnelsUploads')} {roomMib}{' '}
+                  {tx('vpn-client', 'page.miBAnySaveHereGivesItOr')}
                   <Button
                     variant="outline"
                     size="sm"
@@ -248,12 +252,12 @@ function VpnClient(): ReactElement {
                     disabled={working}
                     onClick={() => {
                       void apply(room, {
-                        note: `Smart Queue’s upload gets ${String(roomMib)} MiB of memory while an OpenVPN tunnel is on.`,
+                        note: tx('vpn-client', 'page.smartQueuesUploadGetsMiBOfMemory', { roomMib: String(roomMib) }),
                       });
                     }}
                   >
                     <GaugeIcon />
-                    Give it room now
+                    {tx('vpn-client', 'page.giveItRoomNow')}
                   </Button>
                 </AlertDescription>
               </Alert>
@@ -273,7 +277,10 @@ function VpnClient(): ReactElement {
                   />
                 </fieldset>
                 <Card>
-                  <CardHeading title="What this sets up" status={direct.dirty ? 'Once saved.' : 'As saved.'} />
+                  <CardHeading
+                    title={tx('vpn-client', 'setsUp.title')}
+                    status={direct.dirty ? tx('vpn-client', 'setsUp.once') : tx('vpn-client', 'setsUp.as')}
+                  />
                   <CardContent className="flex flex-col gap-4">
                     <ul className="flex flex-col gap-2">
                       {describe(tunnels, directValues.direct, data).map((l) => (
@@ -283,16 +290,15 @@ function VpnClient(): ReactElement {
                       ))}
                     </ul>
                     <p className="border-t pt-3 text-xs text-muted-foreground">
-                      It’s OpenWrt’s own setup, so LuCI shows each part under its tunnel’s name: Network → Interfaces, Network →
-                      Routing, Network → Firewall
+                      {tx('vpn-client', 'page.itsOpenWrtsOwnSetupSoLuCIShows')}
                       {data.nftset === true && directValues.direct.length > 0
-                        ? ', Network → DHCP and DNS → IP Sets (the sites that go direct)'
+                        ? tx('vpn-client', 'page.networkDHCPAndDNSIPSetsThe')
                         : ''}
-                      . The{' '}
+                      {tx('vpn-client', 'page.the')}{' '}
                       <Link {...pageLink('firewall', 'rules')} className="font-medium link underline-offset-4">
-                        Firewall page
+                        {tx('vpn-client', 'page.firewallPage')}
                       </Link>{' '}
-                      labels its rules.
+                      {tx('vpn-client', 'page.labelsItsRules')}
                     </p>
                   </CardContent>
                 </Card>
@@ -330,7 +336,13 @@ function VpnClient(): ReactElement {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Turn on {confirmOn === undefined ? 'the tunnel' : labelOf(confirmOn)}?</DialogTitle>
+            <DialogTitle>
+              <T
+                ns="vpn-client"
+                k="page.turnOn"
+                values={{ value: confirmOn === undefined ? tx('vpn-client', 'page.theTunnel') : labelOf(confirmOn) }}
+              />
+            </DialogTitle>
             <DialogDescription>
               {confirmOn === undefined
                 ? ''
@@ -347,7 +359,7 @@ function VpnClient(): ReactElement {
                 setConfirmOn(undefined);
               }}
             >
-              Cancel
+              {tx('vpn-client', 'import.cancel')}
             </Button>
             <Button
               onClick={() => {
@@ -355,7 +367,7 @@ function VpnClient(): ReactElement {
                 setConfirmOn(undefined);
               }}
             >
-              Turn it on
+              {tx('vpn-client', 'page.turnItOn')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -369,16 +381,29 @@ function VpnClient(): ReactElement {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Remove {removing === undefined ? 'the tunnel' : labelOf(removing)}?</DialogTitle>
+            <DialogTitle>
+              <T
+                ns="vpn-client"
+                k="page.remove"
+                values={{ value: removing === undefined ? tx('vpn-client', 'page.theTunnel') : labelOf(removing) }}
+              />
+            </DialogTitle>
             <DialogDescription>
-              Its interface{removing?.kind === 'openvpn' ? ', its OpenVPN instance' : ' and keys'}, routing rules, firewall zone,
-              marks and kill switch{removing?.shaper === true && data.sqm ? ', and its Smart Queue' : ''} all go, here and in
-              LuCI, and its devices go out directly, or through the next tunnel that names them. To only pause it, turn it off
-              instead.
-              {tunnels.length === 1 && data.direct.length > 0 ? ' The list of sites that go direct goes too.' : ''}
-              {removing !== undefined && data.profiles.some((p) => runsIn(p, data) === removing.name)
-                ? ' Its profile stays, ready for another tunnel.'
-                : ''}
+              <T
+                ns="vpn-client"
+                k="page.itsInterfaceRoutingRulesFirewallZoneMarks"
+                values={{
+                  value:
+                    removing?.kind === 'openvpn' ? tx('vpn-client', 'page.itsOpenVPNInstance') : tx('vpn-client', 'page.andKeys'),
+                  value2: removing?.shaper === true && data.sqm ? tx('vpn-client', 'page.andItsSmartQueue') : '',
+                  value3:
+                    tunnels.length === 1 && data.direct.length > 0 ? tx('vpn-client', 'page.theListOfSitesThatGoDirect') : '',
+                  value4:
+                    removing !== undefined && data.profiles.some((p) => runsIn(p, data) === removing.name)
+                      ? tx('vpn-client', 'page.itsProfileStaysReadyForAnotherTunnel')
+                      : '',
+                }}
+              />
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -388,7 +413,7 @@ function VpnClient(): ReactElement {
                 setRemoving(undefined);
               }}
             >
-              Cancel
+              {tx('vpn-client', 'remove.cancel')}
             </Button>
             <Button
               variant="destructive"
@@ -403,11 +428,11 @@ function VpnClient(): ReactElement {
                     data.direct,
                     data,
                   ),
-                  { note: `Removed ${labelOf(t)}: its devices go out directly, or through the next tunnel that names them.` },
+                  { note: tx('vpn-client', 'page.removedItsDevicesGoOutDirectlyOr', { value: labelOf(t) }) },
                 );
               }}
             >
-              Remove
+              {tx('vpn-client', 'remove.confirm')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -421,10 +446,10 @@ function VpnClient(): ReactElement {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Delete the profile {deleting?.name}?</DialogTitle>
-            <DialogDescription>
-              Its saved server and settings go. A tunnel running it keeps running as it is, without a profile.
-            </DialogDescription>
+            <DialogTitle>
+              <T ns="vpn-client" k="page.deleteTheProfile" values={{ value: deleting?.name }} />
+            </DialogTitle>
+            <DialogDescription>{tx('vpn-client', 'page.itsSavedServerAndSettingsGoA')}</DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button
@@ -433,17 +458,18 @@ function VpnClient(): ReactElement {
                 setDeleting(undefined);
               }}
             >
-              Cancel
+              {tx('vpn-client', 'import.cancel')}
             </Button>
             <Button
               variant="destructive"
               onClick={() => {
                 const p = deleting;
                 setDeleting(undefined);
-                if (p !== undefined) void apply(deleteChanges(p, data), { note: `Deleted the profile ${p.name}.` });
+                if (p !== undefined)
+                  void apply(deleteChanges(p, data), { note: tx('vpn-client', 'page.deletedTheProfile', { name: p.name }) });
               }}
             >
-              Delete
+              {tx('vpn-client', 'page.delete')}
             </Button>
           </DialogFooter>
         </DialogContent>

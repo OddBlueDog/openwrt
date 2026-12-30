@@ -2,6 +2,8 @@
 // as blocks to listen on, what each block's channels are doing now, and
 // whether a scan of the chosen ones and length may start. Pure, so it's
 // tested (tests/radar-scan-model.test.ts).
+import { tx } from '@/i18n';
+import { listFormat } from '@/i18n/intl';
 import type { Radar } from '@/lib/api/wireless';
 import { describeChannels } from '../wifi/channels';
 import type { BlockRequest } from './api';
@@ -12,13 +14,44 @@ export const MAX_TOTAL_S = 7200;
 /** How long a channel stays off limits after radar (the kernel's non-occupancy period). */
 const NOP_S = 1800;
 
+/** The lengths offered; each label is read when used (a getter), in the language shown. */
 export const durations = [
-  { value: '60', label: '1 minute (one radar check)' },
-  { value: '120', label: '2 minutes' },
-  { value: '300', label: '5 minutes' },
-  { value: '600', label: '10 minutes (a weather radar check)' },
-  { value: '1800', label: '30 minutes' },
-  { value: 'custom', label: 'Custom…' },
+  {
+    value: '60',
+    get label(): string {
+      return tx('radar-scan', 'duration.oneCheck');
+    },
+  },
+  {
+    value: '120',
+    get label(): string {
+      return tx('radar-scan', 'duration.minutesOption', { n: 2 });
+    },
+  },
+  {
+    value: '300',
+    get label(): string {
+      return tx('radar-scan', 'duration.minutesOption', { n: 5 });
+    },
+  },
+  {
+    value: '600',
+    get label(): string {
+      return tx('radar-scan', 'duration.weatherCheck');
+    },
+  },
+  {
+    value: '1800',
+    get label(): string {
+      return tx('radar-scan', 'duration.minutesOption', { n: 30 });
+    },
+  },
+  {
+    value: 'custom',
+    get label(): string {
+      return tx('radar-scan', 'duration.custom');
+    },
+  },
 ] as const;
 
 /** Where 80 MHz blocks start on 5 GHz. */
@@ -62,9 +95,8 @@ export function blocksOf(radar: Radar | undefined): BlockOption[] {
 
 /** "90 seconds", "a minute", "5 minutes". */
 export function minutes(s: number): string {
-  if (s < 90) return `${String(s)} seconds`;
-  const m = Math.round(s / 60);
-  return m === 1 ? 'a minute' : `${String(m)} minutes`;
+  if (s < 90) return tx('radar-scan', 'duration.seconds', { n: s });
+  return tx('radar-scan', 'duration.minutes', { n: Math.round(s / 60) });
 }
 
 export function capitalize(s: string): string {
@@ -73,7 +105,7 @@ export function capitalize(s: string): string {
 
 /** "Channels 52–64 (80 MHz)". */
 export function blockLabel(b: { channels: readonly number[]; width: number }): string {
-  return `${capitalize(describeChannels(b.channels))} (${String(b.width)} MHz)`;
+  return tx('radar-scan', 'block.label', { channels: describeChannels(b.channels, true), width: String(b.width) });
 }
 
 /**
@@ -98,21 +130,20 @@ export function radarSummary(radar: Radar | undefined, options: readonly BlockOp
   const states = options.map((o) => channelState(radar, o.channels).kind);
   const count = (kind: ChannelState['kind']): number => states.filter((k) => k === kind).length;
   const parts = [
-    count('checked') > 0 ? `${String(count('checked'))} checked with no radar heard` : undefined,
-    count('off-limits') > 0 ? `${String(count('off-limits'))} off limits after radar` : undefined,
-    count('unchecked') > 0 ? `${String(count('unchecked'))} not checked yet` : undefined,
+    count('checked') > 0 ? tx('radar-scan', 'summary.checked', { n: count('checked') }) : undefined,
+    count('off-limits') > 0 ? tx('radar-scan', 'summary.offLimits', { n: count('off-limits') }) : undefined,
+    count('unchecked') > 0 ? tx('radar-scan', 'summary.unchecked', { n: count('unchecked') }) : undefined,
   ].filter((p) => p !== undefined);
-  if (parts.length === 0) return 'This radio has no radar channels in this country.';
-  const blocks = `${String(options.length)} block${options.length === 1 ? '' : 's'}`;
-  return `${blocks}: ${new Intl.ListFormat('en-GB').format(parts)}.`;
+  if (parts.length === 0) return tx('radar-scan', 'summary.none');
+  return tx('radar-scan', 'summary.line', { blocks: options.length, list: listFormat().format(parts) });
 }
 
 /** Whether a scan of `blocks`, `seconds` each, may start, and if not why; if so, what it costs. */
 export function scanPlan(blocks: number, seconds: number): { ok: boolean; text: string; total: number } {
   const valid = Number.isFinite(seconds) && seconds >= MIN_S && seconds <= MAX_S;
   const total = blocks * (valid ? seconds : 0);
-  if (blocks === 0) return { ok: false, text: 'Pick at least one block.', total };
-  if (!valid) return { ok: false, text: `Choose between ${String(MIN_S)} and ${String(MAX_S)} seconds.`, total };
-  if (total > MAX_TOTAL_S) return { ok: false, text: 'At most two hours in all: pick fewer blocks or a shorter time.', total };
-  return { ok: true, text: `The 5 GHz network will be off for about ${minutes(total)}.`, total };
+  if (blocks === 0) return { ok: false, text: tx('radar-scan', 'plan.noBlock'), total };
+  if (!valid) return { ok: false, text: tx('radar-scan', 'plan.seconds', { min: String(MIN_S), max: String(MAX_S) }), total };
+  if (total > MAX_TOTAL_S) return { ok: false, text: tx('radar-scan', 'plan.tooLong'), total };
+  return { ok: true, text: tx('radar-scan', 'plan.ok', { time: minutes(total) }), total };
 }

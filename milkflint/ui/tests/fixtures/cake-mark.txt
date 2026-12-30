@@ -1,0 +1,2 @@
++-	mark = (skb->mark & q->fwmark_mask) >> q->fwmark_shft;
+++	mark = mask ? (skb->mark & mask) >> __ffs(mask) : 0;
