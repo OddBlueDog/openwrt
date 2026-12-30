@@ -1,0 +1,35 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] wifi: cfg80211: check for P2P GO before asking for the wiphy lock
+
+The concurrent BSS exception is only for a P2P GO. An AP checking
+beaconing without relax during mt7915 recovery never walks the list of
+interfaces, but triggered the lock assertion on every radar channel.
+
+Return early for other interface types, before checking any wiphy
+features. Keep the lock assertion for the P2P GO and all the checks on
+which channels need DFS.
+
+--- a/net/wireless/chan.c
++++ b/net/wireless/chan.c
+@@ -693,17 +693,17 @@ static bool cfg80211_dfs_permissive_chan(struct wiphy *wiphy,
+ 	struct wireless_dev *wdev;
+ 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+ 
++	/* Only P2P GO can use a concurrent BSS. */
++	if (iftype != NL80211_IFTYPE_P2P_GO)
++		return false;
++
+ 	lockdep_assert_held(&rdev->wiphy.mtx);
+ 
+ 	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+ 				     NL80211_EXT_FEATURE_DFS_CONCURRENT) ||
+ 	    !(chan->flags & IEEE80211_CHAN_DFS_CONCURRENT))
+ 		return false;
+ 
+-	/* only valid for P2P GO */
+-	if (iftype != NL80211_IFTYPE_P2P_GO)
+-		return false;
+-
+ 	/*
+ 	 * Allow only if there's a concurrent BSS
+ 	 */
