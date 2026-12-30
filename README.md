@@ -217,10 +217,13 @@ The page installs the newest from `@milkflint`, or goes back to one of the
 earlier versions the feed keeps. AdGuard Home's own updater is off
 (`--no-check-update`).
 
-## Logo
+## Licence
 
-The MilkFlint logo is not covered by any licence in this repository. See
-[milkflint/TRADEMARKS.md](milkflint/TRADEMARKS.md).
+MilkFlint is a fork of OpenWrt, which is licensed under GPL-2.0-only (see
+[COPYING](COPYING)). MilkFlint's own web interface, router services and DNS
+filter are under the MIT License (see [milkflint/LICENSE](milkflint/LICENSE)).
+Other files and packages keep the licences they state. None of these cover the
+MilkFlint name or logo: see [milkflint/TRADEMARKS.md](milkflint/TRADEMARKS.md).
 
 ---
 
