@@ -282,5 +282,6 @@
   "apps.notInForce": "App blocks only work while Filtered Milk is on, with AdGuard Home off. Until then, no app is blocked.",
   "apps.notBlocked": "{adguard, select, on {Not blocked, as AdGuard Home is on in Filtered Milk’s place} other {Not blocked, as Filtered Milk isn’t running}}: {apps}.",
   "limit.status.session": "Session until {at} · {left} left",
-  "apps.notRead": "The list of apps couldn’t be read"
+  "apps.notRead": "The list of apps couldn’t be read",
+  "apps.needsFilter": "{why, select, adguard {AdGuard Home is on in Filtered Milk’s place. To block apps, turn it off and turn on Filtered Milk.} off {Turn on Filtered Milk to block apps.} other {Filtered Milk isn’t running yet. Blocking apps needs it.}}"
 }

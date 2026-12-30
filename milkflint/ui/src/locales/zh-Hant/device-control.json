@@ -282,5 +282,6 @@
   "apps.notInForce": "只有在 Filtered Milk 開啟且 AdGuard Home 關閉時，應用程式封鎖才有作用。在此之前不會封鎖任何應用程式。",
   "apps.notBlocked": "{adguard, select, on {目前開啟的是 AdGuard Home 而非 Filtered Milk，因此未封鎖} other {Filtered Milk 未執行，因此未封鎖}}：{apps}。",
   "limit.status.session": "本次計時至 {at} · 剩餘 {left}",
-  "apps.notRead": "無法讀取應用程式清單"
+  "apps.notRead": "無法讀取應用程式清單",
+  "apps.needsFilter": "{why, select, adguard {目前開啟的是 AdGuard Home 而非 Filtered Milk。要封鎖應用程式，請將其關閉並開啟 Filtered Milk。} off {開啟 Filtered Milk 後才能封鎖應用程式。} other {Filtered Milk 尚未執行，封鎖應用程式需要它。}}"
 }

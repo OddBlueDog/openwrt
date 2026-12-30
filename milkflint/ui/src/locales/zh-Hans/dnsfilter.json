@@ -427,5 +427,9 @@
   "rules.blockedApp": "已拦截：属于对其拦截的应用 {apps}。",
   "unapplied.title": "部分设置未生效",
   "unapplied.body": "{who} 的过滤和应用拦截设置已放不下。请从其他对象上移除一些。",
-  "choice.appsBlocked": "已拦截应用"
+  "choice.appsBlocked": "已拦截应用",
+  "turnOff.title": "关闭 Filtered Milk？",
+  "turnOff.apps": "以下对象的应用将不再被拦截：{names}。",
+  "turnOff.kept": "应用拦截设置会保留，重新开启后恢复生效。暂停上网和断网时段仍然有效。",
+  "turnOff.action": "关闭"
 }

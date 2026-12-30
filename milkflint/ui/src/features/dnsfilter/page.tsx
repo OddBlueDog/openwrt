@@ -7,7 +7,7 @@ import { T } from '@/i18n/react';
 // actions (pause, update now, your own rules, a list of your own) take effect
 // at once; the lists, the schedule and the rest save together from the save
 // bar. It's in alpha: its title says so, with a drop of milk beside it.
-import { useSuspenseQuery } from '@tanstack/react-query';
+import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import {
   FilterIcon,
@@ -37,9 +37,12 @@ import { Switch } from '@/components/ui/switch';
 import { type ApplyState, useApply } from '@/hooks/use-apply';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { useLive } from '@/lib/query/use-live';
+import { listText } from '@/lib/format';
 import { pageLink } from '@/lib/router';
 import { errorMessage } from '@/lib/utils';
 import { type DnsFilterData, type DnsFilterStatus, enableFilter, pause, updateNow } from './api';
+import { deviceControlQueries } from '../device-control/queries';
+import { ConfirmDialog } from '../firewall/parts';
 import { ChoicesCard } from './choices-card';
 import { Insights } from './insights';
 import { Lists } from './lists';
@@ -58,7 +61,7 @@ import {
 import { dnsFilterQueries, useAfterRound, useFilterWrite, useHousehold } from './queries';
 import { UnappliedNote } from './unapplied-note';
 import { Rules } from './rules';
-import { alsoOnFor, everyone } from './who';
+import { alsoOnFor, appsBlockedFor, everyone } from './who';
 
 /** What the Alpha tag beside the title means: said in every theme, not behind a "?". */
 const alphaText = (): string => tx('dnsfilter', 'page.alphaFilteredMilkIsExperimentalNewAnd');
@@ -111,6 +114,10 @@ const tones = { good: 'success', busy: 'info', warn: 'warning', bad: 'destructiv
 export function StatusCard({ status }: { status: DnsFilterStatus | undefined }): ReactElement {
   const write = useFilterWrite();
   const [failed, setFailed] = useState<string>();
+  const [asking, setAsking] = useState(false);
+  const { household, milkflint } = useHousehold();
+  const blockedNow = useQuery(deviceControlQueries.status()).data?.blockNow ?? {};
+  const kept = appsBlockedFor(milkflint, Object.keys(blockedNow), household.devices);
   // what a round of updates changed is read again once it ends
   useAfterRound(status?.updating, status?.front?.index);
   const run = (what: () => Promise<void>): void => {
@@ -152,11 +159,29 @@ export function StatusCard({ status }: { status: DnsFilterStatus | undefined }):
             checked={status.enabled}
             disabled={write.isPending || !status.installed}
             onCheckedChange={(on) => {
-              run(() => enableFilter(on));
+              // off, no app is blocked: said before it happens
+              if (!on && kept.length > 0) setAsking(true);
+              else run(() => enableFilter(on));
             }}
           />
         }
       />
+      {asking && (
+        <ConfirmDialog
+          title={tx('dnsfilter', 'turnOff.title')}
+          action={tx('dnsfilter', 'turnOff.action')}
+          onConfirm={() => {
+            setAsking(false);
+            run(() => enableFilter(false));
+          }}
+          onClose={() => {
+            setAsking(false);
+          }}
+        >
+          <p>{tx('dnsfilter', 'turnOff.apps', { names: listText(kept) })}</p>
+          <p>{tx('dnsfilter', 'turnOff.kept')}</p>
+        </ConfirmDialog>
+      )}
       <CardContent className="flex flex-col gap-3">
         {updating !== null && (
           <p className="flex items-center gap-2 text-sm" role="status">

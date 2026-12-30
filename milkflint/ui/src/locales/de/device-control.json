@@ -282,5 +282,6 @@
   "apps.notInForce": "App-Sperren wirken nur, wenn Filtered Milk ein- und AdGuard Home ausgeschaltet ist. Bis dahin ist keine App gesperrt.",
   "apps.notBlocked": "{adguard, select, on {Nicht gesperrt, weil AdGuard Home anstelle von Filtered Milk eingeschaltet ist} other {Nicht gesperrt, weil Filtered Milk nicht läuft}}: {apps}.",
   "limit.status.session": "Sitzung bis {at} · noch {left}",
-  "apps.notRead": "Die App-Liste konnte nicht gelesen werden"
+  "apps.notRead": "Die App-Liste konnte nicht gelesen werden",
+  "apps.needsFilter": "{why, select, adguard {AdGuard Home ist anstelle von Filtered Milk eingeschaltet. Um Apps zu sperren, schalten Sie es aus und Filtered Milk ein.} off {Schalten Sie Filtered Milk ein, um Apps zu sperren.} other {Filtered Milk läuft noch nicht. Zum Sperren von Apps wird es benötigt.}}"
 }

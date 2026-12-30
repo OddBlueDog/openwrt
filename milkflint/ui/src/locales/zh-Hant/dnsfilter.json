@@ -427,5 +427,9 @@
   "rules.blockedApp": "已封鎖：屬於對其封鎖的應用程式 {apps}。",
   "unapplied.title": "部分設定未套用",
   "unapplied.body": "{who} 的篩選和應用程式封鎖設定已放不下。請從其他對象移除一些。",
-  "choice.appsBlocked": "已封鎖應用程式"
+  "choice.appsBlocked": "已封鎖應用程式",
+  "turnOff.title": "關閉 Filtered Milk？",
+  "turnOff.apps": "以下對象的應用程式將不再被封鎖：{names}。",
+  "turnOff.kept": "應用程式封鎖設定會保留，重新開啟後恢復生效。暫停上網和斷網時段仍然有效。",
+  "turnOff.action": "關閉"
 }

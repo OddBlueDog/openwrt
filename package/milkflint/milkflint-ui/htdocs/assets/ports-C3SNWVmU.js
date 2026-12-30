@@ -1,1 +1,0 @@
-import{F as e,G as t,K as n,w as r}from"./core-BCHXYC9e.js";async function i(i){return(await r(`milkflint.vpn`,`${i}_ports`,{},n({ports:e(t())}))).ports}export{i as t};

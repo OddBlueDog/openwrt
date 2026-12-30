@@ -427,5 +427,9 @@
   "rules.blockedApp": "Bloqueado: faz parte de {apps}, que está bloqueado para eles.",
   "unapplied.title": "Algumas configurações não estão em vigor",
   "unapplied.body": "Não há espaço para a filtragem e o bloqueio de apps de {who}. Remova alguns de outros para liberar espaço.",
-  "choice.appsBlocked": "apps bloqueados"
+  "choice.appsBlocked": "apps bloqueados",
+  "turnOff.title": "Desativar o Filtered Milk?",
+  "turnOff.apps": "Os apps deixarão de ser bloqueados para: {names}.",
+  "turnOff.kept": "Os bloqueios de apps ficam salvos e voltam a funcionar quando ele for reativado. As pausas e os horários sem internet continuam valendo.",
+  "turnOff.action": "Desativar"
 }

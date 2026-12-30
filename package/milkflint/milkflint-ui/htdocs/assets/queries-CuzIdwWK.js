@@ -1,1 +1,0 @@
-import{n as e,t}from"./options-uqgdm2YJ.js";import{i as n,n as r,o as i,r as a}from"./api-BfBpf2K6.js";var o={config:()=>e([`firewall`,`config`],i),counters:()=>t([`firewall`,`counters`],r,1e4),upnpMappings:()=>t([`firewall`,`upnp-mappings`],a,15e3),warnings:()=>t([`firewall`,`warnings`],n,6e4)};export{o as t};

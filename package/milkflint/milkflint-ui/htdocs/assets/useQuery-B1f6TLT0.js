@@ -1,1 +1,0 @@
-import{a as e,s as t}from"./options-uqgdm2YJ.js";function n(n,r){return e(n,t,r)}export{n as t};

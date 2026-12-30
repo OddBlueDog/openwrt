@@ -213,17 +213,22 @@ export function takesInternet(milkflint: readonly Section[]): boolean {
 /** The router gives this many people and networks filtering, or apps, of their own. */
 export const CHOICES_MAX = 31;
 
+/** Who has apps blocked, always, at times or once a limit is spent: people and networks, by their targets. */
+export function appTargets(milkflint: readonly Section[]): Set<string> {
+  return new Set(
+    milkflint.flatMap((s) =>
+      s['.type'] === APPS || (s['.type'] === BUDGET && str(s, 'then') === 'apps') ? (str(s, 'target') ?? []) : [],
+    ),
+  );
+}
+
 /**
  * The people (with a device) and networks that need filtering or apps of
  * their own: a choice on the Filtered Milk page's terms, or apps blocked,
  * always, at times or once a limit is spent.
  */
 export function ownChoices(milkflint: readonly Section[]): Set<string> {
-  const apps = new Set(
-    milkflint.flatMap((s) =>
-      s['.type'] === APPS || (s['.type'] === BUDGET && str(s, 'then') === 'apps') ? [str(s, 'target') ?? ''] : [],
-    ),
-  );
+  const apps = appTargets(milkflint);
   const people = milkflint.filter(
     (s) => s['.type'] === 'person' && list(s, 'device').length > 0 && (chosen(parseChoice(s)) || apps.has(s['.name'])),
   );

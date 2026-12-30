@@ -13,14 +13,13 @@ import { PageHeader } from '@/components/layout/page-header';
 import { FormSkeleton, LoadError } from '@/components/page-states';
 import { PowerSwitch } from '@/components/power-switch';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { ButtonOrWhy } from '@/components/button-or-why';
 import { Button } from '@/components/ui/button';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useApply } from '@/hooks/use-apply';
 import type { Change } from '@/lib/api/uci';
 import { formErrors } from '@/lib/form/errors';
 import { keepEdits, useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
 import { cpuText } from '@/lib/network-text';
-import { cn } from '@/lib/utils';
 import { useWed } from '../tuning/use-wed';
 import { WedNotice } from '../tuning/wed-notice';
 import { advancedData } from './advanced';
@@ -122,26 +121,11 @@ function savedProblem({ loadIssue, priorities, installed }: SqmData, enabled: bo
 
 // The header's way into the advanced sheet; why it can't open, when it can't
 function AdvancedButton({ why, onClick }: { why: string | undefined; onClick: () => void }): ReactElement {
-  // aria-disabled rather than disabled: a disabled button gets no pointer events, so no tooltip
-  const button = (
-    <Button
-      variant="outline"
-      aria-disabled={why !== undefined}
-      className={cn(why !== undefined && 'cursor-not-allowed opacity-50')}
-      onClick={() => {
-        if (why === undefined) onClick();
-      }}
-    >
+  return (
+    <ButtonOrWhy variant="outline" why={why} onClick={onClick}>
       <SlidersHorizontalIcon />
       {tx('sqm', 'page.advanced')}
-    </Button>
-  );
-  if (why === undefined) return button;
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>{button}</TooltipTrigger>
-      <TooltipContent>{why}</TooltipContent>
-    </Tooltip>
+    </ButtonOrWhy>
   );
 }
 

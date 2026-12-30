@@ -1,1 +1,0 @@
-import{n as e,t}from"./options-uqgdm2YJ.js";import{n,r,t as i}from"./api-CITj6qqh.js";var a=2e3,o=3e4,s={settings:()=>e([`sqm`,`settings`],r),autorate:(e=!1)=>t([`sqm`,`autorate`],i,t=>e||(t?.length??0)>0?a:o),rtt:e=>t([`sqm`,`rtt`,e],n,e)};export{s as n,a as t};

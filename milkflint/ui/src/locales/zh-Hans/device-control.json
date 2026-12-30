@@ -282,5 +282,6 @@
   "apps.notInForce": "只有在 Filtered Milk 开启且 AdGuard Home 关闭时，应用拦截才起作用。在此之前不会拦截任何应用。",
   "apps.notBlocked": "{adguard, select, on {当前开启的是 AdGuard Home 而非 Filtered Milk，因此未拦截} other {Filtered Milk 未运行，因此未拦截}}：{apps}。",
   "limit.status.session": "本次计时至 {at} · 剩余 {left}",
-  "apps.notRead": "无法读取应用列表"
+  "apps.notRead": "无法读取应用列表",
+  "apps.needsFilter": "{why, select, adguard {当前开启的是 AdGuard Home 而非 Filtered Milk。要拦截应用，请将其关闭并开启 Filtered Milk。} off {开启 Filtered Milk 后才能拦截应用。} other {Filtered Milk 尚未运行，拦截应用需要它。}}"
 }

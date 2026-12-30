@@ -282,5 +282,6 @@
   "apps.notInForce": "Блокировки приложений работают, только когда Filtered Milk включён, а AdGuard Home выключен. До тех пор ни одно приложение не блокируется.",
   "apps.notBlocked": "{adguard, select, on {Не блокируются, так как вместо Filtered Milk включён AdGuard Home} other {Не блокируются, так как Filtered Milk не запущен}}: {apps}.",
   "limit.status.session": "Сеанс до {at} · осталось {left}",
-  "apps.notRead": "Не удалось прочитать список приложений"
+  "apps.notRead": "Не удалось прочитать список приложений",
+  "apps.needsFilter": "{why, select, adguard {Вместо Filtered Milk включён AdGuard Home. Чтобы блокировать приложения, выключите его и включите Filtered Milk.} off {Чтобы блокировать приложения, включите Filtered Milk.} other {Filtered Milk ещё не запущен. Он нужен для блокировки приложений.}}"
 }

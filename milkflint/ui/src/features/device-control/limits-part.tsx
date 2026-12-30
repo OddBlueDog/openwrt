@@ -4,6 +4,7 @@
 import { Link } from '@tanstack/react-router';
 import { BanIcon, CheckIcon } from 'lucide-react';
 import { type ReactElement, useId, useState } from 'react';
+import { ButtonOrWhy } from '@/components/button-or-why';
 import { Button } from '@/components/ui/button';
 import { tx } from '@/i18n/core';
 import { listText } from '@/lib/format';
@@ -24,6 +25,7 @@ export function LimitsPart({
   windows,
   clock,
   filtering,
+  filterOn,
   busy,
   open,
   onOpen,
@@ -37,6 +39,8 @@ export function LimitsPart({
   clock: Clock;
   /** Filtered Milk, which blocks the apps, is answering lookups */
   filtering: boolean;
+  /** Filtered Milk is turned on, running or not */
+  filterOn: boolean;
   busy: boolean;
   open: AppChoices | undefined;
   onOpen: (c: AppChoices | undefined) => void;
@@ -81,8 +85,15 @@ export function LimitsPart({
       </div>
     );
   };
+  // nothing blocks an app while Filtered Milk isn't running
+  const why = filtering
+    ? undefined
+    : tx('device-control', 'apps.needsFilter', {
+        why: adguardOf(status) === 'on' ? 'adguard' : filterOn ? 'stopped' : 'off',
+      });
   const opener = (kind: AppChoices, icon: ReactElement, label: string): ReactElement => (
-    <Button
+    <ButtonOrWhy
+      why={why}
       variant="outline"
       size="sm"
       className="h-9"
@@ -97,7 +108,7 @@ export function LimitsPart({
       }}
     >
       {icon} {label}
-    </Button>
+    </ButtonOrWhy>
   );
   const choice = (label: string, onClick: () => void, disabled = false): ReactElement => (
     <Button key={label} variant="outline" className="h-10" disabled={busy || disabled} onClick={onClick}>
@@ -132,11 +143,10 @@ export function LimitsPart({
         )}
       {allow !== undefined && overridden('allow', tx('device-control', 'apps.allowOverride', { at: atText(allow.until, clock) }))}
       {limit !== undefined && <LimitLine target={target} name={name} limit={limit} clock={clock} busy={busy} onRun={onRun} />}
-      {/* neither does anything while the filter that blocks apps isn't running */}
-      {filtering && open === undefined && (
+      {(open === undefined || !filtering) && (
         <div className="flex flex-wrap gap-2">
           {opener('block', <BanIcon />, tx('device-control', 'apps.blockNow'))}
-          {blocked.length > 0 && opener('allow', <CheckIcon />, tx('device-control', 'apps.allowNow'))}
+          {filtering && blocked.length > 0 && opener('allow', <CheckIcon />, tx('device-control', 'apps.allowNow'))}
         </div>
       )}
       {filtering && open !== undefined && (

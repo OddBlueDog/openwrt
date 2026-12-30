@@ -2856,6 +2856,7 @@ export interface Messages {
     "apps.notBlocked": { adguard: 'select'; apps: 'text' };
     "limit.status.session": { at: 'text'; left: 'text' };
     "apps.notRead": Record<never, never>;
+    "apps.needsFilter": { why: 'select' };
   };
   diagnostics: {
     "commandOutput.commandOutput": Record<never, never>;
@@ -3763,6 +3764,10 @@ export interface Messages {
     "unapplied.title": Record<never, never>;
     "unapplied.body": { who: 'text' };
     "choice.appsBlocked": Record<never, never>;
+    "turnOff.title": Record<never, never>;
+    "turnOff.apps": { names: 'text' };
+    "turnOff.kept": Record<never, never>;
+    "turnOff.action": Record<never, never>;
   };
   firewall: {
     "zone.title.wan": Record<never, never>;

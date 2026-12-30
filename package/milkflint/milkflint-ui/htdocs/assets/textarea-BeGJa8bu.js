@@ -1,0 +1,1 @@
+import{i as e,t}from"./utils-c4w55hCN.js";import{n}from"./input-X8z4IJyn.js";var r=e();function i({className:e,...i}){return(0,r.jsx)(`textarea`,{"data-slot":`textarea`,className:t(n,`h-auto py-2`,e),...i})}export{i as t};

@@ -282,5 +282,6 @@
   "apps.notInForce": "Los bloqueos de aplicaciones solo funcionan con Filtered Milk activado y AdGuard Home desactivado. Hasta entonces no se bloquea ninguna aplicación.",
   "apps.notBlocked": "{adguard, select, on {Sin bloquear, porque AdGuard Home está activado en lugar de Filtered Milk} other {Sin bloquear, porque Filtered Milk no está en marcha}}: {apps}.",
   "limit.status.session": "Sesión hasta {at} · restante: {left}",
-  "apps.notRead": "No se ha podido leer la lista de aplicaciones"
+  "apps.notRead": "No se ha podido leer la lista de aplicaciones",
+  "apps.needsFilter": "{why, select, adguard {AdGuard Home está activado en lugar de Filtered Milk. Para bloquear aplicaciones, desactívelo y active Filtered Milk.} off {Active Filtered Milk para bloquear aplicaciones.} other {Filtered Milk aún no está en marcha. Hace falta para bloquear aplicaciones.}}"
 }

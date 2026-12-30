@@ -5,7 +5,7 @@ import { tx } from '@/i18n/core';
 import { reconcile, type Wanted } from '@/lib/api/owned';
 import type { Change, Section } from '@/lib/api/uci';
 import { newPersonId, parsePeople, personChanges, whoName } from '../device-control/model';
-import { type AppBlock, blockSections, ownedBlocks } from '../device-control/limits-model';
+import { type AppBlock, appTargets, blockSections, ownedBlocks } from '../device-control/limits-model';
 import type { FirewallConfig } from '../firewall/model';
 import { extraLabels, networkLabel } from '../networks';
 import { type Choice, choiceOf, choiceValues, chosen, NO_CHOICE, networkSection, parseNetworkChoices } from './choice';
@@ -47,6 +47,18 @@ export function everyone(milkflint: readonly Section[], devices: Household['devi
     macs: [],
   }));
   return [...people, ...networks];
+}
+
+/**
+ * The names of those whose apps stop being blocked with the filter off: they
+ * have app blocks saved, or some set for a while from their card (`now`).
+ */
+export function appsBlockedFor(milkflint: readonly Section[], now: readonly string[], devices: Household['devices']): string[] {
+  const names = new Map(everyone(milkflint, devices).map((w) => [w.id, w.name]));
+  // a network with app blocks alone has no section of its own
+  const network = (target: string): string | undefined =>
+    target.startsWith('net_') ? networkName(target.slice('net_'.length), milkflint) : undefined;
+  return [...new Set([...appTargets(milkflint), ...now])].flatMap((target) => names.get(target) ?? network(target) ?? []);
 }
 
 /** The devices in no group, which a check can be made as too. */

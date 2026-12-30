@@ -427,5 +427,9 @@
   "rules.blockedApp": "Blocked: part of {apps}, which is blocked for them.",
   "unapplied.title": "Some settings aren’t applied",
   "unapplied.body": "There’s no room for the filtering and app blocks of {who}. Take some away from others.",
-  "choice.appsBlocked": "apps blocked"
+  "choice.appsBlocked": "apps blocked",
+  "turnOff.title": "Turn off Filtered Milk?",
+  "turnOff.apps": "Apps will stop being blocked for: {names}.",
+  "turnOff.kept": "The app blocks are kept, and work again once it’s back on. Pauses and times without internet still apply.",
+  "turnOff.action": "Turn off"
 }

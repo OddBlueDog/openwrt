@@ -427,5 +427,9 @@
   "rules.blockedApp": "Bloqué : ce nom fait partie d’une application bloquée ({apps}).",
   "unapplied.title": "Certains réglages ne sont pas appliqués",
   "unapplied.body": "Il n’y a pas de place pour le filtrage et les blocages d’applications de {who}. Retirez-en à d’autres.",
-  "choice.appsBlocked": "applications bloquées"
+  "choice.appsBlocked": "applications bloquées",
+  "turnOff.title": "Désactiver Filtered Milk ?",
+  "turnOff.apps": "Les applications ne seront plus bloquées pour : {names}.",
+  "turnOff.kept": "Les blocages d’applications sont conservés et s’appliqueront de nouveau quand il sera réactivé. Les pauses et les horaires sans Internet restent en vigueur.",
+  "turnOff.action": "Désactiver"
 }

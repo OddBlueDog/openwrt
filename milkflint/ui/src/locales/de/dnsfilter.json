@@ -427,5 +427,9 @@
   "rules.blockedApp": "Gesperrt: gehört zu einer gesperrten App ({apps}).",
   "unapplied.title": "Einige Einstellungen werden nicht angewendet",
   "unapplied.body": "Für die Filterung und App-Sperren von {who} ist kein Platz. Entfernen Sie welche bei anderen.",
-  "choice.appsBlocked": "Apps gesperrt"
+  "choice.appsBlocked": "Apps gesperrt",
+  "turnOff.title": "Filtered Milk ausschalten?",
+  "turnOff.apps": "Apps werden dann nicht mehr gesperrt für: {names}.",
+  "turnOff.kept": "Die App-Sperren bleiben gespeichert und wirken wieder, sobald es eingeschaltet ist. Pausen und Zeiten ohne Internet gelten weiterhin.",
+  "turnOff.action": "Ausschalten"
 }

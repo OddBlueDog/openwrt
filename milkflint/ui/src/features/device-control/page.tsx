@@ -577,6 +577,7 @@ function Body({
                       windows={e.own?.windows ?? []}
                       clock={clock}
                       filtering={filtering}
+                      filterOn={filtered}
                       busy={busy}
                       open={opened === 'block' || opened === 'allow' ? opened : undefined}
                       onOpen={(which) => {

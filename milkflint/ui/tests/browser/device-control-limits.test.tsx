@@ -33,7 +33,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
         return schema.parse(answers.get(method) ?? { ok: true });
       }
       const { answer } = await import('./router');
-      const asked = `${object} ${method}`;
+      const asked = object === 'uci' ? `uci ${method} ${String(params['config'])}` : `${object} ${method}`;
       const raw = answers.has(asked) ? answers.get(asked) : answer('busy', object, method, params);
       if (raw === undefined) throw new real.UbusError(object, method, real.UbusStatus.methodNotFound);
       return schema.parse(raw);
@@ -85,16 +85,64 @@ test('apps are blocked for a while from the card: pick them, then how long', asy
   await expect.element(opener).toHaveFocus();
 });
 
-test('with Filtered Milk not running the card says no app is blocked, and offers no blocking', async () => {
-  answers.set('milkflint.dnsfilter status', {
-    ...(answer('busy', 'milkflint.dnsfilter', 'status', {}) as object),
-    state: null,
-    front: null,
-  });
+/** The router's own answer with some of it changed. */
+const changed = (object: string, method: string, change: object): object => ({
+  ...(answer('busy', object, method, {}) as object),
+  ...change,
+});
+const tip = (): string => document.querySelector('[role="tooltip"]')?.textContent ?? '';
+
+test('with Filtered Milk not running the card says no app is blocked, and its button why it can’t', async () => {
+  answers.set('milkflint.dnsfilter status', changed('milkflint.dnsfilter', 'status', { state: null, front: null }));
   const screen = await drawPage();
   await expect.element(screen.getByText(/^Not blocked, as Filtered Milk isn’t running: YouTube\./)).toBeVisible();
-  await expect.element(screen.getByRole('button', { name: 'Block apps now for Sam' })).not.toBeInTheDocument();
   await expect.element(screen.getByRole('button', { name: 'Allow apps for Sam' })).not.toBeInTheDocument();
+  const button = screen.getByRole('button', { name: 'Block apps now for Sam' });
+  await expect.element(button).toHaveAttribute('aria-disabled', 'true');
+  expect(tip()).toBe('');
+  await button.hover();
+  await expect.poll(tip).toBe('Filtered Milk isn’t running yet. Blocking apps needs it.');
+});
+
+test('Block apps now with Filtered Milk off: hovering, focusing or tapping it says to turn it on, and nothing opens', async () => {
+  const off = (screen: Awaited<ReturnType<typeof drawPage>>) => screen.getByRole('button', { name: 'Block apps now for Sam' });
+  const milkflint = answer('busy', 'uci', 'get', { config: 'milkflint' }) as { values: Record<string, Record<string, unknown>> };
+  const values = Object.entries(milkflint.values).map(([name, s]) => [
+    name,
+    s['.type'] === 'dnsfilter' ? { ...s, enabled: '0' } : s,
+  ]);
+  answers.set('uci get milkflint', { values: Object.fromEntries(values) as object });
+  answers.set(
+    'milkflint.dnsfilter status',
+    changed('milkflint.dnsfilter', 'status', { enabled: false, state: null, front: null }),
+  );
+  const screen = await drawPage();
+  await expect.element(off(screen)).toHaveAttribute('aria-disabled', 'true');
+  await off(screen).hover();
+  await expect.poll(tip).toBe('Turn on Filtered Milk to block apps.');
+  // a press, as on a phone, leaves it said (forced: Playwright waits for a button it can use)
+  await off(screen).click({ force: true });
+  await expect.poll(tip).toBe('Turn on Filtered Milk to block apps.');
+  await expect.element(screen.getByRole('group', { name: 'Block apps for Sam' })).not.toBeInTheDocument();
+  await userEvent.keyboard('{Escape}');
+  await expect.poll(tip).toBe('');
+  expect(acted).not.toHaveBeenCalled();
+});
+
+test('Block apps now with AdGuard Home on in its place says which to turn off and on', async () => {
+  answers.set(
+    'milkflint.dnsfilter status',
+    changed('milkflint.dnsfilter', 'status', { enabled: false, state: null, front: null }),
+  );
+  answers.set(
+    'milkflint.devicecontrol status',
+    changed('milkflint.devicecontrol', 'status', { adguard: { installed: true, enabled: true, state: 'running' } }),
+  );
+  const screen = await drawPage();
+  await screen.getByRole('button', { name: 'Block apps now for Sam' }).hover();
+  await expect
+    .poll(tip)
+    .toBe('AdGuard Home is on in Filtered Milk’s place. To block apps, turn it off and turn on Filtered Milk.');
 });
 
 test('an app list that can’t be read says so, and is asked for again', async () => {
