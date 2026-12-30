@@ -89,7 +89,7 @@ test('the CPU card with RSS: hardware LAN hashing is off, and the switches older
     expect(screen.getByText(gone, { exact: true }).query(), gone).toBeNull();
 });
 
-test('Priority: Ethernet by default, with what it does; Wi-Fi is one choice away', async () => {
+test('Priority: Wi-Fi by default, with what it does; Ethernet is one choice away', async () => {
   const set = vi.fn();
   const screen = await renderWithProviders(
     <TooltipProvider>
@@ -100,8 +100,14 @@ test('Priority: Ethernet by default, with what it does; Wi-Fi is one choice away
   await expect.element(priority).toHaveTextContent('Wi-Fi (default)');
   await expect.element(screen.getByText(/^The Wi-Fi driver may use every CPU/)).toBeVisible();
   // Radix's Select opens by keyboard
-  (priority.element() as HTMLElement).focus();
+  const button = priority.element() as HTMLElement;
+  button.focus();
+  await expect.element(priority).toHaveFocus();
   await userEvent.keyboard('{Enter}');
+  // (once open, it hides the rest of the page, this button too, from roles)
+  await vi.waitFor(() => {
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+  });
   await page.getByRole('option', { name: 'Ethernet' }).click();
   expect(set).toHaveBeenCalledWith('priority', 'ethernet');
 });
