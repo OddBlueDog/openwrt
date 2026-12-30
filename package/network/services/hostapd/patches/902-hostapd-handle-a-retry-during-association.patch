@@ -1,0 +1,73 @@
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -3159,8 +3159,10 @@
+ static void assoc_resp_pending_set(struct sta_info *sta, u16 status,
+ 				   u16 reply_res)
+ {
+-	if (status == WLAN_STATUS_SUCCESS && reply_res == WLAN_STATUS_SUCCESS)
++	if (status == WLAN_STATUS_SUCCESS && reply_res == WLAN_STATUS_SUCCESS) {
++		sta->assoc_resp_acked = 0;
+ 		os_get_reltime(&sta->assoc_resp_pending_since);
++	}
+ }
+ 
+ 
+@@ -3171,11 +3173,22 @@
+ }
+ 
+ 
+-static bool assoc_resp_pending(struct sta_info *sta)
++static bool assoc_resp_pending(struct sta_info *sta, int reassoc)
+ {
+ 	struct os_reltime now;
+ 
+ 	if (!os_reltime_initialized(&sta->assoc_resp_pending_since))
++		return false;
++
++	/* A request retried while the AP was busy can arrive just after
++	 * TX status. The STA has the successful response already. Starting
++	 * over here can disconnect it as soon as it finishes joining.
++	 * Once acknowledged, only cover plain Association retries until
++	 * authorization. Disassociation, a new Authentication transaction
++	 * and the original one-second timeout all end the wait too. */
++	if (sta->assoc_resp_acked &&
++	    (reassoc || !(sta->flags & WLAN_STA_ASSOC) ||
++	     (sta->flags & WLAN_STA_AUTHORIZED)))
+ 		return false;
+ 
+ 	os_get_reltime(&now);
+@@ -5975,10 +5988,10 @@
+ 			       seq_ctrl);
+ 		return;
+ 	}
+-	if (assoc_resp_pending(sta)) {
++	if (assoc_resp_pending(sta, reassoc)) {
+ 		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE80211,
+ 			       HOSTAPD_LEVEL_DEBUG,
+-			       "Drop association frame seq_ctrl=0x%x while the previous response waits for TX status",
++			       "Drop association frame seq_ctrl=0x%x while the previous association is completing",
+ 			       seq_ctrl);
+ 		return;
+ 	}
+@@ -7088,7 +7101,10 @@
+ 		return;
+ 	}
+ 
+-	assoc_resp_pending_clear(sta);
++	if (ok && !reassoc && !(sta->flags & WLAN_STA_ASSOC))
++		sta->assoc_resp_acked = 1;
++	else
++		assoc_resp_pending_clear(sta);
+ 
+ #ifdef CONFIG_IEEE80211BE
+ 	if (ap_sta_is_mld(hapd, sta) &&
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -241,6 +241,7 @@
+ 	/* Last Authentication/(Re)Association Request/Action frame subtype */
+ 	u8 last_subtype;
+ 	struct os_reltime assoc_resp_pending_since;
++	unsigned int assoc_resp_acked:1;
+ 
+ #ifdef CONFIG_MBO
+ 	u8 cell_capa; /* 0 = unknown (not an MBO STA); otherwise,
