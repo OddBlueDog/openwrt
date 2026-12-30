@@ -49,6 +49,12 @@ proto_wireguard_setup() {
 	config_load network
 	config_get private_key "${config}" "private_key"
 	config_get listen_port "${config}" "listen_port"
+	# An omitted ListenPort in syncconf requests a new random port.
+	# Keep the running socket on renewal so a peer edit cannot move
+	# its UDP flow to a different uplink.
+	if [ "${2:-}" = renew ] && [ "${listen_port:-0}" = 0 ]; then
+		listen_port="$("${WG}" show "${config}" listen-port 2>/dev/null)" || listen_port=
+	fi
 	config_get addresses "${config}" "addresses"
 	config_get mtu "${config}" "mtu"
 	config_get fwmark "${config}" "fwmark"
@@ -156,7 +162,7 @@ proto_wireguard_setup() {
 
 proto_wireguard_renew() {
 	local interface="$1"
-	proto_wireguard_setup "$interface"
+	proto_wireguard_setup "$interface" renew
 }
 
 proto_wireguard_teardown() {
