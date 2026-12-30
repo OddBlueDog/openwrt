@@ -1,0 +1,67 @@
+--- a/uci.c
++++ b/uci.c
+@@ -30,6 +30,7 @@
+ static struct uci_context *cursor;
+ static struct uloop_timeout apply_timer;
+ static struct ubus_context *apply_ctx;
++static bool apply_discard;
+ 
+ char apply_sid[RPC_SID_LEN + 1];
+ 
+@@ -159,6 +160,7 @@
+ 
+ enum {
+ 	RPC_T_ROLLBACK,
++	RPC_T_DISCARD,
+ 	RPC_T_TIMEOUT,
+ 	RPC_T_SESSION,
+ 	__RPC_T_MAX,
+@@ -166,6 +168,7 @@
+ 
+ static const struct blobmsg_policy rpc_uci_apply_policy[__RPC_T_MAX] = {
+ 	[RPC_T_ROLLBACK] = { .name = "rollback", .type = BLOBMSG_TYPE_BOOL },
++	[RPC_T_DISCARD]  = { .name = "discard", .type = BLOBMSG_TYPE_BOOL },
+ 	[RPC_T_TIMEOUT]  = { .name = "timeout", .type = BLOBMSG_TYPE_INT32 },
+ 	[RPC_T_SESSION]  = { .name = "ubus_rpc_session",
+ 	                                        .type = BLOBMSG_TYPE_STRING },
+@@ -1550,7 +1553,7 @@
+ 		rpc_uci_copy_file(RPC_SNAPSHOT_FILES, RPC_UCI_DIR, config);
+ 		rpc_uci_apply_config(ctx, config);
+ 
+-		if (deny)
++		if (deny || apply_discard)
+ 			continue;
+ 
+ 		rpc_uci_copy_file(RPC_SNAPSHOT_DELTA, tmp, config);
+@@ -1599,7 +1602,8 @@
+ 	if (tb[RPC_T_ROLLBACK])
+ 		rollback = blobmsg_get_bool(tb[RPC_T_ROLLBACK]);
+ 
+-	if (apply_sid[0] && rollback)
++	/* Both kinds of apply purge the pending rollback files below. */
++	if (apply_sid[0])
+ 		return UBUS_STATUS_PERMISSION_DENIED;
+ 
+ 	if (!tb[RPC_T_SESSION])
+@@ -1636,6 +1640,11 @@
+ 			return ret;
+ 		}
+ 
++		/* A client without an editor for staged changes can ask that
++		 * rollback, including on timeout, only restore the files. */
++		apply_discard = rollback && tb[RPC_T_DISCARD] &&
++		                blobmsg_get_bool(tb[RPC_T_DISCARD]);
++
+ 		/* copy SID early because rpc_uci_apply_config() will clobber buf */
+ 		if (rollback)
+ 			strncpy(apply_sid, sid, RPC_SID_LEN);
+@@ -1651,7 +1660,8 @@
+ 				continue;
+ 
+ 			rpc_uci_copy_file(RPC_UCI_DIR, RPC_SNAPSHOT_FILES, config);
+-			rpc_uci_copy_file(tmp, RPC_SNAPSHOT_DELTA, config);
++			if (!apply_discard)
++				rpc_uci_copy_file(tmp, RPC_SNAPSHOT_DELTA, config);
+ 			rpc_uci_apply_config(ctx, config);
+ 		}
+ 
