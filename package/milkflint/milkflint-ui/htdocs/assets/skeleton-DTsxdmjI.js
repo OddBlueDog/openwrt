@@ -1,1 +1,0 @@
-import{i as e,t}from"./utils-CTJ46czE.js";var n=e();function r({className:e,...r}){return(0,n.jsx)(`div`,{"data-slot":`skeleton`,className:t(`rounded-lg bg-muted motion-safe:animate-pulse`,e),...r})}export{r as t};

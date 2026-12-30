@@ -52,5 +52,9 @@
   "page.coreReading": "leyendo",
   "memory.total": "{total} en total",
   "cpu.status": "{count, plural, one {# núcleo} other {# núcleos}}, en los últimos 3 s",
-  "page.addressSettings": "Configura las direcciones en «{internet}» y «{lan}»."
+  "page.addressSettings": "Configura las direcciones en «{internet}» y «{lan}».",
+  "licenses.title": "Licencias",
+  "licenses.body": "El código propio de MilkFlint es de código abierto, bajo la licencia MIT. Usa bibliotecas de código abierto de otros autores, que conservan sus propias licencias.",
+  "licenses.own": "Licencia de MilkFlint (MIT)",
+  "licenses.thirdParty": "Avisos de terceros"
 }

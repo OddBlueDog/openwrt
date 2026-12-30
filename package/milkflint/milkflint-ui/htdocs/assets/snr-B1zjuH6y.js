@@ -1,0 +1,1 @@
+import{h as e}from"./core-BCHXYC9e.js";function t(e,t){if(e!=null&&t!=null&&!(!Number.isFinite(e)||!Number.isFinite(t)||t>=0||e<=t))return Math.round(e-t)}function n(){return e(`api`,`snr.hint`)}export{t as n,n as t};

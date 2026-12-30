@@ -1,0 +1,1 @@
+import{r as e,t}from"./react-yIOJJ3r4.js";import{t as n}from"./useQuery-B1f6TLT0.js";var r=e(t(),1);function i(e){let t=n(e),{refetch:i}=t,a=(0,r.useCallback)(()=>{i()},[i]);return{data:t.data,error:t.error??void 0,loading:t.data===void 0&&t.error===null,refresh:a}}export{i as t};

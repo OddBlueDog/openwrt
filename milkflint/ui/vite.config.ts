@@ -1,7 +1,9 @@
+import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath, URL } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
+import { LICENSES } from './scripts/licenses.ts';
 import { stableEntry } from './scripts/stable-entry.ts';
 import { indexModule, localeModule, LOCALES_DIR, localeTags, namespaceFiles } from './scripts/locales.ts';
 import { themeCss } from './src/theme/css.ts';
@@ -145,6 +147,11 @@ function benchDevEndpoint(): Plugin {
 function demoEntry(): Plugin {
   return {
     name: 'milkflint-demo-entry',
+    // the licences About this router links to
+    generateBundle() {
+      for (const file of readdirSync(LICENSES))
+        this.emitFile({ type: 'asset', fileName: `licenses/${file}`, source: readFileSync(`${LICENSES}${file}`) });
+    },
     // before Vite reads the page's entry script
     transformIndexHtml: {
       order: 'pre',

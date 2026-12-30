@@ -52,5 +52,9 @@
   "page.coreReading": "reading",
   "memory.total": "{total} in all",
   "cpu.status": "{count, plural, one {# core} other {# cores}}, over the last 3 s",
-  "page.addressSettings": "Set on {internet} and {lan}."
+  "page.addressSettings": "Set on {internet} and {lan}.",
+  "licenses.title": "Licenses",
+  "licenses.body": "MilkFlint’s own code is open source, under the MIT License. It’s built with other people’s open-source libraries, which keep their own licenses.",
+  "licenses.own": "MilkFlint’s license (MIT)",
+  "licenses.thirdParty": "Third-party notices"
 }

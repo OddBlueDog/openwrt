@@ -52,5 +52,9 @@
   "page.coreReading": "wird gelesen",
   "memory.total": "{total} insgesamt",
   "cpu.status": "{count, plural, one {# Kern} other {# Kerne}}, in den letzten 3 Sekunden",
-  "page.addressSettings": "Die Adressen richten Sie unter „{internet}“ und „{lan}“ ein."
+  "page.addressSettings": "Die Adressen richten Sie unter „{internet}“ und „{lan}“ ein.",
+  "licenses.title": "Lizenzen",
+  "licenses.body": "Der eigene Code von MilkFlint ist quelloffen und steht unter der MIT-Lizenz. MilkFlint nutzt quelloffene Bibliotheken anderer, für die deren eigene Lizenzen gelten.",
+  "licenses.own": "Lizenz von MilkFlint (MIT)",
+  "licenses.thirdParty": "Hinweise zu Drittsoftware"
 }

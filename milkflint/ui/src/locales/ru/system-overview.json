@@ -52,5 +52,9 @@
   "page.coreReading": "считывается",
   "memory.total": "Всего {total}",
   "cpu.status": "{count, plural, one {# ядро} few {# ядра} many {# ядер} other {# ядра}} за последние 3 с",
-  "page.addressSettings": "Адреса можно настроить на страницах «{internet}» и «{lan}»."
+  "page.addressSettings": "Адреса можно настроить на страницах «{internet}» и «{lan}».",
+  "licenses.title": "Лицензии",
+  "licenses.body": "Собственный код MilkFlint открыт и распространяется под лицензией MIT. В нём используются открытые библиотеки других авторов, на которые действуют их собственные лицензии.",
+  "licenses.own": "Лицензия MilkFlint (MIT)",
+  "licenses.thirdParty": "Уведомления о стороннем ПО"
 }

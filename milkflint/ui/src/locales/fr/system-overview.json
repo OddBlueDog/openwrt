@@ -52,5 +52,9 @@
   "page.coreReading": "lecture en cours",
   "memory.total": "{total} en tout",
   "cpu.status": "{count, plural, one {# cœur} other {# cœurs}}, au cours des 3 dernières secondes",
-  "page.addressSettings": "Modifiez ces adresses sur les pages « {internet} » et « {lan} »."
+  "page.addressSettings": "Modifiez ces adresses sur les pages « {internet} » et « {lan} ».",
+  "licenses.title": "Licences",
+  "licenses.body": "Le code propre à MilkFlint est open source, sous licence MIT. Il s’appuie sur des bibliothèques open source d’autres auteurs, qui conservent leurs propres licences.",
+  "licenses.own": "Licence de MilkFlint (MIT)",
+  "licenses.thirdParty": "Mentions relatives aux tiers"
 }

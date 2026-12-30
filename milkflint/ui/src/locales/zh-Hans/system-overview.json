@@ -52,5 +52,9 @@
   "page.coreReading": "正在读取",
   "memory.total": "共 {total}",
   "cpu.status": "{count, plural, other {# 个核心}}，最近 3 秒",
-  "page.addressSettings": "请在“{internet}”和“{lan}”页面设置这些地址。"
+  "page.addressSettings": "请在“{internet}”和“{lan}”页面设置这些地址。",
+  "licenses.title": "许可证",
+  "licenses.body": "MilkFlint 自身的代码是开源的，采用 MIT 许可证。它使用了他人开发的开源库，这些库各自遵循其原有许可证。",
+  "licenses.own": "MilkFlint 许可证（MIT）",
+  "licenses.thirdParty": "第三方声明"
 }

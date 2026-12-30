@@ -52,5 +52,9 @@
   "page.coreReading": "正在讀取",
   "memory.total": "共 {total}",
   "cpu.status": "{count, plural, other {# 個核心}}，最近 3 秒",
-  "page.addressSettings": "請在「{internet}」與「{lan}」頁面設定這些位址。"
+  "page.addressSettings": "請在「{internet}」與「{lan}」頁面設定這些位址。",
+  "licenses.title": "許可證",
+  "licenses.body": "MilkFlint 自身的程式碼是開源的，採用 MIT 許可證。它使用了他人開發的開源函式庫，這些函式庫各自遵循其原有許可證。",
+  "licenses.own": "MilkFlint 許可證（MIT）",
+  "licenses.thirdParty": "第三方聲明"
 }

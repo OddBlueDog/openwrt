@@ -222,8 +222,11 @@ earlier versions the feed keeps. AdGuard Home's own updater is off
 MilkFlint is a fork of OpenWrt, which is licensed under GPL-2.0-only (see
 [COPYING](COPYING)). MilkFlint's own web interface, router services and DNS
 filter are under the MIT License (see [milkflint/LICENSE](milkflint/LICENSE)).
-Other files and packages keep the licences they state. None of these cover the
-MilkFlint name or logo: see [milkflint/TRADEMARKS.md](milkflint/TRADEMARKS.md).
+Other files and packages keep the licences they state. The notices of the
+libraries MilkFlint is built with are in
+[milkflint/THIRD-PARTY-NOTICES.txt](milkflint/THIRD-PARTY-NOTICES.txt). None of
+these cover the MilkFlint name or logo: see
+[milkflint/TRADEMARKS.md](milkflint/TRADEMARKS.md).
 
 ---
 

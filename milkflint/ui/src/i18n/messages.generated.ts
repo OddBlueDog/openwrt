@@ -8027,6 +8027,10 @@ export interface Messages {
     "memory.total": { total: 'text' };
     "cpu.status": { count: 'number' };
     "page.addressSettings": { internet: 'text'; lan: 'text' };
+    "licenses.title": Record<never, never>;
+    "licenses.body": Record<never, never>;
+    "licenses.own": Record<never, never>;
+    "licenses.thirdParty": Record<never, never>;
   };
   tailscale: {
     "api.homeNetwork": Record<never, never>;

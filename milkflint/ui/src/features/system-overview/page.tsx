@@ -28,6 +28,7 @@ import { UpsButton } from '../ups/ups-button';
 import { upsFigures, upsState } from '../ups/model';
 import { upsQueries } from '../ups/queries';
 import type { UpsStatus } from '../ups/api';
+import { LicensesCard } from './licenses-card';
 import { coreLoads } from './model';
 import { systemQueries } from './queries';
 
@@ -394,6 +395,7 @@ export function SystemOverviewPage(): ReactElement {
             </Card>
           </div>
         </div>
+        <LicensesCard />
       </div>
     </>
   );

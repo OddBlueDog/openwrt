@@ -22,6 +22,13 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 echo "==> cargo-deny (licenses, advisories, bans, sources)"
 cargo deny --log-level error check
 
+echo "==> the notices of the libraries both programs are built with"
+if [[ -d ../ui/node_modules ]]; then
+  node ../ui/scripts/notices.ts --check
+else
+  echo "!!! ui/node_modules is missing (pnpm install in ui/): the notices WERE NOT CHECKED" >&2
+fi
+
 echo "==> cargo-audit (RustSec)"
 cargo audit -q
 

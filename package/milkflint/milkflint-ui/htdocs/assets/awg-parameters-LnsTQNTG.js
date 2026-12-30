@@ -1,2 +1,0 @@
-import{i as e}from"./utils-CTJ46czE.js";import{h as t}from"./core-DJJZfPDC.js";import"./i18n-Cg08xF7U.js";import{s as n}from"./vpn-running-BuFIVjc0.js";var r=e();function i({value:e}){return(0,r.jsxs)(`details`,{className:`text-sm`,children:[(0,r.jsx)(`summary`,{className:`cursor-pointer font-medium text-foreground`,children:t(`vpn`,`awg.parameters`)}),(0,r.jsx)(`pre`,{className:`mt-2 rounded-md border bg-muted p-3 font-mono text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap select-all`,children:n(e).join(`
-`)})]})}export{i as t};

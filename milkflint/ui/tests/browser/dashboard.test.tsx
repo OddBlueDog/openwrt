@@ -144,6 +144,13 @@ test('About this router keeps the hardware summary and refreshes the active addr
   await expect.element(screen.getByText('ARMv8 Processor rev 4')).toBeVisible();
   await expect.element(screen.getByText('203.0.113.10/24')).toBeVisible();
   await expect.element(screen.getByText('9.9.9.9, 1.1.1.1')).toBeVisible();
+  // the licences, served by the router
+  await expect
+    .element(screen.getByRole('link', { name: 'MilkFlint’s license (MIT)' }))
+    .toHaveAttribute('href', '/licenses/milkflint/LICENSE.txt');
+  await expect
+    .element(screen.getByRole('link', { name: 'Third-party notices' }))
+    .toHaveAttribute('href', '/licenses/milkflint/THIRD-PARTY-NOTICES.txt');
   router.state.primary = false;
   await refresh();
   await expect.element(screen.getByText('192.168.38.181/24')).toBeVisible();
