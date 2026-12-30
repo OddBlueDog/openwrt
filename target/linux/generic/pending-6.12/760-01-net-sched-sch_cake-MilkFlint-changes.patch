@@ -1,7 +1,7 @@
 From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
 Subject: [PATCH] net/sched: sch_cake: MilkFlint changes
 
-Generated from cake/ commit fd6fc182ef4171328e782631bc3b3d231c6cb9f2 (base..main):
+Generated from cake/ commit 60938f40abeea213f964c5524c8b67c62f09ddef (base..main):
 
 562971b98f81 net/sched: sch_cake: hash the hosts only when a flow queue is allocated
 967e7603fc0d net/sched: sch_cake: cake_mq: redo the rates only when the share changes
@@ -112,6 +112,7 @@ a38a097f2e77 net/sched: sch_cake: sparse_wake: Best Effort's small packets on ti
 59efec2ba87e net/sched: sch_cake: rtt_track: two comments from before rwnd_clamp
 653c1c472187 net/sched: sch_cake: KUnit: sparse_ahead's rate test counts every pause
 fd6fc182ef41 net/sched: sch_cake: the shaper's watchdog on time by default
+60938f40abee net/sched: sch_cake: KUnit: count a pause across the rate deadline
 ---
 diff --git a/net/sched/sch_cake.c b/net/sched/sch_cake.c
 index 7b0d9cf..3b2256b 100644

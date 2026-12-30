@@ -1,7 +1,7 @@
 From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
 Subject: [PATCH] net/sched: sch_cake: KUnit tests
 
-Generated from cake/ commit fd6fc182ef4171328e782631bc3b3d231c6cb9f2 (base..main):
+Generated from cake/ commit 60938f40abeea213f964c5524c8b67c62f09ddef (base..main):
 
 562971b98f81 net/sched: sch_cake: hash the hosts only when a flow queue is allocated
 967e7603fc0d net/sched: sch_cake: cake_mq: redo the rates only when the share changes
@@ -112,6 +112,7 @@ a38a097f2e77 net/sched: sch_cake: sparse_wake: Best Effort's small packets on ti
 59efec2ba87e net/sched: sch_cake: rtt_track: two comments from before rwnd_clamp
 653c1c472187 net/sched: sch_cake: KUnit: sparse_ahead's rate test counts every pause
 fd6fc182ef41 net/sched: sch_cake: the shaper's watchdog on time by default
+60938f40abee net/sched: sch_cake: KUnit: count a pause across the rate deadline
 ---
 diff --git a/net/sched/Kconfig b/net/sched/Kconfig
 index 8180d0c..c972182 100644
@@ -142,10 +143,10 @@ index 8180d0c..c972182 100644
  	help
 diff --git a/net/sched/sch_cake_test.c b/net/sched/sch_cake_test.c
 new file mode 100644
-index 0000000..23c1a60
+index 0000000..554f927
 --- /dev/null
 +++ b/net/sched/sch_cake_test.c
-@@ -0,0 +1,16422 @@
+@@ -0,0 +1,16446 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 +/* KUnit tests for sch_cake's flow hashing, DRR quanta, COBALT's drops for
 + * flows that ignore ECN marks, the L4S ramp, cake_mq's count of active sub-cakes,
@@ -8098,11 +8099,40 @@ index 0000000..23c1a60
 +	KUNIT_EXPECT_GT(test, left, 20 * NSEC_PER_MSEC - dur);
 +}
 +
++/* Check the deadline and account for the last turn with the same sample.
++ * A VM paused in udelay() can resume past the end, with no more dequeues.
++ * Only the part of that pause inside the measurement counts.
++ */
++static bool cake_test_ahead_tick(u64 now, u64 end, u64 *last, u64 *gap)
++{
++	u64 until = min(now, end);
++
++	/* A turn takes some 10 us. Count those longer than 100 us. */
++	if (until - *last > 100 * NSEC_PER_USEC)
++		*gap += until - *last;
++	*last = until;
++	return now < end;
++}
++
++static void cake_test_sparse_ahead_deadline(struct kunit *test)
++{
++	const u64 ms = NSEC_PER_MSEC, end = 10 * ms;
++	u64 last = 2 * ms - 10 * NSEC_PER_USEC, gap = 0;
++
++	KUNIT_EXPECT_TRUE(test, cake_test_ahead_tick(2 * ms, end, &last, &gap));
++	KUNIT_EXPECT_EQ(test, gap, 0);
++	KUNIT_EXPECT_TRUE(test, cake_test_ahead_tick(3 * ms, end, &last, &gap));
++	KUNIT_EXPECT_EQ(test, gap, ms);
++	/* Seven of the nine milliseconds asleep were still in the run. */
++	KUNIT_EXPECT_FALSE(test, cake_test_ahead_tick(12 * ms, end, &last, &gap));
++	KUNIT_EXPECT_EQ(test, gap, 8 * ms);
++}
++
 +/* 10 ms at 50 Mbit/s of a download's bulk flow, a new flow's small packet
 + * every 1 ms, sparse_ahead_us 0 then 1000: as many bytes go either way, to
-+ * within what the allowance and a packet let through early, and what each
-+ * run's longest pause between dequeues held back at its end. Short: the
-+ * suite runs each time the module loads.
++ * within what the allowance and a packet let through early, and what the
++ * pauses between dequeues held back. Short: the suite runs each time the
++ * module loads.
 + */
 +static void cake_test_sparse_ahead_rate(struct kunit *test)
 +{
@@ -8123,10 +8153,9 @@ index 0000000..23c1a60
 +		next_sparse = start;
 +		end = start + 10 * NSEC_PER_MSEC;
 +		last = start;
-+		while (ktime_get_ns() < end) {
++		while (cake_test_ahead_tick(ktime_get_ns(), end, &last, &gap[on])) {
 +			struct sk_buff *in[2], *out;
 +			int n = 0;
-+			u64 now;
 +
 +			/* the bulk flow never runs out; a sparse packet every 1 ms */
 +			if (sch->q.qlen < 4)
@@ -8143,11 +8172,6 @@ index 0000000..23c1a60
 +				sent[on] += qdisc_pkt_len(out);
 +			kfree_skb(out);
 +			rcu_read_unlock_bh();
-+			now = ktime_get_ns();
-+			/* the loop takes some 10 us: longer is a pause */
-+			if (now - last > 100 * NSEC_PER_USEC)
-+				gap[on] += now - last;
-+			last = now;
 +			udelay(10);
 +		}
 +		kunit_info(test, "sparse_ahead_us %d: %llu bytes in 10 ms, %llu us of pauses",
@@ -16337,6 +16361,7 @@ index 0000000..23c1a60
 +	KUNIT_CASE(cake_test_sparse_ahead),
 +	KUNIT_CASE(cake_test_sparse_ahead_diffserv4),
 +	KUNIT_CASE(cake_test_sparse_ahead_train),
++	KUNIT_CASE(cake_test_sparse_ahead_deadline),
 +	KUNIT_CASE(cake_test_sparse_ahead_rate),
 +	KUNIT_CASE(cake_test_sparse_ahead_mq),
 +	KUNIT_CASE(cake_test_sparse_ahead_drop),
