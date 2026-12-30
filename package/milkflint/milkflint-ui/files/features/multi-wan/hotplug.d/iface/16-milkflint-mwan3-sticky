@@ -1,0 +1,68 @@
+# Multi-WAN sticky rule failover (ui feature "multi-wan"): mwan3's sticky
+# hash:ip,mark ipsets outlive a failed link for their full timeout (600 s),
+# and every retry refreshes that timeout so traffic never fails over to a
+# healthy link. Remove only entries carrying the failed interface's mark,
+# leaving healthy links' sticky entries intact, then clear any conntrack
+# entry that raced the flush. hotplug-call sources this script, so it must
+# return rather than exit.
+
+case "$ACTION" in
+	disconnected | ifdown) ;;
+	*) return 0 ;;
+esac
+[ "$MWAN3_SHUTDOWN" != 1 ] || return 0
+[ "$(uci -q get mwan3.globals.enabled)" != 0 ] && [ "$(uci -q get "mwan3.$INTERFACE")" = interface ] || return 0
+
+(
+	. /lib/functions.sh
+	. /lib/functions/network.sh
+	. /lib/mwan3/mwan3.sh
+
+	[ -d "$MWAN3_STATUS_DIR" ] || exit 0
+	mwan3_init
+	config_get family "$INTERFACE" family ipv4
+	mwan3_get_iface_id id "$INTERFACE"
+	[ -n "$id" ] || exit 0
+	raw_mark="$(mwan3_id2mask id MMX_MASK)"
+	case "$raw_mark" in
+		0x[0-9a-fA-F]*) ;;
+		*) exit 0 ;;
+	esac
+	mark="$(printf '0x%08x' "$((raw_mark))")"
+
+	flushed=0
+	for set_name in $($IPS -n list 2>/dev/null | grep -E "^mwan3_rule_${family}_"); do
+		batch="$($IPS list "$set_name" 2>/dev/null | awk -v m=",$mark" -v s="$set_name" '
+			/^Members:/ { members = 1; next }
+			members && tolower($1) ~ (m "$") { print "del " s " " $1 " -exist" }
+		')"
+		[ -n "$batch" ] || continue
+		printf '%s\n' "$batch" | $IPS restore 2>/dev/null || continue
+		flushed=1
+	done
+
+	# Close the window between 15-mwan3's conntrack flush and the ipset
+	# removal above, using the same peer-online and per-address guards as
+	# mf_failover (no line end: a write of its own, it would end every connection).
+	ct_file="${CONNTRACK_FILE:-/proc/net/nf_conntrack}"
+	if [ "$flushed" = 1 ] && [ -w "$ct_file" ]; then
+		for state in "$MWAN3_STATUS_DIR"/iface_state/*; do
+			peer="${state##*/}"
+			[ "$peer" != "$INTERFACE" ] || continue
+			config_get peer_family "$peer" family ipv4
+			[ "$peer_family" = "$family" ] || continue
+			[ "$(mwan3_get_iface_hotplug_state "$peer")" = online ] || continue
+			mwan3_get_true_iface true_iface "$INTERFACE"
+			case "$family" in
+				ipv4) network_get_ipaddr address "$true_iface" || exit 0 ;;
+				ipv6) network_get_ipaddr6 address "$true_iface" || exit 0 ;;
+			esac
+			case "$address" in
+				0.0.0.0 | ::) ;;
+				*.*.*.* | *:*) printf '%s' "$address" > "$ct_file" ;;
+			esac
+			exit 0
+		done
+	fi
+)
+return 0

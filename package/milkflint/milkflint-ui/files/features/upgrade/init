@@ -14,9 +14,9 @@ PARCEL=1
 
 start_service() {
 	# or a service's own script to put back, after a power cut while the
-	# Packages page installed it again (service-off)
+	# Packages page installed it again (service-off in its place, or not yet)
 	[ -e /usr/lib/milkflint/carried/manifest.json ] ||
-		ls -l /etc/init.d | grep -q ' -> /usr/libexec/milkflint/service-off$' || return 0
+		ls -l /etc/init.d | grep -q -e ' -> /usr/libexec/milkflint/service-off$' -e '\.milkflint-aside$' || return 0
 	procd_open_instance
 	procd_set_param command /usr/libexec/milkflint/upgrade-packages
 	procd_set_param nice 10

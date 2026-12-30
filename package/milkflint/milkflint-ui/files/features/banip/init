@@ -36,11 +36,9 @@ service_triggers() {
 	procd_add_reload_trigger banip milkflint network firewall
 }
 
+# Keep the reload triggers when the monitor is no longer needed.
+# With settings that can't be read, what runs goes on.
 reload_service() {
-	if wanted; then
-		start
-	else
-		/usr/libexec/milkflint/banip-sync all
-		stop
-	fi
+	/usr/libexec/milkflint/settings-readable banip milkflint network firewall || return 1
+	start
 }

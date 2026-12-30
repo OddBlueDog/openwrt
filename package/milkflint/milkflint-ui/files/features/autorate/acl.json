@@ -1,0 +1,10 @@
+{
+	"milkflint-autorate": {
+		"description": "MilkFlint web interface: Smart Queue at a varying speed",
+		"read": {
+			"ubus": {
+				"milkflint.autorate": [ "status" ]
+			}
+		}
+	}
+}

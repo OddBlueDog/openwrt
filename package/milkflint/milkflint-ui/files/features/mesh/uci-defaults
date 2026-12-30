@@ -8,7 +8,10 @@
 
 if [ -z "$(uci -q get milkflint.mesh.seeded)" ]; then
 	[ -e /etc/config/mesh11sd ] || touch /etc/config/mesh11sd
-	if [ "$(uci -q get mesh11sd.setup.auto_config)" != "1" ]; then
+	# A manual installation can already be active with auto_config=0.
+	case "$(uci -q get mesh11sd.setup.enabled):$(uci -q get mesh11sd.setup.auto_config)" in
+	1:*|true:*|yes:*|on:*|*:1|*:2) ;;
+	*)
 		uci -q batch <<-UCI
 			set mesh11sd.setup=mesh11sd
 			set mesh11sd.setup.enabled='0'
@@ -17,7 +20,8 @@ if [ -z "$(uci -q get milkflint.mesh.seeded)" ]; then
 			set mesh11sd.setup.auto_mesh_band='5g'
 			commit mesh11sd
 		UCI
-	fi
+		;;
+	esac
 	uci -q batch <<-UCI
 		set milkflint.mesh=mesh
 		set milkflint.mesh.seeded='1'

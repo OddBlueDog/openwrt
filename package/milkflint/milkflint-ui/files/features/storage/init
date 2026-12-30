@@ -67,7 +67,7 @@ follow() {
 	if [ "$2" = on ]; then
 		/etc/init.d/"$1" enabled || /etc/init.d/"$1" enable
 	else
-		/etc/init.d/"$1" running && /etc/init.d/"$1" stop
+		/etc/init.d/"$1" running && /etc/init.d/"$1" stop 1000>&-
 		/etc/init.d/"$1" enabled && /etc/init.d/"$1" disable
 	fi
 	return 0
@@ -79,7 +79,7 @@ sharing() {
 	if on sharing; then
 		follow samba4 on
 		# procd keeps it running, or restarts it when its smb.conf changed
-		[ ! -x /etc/init.d/samba4 ] || /etc/init.d/samba4 start
+		[ ! -x /etc/init.d/samba4 ] || /etc/init.d/samba4 start 1000>&-
 	else
 		follow samba4 off
 	fi
@@ -131,9 +131,9 @@ media() {
 		# (another folder) needs a restart of its own
 		sum="$(uci -q show minidlna | md5sum)"
 		if /etc/init.d/minidlna running && [ "$sum" != "$(cat $SUMS 2> /dev/null)" ]; then
-			/etc/init.d/minidlna restart
+			/etc/init.d/minidlna restart 1000>&-
 		else
-			/etc/init.d/minidlna start
+			/etc/init.d/minidlna start 1000>&-
 		fi
 		mkdir -p "${SUMS%/*}"
 		echo "$sum" > $SUMS
@@ -171,8 +171,9 @@ guard() {
 }
 
 start_service() {
-	# (a start, not a reload: the drives not mounted yet, in the background)
-	[ -n "$RELOADING" ] || [ ! -x $TOOL ] || ( $TOOL all < /dev/null > /dev/null 2>&1 & )
+	# (a start, not a reload: the drives not mounted yet, in the background,
+	# without procd's lock (fd 1000), which a reload meanwhile would wait for)
+	[ -n "$RELOADING" ] || [ ! -x $TOOL ] || ( $TOOL all < /dev/null > /dev/null 2>&1 1000>&- & )
 	# Keep the saved switches intact. A successful reload brings the
 	# services back once the main-network restriction can be installed.
 	if ! guard; then
@@ -189,7 +190,9 @@ start_service() {
 
 # started again, without the drives: procd swaps wsdd2's instance for the
 # new one (another device or name), or ends it (sharing off)
+# With settings that can't be read, what runs goes on.
 reload_service() {
+	/usr/libexec/milkflint/settings-readable milkflint samba4 minidlna network || return 1
 	RELOADING=1
 	start
 }
@@ -204,7 +207,7 @@ shutdown() {
 	# this service's wsdd2, then the services that have the drives open
 	stop
 	for s in minidlna samba4; do
-		[ ! -x /etc/init.d/$s ] || /etc/init.d/$s stop
+		[ ! -x /etc/init.d/$s ] || /etc/init.d/$s stop 1000>&-
 	done
 	[ ! -x $TOOL ] || $TOOL unmount
 }

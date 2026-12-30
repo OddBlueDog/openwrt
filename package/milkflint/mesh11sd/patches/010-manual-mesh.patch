@@ -1,0 +1,47 @@
+--- a/src/mesh11sd
++++ b/src/mesh11sd
+@@ -2838,6 +2838,12 @@
+ }
+ 
+ get_portal_type() {
++	# A manual mesh never runs check_portal. Sourcing a missing file
++	# terminates ash and makes procd restart the daemon on every boot.
++	if [ ! -s "$tmpdir/is_portal" ]; then
++		portal_type="UNKNOWN"
++		return 0
++	fi
+ 	. $tmpdir/is_portal
+ 	. $tmpdir/devicemac
+ 
+@@ -10747,15 +10753,16 @@
+ 		rm "$tmpdir/loop_interval"
+ 	fi
+ 
+-	# Fix dropbear - make sure reboot terminates ssh session before closing wireless
+-	fix_dropbear
+-
+ 	debugtype="notice"
+ 	syslogmessage="mesh11sd is in startup"
+ 	write_to_syslog
+ 
+-	# Set the wpad debuglevel
+-	manage_wpad_loglevel
++	# Manual mode must not rewrite init scripts or restart SSH and
++	# every AP on the router just to change the logging level.
++	if [ "$auto_config" -ne 0 ] || [ -e "$tmpdir/auto_config_test" ]; then
++		fix_dropbear
++		manage_wpad_loglevel
++	fi
+ 
+ 	#Default flags
+ 	startup=4 # bit 2
+@@ -11232,8 +11239,7 @@
+ 				# We will set it ip as the factory mac
+ 				# If manually configured, or after commit_all and changes have been made, let the user figure it out
+ 
+-				### if [ "$macfixup" -eq 0 ] && [ "$auto_config" -gt 0 ] && [ "$commit_all" -eq 0 ]; then # placeholder for commit_all checking
+-				if [ true ]; then
++				if [ "$auto_config" -ne 0 ] || [ -e "$tmpdir/auto_config_test" ]; then
+ 
+ 					for radio in $radios; do
+ 						ucimeshconfig=$(uci get $meshconfig.macaddr 2> /dev/null)

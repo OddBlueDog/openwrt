@@ -25,10 +25,9 @@ if [ "$1" = report ]; then
 fi
 [ "$(uci -q get banip.global.ban_enabled)" = 1 ] || exit 0
 [ "$(uci -q get milkflint.mode.mode)" != ap ] || exit 0
-# a start while it runs would leave banIP's lock behind for good (its init
-# makes the lock, procd keeps the instance as it is, and nothing takes the
-# lock away): every later restart and reload would then be refused
-if [ "$1" = start ] && /etc/init.d/banip running; then
+# Another request may have loaded the table while we waited. Since banIP 2
+# the rule loader exits and the optional log monitor runs separately.
+if [ "$1" = start ] && { nft -t list chain inet banIP _reject > /dev/null 2>&1 || /etc/init.d/banip running banip-service; }; then
 	exit 0
 fi
 exec /etc/init.d/banip "$1"

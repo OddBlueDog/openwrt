@@ -1,0 +1,15 @@
+{
+	"milkflint-usb-internet": {
+		"description": "MilkFlint web interface: internet through a USB modem or phone",
+		"read": {
+			"ubus": {
+				"milkflint.usbinternet": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"milkflint.usbinternet": [ "connect" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,38 @@
+#!/bin/sh
+# MilkFlint (ui feature "vlans"): work around hostapd making a bridge of its
+# own. netifd deletes the main network's bridge and makes it again with the
+# first subnet on a VLAN and when the last one goes. An access point that
+# starts in that moment finds no bridge, so hostapd makes one, for that access
+# point alone. netifd then can't make its own: no port is in the bridge, and
+# nobody has a network until the router restarts. A reload doesn't make
+# netifd look again; a restart of it does.
+case "$ACTION" in ifup | ifdown) ;; *) exit 0 ;; esac
+
+bridge=$(uci -q get "network.$INTERFACE.device")
+bridge=${bridge%%.*}
+[ -n "$bridge" ] || exit 0
+section=$(uci -q show network | sed -n "s/^network\.\(.*\)\.name='$bridge'$/\1/p")
+[ -n "$section" ] || exit 0
+
+# the bridge is there with none of the ports it's set to have
+lost() {
+	local port none=1
+	[ -e "/sys/class/net/$bridge" ] || return 1
+	for port in $(uci -q get "network.$section.ports"); do
+		[ -e "/sys/class/net/$port" ] || continue
+		[ ! -e "/sys/class/net/$bridge/brif/$port" ] || return 1
+		none=0
+	done
+	return $none
+}
+
+(
+	restarted=/var/run/milkflint-lost-$bridge
+	# netifd may still be at work on it
+	sleep 5
+	lost && sleep 3 && lost || { rmdir "$restarted"; exit; }
+	# once: where a restart doesn't help, another won't either
+	mkdir "$restarted" || exit
+	logger -t milkflint-vlans "$bridge has none of its ports: restarting the network"
+	/etc/init.d/network restart
+) < /dev/null > /dev/null 2>&1 &

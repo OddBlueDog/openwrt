@@ -1,0 +1,103 @@
+#!/bin/sh
+# MilkFlint (ui feature "vlans"): work around OpenWrt netifd's missing
+# interface_refresh_assignments(true) on newly created interfaces.
+#
+# In netifd (interface.c:interface_update), creating a brand-new interface with
+# option ip6assign='64' via `ubus call network reload` does not set the static
+# `refresh` flag checked by config_init_all()'s interface_refresh_assignments(false).
+# On a freshly booted router, every new VLAN or guest subnet with IPv6 enabled
+# therefore gets zero IPv6 prefix assignments (neither ISP PD nor ULA) until a
+# reboot or an existing interface's ip6* assignment option changes.
+#
+# We bump ip6weight by +1 in uncommitted /tmp/.uci/network on the interface
+# that is ALREADY first in netifd's prefix_assignment_cmp() order (smallest
+# ip6assign length, then highest ip6weight, then lexicographically first name),
+# reload netifd, and immediately revert + reload. Because the already-first
+# interface stays strictly first, no existing interface's prefix ever swaps or
+# gets deprecated while netifd runs interface_refresh_assignments(true) and
+# assigns prefixes to every newly added VLAN/guest interface.
+[ "$ACTION" = ifup ] || exit 0
+[ "$INTERFACE" != loopback ] || exit 0
+
+assign=$(uci -q get "network.$INTERFACE.ip6assign" 2> /dev/null)
+case "$assign" in
+	''|*[!0-9]*) exit 0 ;;
+esac
+[ "$assign" -ge 48 ] && [ "$assign" -le 64 ] || exit 0
+
+have_prefix() {
+	[ -n "$(ubus call "network.interface.$INTERFACE" status 2> /dev/null | jsonfilter -e '@["ipv6-prefix-assignment"][0].address' 2> /dev/null)" ]
+}
+have_prefix && exit 0
+
+# Only nudge if the router actually has a ULA or delegated upstream prefix to hand out.
+if [ -z "$(uci -q get network.globals.ula_prefix 2> /dev/null)" ]; then
+	[ -n "$(ubus call network.interface dump 2> /dev/null | jsonfilter -e '@.interface[*]["ipv6-prefix"][0].address' 2> /dev/null)" ] || exit 0
+fi
+
+LOCK=/var/lock/milkflint-ipv6-assign.lock
+got=0
+for _ in 1 2 3 4 5; do
+	if mkdir "$LOCK" 2> /dev/null; then
+		got=1
+		break
+	fi
+	sleep 1
+done
+[ "$got" = 1 ] || exit 0
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+
+# Re-check under the lock (another interface's nudge may already have assigned us)
+# and never clobber uncommitted CLI edits in /tmp/.uci/network.
+have_prefix && exit 0
+[ ! -s /tmp/.uci/network ] || exit 0
+
+# Pick the interface that is already first in netifd's prefix_assignment_cmp()
+# order: (ip6assign ASC, ip6weight DESC, name ASC). Increasing its ip6weight by
+# 1 cannot alter the assignment order of any interface on the router.
+best_if=""
+best_len=999
+best_wt=-1
+for sec in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.ip6assign='[0-9][0-9]*'$/\1/p"); do
+	len=$(uci -q get "network.$sec.ip6assign" 2> /dev/null)
+	case "$len" in ''|*[!0-9]*) continue ;; esac
+	[ "$len" -ge 48 ] && [ "$len" -le 64 ] || continue
+	wt=$(uci -q get "network.$sec.ip6weight" 2> /dev/null)
+	case "$wt" in ''|*[!0-9]*) wt=0 ;; esac
+	better=0
+	if [ -z "$best_if" ] || [ "$len" -lt "$best_len" ]; then
+		better=1
+	elif [ "$len" -eq "$best_len" ] && [ "$wt" -gt "$best_wt" ]; then
+		better=1
+	elif [ "$len" -eq "$best_len" ] && [ "$wt" -eq "$best_wt" ]; then
+		[ "$(printf '%s\n%s\n' "$sec" "$best_if" | LC_ALL=C sort | head -n 1)" = "$sec" ] && better=1
+	fi
+	if [ "$better" = 1 ]; then
+		best_if=$sec
+		best_len=$len
+		best_wt=$wt
+	fi
+done
+[ -n "$best_if" ] || best_if=$INTERFACE
+[ "$best_wt" -ge 0 ] || best_wt=0
+
+# A CLI edit can arrive while we scan or while netifd reloads. Only undo
+# our temporary option, never the user's other changes to this package.
+[ ! -s /tmp/.uci/network ] || exit 0
+had_wt=$(uci -q get "network.$best_if.ip6weight" 2> /dev/null)
+uci -q set "network.$best_if.ip6weight=$((best_wt + 1))" || exit 1
+ubus call network reload 2> /dev/null || true
+uci -q revert "network.$best_if.ip6weight" || exit 1
+# Somebody else's `uci commit network` meanwhile saved ours as well: back to
+# what it was, with their next commit when they have more to save.
+if [ "$(uci -q get "network.$best_if.ip6weight" 2> /dev/null)" = "$((best_wt + 1))" ]; then
+	theirs=0
+	[ ! -s /tmp/.uci/network ] || theirs=1
+	if [ -n "$had_wt" ]; then
+		uci -q set "network.$best_if.ip6weight=$had_wt"
+	else
+		uci -q delete "network.$best_if.ip6weight"
+	fi
+	[ "$theirs" = 1 ] || uci -q commit network
+fi
+ubus call network reload 2> /dev/null || true

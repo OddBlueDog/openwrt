@@ -1,0 +1,19 @@
+# An iPhone (ui feature "usb-internet") needs usbmuxd: it puts the phone in
+# the mode with its network device and keeps the pairing "Trust" makes. It
+# runs from the moment one is plugged in until the last one goes. hotplug-call
+# sources this, so it returns rather than exits.
+
+[ "$DEVTYPE" = usb_device ] && [ -x /etc/init.d/usbmuxd ] || return 0
+# Apple's iPhones and iPads
+case "$PRODUCT" in
+	5ac/12[9a]?/*) ;;
+	*) return 0 ;;
+esac
+
+case "$ACTION" in
+	add) /etc/init.d/usbmuxd start ;;
+	remove)
+		grep -qs '^12[9a]' $(grep -ls '^05ac' /sys/bus/usb/devices/*/idVendor | sed 's/idVendor$/idProduct/') /dev/null ||
+			/etc/init.d/usbmuxd stop
+		;;
+esac

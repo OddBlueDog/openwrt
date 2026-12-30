@@ -1,8 +1,9 @@
 #!/bin/sh
 # Watchdog for radar-scan (ui feature "radar-scan"), which takes the 5 GHz
 # network down while it listens for radar. If the scan's process dies, or
-# is still running once DEADLINE (unix time) has passed, this ends it,
-# removes its listening interface and brings the radio's network back.
+# is still running once the router has been up for DEADLINE seconds, this
+# ends it, removes its listening interface and brings the radio's network
+# back. Uptime, as NTP may set the time during a scan.
 # radar-scan starts it, detached, before it touches anything.
 #   radar-scan-watchdog PID DEADLINE RADIO RUN
 PID=$1
@@ -25,9 +26,15 @@ is_scan() {
 	[ -r "/proc/$PID/cmdline" ] && tr '\0' ' ' < "/proc/$PID/cmdline" 2> /dev/null | grep -q 'radar-scan'
 }
 
+in_time() {
+	local up
+	read -r up _ < /proc/uptime
+	[ "${up%%.*}" -lt "$DEADLINE" ]
+}
+
 while sleep 5; do
 	finished && exit 0
-	is_scan && [ "$(date +%s)" -lt "$DEADLINE" ] && continue
+	is_scan && in_time && continue
 	# Exclude a new launch through cleanup and the final state write.
 	exec 9> /tmp/milkflint/radar-scan.lock
 	flock 9 || exit 1

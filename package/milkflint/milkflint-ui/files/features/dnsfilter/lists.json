@@ -1,5 +1,5 @@
 {
-	"_": "The DNS filter's catalog of lists: read by the page and by the router side. It is the set of lists AdGuard Home offers, taken from AdGuard's HostlistsRegistry (filters.json, 2026-12-08) with the URL AdGuard Home itself fetches each from, and their names, descriptions, groups and its mark for lists that may break sites (caution). All of them are in adblock syntax. hagezi-light and hagezi-tif-medium are not in that set: they come from their publisher and its mirrors. HaGeZi's DNS Rebind Protection, in that set, is left out: its rules are patterns on answers' addresses, which a filter of names can't apply, and the router's resolver refuses rebinding answers itself. first_boot: the lists a new router has turned on, so that turning the filter on blocks something without another choice; its first boot (uci-defaults) reads them, and the page shows them as any lists switched on. role: block, or allow for a list whose every rule allows. plain: what a bare name in the list covers, that host or everything under it too (subtree). tlds: the list may hold rules on whole top-level names. rules and index_bytes: what the list came to, alone, when its publisher's own file was built on 2026-12-09, or null where it was not; the page shows them before a list is chosen. A list is fetched from its first URL that answers; the others are mirrors of the same file. The catalog changes only with a release: routers fetch none.",
+	"_": "The DNS filter's catalog of lists: read by the page and by the router side. It is the set of lists AdGuard Home offers, taken from AdGuard's HostlistsRegistry (filters.json, 2026-12-08) with the URL AdGuard Home itself fetches each from, and their names, descriptions, groups and its mark for lists that may break sites (caution). All of them are in adblock syntax. hagezi-light, hagezi-nsfw and hagezi-tif-medium are not in that set: they come from their publisher and its mirrors. HaGeZi's DNS Rebind Protection, in that set, is left out: its rules are patterns on answers' addresses, which a filter of names can't apply, and the router's resolver refuses rebinding answers itself. first_boot: the lists a new router has turned on, so that turning the filter on blocks something without another choice; its first boot (uci-defaults) reads them, and the page shows them as any lists switched on. role: block, or allow for a list whose every rule allows. plain: what a bare name in the list covers, that host or everything under it too (subtree). tlds: the list may hold rules on whole top-level names. rules and index_bytes: what the list came to, alone, when its publisher's own file was built on 2026-12-09 (hagezi-nsfw's on 2026-12-26), or null where it was not; the page shows them before a list is chosen. A list is fetched from its first URL that answers; the others are mirrors of the same file. The catalog changes only with a release: routers fetch none.",
 	"first_boot": [
 		"hagezi-pro",
 		"hagezi-tif-medium"
@@ -307,6 +307,24 @@
 			"tlds": false,
 			"rules": 695556,
 			"index_bytes": 4442350
+		},
+		{
+			"id": "hagezi-nsfw",
+			"name": "HaGeZi's NSFW",
+			"description": "Blocks adult content.",
+			"home": "https://github.com/hagezi/dns-blocklists#nsfw",
+			"licence": "GPL-3.0",
+			"group": "other",
+			"role": "block",
+			"urls": [
+				"https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/nsfw.txt",
+				"https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/nsfw.txt",
+				"https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/nsfw.txt"
+			],
+			"plain": "host",
+			"tlds": false,
+			"rules": 315368,
+			"index_bytes": 1870340
 		},
 		{
 			"id": "shadowwhisperers-dating-list",

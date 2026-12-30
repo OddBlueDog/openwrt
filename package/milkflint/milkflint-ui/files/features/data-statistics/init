@@ -55,7 +55,7 @@ move_db() {
 		if [ -x /etc/init.d/nlbwmon ] && /etc/init.d/nlbwmon running; then
 			running=1
 			/usr/sbin/nlbw -c commit > /dev/null 2>&1
-			/etc/init.d/nlbwmon stop
+			/etc/init.d/nlbwmon stop 1000>&-
 			# procd kills it after 5 s if it hasn't gone
 			while pidof nlbwmon > /dev/null && [ $i -lt 10 ]; do
 				sleep 1
@@ -69,7 +69,7 @@ move_db() {
 			done
 			rmdir "$last" 2> /dev/null
 		fi
-		[ -z "$running" ] || /etc/init.d/nlbwmon start
+		[ -z "$running" ] || /etc/init.d/nlbwmon start 1000>&-
 	fi
 	mkdir -p "${SEEN%/*}" && echo "$want" > $SEEN
 }
@@ -83,6 +83,8 @@ start_history() {
 		# nlbwmon's folder, so procd starts it again when that changes: its
 		# first look moves the hour files across (storage or RAM)
 		procd_set_param env "MILKFLINT_USAGE_DB=$(db_dir)"
+		# it can wait: what forwards packets shares its CPUs
+		procd_set_param nice 10
 		procd_set_param respawn 3600 5 0
 		procd_set_param stdout 1
 		procd_set_param stderr 1
@@ -92,17 +94,24 @@ start_history() {
 	fi
 }
 
+# With settings that can't be read, what runs goes on, and no figures go.
 start_service() {
+	/usr/libexec/milkflint/settings-readable milkflint nlbwmon || return 1
 	move_db
 	start_history
 	[ -x /etc/init.d/nlbwmon ] || return 0
 	if [ "$(uci -q get milkflint.datastats.enabled)" != "0" ]; then
 		/etc/init.d/nlbwmon enabled || /etc/init.d/nlbwmon enable
-		/etc/init.d/nlbwmon running || /etc/init.d/nlbwmon start
+		/etc/init.d/nlbwmon running || /etc/init.d/nlbwmon start 1000>&-
 	elif /etc/init.d/nlbwmon enabled || /etc/init.d/nlbwmon running; then
-		/etc/init.d/nlbwmon stop
+		/etc/init.d/nlbwmon stop 1000>&-
 		/etc/init.d/nlbwmon disable
 	fi
+}
+
+reload_service() {
+	/usr/libexec/milkflint/settings-readable milkflint nlbwmon || return 1
+	start
 }
 
 service_triggers() {

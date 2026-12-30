@@ -1,12 +1,12 @@
 {
 	"milkflint-device-control": {
-		"description": "MilkFlint web interface: Device control (pause, extra time and status; the times are firewall rules written through UCI)",
+		"description": "MilkFlint web interface: Device control (pause, extra time, apps, time limits and status; the times are firewall rules written through UCI)",
 		"read": {
-			"ubus": { "milkflint.devicecontrol": [ "status" ] },
+			"ubus": { "milkflint.devicecontrol": [ "status", "apps" ] },
 			"uci": [ "firewall", "milkflint", "system" ]
 		},
 		"write": {
-			"ubus": { "milkflint.devicecontrol": [ "pause", "extra", "resume" ] },
+			"ubus": { "milkflint.devicecontrol": [ "pause", "extra", "resume", "block_apps", "allow_apps", "end_override", "bonus", "reset", "session" ] },
 			"uci": [ "firewall", "milkflint" ]
 		}
 	}

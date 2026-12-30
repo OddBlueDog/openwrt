@@ -288,9 +288,11 @@ if [ -z "$(uci -q get milkflint.defaults.rwnd_auto)" ]; then
 fi
 
 # The Smart Queue page no longer has "React at each connection's own pace"
-# (milkflint.cake.rtt_interval): a saved one goes, and cake-shaper keeps
-# sch_cake's off.
+# (milkflint.cake.rtt_interval), nor its Advanced sheet "Drop one packet of a
+# group" (milkflint.cake.drop_one_segment), which no sch_cake here has had: a
+# saved one goes.
 uci -q delete milkflint.cake.rtt_interval && uci commit milkflint
+uci -q delete milkflint.cake.drop_one_segment && uci commit milkflint
 
 # A guest network's speed limit is shared out per device (dual-srchost on
 # the way in, dual-dsthost on the way out), so CAKE has to see each guest's
@@ -360,10 +362,11 @@ fi
 # ships it), as the web interface gives a new one: a fair share per device
 # and the upload's ACK filter. Per device is CAKE's dual-dsthost on the
 # download and dual-srchost on the upload, with nat to find each device
-# behind the router's address and ingress mode on the download, whose
-# dropped packets have crossed the line already. CAKE's own triple-isolate
-# counts the servers' connections too, so a device downloading from a
-# server another device uses gets the smaller share. The ACK filter drops
+# behind the router's address. Not CAKE's ingress mode, which charges a
+# download's drops to the line: that has a connection probing for more speed
+# (BBR) keep a longer queue. Smart Queue's Advanced sheet has it. CAKE's own
+# triple-isolate counts the servers' connections too, so a device downloading
+# from a server another device uses gets the smaller share. The ACK filter drops
 # a download's acknowledgements a newer one has replaced, when they queue
 # up in a busy upload. Not a queue that's on (it runs as someone set it
 # up), nor one with any of these options of its own, nor a guest network's
@@ -387,7 +390,7 @@ if [ -z "$(uci -q get milkflint.defaults.sqm_fair)" ]; then
 		for word in $iq; do [ "$word" = nat ] || down="$down$word "; done
 		for word in $eq; do [ "$word" = nat ] || up="$up$word "; done
 		uci -q batch <<-UCI
-			set sqm.$queue.iqdisc_opts='${down}nat dual-dsthost ingress'
+			set sqm.$queue.iqdisc_opts='${down}nat dual-dsthost'
 			set sqm.$queue.eqdisc_opts='${up}nat dual-srchost ack-filter'
 			set sqm.$queue.qdisc_advanced='1'
 			set sqm.$queue.qdisc_really_really_advanced='1'
@@ -397,6 +400,47 @@ if [ -z "$(uci -q get milkflint.defaults.sqm_fair)" ]; then
 	uci -q batch <<-UCI
 		set milkflint.defaults=defaults
 		set milkflint.defaults.sqm_fair='1'
+		commit milkflint
+	UCI
+fi
+
+# The switches there were for wired latency are how the router works now, so
+# the saved ones go; which of Ethernet and Wi-Fi comes first is Performance
+# Tuning's Priority (milkflint.steering.priority). cake.ifb_direct was off
+# unless set then; it's on now, and a switch again, so what was saved before
+# goes too. And on an upgrade, the
+# internet's queue loses CAKE's ingress mode where its download options are
+# still the fair share per device as first boot or the web interface wrote it
+# (above): not where they have a word that MilkFlint doesn't write, nor on a
+# guest network's or the VPN's queue. Once: chosen again since, it stays.
+if [ -z "$(uci -q get milkflint.defaults.wired_defaults_v1)" ]; then
+	for key in steering.wifi_all steering.rings_rt steering.lan_rps steering.dsa_gro cake.ifb_direct; do
+		uci -q delete "milkflint.$key"
+	done
+	# a new install's queues are as above already, or their owner's
+	[ -n "$fresh" ] || for queue in $(uci -q show sqm | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p"); do
+		case "$(uci -q get "sqm.$queue.interface")" in br-guest* | br-net* | wg_out* | ovpn_out*) continue ;; esac
+		opts=$(uci -q get "sqm.$queue.iqdisc_opts")
+		# the options less what other settings add, and less ingress
+		recipe= value= new=
+		for word in $opts; do
+			[ "$word" = ingress ] || new="${new:+$new }$word"
+			if [ -n "$value" ]; then
+				value=
+				continue
+			fi
+			case "$word" in
+				rtt) value=1 ;;
+				ptm | split-gso | no-split-gso | diffserv4 | wash | nowash) ;;
+				*) recipe="$recipe$word " ;;
+			esac
+		done
+		[ "$recipe" = 'nat dual-dsthost ingress ' ] && uci set "sqm.$queue.iqdisc_opts=$new"
+	done
+	uci -q commit sqm
+	uci -q batch <<-UCI
+		set milkflint.defaults=defaults
+		set milkflint.defaults.wired_defaults_v1='1'
 		commit milkflint
 	UCI
 fi
@@ -499,8 +543,8 @@ fi
 # reuse, upload TCP L4 hash reuse and batched mac80211 segment-list enqueue.
 # Indexed TX tokens default on in mt7915e when the host owns the full pool.
 # Preinit applies an existing opt-out before the driver loads. Restricted LAN<->Wi-Fi
-# bridge offload (flow_offloading_bridge_lan) and dsa_gro stay opt-in so
-# WAN-heavy workloads avoid per-packet bridge hook overhead on Wi-Fi RX.
+# bridge offload (flow_offloading_bridge_lan) stays opt-in so WAN-heavy
+# workloads avoid per-packet bridge hook overhead on Wi-Fi RX.
 # Only set options that aren't already chosen, once per router.
 if [ -z "$(uci -q get milkflint.defaults.forwarding)" ]; then
 	uci -q get milkflint.steering > /dev/null || uci set milkflint.steering=steering

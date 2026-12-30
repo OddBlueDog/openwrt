@@ -5,7 +5,9 @@ START=98
 USE_PROCD=1
 
 start_service() {
-	:
+	# A backup restores UCI, but not the enabled symlink on a factory
+	# reset router. Reconcile at boot without restarting a running mwan3.
+	sync_mwan3 start
 }
 
 service_triggers() {
@@ -13,20 +15,26 @@ service_triggers() {
 }
 
 reload_service() {
+	sync_mwan3 reload
+}
+
+# fd 1000 is procd's lock for this service: closed for mwan3's own script, which
+# would take it for its own and not wait for another start or stop of mwan3
+sync_mwan3() {
 	local svc=/etc/init.d/mwan3
 	[ -x "$svc" ] || return 0
 	case "$(uci -q get mwan3.globals.enabled)" in
 		1)
-			"$svc" enable
+			"$svc" enabled || "$svc" enable
 			if "$svc" running; then
-				"$svc" restart
+				[ "$1" = start ] || "$svc" restart 1000>&-
 			else
-				"$svc" start
+				"$svc" start 1000>&-
 			fi
 			;;
 		0)
-			"$svc" disable
-			! "$svc" running || "$svc" stop
+			! "$svc" enabled || "$svc" disable
+			! "$svc" running || "$svc" stop 1000>&-
 			;;
 	esac
 }

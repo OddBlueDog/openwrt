@@ -46,7 +46,7 @@ start_service() {
 		# and procd would start it once more
 		if "$DAEMON" enabled || "$DAEMON" running; then
 			"$DAEMON" disable
-			"$DAEMON" stop
+			"$DAEMON" stop 1000>&-
 		fi
 		tidy
 		return 0
@@ -56,9 +56,9 @@ start_service() {
 	# never `start` one that runs: OpenWrt's script first has tailscaled
 	# take its routes away
 	if ! "$DAEMON" running; then
-		"$DAEMON" start
+		"$DAEMON" start 1000>&-
 	elif [ "$(running_port)" != "$(uci -q get tailscale.settings.port || echo 41641)" ]; then
-		"$DAEMON" restart
+		"$DAEMON" restart 1000>&-
 	fi
 
 	procd_open_instance keeper
@@ -78,6 +78,8 @@ service_triggers() {
 # Never call `stop` here: `stop` deletes the service and its reload triggers
 # from procd, so turning it back on wouldn't be heard. `start` without an
 # instance ends the keeper all the same.
+# With settings that can't be read, what runs goes on.
 reload_service() {
+	/usr/libexec/milkflint/settings-readable milkflint network tailscale || return 1
 	start
 }

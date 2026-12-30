@@ -71,7 +71,8 @@ tidy() {
 wg_sync() {
 	local i
 	for i in $(ubus call network.interface dump 2> /dev/null |
-		jsonfilter -e '@.interface[@.proto="wireguard"].interface'); do
+		jsonfilter -e '@.interface[@.proto="wireguard"].interface' \
+			-e '@.interface[@.proto="amneziawg"].interface'); do
 		# one that's down has nothing to renew: netifd says so, and its next start reads them
 		ubus call "network.interface.$i" renew > /dev/null 2>&1
 	done
@@ -159,6 +160,13 @@ service_triggers() {
 # while keeping its triggers registered. An instance whose command is
 # unchanged keeps running, so the watchers' own reloads (for their
 # forwarders' modes) don't restart them.
+# Settings that can't be read (a mistake made editing them by hand) don't say
+# that a tunnel is off: what runs goes on, until they can be. A watcher that
+# asked for this asks again.
 reload_service() {
+	if [ -x $LIB/vpn-watch ]; then
+		$LIB/vpn-watch wanted > /dev/null 2>&1
+		[ $? != 3 ] || return 1
+	fi
 	start
 }

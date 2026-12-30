@@ -1,0 +1,25 @@
+#!/bin/sh
+# MilkFlint (ui feature "vlans"): work around odhcpd losing a network that
+# moves to another device. The main network goes from br-lan to br-lan.1 with
+# the first subnet on a VLAN, and back with the last. odhcpd takes the new
+# device's name but keeps the old one's index, so it sends no router
+# advertisements and answers no DHCPv6 there: within half an hour the main
+# network's devices have no IPv6, until the router restarts. A reload doesn't
+# make it look again; a restart does.
+[ "$ACTION" = ifup ] || exit 0
+
+advertises=
+for s in $(uci -q show dhcp | sed -n "s/^dhcp\.\([^.]*\)\.interface='$INTERFACE'$/\1/p"); do
+	[ "$(uci -q get "dhcp.$s.ra")" != server ] || advertises=1
+done
+[ -n "$advertises" ] || exit 0
+
+(
+	# odhcpd hears of it at the same time
+	sleep 5
+	[ -e "/sys/class/net/$DEVICE" ] && /etc/init.d/odhcpd running || exit 0
+	# who listens for the devices' questions to all routers (ff02::2) there:
+	# the kernel, and odhcpd's socket (nobody: the device has no IPv6)
+	listeners=$(awk -v dev="$DEVICE" '$2 == dev && $3 == "ff020000000000000000000000000002" { print $4 }' /proc/net/igmp6)
+	[ "${listeners:-2}" -ge 2 ] || /etc/init.d/odhcpd restart
+) < /dev/null > /dev/null 2>&1 &

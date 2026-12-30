@@ -1,0 +1,11 @@
+# A phone sharing its connection over USB (ui feature "usb-internet"): its
+# network device appeared. usb-internet points the phone's interface at it, as
+# another phone can come under another name. hotplug-call sources this, so it
+# returns rather than exits.
+
+[ "$ACTION" = add ] || return 0
+case "$(readlink "/sys$DEVPATH/device/driver")" in
+	*/rndis_host | */cdc_ether | */cdc_ncm | */ipheth)
+		/usr/libexec/milkflint/usb-internet attach < /dev/null > /dev/null 2>&1 &
+		;;
+esac

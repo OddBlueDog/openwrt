@@ -37,11 +37,11 @@ start_service() {
 		nft delete table inet $TABLE 2> /dev/null
 		rm -f /var/run/milkflint/adguardhome.json
 		# an access point: another router answers DNS, so it isn't needed
-		[ "$(uci -q get milkflint.mode.mode)" != ap ] || /etc/init.d/adguardhome stop 2> /dev/null
+		[ "$(uci -q get milkflint.mode.mode)" != ap ] || /etc/init.d/adguardhome stop 1000>&- 2> /dev/null
 		return 0
 	fi
 	# back from access point mode, say
-	/etc/init.d/adguardhome running || /etc/init.d/adguardhome start
+	/etc/init.d/adguardhome running || /etc/init.d/adguardhome start 1000>&-
 	procd_open_instance monitor
 	procd_set_param command /usr/libexec/milkflint/adguardhome-monitor
 	procd_set_param respawn 3600 5 0
@@ -84,12 +84,12 @@ service_triggers() {
 # dnsproxy starts, stops or changes with them (start: procd compares its
 # instances), and the monitor reads them again (SIGHUP), its redirect staying
 # meanwhile; turned off, or now an access point: it stops.
+# Keep the service registered even with no instances. Otherwise procd
+# forgets the trigger that brings it back in router mode.
+# With settings that can't be read, all goes on as it is.
 reload_service() {
-	if ! wanted; then
-		stop
-		# an access point: another router answers DNS, so it isn't needed
-		[ "$(uci -q get milkflint.mode.mode)" != ap ] || /etc/init.d/adguardhome stop 2> /dev/null
-	elif /etc/init.d/milkflint-adguardhome running; then
+	/usr/libexec/milkflint/settings-readable adguardhome firewall network milkflint dhcp dnsproxy openvpn || return 1
+	if wanted && /etc/init.d/milkflint-adguardhome running; then
 		start
 		procd_send_signal milkflint-adguardhome monitor HUP
 	else

@@ -1,1 +1,0 @@
-var e=e=>`mfwan_`+e,t=e=>/^mfwan_lan\d+$/.test(e),n=(e,t)=>e>3e4&&e<=3e4+t;export{e as n,n as r,t};

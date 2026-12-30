@@ -1,0 +1,9 @@
+# A USB modem (ui feature "usb-internet"): its control device appeared.
+# usb-internet unlocks its SIM, when the Internet page saved a PIN, and starts
+# the interface that uses it. In the background: a modem takes some seconds to
+# answer. hotplug-call sources this, so it returns rather than exits.
+
+[ "$ACTION" = add ] || return 0
+case "$DEVICENAME" in
+	cdc-wdm*) /usr/libexec/milkflint/usb-internet attach < /dev/null > /dev/null 2>&1 & ;;
+esac

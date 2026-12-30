@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mwan3
 PKG_VERSION:=2.12.0
-PKG_RELEASE:=1005
+PKG_RELEASE:=1007
 PKG_LICENSE:=GPL-2.0
 PKG_CONFIG_DEPENDS:=CONFIG_IPV6
 MWAN_SRC:=$(TOPDIR)/feeds/packages/net/mwan3
@@ -29,6 +29,7 @@ define Build/Prepare
 	grep -qx 'PKG_VERSION:=$(PKG_VERSION)' $(MWAN_SRC)/Makefile
 	$(CP) $(MWAN_SRC)/src/* $(MWAN_SRC)/files $(PKG_BUILD_DIR)/
 	patch -p1 -d $(PKG_BUILD_DIR)/files < ./routing.patch
+	patch -p1 -d $(PKG_BUILD_DIR)/files < ./policy.patch
 endef
 
 define Build/Compile

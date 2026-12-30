@@ -84,6 +84,12 @@ start_service() {
 	procd_close_instance
 }
 
+# With settings that can't be read, what runs goes on.
+reload_service() {
+	/usr/libexec/milkflint/settings-readable milkflint || return 1
+	start
+}
+
 service_triggers() {
 	procd_add_reload_trigger "milkflint"
 }

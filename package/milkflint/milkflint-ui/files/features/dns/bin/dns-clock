@@ -1,0 +1,46 @@
+#!/bin/sh
+# MilkFlint encrypted DNS (ui feature "dns"): the clock set after a power
+# cut. A router without a battery starts from the time of the newest file in
+# /etc, which can be months ago. An encrypted DNS server's certificate isn't
+# valid yet then, so nothing is looked up, and ntpd, which has only names
+# for its time servers, never sets the clock: no DNS for good. So while
+# those names aren't found, they're asked of the plain DNS servers that
+# dnsproxy finds its own servers with, and ntpd sets the clock once from the
+# answer. Started at boot; ends once one is found or the clock is set.
+servers=$(uci -q get system.ntp.server)
+[ -n "$servers" ] && [ "$(uci -q get system.ntp.enabled)" != 0 ] || exit 0
+
+# address_of <name> <DNS server>
+address_of() {
+	nslookup -type=a "$1" "$2" 2> /dev/null | awk '/^Address: [0-9.]+$/ { print $2; exit }'
+}
+
+# set_clock <time server's address>: it has 20 seconds
+set_clock() {
+	local pid n=20
+	ntpd -n -q -S /usr/sbin/ntpd-hotplug -p "$1" &
+	pid=$!
+	while [ $((n -= 1)) -gt 0 ]; do
+		sleep 1
+		kill -0 $pid 2> /dev/null || { wait $pid; return; }
+	done
+	kill $pid
+	return 1
+}
+
+while sleep 10; do
+	for name in $servers; do
+		# an address needs no DNS
+		case "$name" in *:*) exit 0 ;; *[!0-9.]*) ;; *) exit 0 ;; esac
+		[ -z "$(address_of "$name" 127.0.0.1)" ] || exit 0
+	done
+	for dns in $(uci -q get dnsproxy.servers.bootstrap); do
+		for name in $servers; do
+			address=$(address_of "$name" "${dns%:*}")
+			[ -n "$address" ] || continue
+			set_clock "$address" || continue
+			logger -t milkflint-dns "encrypted DNS didn't answer, so the clock is set from $name, found with plain DNS"
+			exit 0
+		done
+	done
+done

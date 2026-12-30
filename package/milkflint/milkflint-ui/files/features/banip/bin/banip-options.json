@@ -10,7 +10,6 @@
 		"ban_ifv4": { "type": "list", "item": "interface", "apply": "restart" },
 		"ban_ifv6": { "type": "list", "item": "interface", "apply": "restart" },
 		"ban_fetchcmd": { "type": "enum", "values": [ "uclient-fetch", "wget", "curl" ], "apply": "restart" },
-		"ban_fetchparm": { "type": "string", "pattern": "^[A-Za-z0-9 =:,./_-]{1,200}$", "apply": "restart" },
 		"ban_trigger": { "type": "list", "item": "interface", "apply": "restart" },
 		"ban_triggerdelay": { "type": "int", "default": "20", "min": 1, "max": 300, "apply": "restart" },
 		"ban_fetchretry": { "type": "int", "default": "5", "min": 1, "max": 99, "apply": "restart" },
@@ -75,7 +74,7 @@
 		"ban_mailprofile": { "type": "string", "default": "ban_notify", "pattern": "^[A-Za-z0-9_]{1,32}$", "apply": "none" }
 	},
 	"items": {
-		"device": "^[A-Za-z0-9._@:-]{1,15}$",
+		"device": "^[A-Za-z0-9._@][A-Za-z0-9._@-]{0,14}$",
 		"interface": "^[A-Za-z0-9_]{1,15}$",
 		"feed": "^[a-z0-9]{3,15}$|^allowlist$|^blocklist$",
 		"country": "^[a-z]{2}$",

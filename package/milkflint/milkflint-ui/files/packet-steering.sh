@@ -3,55 +3,42 @@
 # in place of OpenWrt's packet-steering.uc. $1 is network.globals.packet_steering:
 # 0 turns steering off; anything else (or unset) uses the layout below.
 #
-# OpenWrt's layout puts the mtk_eth NAPI on CPU0 and steers every packet the
-# Ethernet ports receive to one other CPU (CPU2). That CPU then does all the
+# OpenWrt's layout puts the mtk_eth NAPI on one CPU and steers every packet the
+# Ethernet ports receive to one other CPU. That CPU then does all the
 # forwarding, NAT and both Smart Queue (cake) directions, and under a fast
-# download it runs out while the other three idle, which limits the speed
+# download it runs out while the others idle, which limits the speed
 # and adds latency. It also pins all six mt76 NAPI threads and mt76-tx to
-# one CPU (CPU3).
+# one CPU.
 #
-# Here the Ethernet NAPI stays on CPU0 (its interrupts land there too) and
-# received packets are spread by flow over CPUs 1-3, which the Wi-Fi threads
-# also share, so no one CPU runs out. CPU0 is left out of RPS: with all
-# four CPUs it would run out (NAPI plus its share of flows).
+# The Ethernet's NAPI runs in softirq (mtk_eth_soc 990-21), on the CPU that
+# takes the interrupt, so the interrupts' CPUs are the layout here; the Wi-Fi
+# driver's is threaded, and its threads are placed around them.
+#
+# With RSS (four RX rings), the hardware spreads WAN flows over rings 1-3 and
+# ring N's interrupt goes to CPU N, so a hashed flow stays on its ring's CPU,
+# from the port through Smart Queue to the port it leaves by. With cake_mq
+# (Smart Queue's Multi-queue) ring N also feeds sub-queue N. With one CAKE for
+# the download there is one lock for every CPU that has packets for it, so
+# all of the WAN's flows go to ring 1 and CPU1 alone, and CPUs 2 and 3 are
+# free for Wi-Fi (wan_single_cake below).
+# CPU0 has the rest of the Ethernet: ring 0, which gets no hashed flows but
+# everything the LAN ports receive (the MT7986 hashes either the switch's
+# tagged packets or the untagged MAC's, not both: the CDMP special tag,
+# mtk_eth_soc 990-06; the image hashes eth1's, the WAN), and the transmit
+# interrupt. What wired devices send stays there, through the upload's CAKE
+# too: no hand-off to another CPU, and apart from the downloads.
+#
+# milkflint.steering.priority (the Performance Tuning page) says who comes
+# first where Ethernet and Wi-Fi want the same CPU. Unset is Wi-Fi: its threads
+# may run on any CPU, so they don't wait while one is free. "ethernet" keeps
+# them off CPU0, and off CPU1 while one CAKE has the download there.
 # Wi-Fi netdevs get no RPS: mt76's threaded NAPI already does their RX.
 #
-# With RSS (an image whose Ethernet has four RX rings),
-# the hardware spreads WAN flows over rings 1-3. Ring N's interrupt and
-# NAPI thread run on CPU N, so a hashed flow stays on its ring's CPU.
-# With cake_mq (Smart Queue's Multi-queue) ring N also feeds sub-queue N.
-# Ring 0 gets no hashed flows because CPU0 already handles the TX NAPI
-# and its interrupts. Rate and latency as with RPS, with less CPU in all.
-# With RSS the Wi-Fi threads may run on any CPU, CPU0 included, and the
-# rings' NAPI threads run SCHED_FIFO, as mt76-tx does: a ring's thread that
-# wakes runs at once instead of waiting behind a Wi-Fi thread on its CPU,
-# and the Wi-Fi threads move to whichever CPU is free. Both cut the time
-# packets wait for a CPU under load, for a little more CPU.
-# milkflint.steering.wifi_all=0 keeps the Wi-Fi threads on CPUs 1-3, and
-# milkflint.steering.rings_rt=0 the rings' threads at normal priority (the
-# Performance Tuning page's switches).
-# The MT7986 hashes either the switch's tagged packets or the untagged
-# MAC's, not both (the CDMP special tag, mtk_eth_soc 990-06), and the image
-# hashes eth1's, the WAN. Everything the LAN ports receive (eth0) lands on
-# ring 0 unhashed, on CPU0. By default RPS hands those flows to CPUs 1-3
-# for wired uploads and traffic from wired devices to Wi-Fi. Setting
-# milkflint.steering.lan_rps=0 leaves them on CPU0. Older versions deleted
-# the option on switch-off, so upgrades with no value get the new default.
-# Two experimental switches of the page are the Ethernet driver's, set
-# here (each "1" on, unset or anything else off) because the RPS below
-# depends on the second, in every layout:
-# - milkflint.steering.pdma_stag turns the CDMP special tag on, so RSS may
-#   hash the switch's tagged packets too (mtk_eth's pdma_stag, 990-18): 990-06
-#   turned it off together with another fix, and the tag alone was never
-#   tried;
-# - milkflint.steering.dsa_gro: what the LAN ports receive goes to GRO on its
-#   port from the Ethernet's own NAPI, one pass instead of two (mtk_eth's
-#   dsa_gro, 990-19). Its RPS is then the LAN port's (lanN's rx-0), not the
-#   switch port's: the LAN ports get the mask the switch port's rx-0 would,
-#   and that one none (what still comes that way, with tcpdump on eth0 say,
-#   is handed on at the LAN port after it).
-# milkflint.steering.rss=0 keeps every flow on ring 0 with the RPS layout
-# above. Without the rings (an older image), that layout is all there is.
+# milkflint.steering.rss=0 keeps every flow on ring 0, on CPU0, and hands
+# what the WAN port receives to CPUs 1-3 by flow instead (RPS). Without the
+# rings (an older image), that layout is all there is. CPU0 is left out of
+# RPS: with all four CPUs it would run out (NAPI plus its share of flows).
+# The LAN ports get no RPS here either.
 #
 # A PPPoE internet connection spreads nothing with RSS: the hash can't read
 # inside PPPoE, so its downloads all arrive on its port's ring 0, as what
@@ -63,31 +50,43 @@
 # and an Ethernet port's when RPS spreads it (110: the RPS layout,
 # OpenWrt's).
 #
+# What the LAN ports receive goes to GRO on its port from the Ethernet's own
+# NAPI, one pass instead of two (mtk_eth's dsa_gro, 990-19, on by default).
+# Any RPS for it is then the LAN port's (lanN's rx-0), not the switch
+# port's: the LAN ports get the mask the switch port's rx-0 would, and that
+# one none (what still comes that way, with tcpdump on eth0 say, is handed on
+# at the LAN port after it).
+#
+# One experimental switch of the page is the Ethernet driver's, set here in
+# every layout: milkflint.steering.pdma_stag ("1" on, unset or anything else
+# off) turns the CDMP special tag on, so RSS may hash the switch's tagged
+# packets too (mtk_eth's pdma_stag, 990-18): 990-06 turned it off together
+# with another fix, and the tag alone was never tried.
+#
 # milkflint.steering.layout=openwrt (the Performance Tuning page) hands it
 # all to OpenWrt's packet-steering.uc instead, with the arguments
 # /etc/init.d/packet_steering gives that when there's no platform script, so
 # LuCI's "Enabled (all CPUs)" and steering flows work as in OpenWrt. It and
 # "off" put every flow back on ring 0.
 
-NAPI_CPUS=1
-# every CPU but CPU0: e on the MT7986's four (a mask with CPUs the kernel
-# doesn't have is refused, as in a 2-CPU VM)
+# every CPU (f), and every one but CPU0 (e), on the MT7986's four (a mask with
+# CPUs the kernel doesn't have is refused, as in a 2-CPU VM)
 ncpu=$(grep -c ^processor /proc/cpuinfo)
+ALL_CPUS=$(printf %x $(((1 << ncpu) - 1)))
 WORK_CPUS=$(printf %x $((((1 << ncpu) - 1) & ~1)))
 # the RSS table is the frame engine's, shared by its two MACs; it's set on
 # the one that isn't the switch's (eth1 on the GL-MT6000, wan on the EX5601)
 RSS_DEV=$(/usr/libexec/milkflint/ports rss 2> /dev/null)
 [ -n "$RSS_DEV" ] || RSS_DEV=eth1
 
-# the Ethernet driver's switches; an image without a parameter has nothing
-# to set for it
+# the Ethernet driver's switch; an image without the parameter has nothing
+# to set
 MTK_PARAMS=/sys/module/mtk_eth/parameters
 eth_flag() {
 	[ -w "$MTK_PARAMS/$1" ] || return 0
 	if [ "$(uci -q get "milkflint.steering.$1")" = 1 ]; then echo Y; else echo N; fi > "$MTK_PARAMS/$1"
 }
 eth_flag pdma_stag
-eth_flag dsa_gro
 dsa_gro=
 [ "$(cat "$MTK_PARAMS/dsa_gro" 2> /dev/null)" = Y ] && dsa_gro=1
 
@@ -102,48 +101,31 @@ dsa_conduit() {
 	echo "$lower"
 }
 
-# the frame engine's interrupt for GIC SPI number $1 (pdma0-3: 221-224)
+# the frame engine's interrupt for GIC SPI number $1 (pdma0-3: 221-224, and
+# 229 for what it transmitted)
 eth_irq() {
 	awk -v h="$1" '/15100000.ethernet/ && $(NF-2) == h { sub(":", "", $1); print $1 }' /proc/interrupts
 }
 
-# the frame engine's NAPI threads in NAPI id order: TX's first, then rings 0-3
-eth_napi_pids() {
-	for p in /proc/[0-9]*; do
-		c=$(cat "$p/comm" 2> /dev/null)
-		case "$c" in napi/mtk_eth-*) echo "${c#napi/mtk_eth-} ${p#/proc/}" ;; esac
-	done | sort -n | awk '{ print $2 }'
-}
-
-# the NAPI threads of rings 1-3, the ones the RSS table uses, at SCHED_FIFO
-# $1 (1-99), or back to SCHED_OTHER with "other". TX's and ring 0's stay
-# SCHED_OTHER.
-RTPRIO=/usr/libexec/milkflint/rtprio
-ring_policy() {
-	[ -x $RTPRIO ] || return 0
-	for pid in $(eth_napi_pids | tail -n +3); do
-		if [ "$1" = other ]; then
-			$RTPRIO "$pid" other > /dev/null
-		else
-			$RTPRIO "$pid" fifo "$1" > /dev/null
-		fi
-	done
+# that interrupt on the CPUs of mask $2
+irq_cpus() {
+	local i
+	i=$(eth_irq "$1")
+	[ -z "$i" ] || echo "$2" > "/proc/irq/$i/smp_affinity"
 }
 
 has_rss() {
 	command -v ethtool > /dev/null &&
-		ethtool -x $RSS_DEV 2> /dev/null | grep -q 'with 4 RX ring' &&
-		[ -n "$(eth_irq 224)" ] &&
-		[ "$(eth_napi_pids | wc -l)" -eq 5 ]
+		ethtool -x "$RSS_DEV" 2> /dev/null | grep -q 'with 4 RX ring' &&
+		[ -n "$(eth_irq 224)" ]
 }
 
-# every flow on ring 0 and the rings' interrupts on any CPU, as before RSS
+# every flow on ring 0, and all the Ethernet's interrupts, with their NAPI, on
+# the CPUs of mask $1
 rss_off() {
-	command -v ethtool > /dev/null && ethtool -X $RSS_DEV equal 1 > /dev/null 2>&1
-	for n in 0 1 2 3; do
-		i=$(eth_irq $((221 + n)))
-		[ -n "$i" ] && echo f > /proc/irq/$i/smp_affinity
-	done
+	local n
+	command -v ethtool > /dev/null && ethtool -X "$RSS_DEV" equal 1 > /dev/null 2>&1
+	for n in 221 222 223 224 229; do irq_cpus $n "$1"; done
 }
 
 # whether RPS spreads what device $1 receives over the CPUs: its first
@@ -190,8 +172,11 @@ ifb_queues() {
 }
 
 if [ "$(uci -q get milkflint.steering.layout)" = openwrt ] && [ -x /usr/libexec/network/packet-steering.uc ]; then
-	rss_off
-	ring_policy other
+	# It knows the Ethernet's NAPI by its threads, and there are none: it
+	# hands the ports' packets to the first CPU, the Wi-Fi threads and their
+	# packets to the two after that, and leaves the last. The interrupts go
+	# there: on the first, NAPI and forwarding would share one CPU.
+	if [ "$1" = 0 ]; then rss_off "$ALL_CPUS"; else rss_off "$(printf %x $((1 << (ncpu - 1))))"; fi
 	flows=$(uci -q get "network.@globals[0].steering_flows")
 	if [ "${flows:-0}" -gt 0 ] 2> /dev/null; then
 		/usr/libexec/network/packet-steering.uc -l "$flows" "$1"
@@ -234,70 +219,78 @@ case "$(uci -q get milkflint.steering.rss)" in
 *) [ -z "$pppoe_ports" ] && want_rss=1 || want_rss= ;;
 esac
 
-if [ -z "$off" ] && [ -n "$want_rss" ] && has_rss &&
-	ethtool -X $RSS_DEV weight 0 1 1 1 > /dev/null 2>&1; then
-	rss=1
-	for n in 0 1 2 3; do
-		i=$(eth_irq $((221 + n)))
-		[ -n "$i" ] && printf %x $((1 << n)) > /proc/irq/$i/smp_affinity
+# Whether one CAKE shapes everything RSS_DEV downloads: an enabled queue of
+# sqm's with a download rate on that port, or on a VLAN of it, and none there
+# with cake_mq. Any other queue (a guest network's, a VPN's, a PPPoE session's)
+# is on a device of its own that packets reach later, or unhashed.
+wan_single_cake() {
+	local q p single=
+	for p in $pppoe_ports; do [ "$p" != "$RSS_DEV" ] || return 1; done
+	for q in $(uci -q show sqm | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p"); do
+		[ "$(uci -q get "sqm.$q.enabled")" = 1 ] || continue
+		case "$(uci -q get "sqm.$q.download")" in '' | 0) continue ;; esac
+		p=$(uci -q get "sqm.$q.interface")
+		[ -n "$p" ] && [ "$(port_of "$p")" = "$RSS_DEV" ] || continue
+		[ "$(uci -q get "sqm.$q.use_mq")" != 1 ] || return 1
+		single=1
 	done
-	n=-1
-	for pid in $(eth_napi_pids); do
-		# TX on CPU0, ring N on CPU N
-		[ $n -lt 0 ] && m=1 || m=$(printf %x $((1 << n)))
-		taskset -p "$m" "$pid" > /dev/null
-		n=$((n + 1))
-	done
-	[ "$(uci -q get milkflint.steering.rings_rt)" = 0 ] && ring_policy other || ring_policy 1
+	[ -n "$single" ]
+}
+
+# the rings that get the WAN's flows: 1-3, or ring 1 for one CAKE
+rss=
+one_cpu=
+if [ -z "$off" ] && [ -n "$want_rss" ] && has_rss; then
+	weights="0 1 1 1"
+	wan_single_cake && one_cpu=1 && weights="0 1 0 0"
+	# shellcheck disable=SC2086
+	ethtool -X "$RSS_DEV" weight $weights > /dev/null 2>&1 && rss=1
+fi
+if [ -n "$rss" ]; then
+	for n in 0 1 2 3; do irq_cpus $((221 + n)) "$(printf %x $((1 << n)))"; done
+	irq_cpus 229 1
+elif [ -n "$off" ]; then
+	rss_off "$ALL_CPUS"
 else
-	rss_off
-	ring_policy other
+	one_cpu=
+	rss_off 1
 fi
 
-all=$(printf %x $(((1 << ncpu) - 1)))
-# the Wi-Fi threads: every CPU with RSS, unless asked to keep to CPUs 1-3
-wifi=$WORK_CPUS
-[ -n "$rss" ] && [ "$(uci -q get milkflint.steering.wifi_all)" != 0 ] && wifi=$all
-
+# the Wi-Fi threads
+if [ -n "$off" ] || [ "$(uci -q get milkflint.steering.priority)" != ethernet ]; then
+	wifi=$ALL_CPUS
+elif [ -n "$one_cpu" ] && [ "$ncpu" -ge 4 ]; then
+	wifi=$(printf %x $((((1 << ncpu) - 1) & ~3)))
+else
+	wifi=$WORK_CPUS
+fi
 for p in /proc/[0-9]*; do
 	case "$(cat "$p/comm" 2> /dev/null)" in
-	napi/mtk_eth-*) [ -n "$rss" ] && continue; m=$NAPI_CPUS ;;
-	napi/phy*|mt76-tx*) m=$wifi ;;
-	*) continue ;;
+	napi/phy* | mt76-tx*) taskset -p "$wifi" "${p#/proc/}" > /dev/null ;;
 	esac
-	[ -n "$off" ] && m=$all
-	taskset -p "$m" "${p#/proc/}" > /dev/null
 done
 
-# RPS covers all Ethernet queues in the RPS layout. With RSS it covers the
-# switch port's ring 0 by default and any PPPoE port's ring 0 independently
-# (the kernel's own flow hash reads PPPoE). Other drivers' ports (a VM's)
-# get it as a PPPoE port only. Keep LAN spreading off RSS_DEV itself.
-# Smart Queue's ifb hands packets from tx queue N back to rx queue N-1,
-# so ring 1's downloads would be steered again after CAKE.
+# RPS: what the WAN port receives in the RPS layout, and any PPPoE port's ring
+# 0 in both (the kernel's own flow hash reads PPPoE). Other drivers' ports (a
+# VM's) get it as a PPPoE port only. None on RSS_DEV with RSS: Smart Queue's
+# ifb hands packets from tx queue N back to rx queue N-1, so ring 1's
+# downloads would be steered again after CAKE.
 # With dsa_gro, a LAN port's rx-0 takes what its switch port's would, and
 # the switch port's what's left: none.
-lan_rps=
-[ -n "$rss" ] && [ "$(uci -q get milkflint.steering.lan_rps)" != 0 ] && lan_rps=1
 # <device> <rx-N>: that queue's mask
 rps_mask() {
-	local m p
-	case "$(basename "$(readlink "/sys/class/net/$1/device/driver")")" in
-	mtk_soc_eth) m=$WORK_CPUS ;;
-	*) m=0 ;;
-	esac
-	if [ -n "$lan_rps" ]; then
-		case "$1/$2" in "$RSS_DEV"/* | */rx-[1-9]*) m=0 ;; esac
-	elif [ -n "$rss" ]; then
-		m=0
-	fi
-	[ -n "$off" ] && m=0
+	local p
 	if [ -z "$off" ]; then
 		for p in $pppoe_ports; do
-			[ "$1/$2" = "$p/rx-0" ] && m=$WORK_CPUS
+			[ "$1/$2" != "$p/rx-0" ] || { echo "$WORK_CPUS"; return; }
 		done
+		if [ -z "$rss" ] && [ "$1" = "$RSS_DEV" ] &&
+			[ "$(basename "$(readlink "/sys/class/net/$1/device/driver")")" = mtk_soc_eth ]; then
+			echo "$WORK_CPUS"
+			return
+		fi
 	fi
-	echo "$m"
+	echo 0
 }
 for q in /sys/class/net/*/queues/rx-*/rps_cpus; do
 	dev=${q#/sys/class/net/}

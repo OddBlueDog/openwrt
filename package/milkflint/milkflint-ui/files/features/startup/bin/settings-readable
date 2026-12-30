@@ -1,0 +1,9 @@
+#!/bin/sh
+# settings-readable <config>...: fails when one of these settings files is
+# there and can't be read (a mistake made editing it by hand). uci then gives
+# nothing at all from it, which reads as everything in it being off: a
+# service's reload asks this first, and leaves what runs as it is until the
+# file can be read again.
+for config; do
+	[ ! -e "/etc/config/$config" ] || uci -q show "$config" > /dev/null || exit 1
+done

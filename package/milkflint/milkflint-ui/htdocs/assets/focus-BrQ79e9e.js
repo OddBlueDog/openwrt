@@ -1,0 +1,1 @@
+function e(e){requestAnimationFrame(()=>{let t=e();t&&!t.closest(`[hidden]`)&&(t.focus({preventScroll:!0}),t.scrollIntoView({block:`center`}))})}function t(e,n,r=180){e()!==null||r<=0?n():requestAnimationFrame(()=>{t(e,n,r-1)})}export{t as n,e as t};

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-GB">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,19 +7,27 @@
     <link rel="icon" href="/milkflint/favicon.svg" type="image/svg+xml" />
     <title>Router</title>
     <script>
-      // Apply the router's theme (as this browser last saw it) and this
-      // device's light/dark choice before first paint (no flash);
-      // src/lib/theme.ts keeps them in step from then on.
+      // Apply the router's theme (as this browser last saw it), this
+      // device's light/dark choice and the language it last showed before
+      // first paint (no flash); src/lib/theme.ts and src/i18n/language.ts
+      // keep them in step from then on.
       (function () {
         var scheme = null;
         var theme = null;
         var css = null;
+        var locale = null;
         try {
           scheme = localStorage.getItem('milkflint.theme');
           theme = localStorage.getItem('milkflint.theme-id');
           // the router's custom themes, as this browser last saw them
           css = localStorage.getItem('milkflint.theme-css');
+          locale = localStorage.getItem('milkflint.locale');
         } catch (e) {}
+        if (locale && /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(locale)) {
+          document.documentElement.lang = locale;
+          // right to left for Arabic, Hebrew, Persian, Urdu and the like
+          if (/^(ar|he|fa|ur|ps|yi|dv|ckb|sd|ug)(-|$)/.test(locale)) document.documentElement.dir = 'rtl';
+        }
         if (css) {
           var style = document.createElement('style');
           style.id = 'mf-custom-themes';
@@ -32,6 +40,7 @@
         root.setAttribute('data-darkmode', dark ? 'true' : 'false');
       })();
     </script>
+    
     
     
   <script>

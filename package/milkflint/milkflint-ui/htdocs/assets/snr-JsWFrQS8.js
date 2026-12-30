@@ -1,1 +1,0 @@
-function e(e,t){if(e!=null&&t!=null&&!(!Number.isFinite(e)||!Number.isFinite(t)||t>=0||e<=t))return Math.round(e-t)}export{e as t};

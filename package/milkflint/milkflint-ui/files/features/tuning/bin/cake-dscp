@@ -20,13 +20,13 @@
 #
 #   cake-dscp
 #
-# Exits 1 when sch_cake isn't loaded, so it wasn't set there (conntrack's
-# side still is): milkflint-tuning then doesn't count it as done.
+# Exits 1 when sch_cake isn't loaded (conntrack's side is still set) or
+# a write fails: milkflint-tuning then doesn't count it as done.
 
-on=0
+on=0 failed=0
 [ "$(uci -q get milkflint.cake.dscp_restore)" = 1 ] && on=1
 for p in /sys/module/nf_conntrack/parameters/dscp_learn /sys/module/sch_cake/parameters/dscp_restore; do
-	[ -w "$p" ] && echo "$on" > "$p"
+	[ ! -e "$p" ] || echo "$on" > "$p" || failed=1
 done
 [ -d /sys/module/sch_cake/parameters ] || exit 1
-exit 0
+exit "$failed"

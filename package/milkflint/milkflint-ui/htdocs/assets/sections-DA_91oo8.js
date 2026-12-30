@@ -1,0 +1,1 @@
+var e=`tailscale`,t=`tailscale0`,n=`41641`,r=`100.64.0.0/10`,i=`fd7a:115c:a1e0::/48`;function a(e){return e===`tailscale`||e.startsWith(`tailscale_`)}var o=[`share_net`,`reach_net`,`exit_net`],s={local:890,tailnet:900,exit:1500,stop:1510,rest:1590,own:5200,after:5300},c=`0x80000/0xff0000`;export{s as a,e as c,c as i,a as l,t as n,r as o,o as r,i as s,n as t};

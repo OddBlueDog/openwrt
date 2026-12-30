@@ -1,13 +1,7 @@
 #!/bin/sh
-# The Smart Queue page's settings for sch_cake's module parameters: two of
-# its download CAKE (the Advanced sheet), and the round-trip ones (More
-# settings).
-#
-# Whether CAKE drops one packet of a grouped (GRO) packet it takes whole,
-# rather than the whole group, from milkflint.cake.drop_one_segment: "1" on,
-# unset (or anything else) off. Only a CAKE that takes grouped packets
-# whole (no-split-gso) has groups to drop from (sch_cake's
-# drop_one_segment).
+# The Smart Queue page's settings for sch_cake's module parameters: one of
+# its download CAKE and one of every CAKE (the Advanced sheet), and the
+# round-trip ones (More settings).
 #
 # How far ahead of the shaper a new flow's packet may go on a download, from
 # milkflint.cake.sparse_ahead: microseconds, 1 to 1000; unset (or anything
@@ -15,6 +9,11 @@
 # line, so a new flow's first ones need not wait behind the shaper; what
 # goes ahead is charged to it, so the rate holds over time (sch_cake's
 # sparse_ahead_us).
+#
+# How late every CAKE's shaper may send, so that several packets leave
+# together for one timer interrupt, from milkflint.cake.wake_slack:
+# microseconds, 1 to 1000; unset (or anything else) 0, on time, as upstream
+# (sch_cake's wake_slack_us).
 #
 # Whether CAKE measures each TCP connection's round trips where it crosses
 # the internet connection, from milkflint.cake.rtt_track: "1" on, unset (or
@@ -31,8 +30,7 @@
 # Smart Queue page works it out (ui/src/features/sqm/rtt.ts, rwndAutoMs).
 # Unset (or anything else) is 0, off. It goes off before the measurement
 # does, and comes on after it, once it reads on: it is never left on with
-# the measurement off, even when that couldn't be turned on. sch_cake's
-# rtt_interval, which the page used to set, is always written 0.
+# the measurement off, even when that couldn't be turned on.
 #
 # rtt_wan: the devices Smart Queue shapes for the internet, four at most, in
 # sqm's order: each queue that's on, on a device of the firewall's wan zone,
@@ -59,9 +57,8 @@
 #   cake-shaper wan    print the devices it names in rtt_wan, comma-separated
 #   cake-shaper rwnd   print what milkflint.cake.rwnd_clamp comes to, ms (0: off)
 #
-# Exits 1 when sch_cake isn't loaded, so nothing was set: milkflint-tuning
-# then doesn't count it as done. A sch_cake without a parameter has nothing
-# to set for it, and says nothing of it.
+# Exits 1 when sch_cake isn't loaded or refuses a write, so milkflint-tuning
+# tries again on reload. A missing parameter on an older kernel is fine.
 
 P=/sys/module/sch_cake/parameters
 # the most devices sch_cake's rtt_wan takes
@@ -82,7 +79,7 @@ not_internet() {
 # <device>: added to $wan_devs, once, if the kernel would take it as a name
 wan_dev() {
 	case "$1" in
-	'' | . | .. | *[[:space:]/:,]* | ????????????????*) return 0 ;;
+	'' | . | .. | @* | *[[:space:]/:,]* | ????????????????*) return 0 ;;
 	esac
 	case " $wan_devs " in *" $1 "*) return 0 ;; esac
 	wan_devs="$wan_devs $1"
@@ -96,7 +93,9 @@ wan_net() {
 	case "$proto" in
 		pppoe | pppoa)
 			# the session's device, there only while it's connected
-			wan_dev "$proto-$net"
+			network_get_device dev "$net" 2> /dev/null || dev=$(uci -q get "network.$net.pppname")
+			[ -n "$dev" ] || dev=$(printf '%.15s' "$proto-$net")
+			wan_dev "$dev"
 			ppp_ports="$ppp_ports $(uci -q get "network.$net.device")"
 			network_get_physdev dev "$net" 2> /dev/null && ppp_ports="$ppp_ports $dev"
 			return 0
@@ -109,9 +108,21 @@ wan_net() {
 }
 
 wan_zone() {
-	local name networks devices n
+	local name networks devices n opt value len
 	config_get name "$1" name
 	[ "$name" = wan ] || return 0
+	# fw4 skips disabled zones and rejects lists or invalid booleans
+	# here. config_get alone turns a one-item list into a scalar.
+	for opt in name enabled masq masq6; do
+		config_get len "$1" "${opt}_LENGTH" 0
+		[ "$len" = 0 ] || return 0
+	done
+	config_get value "$1" enabled 1
+	case "$value" in 1 | on | true | yes) ;; *) return 0 ;; esac
+	for opt in masq masq6; do
+		config_get value "$1" "$opt" 0
+		case "$value" in 0 | 1 | off | on | false | true | no | yes) ;; *) return 0 ;; esac
+	done
 	config_get networks "$1" network
 	config_get devices "$1" device
 	for n in $networks; do wan_net "$n"; done
@@ -243,21 +254,19 @@ case "$1" in
 esac
 
 [ -d "$P" ] || exit 1
+failed=0
 
 # <parameter> <value>: written to sch_cake, quietly; false if it wasn't (a
 # sch_cake without it, or one that refused the value)
 param() {
-	[ -w "$P/$1" ] || return 1
-	{ printf '%s\n' "$2" > "$P/$1"; } 2> /dev/null
+	[ -e "$P/$1" ] || return 1
+	{ printf '%s\n' "$2" > "$P/$1"; } 2> /dev/null && return 0
+	failed=1
+	return 1
 }
 
-if [ -w "$P/drop_one_segment" ]; then
-	if [ "$(uci -q get milkflint.cake.drop_one_segment)" = 1 ]; then echo Y; else echo N; fi > "$P/drop_one_segment"
-fi
-
-if [ -w "$P/sparse_ahead_us" ]; then
-	echo "$(whole "$(uci -q get milkflint.cake.sparse_ahead)" 1000)" > "$P/sparse_ahead_us"
-fi
+param sparse_ahead_us "$(whole "$(uci -q get milkflint.cake.sparse_ahead)" 1000)"
+param wake_slack_us "$(whole "$(uci -q get milkflint.cake.wake_slack)" 1000)"
 
 # the round trips, in a sch_cake that measures them
 if [ -e "$P/rtt_track" ]; then
@@ -265,10 +274,8 @@ if [ -e "$P/rtt_track" ]; then
 	[ "$(uci -q get milkflint.cake.rtt_track)" = 1 ] && track=Y
 	wan_scan
 	clamp=$(rwnd_ms)
-	# what goes off, before the measurement can; the page no longer sets
-	# rtt_interval, and one left on from before goes off
+	# what goes off, before the measurement can
 	[ "$clamp" != 0 ] || param rwnd_clamp 0
-	param rtt_interval 0
 	# names it refuses leave none named, rather than the ones before
 	param rtt_wan "$names" || param rtt_wan ''
 	param rtt_track $track
@@ -279,4 +286,4 @@ if [ -e "$P/rtt_track" ]; then
 		param rwnd_clamp 0
 	fi
 fi
-exit 0
+exit "$failed"

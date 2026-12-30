@@ -1,0 +1,1 @@
+import{a as e,s as t}from"./options-K8GePJmO.js";function n(n,r){return e(n,t,r)}export{n as t};

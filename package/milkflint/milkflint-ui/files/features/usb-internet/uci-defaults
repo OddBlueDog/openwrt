@@ -1,0 +1,11 @@
+#!/bin/sh
+# A USB modem or phone (ui feature "usb-internet"). usbmuxd, which an iPhone
+# needs to trust the router, runs only while one is plugged in
+# (hotplug.d/usb), not from every start as its package has it. It isn't
+# stopped here: one that's plugged in may have started it already.
+[ -x /etc/init.d/usbmuxd ] || exit 0
+/etc/init.d/usbmuxd disable
+# its package leaves it stopped after a crash
+grep -q respawn /etc/init.d/usbmuxd ||
+	sed -i '/procd_open_instance/a\	procd_set_param respawn' /etc/init.d/usbmuxd
+exit 0

@@ -72,9 +72,48 @@ upnpd_off() {
 	[ -z "$lease6" ] || rm -f "$lease6"
 }
 
+# mwan3 can fail over while both default routes and both links stay up.
+# Explicit UCI interface/zone choices take precedence over the active policy.
+upnpd_wan() {
+	local external_iface external_iface6 external_zone policies
+	. /lib/functions/network.sh
+	config_get external_iface config external_iface
+	config_get external_iface6 config external_iface6
+	config_get external_zone config external_zone
+
+	if [ -z "$external_zone" ]; then
+		policies=$(ubus -t 2 call mwan3 status '{"section":"policies"}' 2>/dev/null)
+		if [ -n "$policies" ]; then
+			[ -n "$external_iface" ] || external_iface=$(jsonfilter -s "$policies" -e '@.policies.ipv4.mf_ipv4[0].interface')
+			[ -n "$external_iface6" ] || external_iface6=$(jsonfilter -s "$policies" -e '@.policies.ipv6.mf_ipv6[0].interface')
+		fi
+		[ -n "$external_iface" ] || network_find_wan external_iface
+		[ -n "$external_iface6" ] || network_find_wan6 external_iface6
+	else
+		ifname=$($FW -q zone "$external_zone" 2>/dev/null | head -1)
+		ifname6=$ifname
+	fi
+	[ -z "$external_iface" ] || network_get_device ifname "$external_iface"
+	[ -z "$external_iface6" ] || network_get_device ifname6 "$external_iface6"
+}
+
+extra_command "refresh" "Follow a changed WAN"
+refresh() {
+	local active config_file ifname ifname6 conf=/var/etc/miniupnpd.conf
+	enabled || return 0
+	config_load upnpd
+	config_get_bool active config enabled 1
+	config_get config_file config config_file
+	[ "$active" = 1 ] && [ -z "$config_file" ] || return 0
+	upnpd_wan
+	[ -n "$ifname$ifname6" ] || return 0
+	running && grep -Fxsq "ext_ifname=$ifname" "$conf" && grep -Fxsq "ext_ifname6=$ifname6" "$conf" && return 0
+	restart
+}
+
 upnpd() {
 	config_load "upnpd"
-	local external_iface external_iface6 external_zone external_ip internal_iface
+	local external_ip internal_iface
 	local upload download log_output port config_file serial_number model_number
 	local use_stun stun_host stun_port uuid notify_interval presentation_url
 	local upnp_lease_file upnp_lease_file6 ipv6_disable ext_allow_private_ipv4
@@ -86,9 +125,6 @@ upnpd() {
 		return 1
 	fi
 
-	config_get external_iface config external_iface
-	config_get external_iface6 config external_iface6
-	config_get external_zone config external_zone
 	config_get external_ip config external_ip
 	config_get internal_iface config internal_iface
 	config_get port config port 5000
@@ -111,28 +147,7 @@ upnpd() {
 
 	local conf ifname ifname6
 
-	. /lib/functions/network.sh
-
-	if [ -n "$external_iface" ] ; then
-		network_get_device ifname "$external_iface"
-	else
-		if [ -n "$external_zone" ] ; then
-			ifname=$($FW -q zone "$external_zone" 2>/dev/null | head -1)
-		else
-			network_find_wan external_iface && \
-				network_get_device ifname "$external_iface"
-		fi
-	fi
-	if [ -n "$external_iface6" ] ; then
-		network_get_device ifname6 "$external_iface6"
-	else
-		if [ -n "$external_zone" ] ; then
-			ifname6=$($FW -q zone "$external_zone" 2>/dev/null | head -1)
-		else
-			network_find_wan6 external_iface6 && \
-				network_get_device ifname6 "$external_iface6"
-		fi
-	fi
+	upnpd_wan
 
 	if [ -n "$config_file" ]; then
 		conf="$config_file"

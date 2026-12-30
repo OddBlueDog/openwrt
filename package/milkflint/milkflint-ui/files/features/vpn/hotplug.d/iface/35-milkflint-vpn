@@ -9,7 +9,8 @@
 # forwarder started (the init puts it in its environment), so a forwarder
 # started for an earlier device is stopped, and the reload starts it again.
 # (procd restarts an instance for a changed command line every time, but
-# for a changed environment only once.)
+# for a changed environment only once.) Settings that can't be read start
+# none: it stays until a reload can (vpn-watch sees to one).
 forwarder_follows() {
 	local t="$1" idx pid was i
 	idx=$(cat /sys/class/net/$t/ifindex 2> /dev/null) || return 0
@@ -18,6 +19,8 @@ forwarder_follows() {
 	[ -n "$pid" ] || return 0
 	was=$(tr '\0' '\n' < /proc/$pid/environ 2> /dev/null | sed -n 's/^MILKFLINT_TUNNEL_INDEX=//p')
 	[ "$was" != "$idx" ] || return 0
+	/usr/libexec/milkflint/vpn-watch wanted > /dev/null 2>&1
+	[ $? != 3 ] || return 0
 	ubus call service delete "{\"name\":\"milkflint-vpn\",\"instance\":\"dns_$t\"}"
 	# its port free again before the reload starts the new one
 	for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -30,12 +33,20 @@ forwarder_follows() {
 case "$ACTION" in
 	ifup|ifdown)
 		[ -x /etc/init.d/milkflint-vpn ] && [ -x /usr/libexec/milkflint/vpn-dns ] || exit 0
+		# Restore OpenVPN's addresses if netifd flushed them when claiming a proto='none' device.
+		case "$ACTION:$INTERFACE" in
+			ifup:ovpn_in|ifup:ovpn_out|ifup:ovpn_out[2-9]|ifup:ovpn_out1[0-6])
+				[ ! -x /usr/libexec/milkflint/ovpn-event ] || /usr/libexec/milkflint/ovpn-event restore "$INTERFACE" 2> /dev/null
+				;;
+		esac
 		# milkflintd's vpn-dns: its table again, only while a tunnel's
 		# forwarder runs
 		/usr/libexec/milkflint/vpn-dns hotplug 2> /dev/null
 		case "$ACTION:$INTERFACE" in
 			ifup:wg_out|ifup:wg_out[2-9]|ifup:wg_out1[0-6]|ifup:ovpn_out|ifup:ovpn_out[2-9]|ifup:ovpn_out1[0-6])
 				forwarder_follows "$INTERFACE"
+				# made again, WireGuard has another port of its own: AdGuard Home's rules leave it out
+				ubus call service signal '{"name":"milkflint-adguardhome","instance":"monitor","signal":1}' 2> /dev/null || :
 				;;
 		esac
 		;;

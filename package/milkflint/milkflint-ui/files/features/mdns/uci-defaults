@@ -1,0 +1,5 @@
+#!/bin/sh
+# Discovery between subnets (ui feature "vlans"): its init is on, and starts
+# nothing until a pair of networks is set up. No settings are written.
+/etc/init.d/milkflint-mdns enable
+exit 0

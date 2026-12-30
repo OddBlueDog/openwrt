@@ -1,0 +1,36 @@
+# Dynamic DNS beside Multi-WAN (ui feature "ddns"): a hostname that asks the
+# internet for its address gets that of the link in use, so its updater starts
+# again, and looks, when a link comes or goes. After mwan3's script (15) has
+# moved the traffic, and after ddns-scripts' own (95), which stops an updater
+# whose interface went down though another link still carries it. hotplug-call
+# sources this, so it returns rather than exits.
+
+case "$ACTION" in
+	ifup | ifdown | connected | disconnected) ;;
+	*) return 0 ;;
+esac
+# a monitor's first word as it starts, and mwan3 stopping: no link moved
+[ "$FIRSTCONNECT" != 1 ] && [ "$MWAN3_SHUTDOWN" != 1 ] || return 0
+[ "$(uci -q get mwan3.globals.enabled)" != 0 ] && [ "$(uci -q get "mwan3.$INTERFACE")" = interface ] || return 0
+[ -x /etc/init.d/ddns ] && /etc/init.d/ddns enabled || return 0
+
+(
+	. /lib/functions.sh
+	iface_family="$(uci -q get "mwan3.$INTERFACE.family")"
+	[ -n "$iface_family" ] || iface_family=ipv4
+
+	mf_ddns_look_again() {
+		local enabled source bind use_ipv6
+		config_get_bool enabled "$1" enabled 0
+		config_get source "$1" ip_source
+		config_get bind "$1" bind_network
+		config_get_bool use_ipv6 "$1" use_ipv6 0
+		# one bound to a link keeps to it; match the interface's IP family
+		[ "$enabled" = 1 ] && [ "$source" = web ] && [ -z "$bind" ] || return 0
+		[ "$iface_family:$use_ipv6" = "ipv4:0" ] || [ "$iface_family:$use_ipv6" = "ipv6:1" ] || return 0
+		/etc/init.d/ddns restart "$1"
+	}
+	config_load ddns
+	config_foreach mf_ddns_look_again service
+)
+return 0

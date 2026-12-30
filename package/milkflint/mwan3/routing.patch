@@ -100,10 +100,10 @@
 +			ipv4) network_get_ipaddr address "$true_iface" || return 0 ;;
 +			ipv6) network_get_ipaddr6 address "$true_iface" || return 0 ;;
 +		esac
-+		# A value without a dot or colon flushes every entry.
++		# A write without a dot or colon in it flushes every entry: no line end.
 +		case "$address" in
 +			0.0.0.0|::) ;;
-+			*.*.*.*|*:*) printf '%s\n' "$address" > "$CONNTRACK_FILE" ;;
++			*.*.*.*|*:*) printf '%s' "$address" > "$CONNTRACK_FILE" ;;
 +		esac
 +		return 0
 +	done

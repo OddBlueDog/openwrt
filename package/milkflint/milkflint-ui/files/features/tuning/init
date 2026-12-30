@@ -12,14 +12,12 @@
 #   0 spreads with RPS instead of the Ethernet's RSS rings. Whether steering
 #   is on at all is network.globals.packet_steering, whose changes reload
 #   packet_steering by themselves;
-#   milkflint.steering.wifi_all "0" keeps the Wi-Fi driver's threads on the
-#   RSS rings' CPUs, and milkflint.steering.rings_rt "0" runs the rings'
-#   receive threads at normal priority (packet-steering.sh too), and
-#   milkflint.steering.lan_rps "0" disables the default RPS hand-off from
-#   the LAN ports to CPUs 1-3 with RSS. The experimental settings
-#   milkflint.steering.pdma_stag and .dsa_gro, "1" on, are the Ethernet
-#   driver's (packet-steering.sh sets them, as the LAN ports' RPS follows
-#   dsa_gro);
+#   milkflint.steering.priority: "ethernet" keeps the Wi-Fi driver's threads
+#   off the Ethernet's CPUs, unset (Wi-Fi) lets them run on any. The experimental
+#   milkflint.steering.pdma_stag, "1" on, is the Ethernet driver's.
+#   packet-steering.sh also has the WAN's flows on one ring while one CAKE
+#   shapes the download, and on three with multi-queue, so a queue of sqm's
+#   that changes which of the two it is runs it again (shapers below);
 # - milkflint.steering.rx_delay: the longest the Ethernet's receive
 #   interrupt waits, in µs (/usr/libexec/milkflint/rx-delay);
 # - milkflint.steering.rx_dim_per_ring and .qdma_tx_dim: how the Ethernet's
@@ -34,19 +32,20 @@
 # - milkflint.cake.l4s: where L4S traffic starts to be marked by how long each
 #   packet has waited, in percent of Smart Queue's target, "0" not at all (the
 #   same script);
-# - milkflint.cake.drop_one_segment and .sparse_ahead: the Smart Queue
-#   page's experimental download settings (/usr/libexec/milkflint/cake-shaper;
-#   the same iface hotplug, and put_done, as cake-ecn);
+# - milkflint.cake.sparse_ahead and .wake_slack: the Smart Queue page's
+#   experimental download setting, and how late CAKE may send so that packets
+#   leave together (/usr/libexec/milkflint/cake-shaper; the same iface
+#   hotplug, and put_done, as cake-ecn);
+# - milkflint.cake.ifb_direct: "0" has ifb hand a shaped download back from a
+#   tasklet, as upstream, rather than straight from CAKE's dequeue
+#   (/usr/libexec/milkflint/ifb-direct; the same iface hotplug, and put_done:
+#   ifb's parameter, kept as done only once ifb took it);
 # - milkflint.cake.rtt_track and .rwnd_clamp: the Smart Queue page's
 #   round-trip measurement and the setting that uses it (the same script,
 #   hotplug and put_done), with the devices it names in sch_cake's rtt_wan
 #   (cake-shaper wan) and what an automatic allowance comes to (cake-shaper
 #   rwnd): those change with sqm and the firewall, so a reload for either
 #   writes them when they did;
-# - milkflint.cake.ifb_direct: the Smart Queue page's experimental hand-back
-#   of a shaped download straight from CAKE's dequeue, "1" on
-#   (/usr/libexec/milkflint/ifb-direct; the same iface hotplug, and put_done:
-#   ifb's parameter, kept as done only once ifb took it);
 # - milkflint.cake.dscp_restore: downloads get back the DSCP their connection
 #   sends with (/usr/libexec/milkflint/cake-dscp; the same iface hotplug too);
 # - milkflint.wifi.vo_aggr: whether the Wi-Fi driver aggregates the voice queue,
@@ -111,7 +110,21 @@ put_done() {
 
 # <service>: reload it, unless it's been disabled
 reload_if_enabled() {
-	! /etc/init.d/$1 enabled || /etc/init.d/$1 reload
+	! /etc/init.d/$1 enabled || /etc/init.d/$1 reload 1000>&-
+}
+
+# what packet-steering.sh reads of sqm's queues: which are on, where, whether
+# multi-queue, and which have no download rate (another rate is no change)
+shapers() {
+	uci -q show sqm | sed -n -e '/^sqm\.[^.]*\.enabled=/p' -e '/^sqm\.[^.]*\.interface=/p' \
+		-e '/^sqm\.[^.]*\.use_mq=/p' -e "/^sqm\.[^.]*\.download='0*'$/p"
+}
+
+apply_queues() {
+	put_done cake_ecn "$(uci -q get milkflint.cake.ecn_drop) $(uci -q get milkflint.cake.l4s)" /usr/libexec/milkflint/cake-ecn
+	put_done cake_shaper "$(uci -q get milkflint.cake.sparse_ahead) $(uci -q get milkflint.cake.wake_slack) $(uci -q get milkflint.cake.rtt_track) $(uci -q get milkflint.cake.rwnd_clamp) $(/usr/libexec/milkflint/cake-shaper rwnd) $(/usr/libexec/milkflint/cake-shaper wan)" /usr/libexec/milkflint/cake-shaper
+	put_done ifb_direct "$(uci -q get milkflint.cake.ifb_direct)" /usr/libexec/milkflint/ifb-direct
+	put_done cake_dscp "$(uci -q get milkflint.cake.dscp_restore)" /usr/libexec/milkflint/cake-dscp
 }
 
 apply() {
@@ -119,13 +132,10 @@ apply() {
 	# first, every time: it may change sqm and firewall, which the rest reads
 	/usr/libexec/milkflint/wed guard
 	put aql "$(uci -q get milkflint.wifi.aql_be) $(uci -q get milkflint.wifi.aql_threshold)" /usr/libexec/milkflint/wifi-aql
-	put steering "$(uci -q get milkflint.steering.layout) $(uci -q get milkflint.steering.rss) $(uci -q get milkflint.steering.wifi_all) $(uci -q get milkflint.steering.rings_rt) $(uci -q get milkflint.steering.lan_rps) $(uci -q get milkflint.steering.pdma_stag) $(uci -q get milkflint.steering.dsa_gro)" reload_if_enabled packet_steering
+	put steering "$(uci -q get milkflint.steering.layout) $(uci -q get milkflint.steering.rss) $(uci -q get milkflint.steering.priority) $(uci -q get milkflint.steering.pdma_stag) $(shapers)" reload_if_enabled packet_steering
 	put rx_delay "$(uci -q get milkflint.steering.rx_delay)" /usr/libexec/milkflint/rx-delay
 	put eth_dim "$(uci -q get milkflint.steering.rx_dim_per_ring) $(uci -q get milkflint.steering.qdma_tx_dim)" /usr/libexec/milkflint/eth-dim
-	put_done cake_ecn "$(uci -q get milkflint.cake.ecn_drop) $(uci -q get milkflint.cake.l4s)" /usr/libexec/milkflint/cake-ecn
-	put_done cake_shaper "$(uci -q get milkflint.cake.drop_one_segment) $(uci -q get milkflint.cake.sparse_ahead) $(uci -q get milkflint.cake.rtt_track) $(uci -q get milkflint.cake.rwnd_clamp) $(/usr/libexec/milkflint/cake-shaper rwnd) $(/usr/libexec/milkflint/cake-shaper wan)" /usr/libexec/milkflint/cake-shaper
-	put_done cake_dscp "$(uci -q get milkflint.cake.dscp_restore)" /usr/libexec/milkflint/cake-dscp
-	put_done ifb_direct "$(uci -q get milkflint.cake.ifb_direct)" /usr/libexec/milkflint/ifb-direct
+	apply_queues
 	put vo_aggr "$(uci -q get milkflint.wifi.vo_aggr)" /usr/libexec/milkflint/wifi-vo-aggr
 	put spr "$(uci -q get milkflint.wifi.spr_2g) $(uci -q get milkflint.wifi.spr_5g) $(uci -q get milkflint.wifi.spr_6g)" /usr/libexec/milkflint/wifi-spr
 	put twt "$(uci -q show milkflint.wifi | grep '\.twt_')" /usr/libexec/milkflint/wifi-twt
@@ -148,8 +158,23 @@ start_service() {
 	apply
 }
 
+# With settings that can't be read, all stays as it is.
 reload_service() {
-	apply
+	if ! /usr/libexec/milkflint/settings-readable milkflint sqm firewall network; then
+		[ "$1" = queues ] || return 1
+		# A fresh module may be running its defaults. Retry on reload.
+		rm -f "$RUN/cake_ecn" "$RUN/cake_shaper" "$RUN/ifb_direct" "$RUN/cake_dscp"
+		return 0
+	fi
+	if [ "$1" = queues ]; then
+		# After ifup even a device of the same name can be new. Using
+		# put_done here too lets a later reload undo temporary settings.
+		local FORCE=1
+		mkdir -p "$RUN"
+		apply_queues
+	else
+		apply
+	fi
 }
 
 service_triggers() {

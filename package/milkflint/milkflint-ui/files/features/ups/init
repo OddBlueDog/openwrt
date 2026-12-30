@@ -1,0 +1,23 @@
+#!/bin/sh /etc/rc.common
+# A UPS (ui feature "ups"): runs its monitor, ups-monitor, which reads the
+# UPS, serves milkflint.ups for the page, and at a power cut does what
+# milkflint.ups says. Only on a router with a UPS on its USB port, or with
+# apcupsd or NUT installed (the monitor then reads the UPS through them):
+# with none, nothing runs (hotplug.d/hidraw starts it when a UPS is plugged
+# in). Once running it stays when the UPS is unplugged, to say that it's
+# gone. It reads its settings at each look, so a save needs nothing here.
+
+# after the USB drives' services (97), which it stops and starts
+START=98
+STOP=10
+USE_PROCD=1
+MONITOR=/usr/libexec/milkflint/ups-monitor
+
+start_service() {
+	$MONITOR present || /etc/init.d/milkflint-ups running || return 0
+	procd_open_instance
+	procd_set_param command $MONITOR
+	procd_set_param respawn 3600 5 0
+	procd_set_param stderr 1
+	procd_close_instance
+}

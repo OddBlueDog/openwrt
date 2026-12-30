@@ -3,6 +3,8 @@
 # the DNS page turns it on (dnsproxy.global.enabled, written with the rest
 # of its settings), and is stopped and disabled otherwise. dnsproxy has no
 # reload trigger of its own, so this restarts it when its settings change.
+# At boot, dns-clock sees to it that a wrong clock doesn't keep it from
+# answering.
 
 START=94
 USE_PROCD=1
@@ -11,22 +13,28 @@ proxy_wanted() {
 	[ "$(uci -q get dnsproxy.global.enabled)" = "1" ]
 }
 
+# With settings that can't be read, dnsproxy stays as it is.
 start_service() {
 	[ -x /etc/init.d/dnsproxy ] || return 0
+	/usr/libexec/milkflint/settings-readable dnsproxy || return 1
 	if proxy_wanted; then
 		/etc/init.d/dnsproxy enabled || /etc/init.d/dnsproxy enable
-		/etc/init.d/dnsproxy running || /etc/init.d/dnsproxy start
+		/etc/init.d/dnsproxy running || /etc/init.d/dnsproxy start 1000>&-
+		procd_open_instance clock
+		procd_set_param command /usr/libexec/milkflint/dns-clock
+		procd_close_instance
 	elif /etc/init.d/dnsproxy enabled || /etc/init.d/dnsproxy running; then
-		/etc/init.d/dnsproxy stop
+		/etc/init.d/dnsproxy stop 1000>&-
 		/etc/init.d/dnsproxy disable
 	fi
 }
 
 reload_service() {
 	[ -x /etc/init.d/dnsproxy ] || return 0
+	/usr/libexec/milkflint/settings-readable dnsproxy || return 1
 	if proxy_wanted; then
 		/etc/init.d/dnsproxy enable
-		/etc/init.d/dnsproxy restart
+		/etc/init.d/dnsproxy restart 1000>&-
 	else
 		start_service
 	fi

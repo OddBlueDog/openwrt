@@ -1,10 +1,10 @@
 #!/bin/sh
 # Device control (ui feature "device-control"): its service runs in router
 # mode, and once someone is set up, the firewall has the two sets, the pause
-# rule and the include that fills the sets after each load. The page writes
-# those with the first person; here they're only put back if a person
-# section is there and one of them isn't (a restored backup, say). Safe to
-# run again: nothing changes.
+# rule and the include that fills the sets after each load, and while a time
+# limit takes the internet, a third set and its rule. The page writes those;
+# here they're only put back if a person section is there and one of them
+# isn't (a restored backup, say). Safe to run again: nothing changes.
 /etc/init.d/milkflint-device-control enable
 
 uci -q show milkflint 2> /dev/null | grep -q '^milkflint\.devctl_[a-z0-9]*=person$' || exit 0
@@ -17,7 +17,12 @@ for rule in $(uci -q show firewall | sed -n 's/^firewall\.\(devctl_[a-z0-9_]*\)=
 	uci set "firewall.$rule.dest=*"
 	changed=1
 done
-for set in devctl_paused devctl_extra; do
+# a time limit that takes the internet (one that takes apps says so)
+limited=
+for budget in $(uci -q show milkflint | sed -n 's/^milkflint\.\([A-Za-z0-9_]*\)=devctl_budget$/\1/p'); do
+	[ "$(uci -q get "milkflint.$budget.then")" = apps ] || limited=1
+done
+for set in devctl_paused devctl_extra ${limited:+devctl_over}; do
 	[ "$(uci -q get "firewall.$set")" = ipset ] && continue
 	uci -q batch <<-UCI
 		set firewall.$set=ipset
@@ -37,6 +42,18 @@ if [ "$(uci -q get firewall.devctl_pause)" != rule ]; then
 		set firewall.devctl_pause.ipset='devctl_paused'
 		set firewall.devctl_pause.proto='all'
 		set firewall.devctl_pause.target='REJECT'
+	UCI
+	changed=1
+fi
+if [ -n "$limited" ] && [ "$(uci -q get firewall.devctl_limit)" != rule ]; then
+	uci -q batch <<-UCI
+		set firewall.devctl_limit=rule
+		set firewall.devctl_limit.name='Device control: time used up'
+		set firewall.devctl_limit.src='*'
+		set firewall.devctl_limit.dest='*'
+		set firewall.devctl_limit.ipset='devctl_over'
+		set firewall.devctl_limit.proto='all'
+		set firewall.devctl_limit.target='REJECT'
 	UCI
 	changed=1
 fi

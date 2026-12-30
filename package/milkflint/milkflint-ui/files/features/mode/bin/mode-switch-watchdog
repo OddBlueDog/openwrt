@@ -15,6 +15,14 @@ switching() {
 	[ "$(jsonfilter -i "$STATE" -e @.state 2> /dev/null)" = switching ]
 }
 
+# The worker's death is the start of recovery. Hold this snapshot's marker
+# through the last state write so milkflint.mode cannot accept a new request
+# in between. The worker waits to see this lock before changing a config.
+# A successful worker removes the marker with the snapshot.
+[ -f "$COPY/.complete" ] || exit 0
+exec 9< "$COPY/.complete"
+flock 9 || { logger -t mode-switch "couldn't lock the mode snapshot"; exit 1; }
+
 while kill -0 "$PID" 2> /dev/null; do
 	sleep 2
 done
@@ -25,6 +33,8 @@ switching || exit 0
 [ -f "$COPY/.complete" ] || exit 0
 
 for c in $CONFIGS; do
+	# a change that didn't get as far as its commit would count on top
+	rm -f "/tmp/.uci/$c"
 	if [ -f "$COPY/$c" ]; then
 		cp "$COPY/$c" "/etc/config/$c"
 	else
@@ -32,10 +42,11 @@ for c in $CONFIGS; do
 	fi
 done
 # as mode-switch's apply(): reload_config, then each service told anyway
-reload_config
+reload_config 9>&-
 for c in network dhcp firewall sqm upnpd wireless; do
 	ubus call service event "{\"type\":\"config.change\",\"data\":{\"package\":\"$c\"}}"
 done
 logger -t mode-switch "the switch stopped halfway: the previous mode is back"
-# the state file: failed, stopped halfway, the mode it came from
-/usr/libexec/milkflint/mode-switch stopped-halfway
+# what the switch had turned on off again, then the state file: failed,
+# stopped halfway, the mode it came from
+/usr/libexec/milkflint/mode-switch stopped-halfway 9>&-

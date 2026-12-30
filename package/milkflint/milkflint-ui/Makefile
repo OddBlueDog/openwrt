@@ -28,9 +28,14 @@ define Package/milkflint-ui/conffiles
 /etc/config/milkflint
 /etc/milkflint/adguardhome.key
 /etc/milkflint/banip-feeds.json
+/etc/milkflint/device-control-budgets.json
+/etc/milkflint/device-control.json
 /etc/milkflint/devices-seen.json
+/etc/milkflint/dnsfilter/lists/
+/etc/milkflint/dnsfilter/rules
 /etc/milkflint/home.json
 /etc/milkflint/line.json
+/etc/milkflint/sim-pin
 /etc/milkflint/themes.json
 endef
 
@@ -41,7 +46,8 @@ endef
 # (files/features/<id>/: acl.json, init, uci-defaults, preinit, upgrade
 # (sourced by sysupgrade as /lib/upgrade/milkflint-<id>.sh), bin/*,
 # nftables.d/<position>/<chain>/*.nft for fw4's includes,
-# hotplug.d/<subsystem>/* for /etc/hotplug.d, licenses/*:
+# hotplug.d/<subsystem>/* for /etc/hotplug.d, lists.json and apps.json for
+# /usr/share/milkflint, licenses/*:
 # the license texts of what the feature installs, served at /licenses/<id>/
 # for its page to link to and in /usr/share/licenses/<id>). A preinit
 # hook runs after preinit restores the config a sysupgrade kept
@@ -72,6 +78,7 @@ define Package/milkflint-ui/install
 		[ ! -f $$$$f/preinit ] || $(INSTALL_DATA) $$$$f/preinit $(1)/lib/preinit/81_milkflint-$$$$id; \
 		[ ! -f $$$$f/upgrade ] || $(INSTALL_DATA) $$$$f/upgrade $(1)/lib/upgrade/milkflint-$$$$id.sh; \
 		[ ! -f $$$$f/lists.json ] || { $(INSTALL_DIR) $(1)/usr/share/milkflint && $(INSTALL_DATA) $$$$f/lists.json $(1)/usr/share/milkflint/$$$$id-lists.json; }; \
+		[ ! -f $$$$f/apps.json ] || { $(INSTALL_DIR) $(1)/usr/share/milkflint && $(INSTALL_DATA) $$$$f/apps.json $(1)/usr/share/milkflint/apps.json; }; \
 		for b in $$$$f/bin/*; do [ ! -f $$$$b ] || $(INSTALL_BIN) $$$$b $(1)/usr/libexec/milkflint/; done; \
 		[ ! -d $$$$f/nftables.d ] || { $(INSTALL_DIR) $(1)/usr/share/nftables.d && $(CP) $$$$f/nftables.d/* $(1)/usr/share/nftables.d/; }; \
 		[ ! -d $$$$f/hotplug.d ] || { $(INSTALL_DIR) $(1)/etc/hotplug.d && $(CP) $$$$f/hotplug.d/* $(1)/etc/hotplug.d/; }; \

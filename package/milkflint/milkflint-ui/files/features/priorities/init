@@ -55,7 +55,13 @@ service_stopped() {
 	"$TOOL" clear && rm -f "$STATUS"
 }
 
+# With settings that can't be read, what runs goes on.
+reload_service() {
+	/usr/libexec/milkflint/settings-readable milkflint || return 1
+	start
+}
+
 service_triggers() {
-	procd_add_reload_trigger milkflint sqm network firewall openvpn
+	procd_add_reload_trigger milkflint sqm network firewall openvpn mwan3
 	procd_add_raw_trigger "interface.*" 1500 /etc/init.d/milkflint-priorities reload
 }

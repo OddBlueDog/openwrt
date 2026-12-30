@@ -9,10 +9,19 @@ start_service() {
 	procd_open_instance
 	# milkflintd's probe (rust/crates/milkflint-collectors)
 	procd_set_param command /usr/libexec/milkflint/netquality
+	# what forwards packets shares its CPUs; the kernel times the replies, so
+	# waiting for one doesn't change what it measures
+	procd_set_param nice 10
 	procd_set_param respawn 3600 5 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+# With settings that can't be read, what runs goes on.
+reload_service() {
+	/usr/libexec/milkflint/settings-readable milkflint || return 1
+	start
 }
 
 service_triggers() {

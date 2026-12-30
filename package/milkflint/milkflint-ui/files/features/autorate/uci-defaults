@@ -1,0 +1,5 @@
+#!/bin/sh
+# Smart Queue at a varying speed (ui feature "autorate"): its init is on, and
+# starts nothing until a queue is set to it. No settings are written.
+/etc/init.d/milkflint-autorate enable
+exit 0

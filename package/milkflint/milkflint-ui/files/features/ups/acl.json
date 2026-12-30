@@ -1,0 +1,10 @@
+{
+	"milkflint-ups": {
+		"description": "MilkFlint web interface: a UPS on the USB port",
+		"read": {
+			"ubus": {
+				"milkflint.ups": [ "status", "readings" ]
+			}
+		}
+	}
+}

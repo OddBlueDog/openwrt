@@ -1,0 +1,11 @@
+{
+	"milkflint-language": {
+		"description": "MilkFlint web interface: language",
+		"read": {
+			"ubus": { "milkflint.language": [ "get" ] }
+		},
+		"write": {
+			"ubus": { "milkflint.language": [ "set" ] }
+		}
+	}
+}

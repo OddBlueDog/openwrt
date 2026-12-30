@@ -22,7 +22,7 @@ define Package/milkflint-daemon
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=MilkFlint's router side (milkflintd)
-  DEPENDS:=@aarch64 +ubusd +rpcd +usign
+  DEPENDS:=@aarch64 +ubusd +rpcd +usign +kmod-nf-conntrack-netlink
   # it takes over their paths (/usr/libexec/milkflint/rtprio, bcrypt)
   PROVIDES:=milkflint-rtprio milkflint-bcrypt
   CONFLICTS:=milkflint-rtprio milkflint-bcrypt

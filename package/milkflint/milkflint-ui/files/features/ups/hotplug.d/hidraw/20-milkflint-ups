@@ -1,0 +1,8 @@
+# A UPS (ui feature "ups"): a USB HID device was plugged in. The feature's
+# init starts the monitor when it's a UPS, and does nothing when it's a
+# keyboard, or when the monitor runs already (it finds the UPS again by
+# itself). hotplug-call sources this, so it returns rather than exits.
+
+[ "$ACTION" = add ] || return 0
+/etc/init.d/milkflint-ups enabled || return 0
+/etc/init.d/milkflint-ups start < /dev/null > /dev/null 2>&1

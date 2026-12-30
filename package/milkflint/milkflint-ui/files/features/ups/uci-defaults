@@ -1,0 +1,5 @@
+#!/bin/sh
+# A UPS (ui feature "ups"): its init is on, and starts nothing on a router
+# without one. No settings are written: the monitor has the defaults.
+/etc/init.d/milkflint-ups enable
+exit 0

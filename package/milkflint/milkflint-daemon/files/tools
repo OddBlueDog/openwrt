@@ -34,3 +34,8 @@ priorities
 speed-limits
 storage-mount
 storage-accounts
+ups-monitor
+mdns-reflector
+usb-internet
+autorate
+firewall-cut

@@ -1,0 +1,55 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] sqm: clean up when the device goes after ifdown
+
+A PPPoE device can still exist at ifdown. Listen for its removal too, so
+the ifb and state go with it whichever event comes first. Check again
+under the run lock in case an ifup started a new queue in the meantime.
+
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -17,6 +17,8 @@
+ 	install -m 0755 -d $(DESTDIR)/etc/hotplug.d/iface $(DESTDIR)/etc/config \
+ 		$(DESTDIR)/etc/init.d
+ 	install -m 0600 platform/openwrt/sqm-hotplug $(DESTDIR)/etc/hotplug.d/iface/11-sqm
++	install -m 0755 -d $(DESTDIR)/etc/hotplug.d/net
++	ln -sf ../iface/11-sqm $(DESTDIR)/etc/hotplug.d/net/11-sqm
+ 	install -m 0755 platform/openwrt/sqm-init $(DESTDIR)/etc/init.d/sqm
+ 	install -m 0644 platform/openwrt/sqm-uci $(DESTDIR)/etc/config/sqm
+ 	install -m 0744 src/run-openwrt.sh $(DESTDIR)$(PREFIX)/lib/sqm/run.sh
+diff --git a/platform/openwrt/sqm-hotplug b/platform/openwrt/sqm-hotplug
+--- a/platform/openwrt/sqm-hotplug
++++ b/platform/openwrt/sqm-hotplug
+@@ -6,12 +6,13 @@
+ # interface (pppoe-wan, a tunnel) is stopped, so its ifb and state file
+ # don't stay behind; one on a device that's still there (eth1, which wan6
+ # shares with wan) keeps running.
+-if [ "$ACTION" = ifdown ]; then
++if [ "$ACTION" = ifdown ] || [ "$ACTION" = remove ]; then
+     . /etc/sqm/sqm.conf
+     for f in ${SQM_STATE_DIR}/*.state; do
+         dev=${f##*/}
+         dev=${dev%.state}
+-        [ -f "$f" ] && [ ! -d "/sys/class/net/$dev" ] && /usr/lib/sqm/run.sh stop "$dev"
++        [ "$ACTION" = ifdown ] || [ "$dev" = "$INTERFACE" ] || continue
++        [ -f "$f" ] && [ ! -d "/sys/class/net/$dev" ] && /usr/lib/sqm/run.sh stop-gone "$dev"
+     done
+     exit 0
+ fi
+diff --git a/src/run-openwrt.sh b/src/run-openwrt.sh
+--- a/src/run-openwrt.sh
++++ b/src/run-openwrt.sh
+@@ -193,6 +193,13 @@
+         exit 1
+     fi
+ done
++
++# The device may have come back while we waited for the lock.
++if [ "$ACTION" = "stop-gone" ]; then
++    [ -n "$RUN_IFACE" ] && [ ! -d "/sys/class/net/$RUN_IFACE" ] || exit 0
++    [ -f "$SQM_STATE_DIR/$RUN_IFACE.state" ] || exit 0
++    ACTION=stop
++fi
+ 
+ if [ "$ACTION" = "stop" ]; then
+     if [ -z "$RUN_IFACE" ]; then
