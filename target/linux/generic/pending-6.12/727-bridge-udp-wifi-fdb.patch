@@ -10,7 +10,7 @@ KUnit coverage.
 ---
 --- a/include/linux/netfilter.h
 +++ b/include/linux/netfilter.h
-@@ -92,6 +92,9 @@
+@@ -92,6 +92,9 @@ enum nf_hook_ops_type {
  	NF_HOOK_OP_UNDEFINED,
  	NF_HOOK_OP_NF_TABLES,
  	NF_HOOK_OP_BPF,
@@ -22,7 +22,7 @@ KUnit coverage.
  struct nf_hook_ops {
 --- a/net/netfilter/nf_tables_api.c
 +++ b/net/netfilter/nf_tables_api.c
-@@ -8556,6 +8556,8 @@
+@@ -8556,6 +8556,8 @@ static int nft_flowtable_parse_hook(cons
  		hook->ops.priority	= flowtable_hook->priority;
  		hook->ops.priv		= &flowtable->data;
  		hook->ops.hook		= flowtable->data.type->hook;
@@ -33,7 +33,7 @@ KUnit coverage.
  	return err;
 --- a/net/netfilter/nfnetlink_hook.c
 +++ b/net/netfilter/nfnetlink_hook.c
-@@ -219,6 +219,9 @@
+@@ -219,6 +219,9 @@ static int nfnl_hook_dump_one(struct sk_
  	case NF_HOOK_OP_BPF:
  		ret = nfnl_hook_put_bpf_prog_info(nlskb, ctx, seq, ops->priv);
  		break;
@@ -71,7 +71,7 @@ KUnit coverage.
 +#endif
 --- a/net/bridge/netfilter/nf_conntrack_bridge.c
 +++ b/net/bridge/netfilter/nf_conntrack_bridge.c
-@@ -241,6 +241,60 @@
+@@ -241,6 +241,60 @@ static int nf_ct_br_ipv6_check(const str
  	return 0;
  }
  
@@ -132,9 +132,9 @@ KUnit coverage.
  static unsigned int nf_ct_bridge_pre(void *priv, struct sk_buff *skb,
  				     const struct nf_hook_state *state)
  {
-@@ -267,6 +321,11 @@
+@@ -267,6 +321,11 @@ static unsigned int nf_ct_bridge_pre(voi
  		if (nf_ct_br_ip_check(skb))
- 			return NF_ACCEPT;
+ 			goto invalid;
  
 +		if (ip_hdr(skb)->ihl == 5 && !ip_is_fragment(ip_hdr(skb)) &&
 +		    (ip_hdr(skb)->protocol == IPPROTO_TCP ||
@@ -144,9 +144,9 @@ KUnit coverage.
  		bridge_state.pf = NFPROTO_IPV4;
  		ret = nf_ct_br_defrag4(skb, &bridge_state);
  		break;
-@@ -281,6 +340,10 @@
+@@ -281,6 +340,10 @@ static unsigned int nf_ct_bridge_pre(voi
  		if (nf_ct_br_ipv6_check(skb))
- 			return NF_ACCEPT;
+ 			goto invalid;
  
 +		if ((ipv6_hdr(skb)->nexthdr == IPPROTO_TCP ||
 +		     ipv6_hdr(skb)->nexthdr == IPPROTO_UDP) &&
@@ -155,7 +155,7 @@ KUnit coverage.
  		bridge_state.pf = NFPROTO_IPV6;
  		ret = nf_ct_br_defrag6(skb, &bridge_state);
  		break;
-@@ -406,6 +469,9 @@
+@@ -410,6 +473,9 @@ static unsigned int nf_ct_bridge_post(vo
  {
  	int ret;
  
@@ -165,7 +165,7 @@ KUnit coverage.
  	ret = nf_confirm(priv, skb, state);
  	if (ret != NF_ACCEPT)
  		return ret;
-@@ -417,18 +483,21 @@
+@@ -421,18 +487,21 @@ static struct nf_hook_ops nf_ct_bridge_h
  	{
  		.hook		= nf_ct_bridge_pre,
  		.pf		= NFPROTO_BRIDGE,
@@ -189,13 +189,10 @@ KUnit coverage.
  	},
 --- a/net/bridge/Kconfig
 +++ b/net/bridge/Kconfig
-@@ -31,6 +31,17 @@
+@@ -34,6 +34,17 @@ config BRIDGE
  
- 	  To compile this code as a module, choose M here: the module
- 	  will be called bridge.
-+
-+	  If unsure, say N.
-+
+ 	  If unsure, say N.
+ 
 +config BRIDGE_FDB_KUNIT_TEST
 +	bool "Test the wireless destination cache" if !KUNIT_ALL_TESTS
 +	depends on BRIDGE && KUNIT=y
@@ -204,12 +201,15 @@ KUnit coverage.
 +	  Check the bridge cache for untagged wireless destinations. Test
 +	  forwarding database moves, hash collisions and withdrawal under
 +	  the bridge hash lock. This does not enable the cache at runtime.
- 
- 	  If unsure, say N.
- 
++
++	  If unsure, say N.
++
+ config BRIDGE_IGMP_SNOOPING
+ 	bool "IGMP/MLD snooping"
+ 	depends on BRIDGE
 --- a/net/bridge/br_fdb.c
 +++ b/net/bridge/br_fdb.c
-@@ -33,6 +33,47 @@
+@@ -33,6 +33,47 @@ static const struct rhashtable_params br
  
  static struct kmem_cache *br_fdb_cache __read_mostly;
  
@@ -257,7 +257,7 @@ KUnit coverage.
  int __init br_fdb_init(void)
  {
  	br_fdb_cache = KMEM_CACHE(net_bridge_fdb_entry, SLAB_HWCACHE_ALIGN);
-@@ -271,6 +312,13 @@
+@@ -271,6 +312,13 @@ struct net_bridge_fdb_entry *br_fdb_find
  					     const unsigned char *addr,
  					     __u16 vid)
  {
@@ -271,18 +271,18 @@ KUnit coverage.
  	return fdb_find_rcu(&br->fdb_hash_tbl, addr, vid);
  }
  EXPORT_SYMBOL_GPL(br_fdb_find_rcu);
-@@ -324,6 +372,10 @@
- 		       bool swdev_notify)
+@@ -325,6 +373,10 @@ static void fdb_delete(struct net_bridge
  {
  	trace_fdb_delete(br, f);
-+
+ 
 +	/* Withdraw before removal even if the option has since been disabled. */
 +	if (!f->key.vlan_id)
 +		br_wifi_forget(br, f);
- 
++
  	if (test_bit(BR_FDB_STATIC, &f->flags))
  		fdb_del_hw_addr(br, f->key.addr.addr);
-@@ -431,6 +483,10 @@
+ 
+@@ -431,6 +483,10 @@ static struct net_bridge_fdb_entry *fdb_
  		atomic_inc(&br->fdb_n_learned);
  
  	hlist_add_head_rcu(&fdb->fdb_node, &br->fdb_list);
@@ -293,7 +293,7 @@ KUnit coverage.
  
  	return fdb;
  }
-@@ -918,6 +974,7 @@
+@@ -918,6 +974,7 @@ void br_fdb_update(struct net_bridge *br
  		} else {
  			unsigned long now = jiffies;
  			bool fdb_modified = false;
@@ -301,7 +301,7 @@ KUnit coverage.
  
  			if (now != READ_ONCE(fdb->updated)) {
  				WRITE_ONCE(fdb->updated, now);
-@@ -929,6 +986,7 @@
+@@ -929,6 +986,7 @@ void br_fdb_update(struct net_bridge *br
  				     !test_bit(BR_FDB_STICKY, &fdb->flags))) {
  				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH);
  				WRITE_ONCE(fdb->dst, source);
@@ -309,7 +309,7 @@ KUnit coverage.
  				fdb_modified = true;
  				/* Take over HW learned entry */
  				if (unlikely(test_bit(BR_FDB_ADDED_BY_EXT_LEARN,
-@@ -948,6 +1006,32 @@
+@@ -948,6 +1006,32 @@ void br_fdb_update(struct net_bridge *br
  						       &fdb->flags))
  					atomic_dec(&br->fdb_n_learned);
  			}
@@ -342,7 +342,7 @@ KUnit coverage.
  			if (unlikely(fdb_modified)) {
  				trace_br_fdb_update(br, source, addr, vid, flags);
  				fdb_notify(br, fdb, RTM_NEWNEIGH, true);
-@@ -1568,3 +1652,60 @@
+@@ -1568,3 +1652,60 @@ void br_fdb_clear_offload(const struct n
  	spin_unlock_bh(&p->br->hash_lock);
  }
  EXPORT_SYMBOL_GPL(br_fdb_clear_offload);
@@ -405,7 +405,7 @@ KUnit coverage.
 +#endif
 --- a/net/bridge/br_private.h
 +++ b/net/bridge/br_private.h
-@@ -584,6 +584,12 @@
+@@ -585,6 +585,12 @@ struct net_bridge {
  #if IS_ENABLED(CONFIG_BRIDGE_CFM)
  	struct hlist_head		mep_list;
  #endif
@@ -434,7 +434,7 @@ KUnit coverage.
  
  #define COMMON_FEATURES (NETIF_F_SG | NETIF_F_FRAGLIST | NETIF_F_HIGHDMA | \
  			 NETIF_F_GSO_MASK | NETIF_F_HW_CSUM)
-@@ -279,12 +283,142 @@
+@@ -279,12 +283,142 @@ static int br_get_link_ksettings(struct
  	return 0;
  }
  
@@ -568,18 +568,17 @@ KUnit coverage.
  	netdev_features_t features)
  {
  	struct net_bridge *br = netdev_priv(dev);
--
--	return br_features_recompute(br, features);
 +	netdev_features_t lower = br_features_recompute(br, features);
 +	bool defer = defer_udp && net_eq(dev_net(dev), &init_net) &&
 +		     (features & NETIF_F_GSO_UDP_L4) && !(lower & NETIF_F_GSO_UDP_L4);
-+
+ 
+-	return br_features_recompute(br, features);
 +	WRITE_ONCE(br->udp_deferred, defer);
 +	return defer ? lower | NETIF_F_GSO_UDP_L4 : lower;
  }
  
  #ifdef CONFIG_NET_POLL_CONTROLLER
-@@ -467,7 +601,7 @@
+@@ -467,7 +601,7 @@ static const struct net_device_ops br_ne
  	.ndo_bridge_getlink	 = br_getlink,
  	.ndo_bridge_setlink	 = br_setlink,
  	.ndo_bridge_dellink	 = br_dellink,
@@ -606,12 +605,10 @@ KUnit coverage.
  
  /* Before conntrack (-200), after "raw" chains (-300) */
  #define NF_FLOW_BRIDGE_PRIORITY	(NF_BR_PRI_FILTER_BRIDGED - 1)
-@@ -254,6 +256,43 @@
- 	skb->offload_fwd_mark = 0;
- #endif
+@@ -256,6 +258,43 @@ static void nf_flow_bridge_xmit(struct s
  	nf_flow_bridge_queue(skb);
-+}
-+
+ }
+ 
 +/* The offload rule is the only forward chain we expect to skip.
 + * Do not short-circuit independent policy installed after admission.
 + * The bridge conntrack hooks are still present for the slow path.
@@ -647,10 +644,12 @@ KUnit coverage.
 +			return true;
 +	}
 +	return false;
- }
- 
++}
++
  static unsigned int nf_flow_bridge_hook(void *priv, struct sk_buff *skb,
-@@ -271,16 +310,22 @@
+ 					const struct nf_hook_state *state)
+ {
+@@ -271,16 +310,22 @@ static unsigned int nf_flow_bridge_hook(
  	unsigned int thoff;
  	u32 now;
  
@@ -667,9 +666,9 @@ KUnit coverage.
 +	 */
 +	if (p->br->dev && ether_addr_equal(eth_hdr(skb)->h_dest,
 +					   p->br->dev->dev_addr))
- 		return NF_ACCEPT;
-+	if (nf_flow_bridge_tuple(skb, state->in, &tuple, &thoff) < 0)
 +		return NF_ACCEPT;
++	if (nf_flow_bridge_tuple(skb, state->in, &tuple, &thoff) < 0)
+ 		return NF_ACCEPT;
  
  	tuplehash = flow_offload_lookup(flowtable, &tuple);
 -	if (!tuplehash || nf_flow_bridge_dormant(flowtable))
@@ -678,7 +677,7 @@ KUnit coverage.
  		return NF_ACCEPT;
  
  	dir = tuplehash->tuple.dir;
-@@ -577,6 +622,7 @@
+@@ -577,6 +622,7 @@ static int nf_flow_bridge_init(struct nf
  
  	fb->flowtable = flowtable;
  	fb->ops.hook = nf_flow_bridge_hook;

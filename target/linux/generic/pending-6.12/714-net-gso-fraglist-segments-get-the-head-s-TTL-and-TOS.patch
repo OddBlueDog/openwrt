@@ -22,9 +22,9 @@ Tested by ifb's KUnit cases (previous patch).
 ---
 --- a/include/net/gso.h
 +++ b/include/net/gso.h
-@@ -4,6 +4,9 @@
- #define _NET_GSO_H
+@@ -5,6 +5,9 @@
  
+ #include <linux/netdevice.h>
  #include <linux/skbuff.h>
 +#include <linux/ip.h>
 +#include <linux/ipv6.h>
@@ -32,7 +32,7 @@ Tested by ifb's KUnit cases (previous patch).
  
  /* Keeps track of mac header offset relative to skb->head.
   * It is useful for TSO of Tunneling protocol. e.g. GRE.
-@@ -106,4 +109,46 @@ static inline void skb_gso_error_unwind(
+@@ -147,4 +150,46 @@ static inline void skb_gso_error_unwind(
  	skb->mac_len = mac_len;
  }
  
@@ -139,7 +139,7 @@ Tested by ifb's KUnit cases (previous patch).
  	return segs;
 --- a/net/ipv6/tcpv6_offload.c
 +++ b/net/ipv6/tcpv6_offload.c
-@@ -12,6 +12,7 @@
+@@ -13,6 +13,7 @@
  #include <net/protocol.h>
  #include <net/tcp.h>
  #include <net/ip6_checksum.h>
@@ -147,7 +147,7 @@ Tested by ifb's KUnit cases (previous patch).
  #include "ip6_offload.h"
  
  static void tcp6_check_fraglist_gro(struct list_head *head, struct sk_buff *skb,
-@@ -142,7 +143,8 @@ static struct sk_buff *__tcpv6_gso_segme
+@@ -143,7 +144,8 @@ static struct sk_buff *__tcpv6_gso_segme
  
  	if (!(*(const u32 *)&th->source ^ *(const u32 *)&th2->source) &&
  	    ipv6_addr_equal(&iph->saddr, &iph2->saddr) &&
@@ -157,7 +157,7 @@ Tested by ifb's KUnit cases (previous patch).
  		return segs;
  
  	while ((seg = seg->next)) {
-@@ -153,6 +155,7 @@ static struct sk_buff *__tcpv6_gso_segme
+@@ -154,6 +156,7 @@ static struct sk_buff *__tcpv6_gso_segme
  					 &th2->source, th->source);
  		__tcpv6_gso_segment_csum(seg, &iph2->daddr, &iph->daddr,
  					 &th2->dest, th->dest);
