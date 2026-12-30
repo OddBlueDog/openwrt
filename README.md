@@ -112,9 +112,11 @@ drivers aren't in the feed.
 ## This branch
 
 `milkflint-25.12` uses [OpenWrt 25.12.7](https://github.com/openwrt/openwrt/tree/v25.12.7)
-with Linux 6.12.122. The release tag records `r33553-be3d18fc70` in
-`version` and pins the five feeds in `feeds.conf.default`. Use
-`git diff 9b2171e9c4..HEAD` to see MilkFlint's changes. Updates
+with Linux 6.12.124, from OpenWrt's
+[pull request #27729](https://github.com/openwrt/openwrt/pull/27729). The
+release tag records `r33553-be3d18fc70` in `version` and pins the five feeds
+in `feeds.conf.default`. Use `git diff 9b2171e9c4..HEAD` to see MilkFlint's
+changes. Updates
 preserve the branch history and each MilkFlint release has a tag and
 images on the Releases page.
 
