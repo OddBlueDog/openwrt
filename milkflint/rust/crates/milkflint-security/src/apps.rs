@@ -117,7 +117,7 @@ mod tests {
 
     /// Domains that carry far more than one app: blocking one breaks the
     /// rest of the web with it.
-    const SHARED: [&str; 24] = [
+    const SHARED: [&str; 34] = [
         "google.com",
         "googleapis.com",
         "gstatic.com",
@@ -141,6 +141,16 @@ mod tests {
         "edgesuite.net",
         "fastly.net",
         "fastlylb.net",
+        "fastly-edge.com",
+        "akamaihd.net",
+        "storage.googleapis.com",
+        "s3.amazonaws.com",
+        "warnermediacdn.com",
+        "arkoselabs.com",
+        "livekit.cloud",
+        "live-video.net",
+        "easyanticheat.net",
+        "ggpht.com",
         "openwrt.org",
     ];
 
@@ -194,6 +204,34 @@ mod tests {
                     "{domain} is covered already"
                 );
             }
+        }
+    }
+
+    /// Addresses the first selection had missed: an app has several names
+    /// for its servers, and works on with one that isn't blocked.
+    #[test]
+    fn an_apps_other_servers_are_in_the_shipped_catalogue() {
+        let catalog = Catalog::parse(SHIPPED);
+        for (id, name) in [
+            ("tiktok", "api.tiktokw.us"),
+            ("tiktok", "api.tiktokw.eu"),
+            ("tiktok", "lf16.ttwstatic.com"),
+            ("tiktok", "v16.tiktokrow-cdn.com"),
+            ("roblox", "ecs.rbxinfra.net"),
+            ("roblox", "metrics.rbxtrk.com"),
+            ("discord", "1.discordsays.com"),
+            ("reddit", "matrix.redditspace.com"),
+            ("youtube", "youtubeembeddedplayer.googleapis.com"),
+            ("hbomax", "default.discomax.com"),
+            ("steam", "steamcdn-a.akamaihd.net"),
+        ] {
+            assert!(
+                catalog
+                    .domains(catalog.bit(id))
+                    .iter()
+                    .any(|(d, _)| name == *d || name.ends_with(&format!(".{d}"))),
+                "{name} isn't {id}'s"
+            );
         }
     }
 
