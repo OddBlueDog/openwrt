@@ -101,6 +101,7 @@
   "sheet.manual.label": "MAC-Adresse eines Geräts",
   "sheet.manual.placeholder": "Oder MAC-Adresse eingeben",
   "sheet.me": "Das ist das Gerät, das Sie gerade verwenden: Seine Zeiten würden auch diese Seite abschneiden.",
+  "sheet.behind": "{device} ist hinter {name}, und sein Datenverkehr trägt die MAC-Adresse von {name}. Dort erreichen diese Regeln das Gerät nicht. Regeln für {name} gelten für alle Geräte dahinter.",
   "sheet.when.label": "Internet aus",
   "sheet.when.times": "Zu festen Zeiten",
   "sheet.when.always": "Immer",

@@ -2,7 +2,8 @@ import { tx } from '@/i18n/core';
 import { T } from '@/i18n/react';
 // A device's speed limit in its sheet (./limits.ts): a download and an upload
 // box, empty for no limit that way, with what they cover, the limit of the
-// subnet the device is on (its own sits inside it), and what a save turns off
+// subnet the device is on (its own sits inside it), that it doesn't reach a
+// device behind a Wi-Fi repeater, and what a save turns off
 // beside it: hardware offloading forwards established connections past
 // every queue.
 import { ZapIcon } from 'lucide-react';
@@ -10,6 +11,7 @@ import type { ReactElement } from 'react';
 import { explain } from '@/components/explain';
 import { Field } from '@/components/field';
 import { Note } from '@/components/note';
+import { cn } from '@/lib/utils';
 import { speedOk } from '../speed-limit';
 import { SpeedInput } from '../vlans/speed-fields';
 import { limitText, type SubnetLimit } from './limits';
@@ -29,6 +31,7 @@ export function DeviceSpeedLimit({
   error,
   changed,
   subnet,
+  behind,
   wedOn,
   hwOffload,
   onChange,
@@ -42,6 +45,8 @@ export function DeviceSpeedLimit({
   changed: boolean;
   /** the subnet it's on, when that has a limit of its own */
   subnet: SubnetLimit | undefined;
+  /** the Wi-Fi repeater it's behind, whose MAC its traffic has */
+  behind: string | undefined;
   /** hardware offloading with WED is on: a limit saved turns it off */
   wedOn: boolean;
   /** the firewall's hardware flow offloading is on: a limit saved turns it off */
@@ -83,6 +88,11 @@ export function DeviceSpeedLimit({
       {subnet !== undefined && (
         <p className="text-sm text-muted-foreground">
           <T ns="clients" k="speedLimit.hasALimitOfItsOwnFor" values={{ label: subnet.label, value: limitText(subnet) }} />
+        </p>
+      )}
+      {behind !== undefined && (
+        <p className={cn('text-sm wrap-anywhere', limited ? 'text-warning' : 'text-muted-foreground')}>
+          {tx('clients', 'speedLimit.behind', { name: behind })}
         </p>
       )}
       {limited && wedOn && (

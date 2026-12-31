@@ -38,6 +38,8 @@
   "linesShown.label": "行數",
   "pause": "暫停",
   "follow": "跟隨",
+  "banip.hide": "隱藏 banIP",
+  "banip.show": "顯示 banIP",
   "download": "下載",
   "box.empty": "還沒有紀錄。",
   "box.noMatch": "沒有符合篩選條件的行。",

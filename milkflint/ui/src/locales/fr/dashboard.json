@@ -621,5 +621,6 @@
   "clients.online": "{count, plural, one {# appareil en ligne} other {# appareils en ligne}}",
   "state.disabled": "désactivé",
   "state.notUp": "hors ligne",
-  "sqmCard.varies": "Débit variable : les limites s’adaptent à votre ligne."
+  "sqmCard.varies": "Débit variable : les limites s’adaptent à votre ligne.",
+  "ports.slowerThanThePortItsSetTo": "Débit inférieur au maximum du port : il est réglé sur {value}."
 }

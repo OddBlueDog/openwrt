@@ -15,6 +15,7 @@ import {
   demoConnections,
   demoCores,
   demoLinks,
+  demoVaryingLines,
   netqualityStatus,
   netqualityHistory,
   trafficHistory,
@@ -29,6 +30,21 @@ const OK = 0;
 const INVALID_ARGUMENT = 2;
 const METHOD_NOT_FOUND = 3;
 const NOT_FOUND = 4;
+
+/**
+ * Whether a log's line is about banIP's work, as the router tells (banip_line in milkflint-collectors' lines.rs): a packet
+ * it dropped, with the log's time before it or as dmesg has it, or its own. Another program's that names banIP isn't one.
+ */
+export function banipLine(line: string): boolean {
+  const packet = /^(\[ *[0-9.]+\] )?banIP\//;
+  // after "Thu Dec 31 12:00:00 2026 "
+  const rest = line.slice(25);
+  return (
+    packet.test(line) ||
+    packet.test(/^kern\.[a-z]+ kernel: (.*)$/.exec(rest)?.[1] ?? '') ||
+    /^[a-z0-9]+\.[a-z]+ banIP-[^:[ ]*(\[[0-9]+\])?: /.test(rest)
+  );
+}
 
 /** JSON with sorted keys, as the recorder keys argument sets. */
 function stable(v: unknown): string {
@@ -74,6 +90,11 @@ class Uci {
 
   multiWan(): Config {
     return this.saved.get('mwan3') ?? [];
+  }
+
+  /** Smart Queue's queues, as saved. */
+  queues(): Config {
+    return (this.saved.get('sqm') ?? []).filter((s) => s['.type'] === 'queue');
   }
 
   /** One section of a saved config, as the app's own readers take it: options are text or lists of it. */
@@ -278,6 +299,11 @@ export class FakeRouter {
         );
         return [OK, { interfaces, installed, policies: { ipv4: {}, ipv6: {} } }];
       }
+      case 'milkflint.autorate.status': {
+        // its service runs only while a queue's speed varies
+        const status = demoVaryingLines(this.uci.queues(), Date.now() / 1000);
+        return status.lines.length > 0 ? [OK, status] : [NOT_FOUND];
+      }
       case 'milkflint.sensors.history':
         return [OK, sampleHistory(temperatures())];
       case 'session.login':
@@ -336,6 +362,16 @@ export class FakeRouter {
           const data = connectionsSchema.safeParse(sample[1]);
           if (data.success) return [OK, demoConnections(data.data, args, elapsed)];
         }
+      }
+    }
+    if (name === 'milkflint.logs.read') {
+      // the same few lines however many are asked for
+      const log = entries?.find((e) => isRecord(e.params) && e.params['kind'] === args['kind'])?.samples[0]?.r;
+      if (Array.isArray(log) && isRecord(log[1]) && Array.isArray(log[1]['lines'])) {
+        // its own log keeps them
+        const hide = args['hide_banip'] === true && args['kind'] !== 'banip';
+        const lines = log[1]['lines'].filter((l) => !hide || !banipLine(String(l)));
+        return [OK, { ...log[1], lines }];
       }
     }
     if (name === 'milkflint.traffic.periods') {

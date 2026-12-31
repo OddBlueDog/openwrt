@@ -1,5 +1,5 @@
 {
-  "deviceSheet.aMACAddressOrMTUOfIts": "{kind} — задать свой MAC-адрес или MTU вместо текущего.",
+  "deviceSheet.aMACAddressOrMTUOfIts": "{kind} — свои настройки вместо текущих.",
   "deviceSheet.mACAddress": "MAC-адрес",
   "deviceSheet.emptyItsOwn": "Если пусто — собственный.",
   "deviceSheet.emptyItsOwn2": "Если пусто — собственный ({ownMac}).",
@@ -17,7 +17,7 @@
   "devicesTab.edit": "Изменить",
   "devicesTab.edit2": "Изменить «{name}»",
   "devicesTab.devices": "Устройства",
-  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "Порты, мосты и VLAN роутера. Для каждого можно задать свой MAC-адрес или MTU.",
+  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "Порты, мосты и VLAN роутера. Для каждого можно задать свой MAC-адрес или MTU, а для порта — скорость.",
   "devicesTab.noPortsBridgesOrVLANs": "Нет портов, мостов или VLAN.",
   "interfacesTab.starting": "Запуск",
   "interfacesTab.turnedOff": "Выключено",
@@ -62,7 +62,14 @@
   "model.sixPairsOf09AndA": "Шесть пар символов 0–9 и a–f через двоеточие, например 02:1a:2b:3c:4d:5e. Первая пара — чётное число.",
   "model.aNumberFrom576To9200": "Число от 576 до 9200.",
   "page.interfacesDevices": "Интерфейсы и устройства",
-  "page.everyNetworkInterfaceAndWhatItRuns": "Все сетевые интерфейсы и их устройства. Запускайте, останавливайте и перезапускайте интерфейсы, задавайте портам MAC-адреса и MTU.",
+  "page.everyNetworkInterfaceAndWhatItRuns": "Сетевые интерфейсы и их устройства. Запускайте, останавливайте и перезапускайте интерфейсы, меняйте MAC-адрес, MTU и скорость портов.",
   "page.interfacesAndDevices": "Интерфейсы и устройства",
-  "interfacesTab.actionStop": "Остановить"
+  "interfacesTab.actionStop": "Остановить",
+  "deviceSheet.portSpeed": "Скорость порта",
+  "deviceSheet.automatic": "Автоматически",
+  "deviceSheet.automaticUpTo": "Автоматически, до {speed}",
+  "deviceSheet.withASpeedPickedItOffersOnlyThat": "Если выбрать скорость, порт предлагает только её. Устройство, которое её не поддерживает, не подключится.",
+  "deviceSheet.thePluggedInDeviceCantDoThat": "Подключённое сейчас устройство не поддерживает {speed} и потеряет соединение.",
+  "deviceSheet.notASpeedOfThisPort": "{speed} (порт не поддерживает такую скорость)",
+  "devicesTab.only": "только {speed}"
 }

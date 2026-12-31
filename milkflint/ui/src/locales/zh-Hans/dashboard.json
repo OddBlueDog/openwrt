@@ -621,5 +621,6 @@
   "clients.online": "{count, plural, other {当前有 # 台设备在线}}",
   "state.disabled": "已关闭",
   "state.notUp": "未连接",
-  "sqmCard.varies": "速度有波动：限速会随线路状况调整。"
+  "sqmCard.varies": "速度有波动：限速会随线路状况调整。",
+  "ports.slowerThanThePortItsSetTo": "低于网口的最高速率：已设为 {value}。"
 }

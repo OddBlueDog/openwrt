@@ -3,6 +3,7 @@ import { tx } from '@/i18n/core';
 // review, the packages' download (and what to do when one fails) and the
 // last question. What the user sets belongs to that image: another one
 // starts afresh.
+import { useQuery } from '@tanstack/react-query';
 import { type ReactNode, type RefObject, useEffect, useState } from 'react';
 import { Field } from '@/components/field';
 import { Button } from '@/components/ui/button';
@@ -10,9 +11,28 @@ import { Switch } from '@/components/ui/switch';
 import { errorMessage } from '@/lib/utils';
 import { Confirm, type Going } from './install';
 import { keepChoice } from './keep';
-import { count, downloaded, exactly, leftBehind, picksOf, RefusedError, shortOf, sizeOf, type Status } from './model';
+import {
+  changedPicks,
+  count,
+  downloaded,
+  exactly,
+  filePicks,
+  filesShortOf,
+  leftBehind,
+  nameOf,
+  type OwnFile,
+  pathOf,
+  pickedFiles,
+  picksOf,
+  RefusedError,
+  shortOf,
+  type Size,
+  sizeOf,
+  type Status,
+} from './model';
+import { OwnFiles } from './own-files';
 import { ProblemNote, type Screen, StepFoot } from './parts';
-import { useCancel, useDiscardImage, useDownload } from './queries';
+import { upgradeQueries, useCancel, useDiscardImage, useDownload } from './queries';
 import { Behind, ImageReport, Packages, Settings } from './review';
 import { Downloading, Loads, Spinner } from './transfer';
 
@@ -22,9 +42,17 @@ interface Draft {
   keep?: boolean;
   force: boolean;
   edits: ReadonlyMap<string, boolean>;
+  /** the user's own files, by path */
+  files: ReadonlyMap<string, boolean>;
   /** back at the review, though the download is done */
   back: boolean;
+  /** the user's own files picked as the review was left; undefined: this page hasn't shown it */
+  reviewed?: readonly OwnFile[] | undefined;
+  /** those of them that turned out not to be as they were, by path */
+  changed: readonly string[];
 }
+
+const NO_PACKAGES: Size = { files: 0, download: 0, storage: 0 };
 
 /** The steps an image goes through once it has been checked. */
 export function useImageSteps({
@@ -42,11 +70,15 @@ export function useImageSteps({
   const [draft, setDraft] = useState<Draft>();
   const [confirming, setConfirming] = useState<Going>();
   const [asked, setAsked] = useState(false);
+  // the files are looked at once more before the last question
+  const [looking, setLooking] = useState(false);
   const discard = useDiscardImage();
   const cancel = useCancel();
   const download = useDownload();
   const image = status?.image;
   const stage = status?.stage;
+  const reviewed = stage === 'ready' || stage === 'downloading' || stage === 'downloaded';
+  const own = useQuery(upgradeQueries.ownFiles(reviewed ? image?.sha256 : undefined));
   // the question is about one image at one step: once the router is anywhere else, it's gone
   if (asked && (confirming?.sha256 !== image?.sha256 || confirming?.stage !== stage)) setAsked(false);
   // nothing is remembered of an image that's gone, not even for the same file again
@@ -61,17 +93,14 @@ export function useImageSteps({
     resetCancel();
     resetDiscard();
   }, [sha256, resetDownload, resetCancel, resetDiscard]);
-  if (
-    status === undefined ||
-    image === null ||
-    image === undefined ||
-    !(stage === 'ready' || stage === 'downloading' || stage === 'downloaded')
-  ) {
+  if (status === undefined || image === null || image === undefined || !reviewed) {
     return { screen: undefined, dialog: null };
   }
 
   const mine: Draft =
-    draft?.sha256 === image.sha256 ? draft : { sha256: image.sha256, force: false, edits: new Map(), back: false };
+    draft?.sha256 === image.sha256
+      ? draft
+      : { sha256: image.sha256, force: false, edits: new Map(), files: new Map(), back: false, changed: [] };
   const change = (to: Partial<Draft>): void => {
     setDraft({ ...mine, ...to });
   };
@@ -89,13 +118,49 @@ export function useImageSteps({
   const force = !image.valid && image.forceable && mine.force;
   const carries = keep && image.valid && image.carries && plan !== null;
   const picks = carries ? picksOf(plan, transfer, mine.edits) : new Set<string>();
+  // erased settings take the files with them, as the question says
+  const files = keep ? filePicks(own.data, mine.files) : new Set<string>();
+  const picked = pickedFiles(own.data, files);
+  const lookingForFiles = keep && own.isPending;
+  // files to choose from that this page hasn't shown: after a reload the choice is made again
+  const unseen = keep && mine.reviewed === undefined && own.data?.known === true && own.data.files.length + own.data.more > 0;
+  const sizeOfAll = (names: Iterable<string>): Size => (plan === null ? NO_PACKAGES : sizeOf(plan, new Set(names)));
   const failed = chosen.filter((p) => p.state === 'failed');
   const good = chosen.filter((p) => p.state === 'done').map((p) => p.name);
   const problem = status.problem;
   const stop =
     problem !== null && problem.code !== 'feed' && problem.code !== 'database' ? <ProblemNote problem={problem} /> : null;
 
-  const ask = (names: readonly string[]): void => {
+  /**
+   * The last question, about `names` and the user's own files: every way to it
+   * goes through here. `before`: the files as they were picked. They're looked
+   * at once more, and when one isn't what it was, or they don't fit any more,
+   * it's back to the review.
+   */
+  const ask = async (names: readonly string[], before: readonly OwnFile[] | undefined): Promise<void> => {
+    if (looking) return;
+    if (unseen && before === undefined) {
+      change({ back: true });
+      return;
+    }
+    let fresh = own.data;
+    if (keep) {
+      setLooking(true);
+      const read = await own.refetch();
+      setLooking(false);
+      // the page says so: what was picked can't be checked
+      if (read.isError && before !== undefined && before.length > 0) return;
+      fresh = read.isError ? undefined : read.data;
+    }
+    const now = keep ? filePicks(fresh, mine.files) : new Set<string>();
+    const coming = pickedFiles(fresh, now);
+    const changed = changedPicks(before ?? [], coming);
+    if (changed.length > 0 || (fresh !== undefined && filesShortOf(fresh, now, sizeOfAll(names)) !== undefined)) {
+      // what it is by now is another choice, for the user to make
+      const files = new Map([...mine.files, ...changed.map((f) => [f.path, false] as const)]);
+      change({ back: true, changed: changed.map(pathOf), files });
+      return;
+    }
     setConfirming({
       sha256: image.sha256,
       stage,
@@ -104,6 +169,15 @@ export function useImageSteps({
       force,
       brings: [...names],
       behind: plan === null ? null : leftBehind(plan, new Set(names)),
+      files: coming,
+      filesBehind:
+        fresh?.known === true
+          ? fresh.files.filter((f) => !now.has(f.path)).map(nameOf)
+          : // erasing asks about everything anyway
+            keep
+            ? null
+            : [],
+      moreBehind: fresh?.more ?? 0,
     });
     setAsked(true);
   };
@@ -135,6 +209,11 @@ export function useImageSteps({
   const alerts = (
     <>
       {stop}
+      {own.isRefetchError && keep && (
+        <p role="alert" className="text-sm text-destructive">
+          {tx('upgrade', 'files.unread')}
+        </p>
+      )}
       {errors.map((e) => (
         <p key={e} role="alert" className="text-sm text-destructive">
           {e}
@@ -218,16 +297,17 @@ export function useImageSteps({
             </Button>
             <Button
               variant="outline"
-              disabled={download.isPending}
+              disabled={download.isPending || lookingForFiles}
               onClick={() => {
                 if (good.length === 0 || plan === null) {
-                  ask([]);
+                  void ask([], mine.reviewed);
                   return;
                 }
                 change({ edits: exactly(plan, good) });
                 get(good);
               }}
             >
+              {looking && <Spinner />}
               {good.length > 0
                 ? tx('upgrade', 'imageSteps.skipMissing', { count: failed.length })
                 : tx('upgrade', 'imageSteps.installWithoutPackages')}
@@ -281,7 +361,11 @@ export function useImageSteps({
       },
     };
   }
-  if (!mine.back && here && transfer !== null) {
+  // a fresh page: the files it finds decide whether there's something to look through first
+  if (!mine.back && here && transfer !== null && lookingForFiles && mine.reviewed === undefined) {
+    return { screen: undefined, dialog: null };
+  }
+  if (!mine.back && here && transfer !== null && !unseen) {
     return {
       dialog,
       screen: {
@@ -300,10 +384,12 @@ export function useImageSteps({
           <StepFoot safety={tx('upgrade', 'image-steps.safety.NothingHasBeenInstalledYet')}>
             {review}
             <Button
+              disabled={lookingForFiles}
               onClick={() => {
-                ask(good);
+                void ask(good, mine.reviewed);
               }}
             >
+              {looking && <Spinner />}
               {tx('upgrade', 'install')}
             </Button>
           </StepFoot>
@@ -313,14 +399,19 @@ export function useImageSteps({
   }
 
   const leaves = keep && (plan === null || (carries && plan.packages.some((p) => p.state === 'ready' || p.state === 'unknown')));
-  const fits = plan === null || shortOf(plan, sizeOf(plan, picks)) === undefined;
+  const short = own.data === undefined ? undefined : filesShortOf(own.data, files, sizeOfAll(picks));
+  const filesFit = short === undefined;
+  // files that weren't there to see yet are looked through once the packages are here
+  const leaving: Partial<Draft> = { reviewed: lookingForFiles ? undefined : picked, changed: [] };
+  const fits = filesFit && (plan === null || shortOf(plan, sizeOf(plan, picks)) === undefined);
   return {
     dialog,
     screen: {
       at: 1,
       title: tx('upgrade', 'imageSteps.reviewTheUpgrade'),
       body: (
-        <div className="flex flex-col gap-5">
+        // what's asked about stays as it is until the question is there
+        <div inert={looking} className="flex min-w-0 flex-col gap-5">
           {alerts}
           <ImageReport image={image} />
           <div className="border-t">
@@ -375,6 +466,17 @@ export function useImageSteps({
               />
             )}
           </section>
+          {keep && (
+            <OwnFiles
+              read={own}
+              picks={files}
+              short={short}
+              changed={mine.changed}
+              onPick={(path, on) => {
+                change({ files: new Map([...mine.files, [path, on] as const]), changed: [] });
+              }}
+            />
+          )}
         </div>
       ),
       foot: (
@@ -384,6 +486,7 @@ export function useImageSteps({
             <Button
               disabled={!fits || download.isPending}
               onClick={() => {
+                change(leaving);
                 get([...picks]);
               }}
             >
@@ -392,8 +495,9 @@ export function useImageSteps({
             </Button>
           ) : here && picks.size > 0 ? (
             <Button
+              disabled={!filesFit}
               onClick={() => {
-                change({ back: false });
+                change({ ...leaving, back: false });
               }}
             >
               {tx('upgrade', 'imageSteps.continue')}
@@ -402,11 +506,12 @@ export function useImageSteps({
             <Button
               // packages could come along, or might: going without them isn't the way the page points
               variant={leaves ? 'outline' : 'default'}
-              disabled={!image.valid && !force}
+              disabled={(!image.valid && !force) || lookingForFiles || !filesFit}
               onClick={() => {
-                ask([]);
+                void ask([], picked);
               }}
             >
+              {looking && <Spinner />}
               {leaves ? tx('upgrade', 'imageSteps.installWithoutPackages') : tx('upgrade', 'install')}
             </Button>
           )}

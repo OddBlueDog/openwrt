@@ -6,6 +6,7 @@ import {
   getHostHints,
   getNeighbors,
   type HostHints,
+  isReachable,
   type Lease,
   type Lease6,
   type Neighbor,
@@ -78,6 +79,8 @@ export async function loadNames(): Promise<Map<string, string>> {
 export interface AddressName {
   mac?: string;
   name?: string;
+  /** another device's, which has its lease: `mac` is the Wi-Fi repeater's that answers for it (frameAddressNamesFrom) */
+  leasedTo?: { mac: string; name?: string };
 }
 
 /** Canonical address (IPv6 lower case, compressed) -> its device, from hints first, then leases, then neighbours. */
@@ -117,6 +120,11 @@ export function addressNamesFrom(
  * Ethernet port's. So a hint's IPv6 addresses and a DHCPv6 lease's count only
  * for a MAC also seen one of the ways above. Under a MAC known from an
  * identifier alone they are left out, and the device has one entry, not two.
+ *
+ * Nor is a MAC seen by the lease of an address another one answers for: behind
+ * a Wi-Fi repeater that puts its own MAC on them, a device's own never reaches
+ * the router. The address says whose lease it is, so that it isn't taken for
+ * the repeater's own, nor the device's name for the repeater's.
  */
 export function frameAddressNamesFrom(
   hints: HostHints,
@@ -130,9 +138,10 @@ export function frameAddressNamesFrom(
   const add = (addr: string | undefined, rawMac: string | undefined, onWire: boolean) => {
     if (addr === undefined || addr === '' || rawMac === undefined || rawMac === '') return;
     const mac = clientMac(rawMac);
-    if (onWire) seen.add(mac);
-    else if (!seen.has(mac)) return;
-    if (out.has(addr)) return;
+    const held = out.get(addr);
+    if (!onWire && !seen.has(mac)) return;
+    if (held === undefined || held.mac === mac) seen.add(mac);
+    if (held !== undefined) return;
     const name = names.get(mac);
     out.set(addr, name === undefined ? { mac } : { mac, name });
   };
@@ -141,6 +150,25 @@ export function frameAddressNamesFrom(
   for (const [mac, h] of Object.entries(hints)) for (const a of h.ipaddrs ?? []) add(a, mac, true);
   for (const [mac, h] of Object.entries(hints)) for (const a of h.ip6addrs ?? []) add(a, mac, false);
   for (const l of v6) for (const a of l.ip6addrs) add(a, l.macaddr, false);
+
+  // Whose lease an address is that another MAC on Wi-Fi answers for. An IPv6
+  // lease says so only beside an IPv4 one: its own MAC may be another adapter's.
+  const viaWifi = new Set(neighbors.filter((n) => n.via_wifi === true).map((n) => n.ip));
+  const itself = new Set(neighbors.filter(isReachable).map((n) => clientMac(n.mac)));
+  const repeaters = new Map<string, string>();
+  for (const l of [...v4, ...v6.flatMap((d) => d.ip6addrs.map((ipaddr) => ({ ...d, ipaddr })))]) {
+    const held = out.get(l.ipaddr ?? '');
+    const mac = clientMac(l.macaddr ?? '');
+    if (held?.mac === undefined || mac === '' || held.mac === mac || itself.has(mac)) continue;
+    if (!viaWifi.has(l.ipaddr ?? '') && repeaters.get(mac) !== held.mac) continue;
+    repeaters.set(mac, held.mac);
+    const name = names.get(mac);
+    held.leasedTo ??= name === undefined ? { mac } : { mac, name };
+  }
+  // the name looked up for the repeater can be that of what's behind it
+  for (const info of out.values())
+    for (const [mac, repeater] of repeaters)
+      if (info.mac === repeater && info.name?.toLowerCase() === names.get(mac)?.toLowerCase()) delete info.name;
   return out;
 }
 

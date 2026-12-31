@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { functionsSh } from './openwrt-shell.ts';
 
 const feature = (path: string) =>
   readFileSync(new URL('../../../package/milkflint/milkflint-ui/files/features/' + path, import.meta.url), 'utf8');
@@ -348,7 +349,9 @@ f_wans_changed && echo unstable
 });
 
 test('UPnP follows a changed policy once, respecting explicit interfaces, zones and custom config files', () => {
-  const service = override('miniupnpd/files/miniupnpd.init').replace('/var/etc/miniupnpd.conf', 'mini.conf');
+  const service = override('miniupnpd/files/miniupnpd.init')
+    .replace('/var/etc/miniupnpd.conf', 'mini.conf')
+    .replace('/sys/class/net/', 'net/');
   const refresh = (env: Record<string, string> = {}) =>
     run(
       `
@@ -369,24 +372,34 @@ config_get(){
 enabled(){ [ "$ON" = 1 ]; }
 running(){ [ "$RUNNING" = 1 ]; }
 restart(){ echo "$ifname/$ifname6"; }
+network_flush_cache(){ :; }
 ubus(){ echo "$POLICY"; }
 jsonfilter(){ case "$4" in *mf_ipv4*) echo wan2;; *mf_ipv6*) echo wan6;; esac; }
-network_find_wan(){ external_iface=wan; }
-network_find_wan6(){ external_iface6=wan6; }
+# a filter that doesn't ask for the network's own table takes the tunnel too,
+# and one without the mask a route to half the internet
+__network_ifstatus(){
+  case "$3" in
+    *"(!@.ip4table || @.ip4table=254)"*"@.target='0.0.0.0' && @.mask=0 && (!@.table || @.table=254)"*) external_iface=wan;;
+    *"(!@.ip6table || @.ip6table=254)"*"@.target='::' && @.mask=0 && (!@.table || @.table=254)"*) external_iface6=$WAN6;;
+    *) eval "$1=wg_out";;
+  esac
+}
 network_get_device(){
   case "$2" in
-    wan) ifname=eth1;; wan2) ifname=pppoe-mf_lan4;; wan6) ifname6=eth1;;
+    wan) ifname=eth1;; wan2) ifname=pppoe-mf_lan4;; wan6) ifname6=eth1;; wg_out) eval "$1=wg_out";;
     *) unset "$1"; return 1;;
   esac
 }
-echo "ext_ifname=$CURRENT
-ext_ifname6=eth1" >mini.conf
+mkdir -p net/eth1 net/pppoe-mf_lan4
+echo 3 >net/eth1/ifindex
+echo 41 >net/pppoe-mf_lan4/ifindex
+echo "$CURRENT" >mini.conf
 refresh`,
-      { ON: '1', ACTIVE: '1', RUNNING: '1', CURRENT: 'eth1', POLICY: 'active', ...env },
+      { ON: '1', ACTIVE: '1', RUNNING: '1', CURRENT: '# eth1:3 eth1:3', POLICY: 'active', WAN6: 'wan6', ...env },
     );
   assert.equal(refresh(), 'pppoe-mf_lan4/eth1');
   for (const opts of [
-    { CURRENT: 'pppoe-mf_lan4' },
+    { CURRENT: '# pppoe-mf_lan4:41 eth1:3' },
     { POLICY: '' },
     { IFACE: 'wan' },
     { FILE: 'custom.conf' },
@@ -394,16 +407,196 @@ refresh`,
     { ON: '0' },
   ])
     assert.equal(refresh(opts), '', JSON.stringify(opts));
-  assert.equal(refresh({ RUNNING: '0', CURRENT: 'pppoe-mf_lan4' }), 'pppoe-mf_lan4/eth1');
+  assert.equal(refresh({ RUNNING: '0', CURRENT: '# pppoe-mf_lan4:41 eth1:3' }), 'pppoe-mf_lan4/eth1');
+  // connected again: another device under the same name, which the old rules don't match
+  assert.equal(refresh({ CURRENT: '# pppoe-mf_lan4:40 eth1:3' }), 'pppoe-mf_lan4/eth1');
   assert.equal(refresh({ ZONE: 'external' }), 'zonewan/zonewan');
   assert.equal(refresh({ ZONE: 'external', IFACE: 'wan2' }), 'pppoe-mf_lan4/zonewan');
   assert.equal(refresh({ ZONE: 'external', IFACE6: 'missing' }), 'zonewan/');
+  // no IPv6 on the line: a tunnel's isn't taken in its place
+  assert.equal(refresh({ POLICY: '', WAN6: '' }), 'eth1/');
+});
+
+/**
+ * Runs `script` with miniupnpd's init and a procd that has it running or not. The files v4 and v6 name the network with
+ * the default route, each on the device `<network>-dev`; what's done is printed.
+ */
+const upnp = (script: string, options = ''): string[] =>
+  run(
+    `
+${functionsSh('.')}
+extra_command(){ :; }
+network_flush_cache(){ :; }
+network_get_device(){
+  case "$2" in lan) eval "$1=br-lan";; wan*) eval "$1=$2-dev";; *) unset "$1"; return 1;; esac
+}
+__network_ifstatus(){
+  case "$3" in *0.0.0.0*) eval "$1=$(cat v4)";; *) eval "$1=$(cat v6)";; esac
+}
+enabled(){ :; }
+running(){ [ -e running ]; }
+logger(){ :; }
+uci(){ :; }
+# the forward chain is in the file chain, when there's a firewall
+nft(){
+  case "$1 $5" in
+    flush*) echo "flush $5, $(running && echo running || echo stopped)";;
+    'list upnp_forward') cat chain 2>/dev/null;;
+  esac
+}
+jsonfilter(){ :; }
+ubus(){ [ "$2 $3" != 'service delete' ] || rm -f running; }
+procd_open_instance(){ : >running; }
+procd_set_param(){ :; }
+procd_append_param(){ :; }
+procd_close_instance(){
+  echo "started on $(grep '^#' etc/miniupnpd.conf)"
+  # as miniupnpd does: what's in its lease files
+  [ ! -s leases ] && [ ! -s leases6 ] || [ ! -e chain ] || echo 'iif "wan-dev" accept' >chain
+}
+restart(){ stop_service >/dev/null; rm -f running; start_service; }
+${override('miniupnpd/files/miniupnpd.init').replaceAll('/var/etc', 'etc').replace('/sys/class/net/', 'net/')}
+FW=fw4
+echo "package upnpd
+config upnpd 'config'
+	option uuid 'nocli'
+	option upnp_lease_file 'leases'
+	option upnp_lease_file6 'leases6'
+	${options}" >upnpd
+on(){ echo "$1" >v4; echo "$2" >v6; }
+device(){ mkdir -p "net/$1-dev"; echo "$2" >"net/$1-dev/ifindex"; }
+device wan 7
+device wan2 8
+on '' ''
+${script}
+:`,
+  )
+    .split('\n')
+    .filter((l) => l !== '');
+
+const emptied = ['upnp_forward', 'upnp_prerouting', 'upnp_postrouting'].map((chain) => `flush ${chain}, stopped`);
+
+test('UPnP is stopped without an internet connection, however it was lost, and starts with one', () => {
+  // at boot, before any line is up: nothing runs, and what's in the lease files waits
+  assert.deepEqual(
+    upnp(`
+echo mapping >leases; echo pinhole >leases6
+start_service
+[ ! -e running ] || echo running
+[ ! -e etc/miniupnpd.conf ] || echo config
+refresh
+cat leases leases6`),
+    [...emptied, 'mapping', 'pinhole'],
+  );
+  // up, down, and up again on the device made anew
+  assert.deepEqual(
+    upnp(`
+on wan wan; refresh; refresh
+echo mapping >leases
+echo down; on '' ''; refresh; refresh; cat leases
+echo up; device wan 9; on wan wan; refresh; refresh; cat leases`),
+    ['started on # wan-dev:7 wan-dev:7', 'down', ...emptied, 'mapping', 'up', 'started on # wan-dev:9 wan-dev:9', 'mapping'],
+  );
+  // a settings change while it's down starts nothing either
+  assert.deepEqual(upnp(`start_service >/dev/null; start_service; [ ! -e running ] || echo running`), emptied);
+});
+
+test('UPnP follows a line with IPv4 or IPv6 alone', () => {
+  assert.deepEqual(
+    upnp(`
+on wan ''; refresh; grep ^ext_ifname etc/miniupnpd.conf
+on '' wan; refresh; grep ^ext_ifname etc/miniupnpd.conf
+on wan2 wan; refresh; refresh`),
+    [
+      'started on # wan-dev:7 :',
+      'ext_ifname=wan-dev',
+      'ext_ifname6=',
+      'started on # : wan-dev:7',
+      'ext_ifname=',
+      'ext_ifname6=wan-dev',
+      'started on # wan2-dev:8 wan-dev:7',
+    ],
+  );
+});
+
+test('UPnP starts on the line there is by then, not on the one it was asked to follow', () => {
+  // the start waits for another's to end, and the line is lost meanwhile
+  assert.deepEqual(upnp(`on wan wan; restart(){ on '' ''; start_service; }; refresh`), emptied);
+  assert.deepEqual(upnp(`ifname=old ifname6=old; upnpd_wan; echo "$ifname/$ifname6"`), ['/']);
+});
+
+test('UPnP opens its ports again when a reload of the firewall has closed them, and only then', () => {
+  const started = 'started on # wan-dev:7 wan-dev:7';
+  const reload = `echo '	chain upnp_forward { }' >chain`;
+  for (const lease of ['leases', 'leases6']) {
+    assert.deepEqual(
+      upnp(`
+${reload}; on wan wan; refresh
+echo nothing open; refresh; ${reload}; refresh
+echo open; echo mapping >${lease}; echo 'iif "wan-dev" accept' >chain; refresh; refresh
+echo reloaded; ${reload}; refresh; refresh; cat chain ${lease}
+echo no firewall; rm chain; refresh; refresh`),
+      [started, 'nothing open', 'open', 'reloaded', started, 'iif "wan-dev" accept', 'mapping', 'no firewall'],
+      lease,
+    );
+  }
+  // the line made anew within a second: the event for its loss comes after it's back, and the firewall's reload after that
+  assert.deepEqual(
+    upnp(`
+${reload}; on wan wan; refresh
+echo mapping >leases; echo 'iif "wan-dev" accept' >chain
+device wan 9; refresh; ${reload}; refresh; cat chain`),
+    [started, 'started on # wan-dev:9 wan-dev:9', 'started on # wan-dev:9 wan-dev:9', 'iif "wan-dev" accept'],
+  );
+  // without lease files there's nothing to open them from
+  assert.deepEqual(
+    upnp(`${reload}; on wan wan; refresh; upnpd_lost || echo no`, `option upnp_lease_file ''\n\toption upnp_lease_file6 ''`),
+    [started, 'no'],
+  );
+});
+
+test('UPnP looks again after a change to the firewall, behind the firewall’s own reload', () => {
+  const triggers = run(`
+procd_add_reload_trigger(){ echo "reload $*"; }
+procd_open_trigger(){ echo open; }
+procd_add_config_trigger(){ echo "$PROCD_RELOAD_DELAY $*"; }
+procd_close_trigger(){ echo close; }
+extra_command(){ :; }
+PROCD_RELOAD_DELAY=1000
+${override('miniupnpd/files/miniupnpd.init')}
+service_triggers`);
+  assert.deepEqual(triggers.split('\n'), [
+    'reload upnpd',
+    'open',
+    '2000 config.change firewall /etc/init.d/miniupnpd refresh',
+    'close',
+  ]);
+});
+
+test('UPnP with a config file of its own runs without a line, and turned off it keeps nothing', () => {
+  assert.deepEqual(
+    upnp(
+      `mkdir etc; echo '# mine' >etc/miniupnpd.conf
+start_service; refresh`,
+      `option config_file 'etc/miniupnpd.conf'`,
+    ),
+    ['started on # mine'],
+  );
+  assert.deepEqual(
+    upnp(`on wan wan; : >running; : >leases; : >leases6; start_service; refresh; ls`, `option enabled '0'`).filter(
+      (l) => !['net', 'upnpd', 'v4', 'v6'].includes(l),
+    ),
+    emptied,
+  );
 });
 
 test('UPnP hotplug handles carrier changes and connectivity probes, ignoring renewals and shutdown', () => {
   const hook = override('miniupnpd/files/miniupnpd.hotplug').replace('/etc/init.d/miniupnpd', 'echo');
   for (const ACTION of ['ifup', 'ifdown', 'connected', 'disconnected']) assert.equal(run(hook, { ACTION }), 'refresh');
+  // the firewall reloads for a new address, and not for a renewal
   assert.equal(run(hook, { ACTION: 'ifupdate' }), '');
+  assert.equal(run(hook, { ACTION: 'ifupdate', IFUPDATE_ADDRESSES: '1' }), 'refresh');
+  assert.equal(run(hook, { ACTION: 'ifupdate', IFUPDATE_DATA: '1' }), 'refresh');
   assert.equal(run(hook, { ACTION: 'disconnected', MWAN3_SHUTDOWN: '1' }), '');
 });
 

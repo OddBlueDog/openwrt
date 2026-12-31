@@ -1,7 +1,7 @@
 import { tx } from '@/i18n/core';
 // The Devices tab: the router's ports, bridges and VLANs with their link,
 // MAC address and MTU now. A row opens its side sheet, which gives it a MAC
-// address or MTU of its own.
+// address or MTU of its own, and a port the one speed it offers.
 import { SquarePenIcon } from 'lucide-react';
 import { type ReactElement, useMemo, useState } from 'react';
 import { CardHeading } from '@/components/card-heading';
@@ -76,7 +76,19 @@ export function DevicesTab({
         ),
         sort: (d) => d.name,
       },
-      { label: tx('interfaces', 'devicesTab.link'), cell: (d) => <LinkState d={d} /> },
+      {
+        label: tx('interfaces', 'devicesTab.link'),
+        cell: (d) => (
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <LinkState d={d} />
+            {Number(d.speed) > 0 && (
+              <Badge variant="outline" className="h-5 px-2 font-normal">
+                {tx('interfaces', 'devicesTab.only', { speed: speedText(Number(d.speed)) })}
+              </Badge>
+            )}
+          </span>
+        ),
+      },
       { label: tx('interfaces', 'deviceSheet.mACAddress'), cell: (d) => <Own set={d.macaddr} now={d.live?.macaddr} mono /> },
       {
         label: 'MTU',

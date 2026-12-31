@@ -174,6 +174,13 @@ export async function loadClient(): Promise<ClientData> {
     const peer = network.find((s) => s['.type'] === peerType(name));
     if (peer !== undefined) peerSections[name] = peer['.name'];
     const queue = sqm?.find((s) => s['.type'] === 'queue' && s['.name'] === queueSection(name));
+    // The page turns the queue off with the tunnel, and the tunnel's zone too.
+    // With the zone still on, the tunnel was turned off elsewhere, and a queue
+    // that's off was turned off by hand. A save takes such a queue away: left
+    // there, it would pass for one that went off with its tunnel. Without the
+    // zone nobody can tell, and it counts as the page's (its rates are kept).
+    const zone = firewall.find((s) => s['.type'] === 'zone' && s['.name'] === name);
+    const offHere = !on && (zone === undefined || !bool(zone, 'enabled', true));
     const t = blankTunnel(kind, name, slots.get(name) ?? 1, base);
 
     // who it names: as the page wrote it (milkflint.<tunnel>), else as the rules say (an older save, LuCI)
@@ -237,7 +244,7 @@ export async function loadClient(): Promise<ClientData> {
       // an existing tunnel made before this setting existed has no section for it yet
       useVpnDns: meta !== undefined && bool(meta, 'use_vpn_dns', true),
       dns: list(meta, 'dns'),
-      shaper: queue !== undefined && (!on || bool(queue, 'enabled')),
+      shaper: queue !== undefined && (offHere || bool(queue, 'enabled')),
       downMbit: queue === undefined ? t.downMbit : String(mbit(queue, 'download')),
       upMbit: queue === undefined ? t.upMbit : String(mbit(queue, 'upload')),
     };

@@ -15,6 +15,7 @@ import { pageLink } from '@/lib/router';
 import { Link } from '@tanstack/react-router';
 import { InfoIcon, PlusIcon, SearchIcon, ShieldBanIcon, Trash2Icon, TriangleAlertIcon, XIcon } from 'lucide-react';
 import { evaluate, useSelector } from '@tanstack/react-form';
+import { useQuery } from '@tanstack/react-query';
 import { type ReactElement, useId, useMemo, useState } from 'react';
 import { formErrors } from '@/lib/form/errors';
 import { useFormValues, useSettingsForm } from '@/lib/form/use-settings-form';
@@ -26,6 +27,7 @@ import { Label } from '@/components/ui/label';
 import { Segmented } from '@/components/ui/segmented';
 import type { Change, Section } from '@/lib/api/uci';
 import { cn, errorMessage } from '@/lib/utils';
+import { clientsQueries } from '../clients/queries';
 import { enableForRules } from '../dnsfilter/api';
 import { chosen as ownChoice, choiceOf, filterOn } from '../dnsfilter/choice';
 import { ChoiceFields } from '../dnsfilter/choice-fields';
@@ -366,6 +368,9 @@ export function PersonSheet({
 
   const olderOfPerson: DeviceRule[] = entry?.person === undefined ? [] : entry.older;
   const privateOnes = f.devices.filter((m) => listed.find((d) => d.mac === m)?.privateMac === true);
+  // those behind a Wi-Fi repeater, as All devices finds them, read once
+  const seen = useQuery({ ...clientsQueries.devices(), refetchInterval: false }).data?.devices ?? [];
+  const behind = seen.filter((d) => d.behind !== undefined && f.devices.includes(d.mac));
   const changedMeaning = taking ? entry.older.filter(oldMeaningDiffers) : [];
   const title = isNew
     ? single
@@ -496,6 +501,14 @@ export function PersonSheet({
               />
             </p>
           )}
+          {behind.map((d) => (
+            <Note key={d.mac} tone="warning" icon={<TriangleAlertIcon />}>
+              {tx('device-control', 'sheet.behind', {
+                device: d.name ?? d.mac,
+                name: d.behind?.name ?? d.behind?.mac ?? '',
+              })}
+            </Note>
+          ))}
           {me !== undefined && f.devices.includes(me) && (
             <Note tone="warning" icon={<TriangleAlertIcon />}>
               {tx('device-control', 'sheet.me')}

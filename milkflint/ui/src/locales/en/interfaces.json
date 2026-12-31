@@ -1,5 +1,5 @@
 {
-  "deviceSheet.aMACAddressOrMTUOfIts": "{kind}: a MAC address or MTU of its own, in place of the one it has.",
+  "deviceSheet.aMACAddressOrMTUOfIts": "{kind}: settings of its own, in place of the ones it has.",
   "deviceSheet.mACAddress": "MAC address",
   "deviceSheet.emptyItsOwn": "Empty: its own.",
   "deviceSheet.emptyItsOwn2": "Empty: its own, {ownMac}.",
@@ -17,7 +17,7 @@
   "devicesTab.edit": "Edit",
   "devicesTab.edit2": "Edit {name}",
   "devicesTab.devices": "Devices",
-  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "The router’s ports, bridges and VLANs. Give one a MAC address or MTU of its own.",
+  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "The router’s ports, bridges and VLANs. Give one a MAC address or MTU of its own, or set a port’s speed.",
   "devicesTab.noPortsBridgesOrVLANs": "No ports, bridges or VLANs.",
   "interfacesTab.starting": "Starting",
   "interfacesTab.turnedOff": "Turned off",
@@ -62,7 +62,14 @@
   "model.sixPairsOf09AndA": "Six pairs of 0–9 and a–f with colons, such as 02:1a:2b:3c:4d:5e; the first pair even.",
   "model.aNumberFrom576To9200": "A number from 576 to 9200.",
   "page.interfacesDevices": "Interfaces & devices",
-  "page.everyNetworkInterfaceAndWhatItRuns": "Every network interface and what it runs on: start, stop or restart one, or give a port its own MAC address or MTU.",
+  "page.everyNetworkInterfaceAndWhatItRuns": "Every network interface and what it runs on: start, stop or restart one, or give a port its own MAC address, MTU or speed.",
   "page.interfacesAndDevices": "Interfaces and devices",
-  "interfacesTab.actionStop": "Stop"
+  "interfacesTab.actionStop": "Stop",
+  "deviceSheet.portSpeed": "Port speed",
+  "deviceSheet.automatic": "Automatic",
+  "deviceSheet.automaticUpTo": "Automatic, up to {speed}",
+  "deviceSheet.withASpeedPickedItOffersOnlyThat": "With a speed picked, the port offers only that one. A device that can’t do it gets no connection.",
+  "deviceSheet.thePluggedInDeviceCantDoThat": "The device plugged in now can’t do {speed}, so it would lose its connection.",
+  "deviceSheet.notASpeedOfThisPort": "{speed} (not a speed of this port)",
+  "devicesTab.only": "only {speed}"
 }

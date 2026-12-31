@@ -47,7 +47,12 @@ export function indexDevices(devices: PriorityDevice[], context?: PriorityContex
     const ips = d.ips.filter((ip) => usableOwner(ip, context)).map(deviceKey);
     for (const ip of ips) {
       if (names.has(ip) && names.get(ip)?.mac !== key) ambiguous.add(ip);
-      names.set(ip, d.name !== undefined ? { mac: key, name: d.name } : { mac: key });
+      const leasedTo = d.leasedTo?.get(ip);
+      names.set(ip, {
+        mac: key,
+        ...(d.name === undefined ? {} : { name: d.name }),
+        ...(leasedTo === undefined ? {} : { leasedTo }),
+      });
     }
     known.set(key, { key, label: d.name ?? 'Unknown device', ips });
   }
@@ -59,10 +64,38 @@ export function indexDevices(devices: PriorityDevice[], context?: PriorityContex
   return { names, known, ambiguous };
 }
 
+/**
+ * One address taken for a device of its own. What's behind a Wi-Fi repeater
+ * has the repeater's MAC on its frames, so only its address tells it from the
+ * repeater and whatever else is behind it.
+ */
+export interface Apart {
+  source: Source;
+  /** the MACs its frames may have: with any other, somebody else has the address now */
+  macs: string[];
+}
+
+export function byAddress(ip: string, name: string | undefined, macs: string[]): Apart {
+  const key = deviceKey(ip);
+  return { source: { key, label: name ?? 'Unknown device', ips: [key] }, macs: macs.map(deviceKey) };
+}
+
+/** Whether the address is still the device's, as far as the router sees. */
+export function stillIts({ source, macs }: Apart, index: DeviceIndex): boolean {
+  const mac = index.names.get(source.key)?.mac;
+  return !index.ambiguous.has(source.key) && (mac === undefined || macs.includes(mac));
+}
+
+/** The index with that address as a source beside the MACs'. `names` keeps whose MAC it has, as the router's rules see that. */
+export function setApart(index: DeviceIndex, apart: Apart | undefined): DeviceIndex {
+  if (apart === undefined || !stillIts(apart, index)) return index;
+  return { ...index, known: new Map([...index.known, [apart.source.key, apart.source]]) };
+}
+
 export function sourceOf(owner: string, index: DeviceIndex): Source {
   const ip = deviceKey(owner);
   const identity = index.names.get(ip);
-  return index.known.get(identity?.mac ?? '') ?? { key: ip, label: 'Unknown device', ips: [ip] };
+  return index.known.get(ip) ?? index.known.get(identity?.mac ?? '') ?? { key: ip, label: 'Unknown device', ips: [ip] };
 }
 
 export interface Snapshot {
@@ -128,7 +161,9 @@ export function sourcesIn(sample: Snapshot | undefined, index: DeviceIndex): Sou
   const result = new Map<string, Source>();
   const owners = sample?.devices ?? [];
   const stats = new Map(owners.map((d) => [d.addr, d]));
-  for (const sum of foldDevices(owners, index.names)) {
+  // an address set apart isn't folded into the MAC it has
+  const names = new Map([...index.names].filter(([ip]) => !index.known.has(ip)));
+  for (const sum of foldDevices(owners, names)) {
     const device = index.known.get(sum.key);
     result.set(sum.key, {
       key: sum.key,
@@ -301,12 +336,12 @@ export function ruleFromConnection(draft: Proposed, index: DeviceIndex, context?
   return error !== undefined ? { error } : { value: rule };
 }
 
-/** Whether a rule's device, protocol, ports and server take a connection's outgoing packets; `main`: the device is on the main network, where gaming presets run. */
-export function ruleTakes(r: PriorityRule, c: Conn, owner: string, sourceKey: string, main: boolean): boolean {
+/** Whether a rule's device (`frame`: the MAC its packets have, if known), protocol, ports and server take a connection's outgoing packets; `main`: the device is on the main network, where gaming presets run. */
+export function ruleTakes(r: PriorityRule, c: Conn, owner: string, frame: string | undefined, main: boolean): boolean {
   if (!serviceFits(r, c) || (r.preset === true && !main)) return false;
   if (r.device === anyDevice) return true;
   const target = deviceKey(r.device);
-  if (target === owner || target === sourceKey) return true;
+  if (target === owner || target === frame) return true;
   return r.device.includes('/') && overlaps(parseNet(r.device), parseNet(c.owner));
 }
 
@@ -316,12 +351,12 @@ export function possibleMatches(rows: Conn[], rules: PriorityRule[], index: Devi
   return rows.filter((c) => {
     if (connectionProblem(c, context) !== undefined) return false;
     const owner = deviceKey(c.owner);
-    const sourceKey = sourceOf(c.owner, index).key;
+    const frame = index.names.get(owner)?.mac;
     // As the worker's chains: a policy-routed device meets no rule, and a
     // gaming preset runs on the main LAN only.
-    if (routeSkip(c.owner, index.names.get(owner)?.mac, context) === 'skipped') return false;
+    if (routeSkip(c.owner, frame, context) === 'skipped') return false;
     const main = sourceNetwork(c.owner, context)?.main !== false;
-    return active.some((r) => ruleTakes(r, c, owner, sourceKey, main));
+    return active.some((r) => ruleTakes(r, c, owner, frame, main));
   }).length;
 }
 

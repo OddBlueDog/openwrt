@@ -22,6 +22,7 @@ const form = (over: Partial<DnsForm> = {}): DnsForm => ({
   intercept: false,
   blockDot: false,
   rebind: true,
+  rebindExceptions: '',
   domain: 'lan',
   records: [],
   devices: { own: false, ipv4: '', ipv6: '' },
@@ -92,11 +93,14 @@ test('dns answer: blocking devices’ own DNS over TLS is said, and in More sett
     /Blocks their own DNS over TLS and QUIC\./,
   );
   assert.doesNotMatch(dnsAnswer(form(), '192.168.1.1', false).protection.text, /Blocks/);
-  assert.equal(moreSummary(form({ blockDot: true }), { uncovered: false, invalid: false }), 'blocks their DNS over TLS');
+  assert.equal(
+    moreSummary(form({ blockDot: true }), { uncovered: false, invalid: false, otherExceptions: 0 }),
+    'blocks their DNS over TLS',
+  );
   // off while devices use their own server
   const own = form({ blockDot: true, devices: { own: true, ipv4: '192.168.1.53', ipv6: '' } });
   assert.doesNotMatch(dnsAnswer(own, '192.168.1.1', false).protection.text, /Blocks/);
-  assert.equal(moreSummary(own, { uncovered: false, invalid: false }), undefined);
+  assert.equal(moreSummary(own, { uncovered: false, invalid: false, otherExceptions: 0 }), undefined);
   // nor while the router asks a server on your network
   const local = form({ blockDot: true, mode: 'static', provider: 'custom', custom: '192.168.1.53' });
   assert.doesNotMatch(dnsAnswer(local, '192.168.1.1', false).protection.text, /Blocks/);
@@ -122,17 +126,26 @@ test('dns answer: the cache and protection in a line', () => {
 });
 
 test('dns more settings summary: only what isn’t usual', () => {
-  assert.equal(moreSummary(form(), { uncovered: false, invalid: false }), undefined);
+  assert.equal(moreSummary(form(), { uncovered: false, invalid: false, otherExceptions: 0 }), undefined);
   assert.equal(
     moreSummary(
       form({ rebind: false, domain: 'home', records: [{ key: 'a', section: 'cfg1', name: 'nas', ip: '192.168.1.20' }] }),
-      { uncovered: false, invalid: true },
+      { uncovered: false, invalid: true, otherExceptions: 0 },
     ),
     'needs a fix · rebinding protection off · domain home · 1 custom name',
   );
   assert.equal(
-    moreSummary(form({ intercept: true }), { uncovered: true, invalid: false }),
+    moreSummary(form({ intercept: true }), { uncovered: true, invalid: false, otherExceptions: 0 }),
     'not on every guest network yet · catches devices’ own DNS',
+  );
+  const exceptions = { rebindExceptions: 'plex.direct, nas.example.com' };
+  assert.equal(moreSummary(form(exceptions), { uncovered: false, invalid: false, otherExceptions: 0 }), '2 rebinding exceptions');
+  // those in force that the page can't show count too
+  assert.equal(moreSummary(form(exceptions), { uncovered: false, invalid: false, otherExceptions: 1 }), '3 rebinding exceptions');
+  assert.equal(moreSummary(form(), { uncovered: false, invalid: false, otherExceptions: 1 }), '1 rebinding exception');
+  assert.equal(
+    moreSummary(form({ ...exceptions, rebind: false }), { uncovered: false, invalid: false, otherExceptions: 2 }),
+    'rebinding protection off',
   );
 });
 

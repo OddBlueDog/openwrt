@@ -9,6 +9,8 @@ import { Link, useNavigate } from '@tanstack/react-router';
 import {
   BugOffIcon,
   DownloadIcon,
+  EyeIcon,
+  EyeOffIcon,
   PauseIcon,
   PlayIcon,
   SatelliteDishIcon,
@@ -139,6 +141,16 @@ function debugOn(status: LogStatus | undefined): boolean {
   return status?.counters === true || status?.snapshot === true;
 }
 
+// whether the router's own logs are read from a saved one: with them kept, there's none before the first line is saved
+function fromSaved(status: LogStatus): boolean {
+  return status.system_bytes !== null;
+}
+
+// whether banIP's lines may be in the log shown: what it blocked isn't in the saved kernel log
+function hasBanip(kind: LogKind, status: LogStatus | undefined): boolean {
+  return status?.banip === true && (kind === 'system' || (kind === 'kernel' && !fromSaved(status)));
+}
+
 // where the log shown comes from, for the line above it
 function source(kind: LogKind, status: LogStatus | undefined): string {
   if (status === undefined) return '';
@@ -155,12 +167,12 @@ function source(kind: LogKind, status: LogStatus | undefined): string {
   }
   if (kind === 'banip')
     return tx('logs', 'page.banIPsRunsWhatItBlockedIsOn', {
-      value: status.persist ? tx('logs', 'page.keptAcrossRestarts2') : tx('logs', 'page.sinceTheLastRestart'),
+      value: fromSaved(status) ? tx('logs', 'page.keptAcrossRestarts2') : tx('logs', 'page.sinceTheLastRestart'),
     });
   if (kind === 'crash') {
     if (status.kfence_active === false) return tx('logs', 'source.crashNoChecker');
     return tx('logs', 'page.crashesKeptUntilTheRouterLosesPower', {
-      value: status.persist ? tx('logs', 'page.withTheSavedLogs') : tx('logs', 'source.since'),
+      value: fromSaved(status) ? tx('logs', 'page.withTheSavedLogs') : tx('logs', 'source.since'),
     });
   }
   const bytes =
@@ -171,7 +183,7 @@ function source(kind: LogKind, status: LogStatus | undefined): string {
         : kind === 'dns'
           ? (status.dns_bytes ?? null)
           : status.system_bytes;
-  if (status.persist)
+  if (kind === 'system' || kind === 'kernel' ? fromSaved(status) : status.persist)
     return tx('logs', 'page.keptAcrossRestarts', {
       value: bytes === null ? '' : tx('logs', 'page.saved', { value: formatBytes(bytes) }),
     });
@@ -249,10 +261,13 @@ export function LogsPage(): ReactElement {
   const [lines, setLines] = useState('500');
   const [query, setQuery] = useState('');
   const [follow, setFollow] = useState(true);
+  const [hideBanip, setHideBanip] = useState(false);
   const box = useRef<HTMLPreElement>(null);
 
-  const { data, error, refresh } = useLive(logsQueries.log(kind, Number(lines), follow));
   const { data: status } = useLive(logsQueries.status());
+  const banip = hasBanip(kind, status);
+  const hidden = banip && hideBanip;
+  const { data, error, refresh } = useLive(logsQueries.log(kind, Number(lines), follow, hidden));
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     return (data?.lines ?? []).filter((l) => q === '' || l.toLowerCase().includes(q));
@@ -266,7 +281,7 @@ export function LogsPage(): ReactElement {
     const url = URL.createObjectURL(new Blob([`${(data?.lines ?? []).join('\n')}\n`], { type: 'text/plain' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${kind}-log-${new Date().toISOString().slice(0, 19).replaceAll(':', '')}.txt`;
+    a.download = `${kind}-log-${hidden ? 'without-banip-' : ''}${new Date().toISOString().slice(0, 19).replaceAll(':', '')}.txt`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -347,6 +362,17 @@ export function LogsPage(): ReactElement {
                     ))}
                   </SelectContent>
                 </Select>
+                {banip && (
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      setHideBanip((h) => !h);
+                    }}
+                  >
+                    {hidden ? <EyeIcon /> : <EyeOffIcon />}
+                    {hidden ? tx('logs', 'banip.show') : tx('logs', 'banip.hide')}
+                  </Button>
+                )}
                 <Button
                   variant="outline"
                   aria-pressed={!follow}
@@ -386,7 +412,7 @@ export function LogsPage(): ReactElement {
                   })}
                   {data !== undefined && shown.length === 0 && (
                     <div className="text-muted-foreground">
-                      {data.lines.length === 0 ? tx('logs', 'box.empty') : tx('logs', 'box.noMatch')}
+                      {data.lines.length === 0 && !hidden ? tx('logs', 'box.empty') : tx('logs', 'box.noMatch')}
                     </div>
                   )}
                 </pre>

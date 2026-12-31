@@ -13,7 +13,8 @@ import type * as UpgradeApi from '@/features/upgrade/api';
 import type { Status } from '@/features/upgrade/model';
 import { UpgradePage } from '@/features/upgrade/page';
 import type * as Ubus from '@/lib/ubus';
-import { image, last, pkg, plan, ready, status, transfer } from '../upgrade-fixtures';
+import { UbusError, UbusStatus } from '@/lib/ubus';
+import { image, last, own, ownFiles, pkg, plan, ready, room, status, transfer } from '../upgrade-fixtures';
 import { renderWithProviders } from './render';
 import { asked, now, reset, restart, router, uploads } from './upgrade-router';
 import type * as Fake from './upgrade-router';
@@ -60,6 +61,27 @@ const title = (screen: Screen, name: string | RegExp) => screen.getByRole('headi
 const downloading = (states: Parameters<typeof transfer>[0]) => ready({ stage: 'downloading', transfer: transfer(states) });
 const here = (names: string[]) =>
   ready({ stage: 'downloaded', transfer: transfer(Object.fromEntries(names.map((n) => [n, 'done' as const]))) });
+
+/** What the router is asked for when nothing but the settings comes along, and what else does. */
+const start = (change: Partial<UpgradeApi.Install> = {}): UpgradeApi.Install => ({
+  keep: true,
+  force: false,
+  packages: false,
+  files: [],
+  image: image().sha256,
+  names: [],
+  ...change,
+});
+const chosen = (path: string, kind: UpgradeApi.Install['files'][number]['kind'] = 'file', target: string | null = null) => ({
+  path,
+  kind,
+  target,
+});
+const starts = () => router.asked.filter(([method]) => method === 'start');
+/** An image without packages to decide about. */
+const bare = (change: Partial<Status> = {}) => ready({ plan: plan({ packages: [] }), ...change });
+
+const NOT_KEPT = /^An upgrade doesn’t keep .* saved logs, data usage or AdGuard Home’s statistics\.$/;
 
 test('from the newest release to the upgrade, a step at a time', async () => {
   router.releases = {
@@ -114,6 +136,9 @@ test('from the newest release to the upgrade, a step at a time', async () => {
   await expect.element(screen.getByText('No build for the new firmware’s kernel (6.12.121).')).toBeVisible();
   await expect.element(screen.getByText('The new firmware already has nano.')).toBeVisible();
   await expect.element(screen.getByText('3 packages picked, 634.8 KB to download')).toBeVisible();
+  // no files of the user's own, but the router's records go all the same
+  await expect.element(screen.getByText(NOT_KEPT)).toBeVisible();
+  expect(screen.getByRole('heading', { name: 'Your own files' }).query()).toBeNull();
 
   await screen.getByRole('checkbox', { name: /rsync/ }).click();
   await screen.getByRole('checkbox', { name: /tagged/ }).click();
@@ -137,7 +162,9 @@ test('from the newest release to the upgrade, a step at a time', async () => {
   await expect.element(title(screen, /don’t unplug the router/)).toBeVisible();
   await expect.element(title(screen, /don’t unplug the router/)).toHaveFocus();
   await expect.element(screen.getByRole('timer')).toBeVisible();
-  await expect.poll(() => router.asked.at(-1)).toEqual(['start', { keep: true, force: false, packages: true }]);
+  await expect
+    .poll(() => router.asked.at(-1))
+    .toEqual(['start', start({ packages: true, names: ['htop', 'mosquitto', 'tagged'] })]);
   // the page a reload draws knows when it was pressed
   expect(Number(sessionStorage.getItem(STARTED))).toBeGreaterThan(0);
 });
@@ -212,7 +239,341 @@ test('when nothing could be downloaded, going on asks first and says what’s lo
   const dialog = screen.getByRole('dialog');
   await expect.element(dialog.getByText('5 packages you added won’t be there')).toBeVisible();
   await dialog.getByRole('button', { name: 'Install and restart' }).click();
-  await expect.poll(() => router.asked).toEqual([['start', { keep: true, force: false, packages: false }]]);
+  await expect.poll(() => router.asked).toEqual([['start', start()]]);
+});
+
+test('the user’s own files: those a task uses are ticked, the rest are a choice, and what’s lost is said', async () => {
+  router.files = ownFiles({ more: 3 });
+  const screen = await open(ready({ plan: plan({ packages: [] }) }));
+  await expect.element(screen.getByRole('heading', { name: 'Your own files' })).toBeVisible();
+  await expect.element(screen.getByRole('checkbox', { name: /backup\.sh.*A scheduled task uses it/ })).toBeChecked();
+  await expect.element(screen.getByRole('checkbox', { name: /other\.sh/ })).not.toBeChecked();
+  await expect.element(screen.getByRole('checkbox', { name: /docker.*can’t come along/ })).toBeDisabled();
+  await expect.element(screen.getByText('3 more aren’t shown.')).toBeVisible();
+  await expect.element(screen.getByText(NOT_KEPT)).toBeVisible();
+  await screen.getByRole('checkbox', { name: /\/root\/\.ssh\/.*2 files/ }).click();
+  // three don't fit
+  await screen.getByRole('checkbox', { name: /other\.sh/ }).click();
+  await expect.element(screen.getByText(/Tick fewer files/)).toBeVisible();
+  await expect.element(button(screen, 'Install…')).toBeDisabled();
+  await screen.getByRole('checkbox', { name: /other\.sh/ }).click();
+  await button(screen, 'Install…').click();
+  const dialog = screen.getByRole('dialog');
+  await expect.element(dialog.getByText('/bin/backup.sh and /root/.ssh/')).toBeVisible();
+  await expect.element(dialog.getByText('Your own files that won’t be there')).toBeVisible();
+  await expect.element(dialog.getByText('/bin/other.sh and /opt/docker/')).toBeVisible();
+  await expect.element(dialog.getByText('3 more aren’t shown.')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Install and restart' }).click();
+  await expect
+    .poll(() => router.asked)
+    .toEqual([['start', start({ files: [chosen('/bin/backup.sh'), chosen('/root/.ssh', 'folder')] })]]);
+});
+
+test('files picked stay picked over the packages’ download', async () => {
+  router.files = ownFiles({ room: room(10_000_000) });
+  router.on.download = () => {
+    now(here(['htop', 'mosquitto', 'rsync']));
+  };
+  const screen = await open(ready());
+  await screen.getByRole('checkbox', { name: /backup\.sh/ }).click();
+  await screen.getByRole('checkbox', { name: /other\.sh/ }).click();
+  await button(screen, 'Download 3 packages').click();
+  await expect.element(title(screen, 'Ready to install')).toBeVisible();
+  await button(screen, 'Install…').click();
+  await button(screen, 'Install and restart').click();
+  await expect
+    .poll(() => router.asked.at(-1))
+    .toEqual(['start', start({ packages: true, names: ['htop', 'mosquitto', 'rsync'], files: [chosen('/bin/other.sh')] })]);
+});
+
+test('erasing takes no files, and says which are lost', async () => {
+  router.files = ownFiles({ files: [own('/bin/backup.sh', { scheduled: true })] });
+  const screen = await open(ready({ plan: plan({ packages: [] }) }));
+  await screen.getByRole('switch', { name: 'Keep settings' }).click();
+  expect(screen.getByRole('heading', { name: 'Your own files' }).query()).toBeNull();
+  expect(screen.getByText(NOT_KEPT).query()).toBeNull();
+  await button(screen, 'Install…').click();
+  const dialog = screen.getByRole('dialog');
+  await expect.element(dialog.getByText('Your own files that won’t be there')).toBeVisible();
+  await expect.element(dialog.getByText('/bin/backup.sh')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Erase and install' }).click();
+  await expect.poll(() => router.asked).toEqual([['start', start({ keep: false })]]);
+});
+
+test('no upgrade before the files are known; when nobody can tell, it says so', async () => {
+  let tell: (files: ReturnType<typeof ownFiles>) => void = () => undefined;
+  router.files = new Promise((resolve) => {
+    tell = resolve;
+  });
+  const screen = await open(ready({ plan: plan({ packages: [] }) }));
+  await expect.element(screen.getByText('Looking for files of your own…')).toBeVisible();
+  await expect.element(button(screen, 'Install…')).toBeDisabled();
+  tell(ownFiles({ known: false, problem: { code: 'listing', detail: 'sysupgrade -l: no answer' }, files: [], room: room(0) }));
+  await expect.element(screen.getByText(/couldn’t tell which files of your own/)).toBeVisible();
+  await screen.getByText('What the router said').click();
+  await expect.element(screen.getByText('sysupgrade -l: no answer')).toBeVisible();
+  // it can be asked again
+  const before = router.scans;
+  await button(screen, 'Try again').click();
+  await expect.poll(() => router.scans).toBe(before + 1);
+  await button(screen, 'Install…').click();
+  await expect.element(screen.getByRole('dialog').getByText('Your own files that won’t be there')).toBeVisible();
+});
+
+test('a file the router can’t keep is named, and the files are looked for again', async () => {
+  router.files = ownFiles();
+  router.on.start = () => {
+    now(ready({ plan: plan({ packages: [] }), problem: { code: 'files', detail: '/bin/backup.sh' } }));
+    router.files = ownFiles({ files: [own('/bin/new.sh')] });
+    return { started: false, error: 'files' };
+  };
+  const screen = await open(ready({ plan: plan({ packages: [] }) }));
+  await button(screen, 'Install…').click();
+  await button(screen, 'Install and restart').click();
+  await expect.element(screen.getByText('Couldn’t keep those files')).toBeVisible();
+  await expect.element(screen.getByRole('checkbox', { name: /new\.sh/ })).toBeVisible();
+});
+
+test('all that’s shown is ticked, and one more isn’t shown: the last question still says so', async () => {
+  router.files = ownFiles({ files: [own('/bin/backup.sh', { scheduled: true })], more: 1 });
+  const screen = await open(bare());
+  await button(screen, 'Install…').click();
+  const dialog = screen.getByRole('dialog');
+  await expect.element(dialog.getByText('Your own files that won’t be there')).toBeVisible();
+  await expect.element(dialog.getByText('1 more isn’t shown.')).toBeVisible();
+  await expect.element(dialog.getByText(/^A backup you download now doesn’t have them yet/)).toBeVisible();
+});
+
+test('what each file is, and why one can’t come along', async () => {
+  router.files = ownFiles({
+    files: [
+      own('/opt/key', { kind: 'link', target: '/srv/key' }),
+      own('/srv/key'),
+      own('/usr/bin/newtool', { replaces: true }),
+      own('/etc/init.d/mine', { kind: 'service', files: 2 }),
+      own('/srv/a <b>&\nc', { cant: 'name' }),
+      own('/data', { kind: 'folder', cant: 'disk' }),
+      own('/opt/docker', { kind: 'folder', cant: 'many' }),
+      own('/srv/film', { cant: 'size' }),
+    ],
+    room: room(100_000),
+  });
+  const screen = await open(bare());
+  const box = (name: RegExp) => screen.getByRole('checkbox', { name });
+  await expect.element(box(/^\/srv\/a <b>&\s*c.*a name has a tab, a line break/)).toBeDisabled();
+  await expect.element(box(/^\/data\/.*a disk is mounted in it/)).toBeDisabled();
+  await expect.element(box(/^\/opt\/docker\/.*more than 2,000 files/)).toBeDisabled();
+  await expect.element(box(/^\/srv\/film.*too big/)).toBeDisabled();
+  await expect.element(box(/newtool.*The new firmware has its own file here/)).toBeEnabled();
+  await expect.element(box(/^\/opt\/key.*A link to \/srv\/key$/)).toBeEnabled();
+  // a link by itself leads nowhere
+  await box(/^\/opt\/key/).click();
+  await expect.element(box(/^\/opt\/key.*What it leads to isn’t ticked/)).toBeVisible();
+  await box(/^\/srv\/key/).click();
+  await expect.element(box(/^\/opt\/key.*A link to \/srv\/key$/)).toBeVisible();
+  await box(/init\.d\/mine.*kept already, but not that it starts/).click();
+  await button(screen, 'Install…').click();
+  const dialog = screen.getByRole('dialog');
+  await expect.element(dialog.getByText('/opt/key, /srv/key and /etc/init.d/mine (starting with the router)')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Install and restart' }).click();
+  await expect
+    .poll(starts)
+    .toEqual([
+      [
+        'start',
+        start({ files: [chosen('/opt/key', 'link', '/srv/key'), chosen('/srv/key'), chosen('/etc/init.d/mine', 'service')] }),
+      ],
+    ]);
+});
+
+test('files and packages that don’t fit together aren’t downloaded', async () => {
+  router.files = ownFiles({ files: [own('/srv/a', { size: 300_000 })], room: room(700_000) });
+  const screen = await open(ready());
+  await expect.element(button(screen, 'Download 3 packages')).toBeEnabled();
+  await screen.getByRole('checkbox', { name: /srv\/a/ }).click();
+  await expect.element(screen.getByText(/^With the packages, that’s more than/)).toBeVisible();
+  await expect.element(button(screen, 'Download 3 packages')).toBeDisabled();
+  await screen.getByRole('checkbox', { name: /rsync/ }).click();
+  await screen.getByRole('checkbox', { name: /mosquitto/ }).click();
+  // with htop alone it's the storage that's left, and it does
+  await expect.element(button(screen, 'Download 1 package')).toBeEnabled();
+});
+
+test('the files are looked at once more before the last question: one that has changed goes back to the list', async () => {
+  const files = [own('/bin/backup.sh', { scheduled: true }), own('/srv/key'), own('/srv/mine', { kind: 'folder', files: 3 })];
+  const [job, key, folder] = files as [(typeof files)[0], (typeof files)[0], (typeof files)[0]];
+  for (const [change, says, left] of [
+    [[job, own('/srv/key', { kind: 'folder' })], '/srv/key and /srv/mine/', ['/bin/backup.sh']],
+    // too big by itself by now
+    [[job, own('/srv/key', { cant: 'size' }), folder], '/srv/key', ['/bin/backup.sh', '/srv/mine/']],
+    [[own('/bin/backup.sh', { scheduled: true, kind: 'folder' }), key, folder], '/bin/backup.sh', ['/srv/key', '/srv/mine/']],
+  ] as const) {
+    router.files = ownFiles({ files, room: room(10_000) });
+    const screen = await open(bare());
+    await screen.getByRole('checkbox', { name: /srv\/key/ }).click();
+    await screen.getByRole('checkbox', { name: /srv\/mine/ }).click();
+    // as it was: the question comes
+    await button(screen, 'Install…').click();
+    await expect.element(screen.getByRole('dialog').getByText('/bin/backup.sh, /srv/key and /srv/mine/')).toBeVisible();
+    await button(screen, 'Cancel').click();
+    await expect.poll(() => screen.getByRole('dialog').query()).toBeNull();
+    router.files = ownFiles({ files: [...change], room: room(10_000) });
+    await button(screen, 'Install…').click();
+    await expect.element(screen.getByText('Some files you ticked have changed')).toBeVisible();
+    await expect.element(screen.getByText(says, { exact: true }).first()).toBeVisible();
+    expect(screen.getByRole('dialog').query()).toBeNull();
+    // pressed once more, it goes on with what is still ticked: never with what the name is now
+    await button(screen, 'Install…').click();
+    await screen.getByRole('dialog').getByRole('button', { name: 'Install and restart' }).click();
+    await expect.poll(() => starts().length).toBe(1);
+    const [[, args] = []] = starts();
+    expect((args as UpgradeApi.Install).files.map((f) => (f.kind === 'folder' ? `${f.path}/` : f.path))).toEqual(left);
+    router.asked = [];
+    sessionStorage.removeItem(STARTED);
+    await screen.unmount();
+  }
+});
+
+test('files that grew too big together stop before the last question', async () => {
+  const files = [own('/srv/a'), own('/srv/b')];
+  router.files = ownFiles({ files, room: room(5000) });
+  const screen = await open(bare());
+  await screen.getByRole('checkbox', { name: /srv\/a/ }).click();
+  await screen.getByRole('checkbox', { name: /srv\/b/ }).click();
+  // each still fits, together they don't any more
+  router.files = ownFiles({ files: files.map((f) => ({ ...f, size: 4000 })), room: room(5000) });
+  await button(screen, 'Install…').click();
+  await expect.element(screen.getByText(/Tick fewer files/)).toBeVisible();
+  await expect.element(button(screen, 'Install…')).toBeDisabled();
+  expect(screen.getByRole('dialog').query()).toBeNull();
+  await screen.getByRole('checkbox', { name: /srv\/b/ }).click();
+  await button(screen, 'Install…').click();
+  await expect.element(screen.getByRole('dialog')).toBeVisible();
+  expect(starts()).toEqual([]);
+});
+
+test('files that can’t be looked at again start nothing, and trying again does', async () => {
+  router.files = ownFiles();
+  const screen = await open(bare());
+  await expect.element(screen.getByRole('checkbox', { name: /backup\.sh/ })).toBeChecked();
+  router.files = new Error('no answer');
+  await button(screen, 'Install…').click();
+  await expect.element(screen.getByText(/couldn’t look at your own files again/)).toBeVisible();
+  expect(screen.getByRole('dialog').query()).toBeNull();
+  // what was picked is still there to see
+  await expect.element(screen.getByRole('checkbox', { name: /backup\.sh/ })).toBeChecked();
+  router.files = ownFiles();
+  await button(screen, 'Install…').click();
+  await expect.element(screen.getByRole('dialog')).toBeVisible();
+  expect(screen.getByText(/couldn’t look at your own files again/).query()).toBeNull();
+});
+
+test('files that can’t be looked at at all are nobody’s to lose without a word', async () => {
+  router.files = new Error('no answer');
+  const screen = await open(bare());
+  await expect.element(screen.getByText(/couldn’t tell which files of your own/)).toBeVisible();
+  await screen.getByText('What the router said').click();
+  await expect.element(screen.getByText('no answer')).toBeVisible();
+  // whoever has copied theirs goes on
+  await button(screen, 'Install…').click();
+  const dialog = screen.getByRole('dialog');
+  await expect.element(dialog.getByText('Your own files that won’t be there')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Install and restart' }).click();
+  await expect.poll(starts).toEqual([['start', start()]]);
+});
+
+test('a reload with the packages here shows the files again: what was unticked isn’t brought back unseen', async () => {
+  router.files = ownFiles();
+  const screen = await open(here(['htop']));
+  await expect.element(title(screen, 'Review the upgrade')).toBeVisible();
+  await screen.getByRole('checkbox', { name: /backup\.sh/ }).click();
+  await button(screen, 'Continue').click();
+  await expect.element(title(screen, 'Ready to install')).toBeVisible();
+  await button(screen, 'Install…').click();
+  await button(screen, 'Install and restart').click();
+  await expect.poll(starts).toEqual([['start', start({ packages: true, names: ['htop'] })]]);
+});
+
+test('a file that changes while the packages are here goes back to the list from the last step', async () => {
+  router.files = ownFiles({ room: room(10_000_000) });
+  const screen = await open(here(['htop']));
+  await button(screen, 'Continue').click();
+  router.files = ownFiles({ files: [own('/bin/other.sh')], room: room(10_000_000) });
+  await button(screen, 'Install…').click();
+  await expect.element(title(screen, 'Review the upgrade')).toBeVisible();
+  await expect.element(screen.getByText('/bin/backup.sh', { exact: true })).toBeVisible();
+  expect(screen.getByRole('dialog').query()).toBeNull();
+  await button(screen, 'Continue').click();
+  await button(screen, 'Install…').click();
+  await expect.element(screen.getByRole('dialog').getByText('/bin/other.sh')).toBeVisible();
+});
+
+test('after a reload with every download failed, going on without them shows the files first', async () => {
+  router.files = ownFiles();
+  const screen = await open(ready({ transfer: transfer({ htop: 'failed' }) }));
+  await button(screen, 'Install without packages…').click();
+  await expect.element(title(screen, 'Review the upgrade')).toBeVisible();
+  expect(screen.getByRole('dialog').query()).toBeNull();
+  expect(starts()).toEqual([]);
+});
+
+test('nothing starts under a backup that’s still coming; one that failed can be tried again', async () => {
+  let end: (answer: Response) => void = () => undefined;
+  const download = vi.spyOn(globalThis, 'fetch').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        end = resolve;
+      }),
+  );
+  try {
+    const screen = await open(bare());
+    await button(screen, 'Install…').click();
+    const dialog = screen.getByRole('dialog');
+    const install = dialog.getByRole('button', { name: 'Install and restart' });
+    const save = dialog.getByRole('button', { name: /backup/ });
+    await expect.element(install).toBeEnabled();
+    await save.click();
+    await expect.element(install).toBeDisabled();
+    end(new Response('no', { status: 500 }));
+    await expect.element(install).toBeEnabled();
+    await expect.element(dialog.getByText(/500/)).toBeVisible();
+    await expect.element(save).toBeEnabled();
+    expect(starts()).toEqual([]);
+  } finally {
+    download.mockRestore();
+  }
+});
+
+test('an answer that takes too long isn’t a no: the router says how it went', async () => {
+  router.files = ownFiles();
+  router.on.start = () => {
+    now(bare({ stage: 'starting' }));
+    throw new UbusError('milkflint.upgrade', 'start', UbusStatus.timeout);
+  };
+  const screen = await open(bare());
+  await button(screen, 'Install…').click();
+  await button(screen, 'Install and restart').click();
+  await expect.element(title(screen, /don’t unplug the router/)).toBeVisible();
+  await expect.poll(() => starts().length).toBe(1);
+  // it's still at it: nothing to press twice
+  expect(button(screen, 'Install…').query()).toBeNull();
+  now(bare({ problem: { code: 'changed', detail: '/bin/backup.sh' } }));
+  await expect.element(screen.getByText('Something has changed since you looked')).toBeVisible();
+  expect(screen.getByText(/never got the request/).query()).toBeNull();
+  expect(starts()).toHaveLength(1);
+});
+
+test('an upgrade that stopped with its files still on the list says so, and doesn’t say that nothing changed', async () => {
+  router.on.start = () => {
+    now(bare({ problem: { code: 'unrestored', detail: '/etc/sysupgrade.conf: No space left on device' } }));
+    return { started: true, error: null };
+  };
+  const screen = await open(bare());
+  await button(screen, 'Install…').click();
+  await button(screen, 'Install and restart').click();
+  await expect.element(screen.getByText('The upgrade stopped, and your files are still on the list')).toBeVisible();
+  expect(screen.getByText(/nothing was changed/i).query()).toBeNull();
+  await expect.element(button(screen, 'Install…')).toBeEnabled();
 });
 
 test('stopping a download goes back to the report', async () => {
@@ -245,7 +606,7 @@ test('erasing is always asked for twice, says so in red, and takes no packages',
   await button(screen, 'Install…').click();
   await expect.element(dialog.getByRole('button', { name: 'Erase and install' })).toHaveClass('bg-destructive');
   await dialog.getByRole('button', { name: 'Erase and install' }).click();
-  await expect.poll(() => router.asked).toEqual([['start', { keep: false, force: false, packages: false }]]);
+  await expect.poll(() => router.asked).toEqual([['start', start({ keep: false })]]);
 });
 
 test('the choice to erase isn’t remembered over a reload or for another image', async () => {
@@ -286,7 +647,7 @@ test('a stock OpenWrt image starts with erased settings, and never takes package
   await expect.element(screen.getByText(/can’t take packages along/)).toBeVisible();
   await button(screen, 'Install…').click();
   await button(screen, 'Install and restart').click();
-  await expect.poll(() => router.asked).toEqual([['start', { keep: true, force: false, packages: false }]]);
+  await expect.poll(() => router.asked).toEqual([['start', start()]]);
 });
 
 test('going back to an older version says so, in the report and in the last question', async () => {
@@ -313,7 +674,7 @@ test('an image that fails its checks isn’t installed unless that’s asked for
   await button(screen, 'Install…').click();
   await expect.element(screen.getByRole('dialog').getByText('It failed the router’s checks')).toBeVisible();
   await button(screen, 'Install and restart').click();
-  await expect.poll(() => router.asked).toEqual([['start', { keep: true, force: true, packages: false }]]);
+  await expect.poll(() => router.asked).toEqual([['start', start({ force: true })]]);
 });
 
 test('one that can’t be forced has no such switch', async () => {
@@ -550,6 +911,10 @@ test('after the reload: did it restart?', async () => {
 
 test('on a phone no step scrolls sideways, and the buttons fill the card', async () => {
   await page.viewport(360, 800);
+  router.files = ownFiles({
+    files: [...ownFiles().files, own('/usr/local/bin/a-script-with-a-very-long-name-that-never-ends-at-all.sh')],
+    room: room(10_000_000),
+  });
   const long = plan();
   long.packages = [
     ...long.packages,
@@ -570,10 +935,12 @@ test('on a phone no step scrolls sideways, and the buttons fill the card', async
     await screen.unmount();
   }
   const screen = await open(here(['htop']));
+  await button(screen, 'Continue').click();
   const install = button(screen, 'Install…');
   await expect.element(install).toBeVisible();
   expect(install.element().getBoundingClientRect().width).toBeGreaterThan(260);
   await install.click();
+  await expect.element(screen.getByRole('dialog')).toBeVisible();
   const dialog = screen.getByRole('dialog').element().getBoundingClientRect();
   expect(dialog.left).toBeGreaterThanOrEqual(0);
   expect(dialog.right).toBeLessThanOrEqual(360);

@@ -11,7 +11,7 @@ import { cn } from '@/lib/utils';
 import type { PriorityForm } from './model';
 import { focusAfterRender } from '@/lib/focus';
 import type { useRuleWorkspace } from './use-rule-workspace';
-import { deviceKey, ownersOf, type PriorityDevice } from './priority-devices';
+import { deviceAt, deviceKey, ownersOf, type PriorityDevice } from './priority-devices';
 import type { PriorityContext } from './priority-context';
 import { matchesRule, shadowedRules } from './priority-match';
 import { silentReason } from './priority-reasons';
@@ -57,7 +57,7 @@ export const Rules = memo(function Rules({
     const map = new Map<string, PriorityDevice>();
     for (const d of devices) {
       map.set(d.mac, d);
-      for (const ip of d.ips) if (!map.has(ip)) map.set(ip, d);
+      for (const ip of d.ips) if (!map.has(ip)) map.set(ip, deviceAt(d, ip));
     }
     return map;
   }, [devices]);

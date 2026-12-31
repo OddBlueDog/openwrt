@@ -12,8 +12,9 @@ import { listText } from '@/lib/format';
 import { pageLink } from '@/lib/router';
 import type { RestartPhase } from '../backup-reset/api';
 import { BackupFirst } from '../backup-reset/backup-first';
+import { useSavingBackup } from '../backup-reset/queries';
 import { erasedText, type ImageKind } from './keep';
-import { count, type Image, shortName, type Status } from './model';
+import { count, type Image, nameOf, type OwnFile, shortName, type Status } from './model';
 
 /** How long an upgrade usually takes, from Install until the router answers again. */
 const UPGRADE_SECONDS = 120;
@@ -93,6 +94,12 @@ export interface Going {
   brings: readonly string[];
   /** the added packages that won't be there; null: the router can't say which */
   behind: readonly string[] | null;
+  /** the user's own files that come along */
+  files: readonly OwnFile[];
+  /** and those that won't be there, by name; null: the router can't say which */
+  filesBehind: readonly string[] | null;
+  /** how many more than it names */
+  moreBehind: number;
 }
 
 /** What stays, what comes along and what goes, before the button that does it. */
@@ -112,9 +119,10 @@ export function Confirm({
   next: RefObject<HTMLElement | null>;
   onInstall: () => void;
 }): ReactElement {
-  const { kind, keep, force, brings, behind } = going;
+  const { kind, keep, force, brings, behind, files, filesBehind, moreBehind } = going;
   // the button that opened it gets the keyboard back (Radix does that only for its own trigger)
   const opener = useRef<Element>(null);
+  const saving = useSavingBackup();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -170,6 +178,24 @@ export function Confirm({
               </Note>
             )
           )}
+          {files.length > 0 && (
+            <Note tone="success" icon={<CheckCircle2Icon />} title={tx('upgrade', 'files.come')}>
+              <p className="max-h-24 overflow-y-auto break-all">{listText(files.map(nameOf))}</p>
+              <p>{tx('upgrade', 'files.backup')}</p>
+            </Note>
+          )}
+          {filesBehind === null ? (
+            <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'files.gone')}>
+              {tx('upgrade', 'files.unknown')}
+            </Note>
+          ) : (
+            filesBehind.length + moreBehind > 0 && (
+              <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'files.gone')}>
+                {filesBehind.length > 0 && <p className="max-h-24 overflow-y-auto break-all">{listText(filesBehind)}</p>}
+                {moreBehind > 0 && <p>{tx('upgrade', 'files.more', { count: moreBehind })}</p>}
+              </Note>
+            )
+          )}
           {image.direction === 'older' && keep && (
             <Note tone="warning" icon={<TriangleAlertIcon />} title={tx('upgrade', 'install.itsAnOlderVersion')}>
               {tx('upgrade', 'install.theSettingsComeFromANewerOne')}
@@ -191,7 +217,8 @@ export function Confirm({
           >
             {tx('common', 'cancel')}
           </Button>
-          <Button variant={!keep || force ? 'destructive' : 'default'} onClick={onInstall}>
+          {/* not under a backup that's still coming: the restart would cut it off */}
+          <Button variant={!keep || force ? 'destructive' : 'default'} disabled={saving} onClick={onInstall}>
             {keep ? tx('upgrade', 'confirm.install') : tx('upgrade', 'confirm.erase')}
           </Button>
         </DialogFooter>

@@ -101,6 +101,7 @@
   "sheet.manual.label": "A device’s MAC address",
   "sheet.manual.placeholder": "Or type a MAC address",
   "sheet.me": "This is the device you’re using: its times would cut this page off too.",
+  "sheet.behind": "{device} is behind {name}, which puts its own MAC address on its traffic. These rules don’t reach it there. Rules for {name} cover everything behind it.",
   "sheet.when.label": "Internet off",
   "sheet.when.times": "At set times",
   "sheet.when.always": "Always",

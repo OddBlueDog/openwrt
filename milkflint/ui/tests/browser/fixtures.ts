@@ -152,6 +152,7 @@ function ports(s: Scenario): Port[] {
     mbit: undefined,
     half: false,
     maxMbit: device === 'eth1' || device === 'lan5' ? 2500 : 1000,
+    offersMbit: device === 'eth1' || device === 'lan5' ? 2500 : 1000,
     networks: [device === 'eth1' ? 'Internet' : 'LAN'],
     down: undefined,
     up: undefined,

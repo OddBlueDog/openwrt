@@ -15,6 +15,8 @@ export type LastUpgrade = NonNullable<Status['last']>;
 export type Reason = NonNullable<PlanPackage['reason']>;
 export type Releases = MilkflintReply<'milkflint.upgrade', 'releases'>;
 export type Release = NonNullable<Releases['newest']>;
+export type OwnFiles = MilkflintReply<'milkflint.upgrade', 'files'>;
+export type OwnFile = OwnFiles['files'][number];
 
 export const stepNames = () =>
   [
@@ -154,6 +156,70 @@ export function leftBehind(plan: Plan, brought: ReadonlySet<string>): string[] {
 export const exactly = (plan: Plan, names: readonly string[]): Map<string, boolean> =>
   new Map(plan.packages.map((p) => [p.name, names.includes(p.name)]));
 
+/**
+ * The user's own files picked to come along, by path: those a scheduled task
+ * uses, as far as there's room, with what the user has changed since. A
+ * change is about its own file alone: it never picks or drops another.
+ */
+export function filePicks(own: OwnFiles | undefined, edits: ReadonlyMap<string, boolean>): Set<string> {
+  const picks = new Set<string>();
+  let room = own === undefined ? 0 : Math.min(own.room.now, own.room.start, own.room.storage);
+  for (const f of own?.files ?? []) {
+    if (f.cant !== null) continue;
+    const first = f.scheduled && f.size <= room;
+    if (first) room -= f.size;
+    if (edits.get(f.path) ?? first) picks.add(f.path);
+  }
+  return picks;
+}
+
+/** The picked files, as the router listed them. */
+export const pickedFiles = (own: OwnFiles | undefined, picks: ReadonlySet<string>): OwnFile[] =>
+  own?.files.filter((f) => picks.has(f.path)) ?? [];
+
+/** A folder ends in a slash, as it does on the router's list. */
+export const pathOf = (file: OwnFile): string => (file.kind === 'folder' ? `${file.path}/` : file.path);
+
+/** A file in a list of what comes along or doesn't: of a service that's kept already it's only the start with the router. */
+export const nameOf = (file: OwnFile): string =>
+  file.kind === 'service' ? tx('upgrade', 'files.starts', { path: file.path }) : pathOf(file);
+
+/** Those of `before` that aren't among `now` as they were picked. */
+export function changedPicks(before: readonly OwnFile[], now: readonly OwnFile[]): OwnFile[] {
+  const same = (a: OwnFile, b: OwnFile): boolean => a.path === b.path && a.kind === b.kind && a.target === b.target;
+  return before.filter((f) => !now.some((n) => same(f, n)));
+}
+
+/** Whether a picked link would lead to a file of the user's own that isn't picked. */
+export function leadsNowhere(own: OwnFiles, picks: ReadonlySet<string>, file: OwnFile): boolean {
+  const { target } = file;
+  if (file.kind !== 'link' || target === null || !picks.has(file.path)) return false;
+  return own.files.some(
+    (f) => f.kind !== 'service' && !picks.has(f.path) && (f.path === target || target.startsWith(`${f.path}/`)),
+  );
+}
+
+/**
+ * What there isn't enough of for the picked files, and the packages that come
+ * along with them (`packages`): undefined when it fits. The router measures
+ * it all once more before it starts.
+ */
+export function filesShortOf(
+  own: OwnFiles,
+  picks: ReadonlySet<string>,
+  packages: Size,
+): 'memory' | 'together' | 'storage' | undefined {
+  const { now, start, storage } = own.room;
+  const size = pickedFiles(own, picks).reduce((sum, f) => sum + f.size, 0);
+  // the packages alone are shortOf's
+  if (size === 0) return undefined;
+  const memory = Math.min(now, start);
+  if (size > memory) return 'memory';
+  if (size + packages.download > memory) return 'together';
+  if (size + packages.storage > storage) return 'storage';
+  return undefined;
+}
+
 /** What to know about a package before picking it. */
 export function askText(ask: NonNullable<PlanPackage['ask']>): string {
   switch (ask) {
@@ -250,6 +316,17 @@ export function problemText(code: Problem['code']): Words {
       return {
         title: tx('upgrade', 'model.aDownloadedPackageIsMissingOrChanged'),
         text: tx('upgrade', 'model.theRouterChecksThemOnceMoreBefore'),
+      };
+    case 'files':
+      return { title: tx('upgrade', 'files.failed.title'), text: tx('upgrade', 'files.failed.text') };
+    case 'changed':
+      return { title: tx('upgrade', 'model.somethingHasChanged'), text: tx('upgrade', 'model.itIsntWhatYouLookedThrough') };
+    case 'listing':
+      return { title: tx('upgrade', 'model.couldntReadWhatsKept'), text: tx('upgrade', 'model.theRoutersOwnListDidntCome') };
+    case 'unrestored':
+      return {
+        title: tx('upgrade', 'model.theFilesAreStillOnTheList'),
+        text: tx('upgrade', 'model.theUpgradeStoppedAndTheList'),
       };
     case 'flash':
       return {

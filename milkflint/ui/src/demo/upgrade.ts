@@ -5,7 +5,7 @@
 // nothing here to upgrade.
 import { z } from 'zod';
 import type { PackageStatus } from '@/features/packages/api';
-import type { Firmware, Plan, PlanPackage, Releases, Status, Transfer } from '@/features/upgrade/model';
+import type { Firmware, OwnFiles, Plan, PlanPackage, Releases, Status, Transfer } from '@/features/upgrade/model';
 
 const boardReply = z.tuple([
   z.literal(0),
@@ -65,6 +65,35 @@ const PLAN: Plan = {
   room: { memory: 180 * MB, storage: 5200 * MB },
 };
 
+const OWN_FILES: OwnFiles = {
+  known: true,
+  problem: null,
+  files: [
+    {
+      path: '/root/backup.sh',
+      kind: 'file',
+      target: null,
+      files: 1,
+      size: 840,
+      scheduled: true,
+      replaces: false,
+      cant: null,
+    },
+    {
+      path: '/root/.ssh',
+      kind: 'folder',
+      target: null,
+      files: 2,
+      size: 1130,
+      scheduled: false,
+      replaces: false,
+      cant: null,
+    },
+  ],
+  more: 0,
+  room: { now: 380 * MB, start: 430 * MB, storage: 5200 * MB },
+};
+
 const IDLE = { busy: false, current: null, error: null, failed: [] };
 
 type Step =
@@ -113,6 +142,8 @@ export class DemoUpgrade {
             { name: 'nano', now: null, next: '8.7-r1' },
           ],
         };
+      case 'files':
+        return OWN_FILES;
       case 'releases':
         return {
           problem: null,

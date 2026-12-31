@@ -38,6 +38,8 @@
   "linesShown.label": "Строки",
   "pause": "Приостановить",
   "follow": "Следить",
+  "banip.hide": "Скрыть banIP",
+  "banip.show": "Показать banIP",
   "download": "Скачать",
   "box.empty": "Записей пока нет.",
   "box.noMatch": "Нет строк по заданному фильтру.",

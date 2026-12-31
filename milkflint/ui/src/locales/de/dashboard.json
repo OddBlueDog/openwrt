@@ -621,5 +621,6 @@
   "clients.online": "{count, plural, one {# Gerät online} other {# Geräte online}}",
   "state.disabled": "aus",
   "state.notUp": "ausgefallen",
-  "sqmCard.varies": "Schwankende Geschwindigkeit: Die Limits passen sich Ihrem Anschluss an."
+  "sqmCard.varies": "Schwankende Geschwindigkeit: Die Limits passen sich Ihrem Anschluss an.",
+  "ports.slowerThanThePortItsSetTo": "Langsamer als der Port kann – er ist auf {value} eingestellt."
 }

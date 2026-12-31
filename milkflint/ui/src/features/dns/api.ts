@@ -10,6 +10,7 @@ import { homeDhcp, readDeviceDns } from './device-dns';
 import { BLOCK_DOT, INTERCEPT_SECTIONS, interceptOn } from './intercept';
 import { cacheRrTypes, decodeServer, DEFAULT_CACHE_SIZE, type DnsData, isHttpsRr, type OtherServer } from './model';
 import { isProviderId } from './providers';
+import { exceptionsText } from './rebind';
 import { keepHoursOf, MAX_SERVERS, staleHoursOf, suggestBackup } from './upstreams';
 import type { OutsideDns } from './programs';
 
@@ -74,6 +75,10 @@ export async function loadDns(): Promise<DnsData> {
   const cache = proxy.find((s) => s['.name'] === 'cache');
   const cacheRr = cacheRrTypes(list(dnsmasq, 'cache_rr'));
   const stale = str(dnsmasq, 'use_stale_cache');
+  const servers = list(dnsmasq, 'server');
+  // only a list is in force: dnsmasq's init script passes over one written as an option
+  const exceptions = dnsmasq?.['rebind_domain'];
+  const rebindDomains = Array.isArray(exceptions) ? exceptions : [];
   return {
     form: {
       mode: mode === 'static' || mode === 'encrypted' ? mode : 'auto',
@@ -94,6 +99,7 @@ export async function loadDns(): Promise<DnsData> {
       intercept: interceptOn(firewall),
       blockDot: blockDot !== undefined && fw4Enabled(blockDot),
       rebind: bool(dnsmasq, 'rebind_protection', true),
+      rebindExceptions: exceptionsText({ entries: rebindDomains, servers }),
       domain: str(dnsmasq, 'domain') ?? 'lan',
       records: dhcp
         .filter((s) => s['.type'] === 'domain')
@@ -101,8 +107,10 @@ export async function loadDns(): Promise<DnsData> {
       devices: readDeviceDns(lanDhcp),
     },
     dnsmasq: dnsmasq?.['.name'],
-    servers: list(dnsmasq, 'server'),
+    servers,
     cacheRr,
+    rebindDomains,
+    rebindUnused: str(dnsmasq, 'rebind_domain'),
     managed: list(rf, 'managed'),
     hasMilkflintDns: rf !== undefined,
     hasProxyCache: cache !== undefined,

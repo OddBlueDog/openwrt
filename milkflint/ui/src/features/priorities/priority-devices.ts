@@ -7,6 +7,8 @@ export interface PriorityDevice {
   mac: string;
   name: string | undefined;
   ips: string[];
+  /** a Wi-Fi repeater's: those of `ips` another device behind it has the lease of */
+  leasedTo?: Map<string, NonNullable<AddressName['leasedTo']>>;
 }
 
 const ipv6 = z.ipv6();
@@ -63,10 +65,11 @@ export function priorityDevices(addresses: ReadonlyMap<string, AddressName>): Pr
   for (const [ip, info] of addresses) {
     if (info.mac === undefined || !isMac(info.mac)) continue;
     const mac = info.mac.toLowerCase();
-    const d = known.get(mac) ?? { mac, name: info.name, ips: [] as string[] };
+    const d: PriorityDevice = known.get(mac) ?? { mac, name: info.name, ips: [] };
     d.name ??= info.name;
     const address = deviceKey(ip);
     if (!d.ips.includes(address)) d.ips.push(address);
+    if (info.leasedTo !== undefined) d.leasedTo = new Map([...(d.leasedTo ?? []), [address, info.leasedTo]]);
     known.set(mac, d);
   }
   for (const d of known.values()) d.ips.sort((a, b) => Number(isIpv4(b)) - Number(isIpv4(a)));
@@ -85,9 +88,16 @@ export function ownersOf(devices: readonly Pick<PriorityDevice, 'mac' | 'ips'>[]
   return (mac) => held.get(mac) ?? [];
 }
 
+/** The device as one of its addresses names it: by a repeater's, whichever is behind it there. */
+export function deviceAt(d: PriorityDevice, ip: string): PriorityDevice {
+  const leasedTo = d.leasedTo?.get(ip);
+  return leasedTo === undefined ? d : { ...d, name: leasedTo.name };
+}
+
 export function deviceFor(devices: PriorityDevice[], address: string): PriorityDevice | undefined {
   const key = deviceKey(address);
-  return devices.find((d) => d.mac === key || d.ips.includes(key));
+  const d = devices.find((x) => x.mac === key || x.ips.includes(key));
+  return d && deviceAt(d, key);
 }
 
 export function matchesDevice(d: PriorityDevice, search: string, vendor?: string): boolean {

@@ -69,7 +69,7 @@ function devices(network: readonly Section[]): Record<string, { up: boolean }> {
       const dev = text(s, 'device');
       if (dev !== undefined && dev !== '' && !dev.startsWith('@')) names.add(dev);
       if (text(s, 'proto') === 'pppoe') names.add(pppSession(s));
-      if (text(s, 'proto') === 'wireguard') names.add(s['.name']);
+      if (['wireguard', 'amneziawg'].includes(text(s, 'proto') ?? '')) names.add(s['.name']);
     }
   }
   return Object.fromEntries([...names].map((n) => [n, { up: true }]));

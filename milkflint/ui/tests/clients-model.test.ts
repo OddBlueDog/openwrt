@@ -80,6 +80,24 @@ test('the answer counts online devices, on Wi-Fi by band (lowest first) and wire
 });
 
 const lan2 = { port: 'lan2', speed: 2500, shared: false };
+const behind = { mac: '02:aa:00:00:00:01', name: 'hall-repeater', band: '5 GHz' };
+
+test('a device behind a repeater counts as Wi-Fi while it is online, and says what it goes through', () => {
+  const here = device({ online: true, behind });
+  const quiet = device({ unknown: true, behind });
+  assert.deepEqual(deviceCounts([here, quiet]), {
+    known: 2,
+    online: 1,
+    wifi: 1,
+    wired: 0,
+    bands: [{ band: '5 GHz', count: 1 }],
+  });
+  assert.equal(connectionText(here), 'Through hall-repeater');
+  assert.equal(connectionText(device({ online: true, behind: { ...behind, name: undefined } })), 'Through 02:aa:00:00:00:01');
+  assert.equal(connectionText(quiet), 'Status unavailable');
+  assert.deepEqual([ofKind(here, 'wifi'), ofKind(here, 'wired')], [true, false]);
+  assert.deepEqual([ofKind(quiet, 'wifi'), ofKind(quiet, 'wired')], [false, false]);
+});
 
 test('a link’s speed: the Wi-Fi rate, or the port’s', () => {
   assert.equal(linkRate(device({ online: true, wifi: wifi('5 GHz') })), 1e8);
@@ -97,7 +115,8 @@ test('how a device is connected, in words', () => {
   assert.ok(on);
   assert.equal(connectionText(device({ online: true, wifi: { ...on, subnet: 'Cameras' } })), '5 GHz · home · Cameras');
   // as an access point
-  assert.equal(connectionText(device({ online: true, wired: { ...lan2, port: 'eth1' } })), 'Wired · WAN');
+  for (const port of ['eth1', 'wan'])
+    assert.equal(connectionText(device({ online: true, wired: { ...lan2, port } })), 'Wired · WAN');
   assert.equal(connectionText(device({})), 'Offline');
 });
 
@@ -109,6 +128,16 @@ test('search matches the name, address, MAC or Wi-Fi network, in any case', () =
   assert.ok(matches(d, 'EE:01'));
   assert.ok(matches(d, 'home'));
   assert.ok(!matches(d, 'tv'));
+});
+
+test('search finds what is behind a repeater by the repeater its row names', () => {
+  const here = device({ online: true, behind });
+  assert.equal(searchMatch(here, 'hall-rep'), 'shown');
+  // its row shows the name, not the MAC, and an offline one's neither
+  assert.equal(searchMatch(here, '02:aa:00'), undefined);
+  assert.equal(searchMatch(device({ unknown: true, behind }), 'hall-rep'), undefined);
+  const unnamed = device({ online: true, behind: { ...behind, name: undefined } });
+  for (const mac of ['02:AA:00', '02-aa-00-00-00-01', '02aa00000001']) assert.equal(searchMatch(unnamed, mac), 'shown', mac);
 });
 
 test('search finds a device by its IPv6 address, full or shortened, and by its DUID however it is written', () => {

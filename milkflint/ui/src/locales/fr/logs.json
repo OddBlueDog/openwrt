@@ -38,6 +38,8 @@
   "linesShown.label": "Lignes",
   "pause": "Mettre en pause",
   "follow": "Suivre",
+  "banip.hide": "Masquer banIP",
+  "banip.show": "Afficher banIP",
   "download": "Télécharger",
   "box.empty": "Rien d’enregistré pour l’instant.",
   "box.noMatch": "Aucune ligne ne correspond au filtre.",

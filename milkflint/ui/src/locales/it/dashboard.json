@@ -621,5 +621,6 @@
   "clients.online": "{count, plural, one {# dispositivo online ora} other {# dispositivi online ora}}",
   "state.disabled": "disattivata",
   "state.notUp": "inattiva",
-  "sqmCard.varies": "Velocità variabile: i limiti seguono la linea."
+  "sqmCard.varies": "Velocità variabile: i limiti seguono la linea.",
+  "ports.slowerThanThePortItsSetTo": "Più lento del massimo della porta: è impostata su {value}."
 }

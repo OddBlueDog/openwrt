@@ -16,7 +16,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorMessage } from '@/lib/utils';
 import { BackupFirst } from './backup-first';
-import { useRestart, useSaveBackup } from './queries';
+import { useRestart, useSaveBackup, useSavingBackup } from './queries';
 
 type Busy = 'restarting' | 'resetting' | undefined;
 
@@ -44,8 +44,8 @@ export function BackupResetPage(): ReactElement {
   const [dialog, setDialog] = useState<'restart' | 'reset'>();
   const [confirmText, setConfirmText] = useState('');
   const backupMutation = useSaveBackup();
+  const saving = useSavingBackup();
   const restartMutation = useRestart();
-  const saving = backupMutation.isPending;
   const error = restartMutation.error ?? backupMutation.error;
   const busy: Busy = !restartMutation.isPending
     ? undefined
@@ -201,7 +201,7 @@ export function BackupResetPage(): ReactElement {
                 </Button>
                 <Button
                   variant="destructive"
-                  disabled={confirmText.trim().toLowerCase() !== RESET_WORD}
+                  disabled={saving || confirmText.trim().toLowerCase() !== RESET_WORD}
                   onClick={() => {
                     run('reset');
                   }}

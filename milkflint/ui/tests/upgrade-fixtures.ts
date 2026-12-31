@@ -1,6 +1,15 @@
 // The router's answers about an upgrade, for the Upgrade page's tests: a
 // newer release with a few added packages, one of each kind.
-import type { Image, LastUpgrade, Plan, PlanPackage, Status, Transfer } from '../src/features/upgrade/model.ts';
+import type {
+  Image,
+  LastUpgrade,
+  OwnFile,
+  OwnFiles,
+  Plan,
+  PlanPackage,
+  Status,
+  Transfer,
+} from '../src/features/upgrade/model.ts';
 
 const NOW = { distribution: 'MilkFlint', version: '1.0.0b9', revision: 'r33513-2781973f34', kernel: '6.12.120' };
 
@@ -52,6 +61,36 @@ export const plan = (change: Partial<Plan> = {}): Plan => ({
   ],
   unread: [],
   room: { memory: 10_000_000, storage: 50_000_000 },
+  ...change,
+});
+
+export const own = (path: string, change: Partial<OwnFile> = {}): OwnFile => ({
+  path,
+  kind: 'file',
+  target: null,
+  files: 1,
+  size: 1000,
+  scheduled: false,
+  replaces: false,
+  cant: null,
+  ...change,
+});
+
+/** As much for everything. */
+export const room = (bytes: number): OwnFiles['room'] => ({ now: bytes, start: bytes, storage: bytes });
+
+/** A script a scheduled task runs, one it doesn't, SSH keys, and a folder too big to come along. */
+export const ownFiles = (change: Partial<OwnFiles> = {}): OwnFiles => ({
+  known: true,
+  problem: null,
+  files: [
+    own('/bin/backup.sh', { scheduled: true }),
+    own('/bin/other.sh'),
+    own('/opt/docker', { kind: 'folder', files: 2000, size: 900_000_000, cant: 'many' }),
+    own('/root/.ssh', { kind: 'folder', files: 2, size: 1100 }),
+  ],
+  more: 0,
+  room: room(3000),
   ...change,
 });
 

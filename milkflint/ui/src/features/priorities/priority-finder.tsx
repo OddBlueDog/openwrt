@@ -3,7 +3,7 @@ import { priorityLabel } from './priority-labels';
 import { tx } from '@/i18n/core';
 import { T } from '@/i18n/react';
 import { focusManager, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeftIcon, ChevronRightIcon, CircleCheckIcon, RefreshCwIcon, TriangleAlertIcon } from 'lucide-react';
+import { ArrowLeftIcon, ChevronRightIcon, CircleCheckIcon, InfoIcon, RefreshCwIcon, TriangleAlertIcon } from 'lucide-react';
 import { memo, type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
 import { Note } from '@/components/note';
 import { Button } from '@/components/ui/button';
@@ -19,18 +19,22 @@ import { type ConnectionsArgs, readPrioritySnapshot, usePriorityCooldown } from 
 import type { PriorityEntry } from '../priority-entry';
 import type { PriorityData, PriorityForm } from './model';
 import {
+  type Apart,
   type ServiceGroup,
   type Snapshot,
   type Source,
+  byAddress,
   comparable,
   indexDevices,
   presetIndex,
   projectSnapshot,
   proposal,
   serviceGroups,
+  setApart,
   sourceLabel,
   sourceOf,
   sourcesIn,
+  stillIts,
 } from './priority-candidates';
 import { type PriorityDevice, deviceKey } from './priority-devices';
 import { routeSkip } from './priority-context';
@@ -249,6 +253,56 @@ function Group({
   );
 }
 
+/** Why no rule can go by the MAC of what's behind a repeater, and its addresses, one of which can be picked instead. */
+function BehindRepeater({
+  name,
+  offered,
+  chosen,
+  fixed,
+  use,
+}: {
+  name: string;
+  offered: Apart[];
+  chosen: string;
+  /** those that stay the device's */
+  fixed: string[];
+  use: (address: Apart) => void;
+}): ReactElement {
+  const kept = offered.find((a) => fixed.includes(a.source.key))?.source.key;
+  return (
+    <Note tone="info" icon={<InfoIcon />} title={tx('priorities', 'priorityFinder.behind', { name })}>
+      <div className="grid justify-items-start gap-2">
+        <p>{tx('priorities', 'priorityFinder.behindWhy', { name })}</p>
+        {offered.length === 0 ? (
+          <p>{tx('priorities', 'priorityFinder.noConfirmedAddressesForThisDeviceCheck')}</p>
+        ) : (
+          <p>
+            {tx('priorities', 'priorityFinder.behindAddress')}{' '}
+            {kept === undefined
+              ? tx('priorities', 'priorityFinder.behindReserve')
+              : tx('priorities', 'priorityFinder.behindFixed', { ip: kept })}
+          </p>
+        )}
+        {offered
+          .filter((a) => a.source.key !== chosen)
+          .map((a) => (
+            <Button
+              key={a.source.key}
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                use(a);
+              }}
+            >
+              {tx('priorities', 'priorityFinder.useAddress', { ip: a.source.key })}
+            </Button>
+          ))}
+      </div>
+    </Note>
+  );
+}
+
 const stamp = (at: number) => new Date(at).toLocaleTimeString(formatLocale());
 const limit = 20;
 function More({ total, shown, more }: { total: number; shown: number; more: () => void }): ReactElement | null {
@@ -275,7 +329,10 @@ const PriorityFinder = memo(function PriorityFinder({
   const client = useQueryClient();
   const cooldown = usePriorityCooldown();
   const { context } = data;
-  const index = useMemo(() => indexDevices(devices, context), [devices, context]);
+  const frames = useMemo(() => indexDevices(devices, context), [devices, context]);
+  // what's behind a repeater, once picked by its address
+  const [apart, takeApart] = useState<Apart>();
+  const index = useMemo(() => setApart(frames, apart), [frames, apart]);
   const initial = start.kind === 'find' ? start.initial : undefined;
   const request = useRef(0);
   // a read asked for here is on its way (the first one comes with the sheet, and isn't counted)
@@ -309,12 +366,20 @@ const PriorityFinder = memo(function PriorityFinder({
   if (!arrived && (!shortcut || !loading)) {
     arrive(true);
     if (start.kind === 'connection') {
-      const source = sourceOf(start.connection.owner, index);
+      // by the repeater's MAC the rule would take everything behind it
+      const { owner } = start.connection;
+      const { mac, leasedTo } = index.names.get(deviceKey(owner)) ?? {};
+      const alone =
+        mac === undefined || leasedTo === undefined ? undefined : byAddress(owner, leasedTo.name, [mac, leasedTo.mac]);
+      takeApart(alone);
+      const source = alone?.source ?? sourceOf(owner, index);
       pick(source);
       edit({ source, proposed: proposal(start.connection, start.at, source) });
     } else if (start.kind === 'device') {
       const key = deviceKey(start.mac);
-      const known = index.known.get(key);
+      // One behind a repeater waits for an address to be picked: its own MAC
+      // is on none of its frames, whatever an older reading still says.
+      const known = start.behind === undefined ? index.known.get(key) : undefined;
       // Use all frame-confirmed, usable addresses currently indexed for this MAC.
       const ips = known?.ips ?? [];
       pick({ key, label: known?.label ?? start.name ?? 'Unknown device', ips });
@@ -519,6 +584,14 @@ const PriorityFinder = memo(function PriorityFinder({
   };
   const showBack =
     step !== 'devices' && !(review && start.kind === 'connection') && !(step === 'connections' && start.kind === 'device');
+  const { behind } = start.kind === 'device' ? start : {};
+  const offered =
+    start.kind !== 'device' || behind === undefined
+      ? []
+      : start.ips
+          .filter((ip) => usableOwner(ip, context))
+          .map((ip) => byAddress(ip, start.name, [start.mac, behind.mac]))
+          .filter((a) => stillIts(a, frames));
   const available = (device?.ips.length ?? 0) > 0 && !moved;
   const confirmed = available || (start.kind === 'device' && start.confirmedMac === true && isMac(start.mac) && !moved);
   const searched = !!snapshot?.args.search;
@@ -831,7 +904,22 @@ const PriorityFinder = memo(function PriorityFinder({
                       {tx('priorities', 'priorityFinder.aVPNOrRoutingPolicyPicksThis')}
                     </Note>
                   )}
-                  {device.ips.length === 0 && <p>{tx('priorities', 'priorityFinder.noConfirmedAddressesForThisDeviceCheck')}</p>}
+                  {start.kind === 'device' && behind !== undefined ? (
+                    <BehindRepeater
+                      name={behind.name}
+                      offered={offered}
+                      chosen={device.key}
+                      fixed={start.fixed ?? []}
+                      use={(a) => {
+                        takeApart(a);
+                        pick(a.source);
+                        show(limit);
+                        title.current?.focus();
+                      }}
+                    />
+                  ) : (
+                    device.ips.length === 0 && <p>{tx('priorities', 'priorityFinder.noConfirmedAddressesForThisDeviceCheck')}</p>
+                  )}
                   {available && scoped && !ownScope && (
                     <p>{tx('priorities', 'priorityFinder.thePreviousReadingOnlyIncludedConnectionsFor')}</p>
                   )}

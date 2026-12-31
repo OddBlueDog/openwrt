@@ -20,6 +20,8 @@ export interface Port {
   half: boolean;
   /** The fastest the port can go, Mbit/s. */
   maxMbit: number | undefined;
+  /** The fastest it offers the other end, Mbit/s: less than maxMbit when it's set to a slower speed. */
+  offersMbit: number | undefined;
   /** The networks it carries, as the pages name them ("Internet", "LAN", "guest"); none for a port that isn't used. */
   networks: string[];
   /** Its traffic now, bit/s, as the household sees it: towards the devices (from the internet, on the WAN port), and back. */
@@ -161,6 +163,7 @@ export function portsOf(
       mbit: speed?.mbit,
       half: speed?.half ?? false,
       maxMbit: fastest(d?.['link-supported']),
+      offersMbit: fastest(d?.['link-advertising']),
       networks: portNetworks(p.device, interfaces, devices, wanIfaces),
       // the WAN port receives what the household downloads; a LAN port sends it to the devices
       down: rate(p.device, wan ? 'rx' : 'tx'),
@@ -175,9 +178,14 @@ export function portsOf(
   });
 }
 
-/** Why a link is slower than its port can go: the device at the other end, or (both could go faster) the cable. */
-export function speedNote(p: Pick<Port, 'link' | 'mbit' | 'maxMbit' | 'partnerMbit'>): string | undefined {
+/**
+ * Why a link is slower than its port can go: the port is set to a slower
+ * speed, the device at the other end, or (both could go faster) the cable.
+ */
+export function speedNote(p: Pick<Port, 'link' | 'mbit' | 'maxMbit' | 'offersMbit' | 'partnerMbit'>): string | undefined {
   if (!p.link || p.mbit === undefined || p.maxMbit === undefined || p.mbit >= p.maxMbit) return undefined;
+  if (p.offersMbit !== undefined && p.offersMbit <= p.mbit)
+    return tx('dashboard', 'ports.slowerThanThePortItsSetTo', { value: speedText(p.offersMbit) });
   if (p.partnerMbit !== undefined && p.partnerMbit <= p.mbit)
     return tx('dashboard', 'ports.slowerThanThePortTheDeviceAt', { value: speedText(p.partnerMbit) });
   if (p.partnerMbit !== undefined) return tx('dashboard', 'ports.bothEndsCouldGoFasterTheCable');

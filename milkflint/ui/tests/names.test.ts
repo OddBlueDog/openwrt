@@ -190,3 +190,62 @@ test('frameAddressNamesFrom: a computer whose DHCPv6 lease is under another adap
   );
   assert.deepEqual([...v6only], [['fd00::77', { mac: '02:00:00:00:00:77' }]]);
 });
+
+test('frameAddressNamesFrom: behind a repeater, an address is the repeater’s on the wire and says whose lease it is', () => {
+  const repeater = '02:aa:00:00:00:01';
+  const server = '02:bb:00:00:00:02';
+  const at = (over: Partial<Neighbor> = {}): Neighbor[] => [
+    { ip: '192.168.1.50', mac: repeater, dev: 'br-lan', state: 2, active: true, via_wifi: true },
+    { ip: '192.168.1.60', mac: repeater, dev: 'br-lan', state: 2, active: true, via_wifi: true, ...over },
+  ];
+  const v4: Lease[] = [
+    { macaddr: repeater, ipaddr: '192.168.1.50' },
+    { macaddr: server, ipaddr: '192.168.1.60', hostname: 'server' },
+  ];
+  // luci's hints have its leased IPv6 address under the MAC that answers for it, and another one under its own
+  const v6: Lease6[] = [{ macaddr: server, ip6addrs: ['fd00::60', 'fd00::61'], hostname: 'server' }];
+  const hints = {
+    [repeater]: { name: 'server.lan', ipaddrs: ['192.168.1.50', '192.168.1.60'], ip6addrs: ['fd00::60'] },
+    [server]: { name: 'server', ip6addrs: ['fd00::61'] },
+  };
+  const names = new Map([
+    [repeater, 'server'],
+    [server, 'server'],
+  ]);
+  const behind = frameAddressNamesFrom(hints, v4, v6, at(), names);
+  const leasedTo = { mac: server, name: 'server' };
+  assert.deepEqual(
+    [...behind],
+    [
+      // not by the name of what's behind it
+      ['192.168.1.50', { mac: repeater }],
+      ['192.168.1.60', { mac: repeater, leasedTo }],
+      ['fd00::60', { mac: repeater, leasedTo }],
+      // and fd00::61 is nobody's: the lease alone doesn't put its MAC on the wire
+    ],
+  );
+  assert.deepEqual(
+    priorityDevices(behind).map((d) => [d.mac, d.leasedTo]),
+    [
+      [
+        repeater,
+        new Map([
+          ['192.168.1.60', leasedTo],
+          ['fd00::60', leasedTo],
+        ]),
+      ],
+    ],
+  );
+
+  // joined to this router again: itself, with all its addresses
+  const direct = frameAddressNamesFrom({}, v4, v6, at({ mac: server }), names);
+  for (const ip of ['192.168.1.60', 'fd00::60', 'fd00::61'])
+    assert.deepEqual(direct.get(ip), { mac: server, name: 'server' }, ip);
+  // gone quiet, known by its lease alone: its own
+  const quiet = frameAddressNamesFrom({}, v4, v6, at().slice(0, 1), names);
+  for (const ip of ['192.168.1.60', 'fd00::60']) assert.deepEqual(quiet.get(ip), { mac: server, name: 'server' }, ip);
+  // taken by a wired device, or its own elsewhere at the same moment: a conflict, with nobody behind anybody
+  const elsewhere: Neighbor = { ip: '192.168.1.70', mac: server, dev: 'br-lan', state: 2, active: true };
+  for (const neighbors of [at({ via_wifi: false }), [...at(), elsewhere]])
+    assert.equal(frameAddressNamesFrom({}, v4, v6, neighbors, names).get('192.168.1.60')?.leasedTo, undefined);
+});

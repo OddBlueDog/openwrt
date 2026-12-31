@@ -621,5 +621,6 @@
   "clients.online": "{count, plural, one {# dispositivo en línea ahora} other {# dispositivos en línea ahora}}",
   "state.disabled": "desactivado",
   "state.notUp": "sin conexión",
-  "sqmCard.varies": "Velocidad variable: los límites se ajustan a tu línea."
+  "sqmCard.varies": "Velocidad variable: los límites se ajustan a tu línea.",
+  "ports.slowerThanThePortItsSetTo": "Velocidad inferior a la máxima del puerto: está configurado a {value}."
 }

@@ -85,6 +85,8 @@ const deviceSchema = z.object({
   speed: z.string().optional(),
   /** the speeds the port can do, e.g. "2500baseT-F" */
   'link-supported': z.array(z.string()).optional(),
+  /** the speeds it offers: all of those, unless it's set to one */
+  'link-advertising': z.array(z.string()).optional(),
   /** the speeds the device at the other end of the cable offered */
   'link-partner-advertising': z.array(z.string()).optional(),
   macaddr: z.string().optional(),
@@ -206,6 +208,8 @@ const neighborSchema = z.object({
   state: z.number(),
   // Newer routers also check the age of the confirmation and bridge traffic.
   active: z.boolean().optional(),
+  // Seconds since this very address last answered, whatever else is heard from its MAC.
+  answered: z.number().nullish(),
   // A radio may have learned this MAC before the station lists catch up.
   via_wifi: z.boolean().optional(),
 });

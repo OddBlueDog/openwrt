@@ -1,6 +1,6 @@
 import { tx } from '@/i18n/core';
 import { call, getSessionId } from '@/lib/ubus';
-import { type Problem, RefusedError, type Releases, type Status } from './model';
+import { type OwnFile, type OwnFiles, type Problem, RefusedError, type Releases, type Status } from './model';
 
 const IMAGE_PATH = '/tmp/firmware.bin';
 
@@ -45,6 +45,11 @@ export async function getChanges(): Promise<{ name: string; now: string | null; 
   return (await call('milkflint.upgrade', 'changes', {})).packages;
 }
 
+/** The user's own files that an upgrade leaves behind unless they're picked. */
+export function getOwnFiles(): Promise<OwnFiles> {
+  return call('milkflint.upgrade', 'files', {});
+}
+
 async function started(reply: Promise<{ started: boolean; error: Problem['code'] | null }>): Promise<void> {
   const { started: yes, error } = await reply;
   if (!yes) throw new RefusedError(error ?? 'busy');
@@ -80,6 +85,11 @@ export interface Install {
   force: boolean;
   /** bring the downloaded packages along */
   packages: boolean;
+  /** the user's own files to keep, as they were listed: anything else by now is refused */
+  files: Pick<OwnFile, 'path' | 'kind' | 'target'>[];
+  /** the image and the packages this is about (another tab may have brought others) */
+  image: string;
+  names: string[];
 }
 
 export function startUpgrade(install: Install): Promise<void> {

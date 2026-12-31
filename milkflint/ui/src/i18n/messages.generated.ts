@@ -1285,6 +1285,8 @@ export interface Messages {
     "connection.noReply": Record<never, never>;
     "connection.failed": Record<never, never>;
     "connection.conflict": { ip: 'text'; mac: 'text' };
+    "connection.through": { name: 'text' };
+    "connection.throughNote": { name: 'text' };
     "move.title": Record<never, never>;
     "move.address": { ip: 'text' };
     "move.remove": Record<never, never>;
@@ -1340,6 +1342,7 @@ export interface Messages {
     "sheet.more.control.link": Record<never, never>;
     "sheet.more.control.linkSet": Record<never, never>;
     "sheet.more.control.none": Record<never, never>;
+    "deviceSheet.controlBehind": { name: 'text' };
     "addresses.iPv6Address": Record<never, never>;
     "addresses.fixedAddress": Record<never, never>;
     "addresses.fixedAddress2": Record<never, never>;
@@ -1471,6 +1474,7 @@ export interface Messages {
     "speedLimit.trafficBetweenItAndTheRouterOr": Record<never, never>;
     "speedLimit.theDeviceGetsAQueueOfIts": Record<never, never>;
     "speedLimit.itGoesByTheDevicesMACAddress": Record<never, never>;
+    "speedLimit.behind": { name: 'text' };
     "speedLimit.download": Record<never, never>;
     "speedLimit.upload": Record<never, never>;
     "speedLimit.hasALimitOfItsOwnFor": { label: 'text'; value: 'text' };
@@ -2327,6 +2331,7 @@ export interface Messages {
     "state.disabled": Record<never, never>;
     "state.notUp": Record<never, never>;
     "sqmCard.varies": Record<never, never>;
+    "ports.slowerThanThePortItsSetTo": { value: 'text' };
   };
   "data-statistics": {
     "header.title": Record<never, never>;
@@ -2674,6 +2679,7 @@ export interface Messages {
     "sheet.manual.label": Record<never, never>;
     "sheet.manual.placeholder": Record<never, never>;
     "sheet.me": Record<never, never>;
+    "sheet.behind": { device: 'text'; name: 'text' };
     "sheet.when.label": Record<never, never>;
     "sheet.when.times": Record<never, never>;
     "sheet.when.always": Record<never, never>;
@@ -3192,11 +3198,19 @@ export interface Messages {
     "more.uncovered": Record<never, never>;
     "more.intercept": Record<never, never>;
     "more.rebindOff": Record<never, never>;
+    "more.rebindExceptions": { count: 'number' };
     "intercept.label": Record<never, never>;
     "intercept.offOwn": Record<never, never>;
     "intercept.uncovered": Record<never, never>;
     "rebind.label": Record<never, never>;
     "rebind.explain": Record<never, never>;
+    "rebindExceptions.label": Record<never, never>;
+    "rebindExceptions.explain": Record<never, never>;
+    "rebindExceptions.adguard": Record<never, never>;
+    "rebindExceptions.none": Record<never, never>;
+    "rebindExceptions.others": { list: 'text' };
+    "rebindExceptions.dotless": { list: 'text' };
+    "rebindExceptions.unused": { value: 'text' };
     "domain.label": Record<never, never>;
     "domain.explain": { domain: 'text' };
     "names.title": Record<never, never>;
@@ -3209,6 +3223,7 @@ export interface Messages {
     "validate.addressList": Record<never, never>;
     "validate.sameProvider": Record<never, never>;
     "validate.recordName": Record<never, never>;
+    "validate.rebindExceptions": { value: 'text' };
     "validate.recordIp": Record<never, never>;
     "cache.title": Record<never, never>;
     "cache.description": Record<never, never>;
@@ -4266,6 +4281,13 @@ export interface Messages {
     "page.everyNetworkInterfaceAndWhatItRuns": Record<never, never>;
     "page.interfacesAndDevices": Record<never, never>;
     "interfacesTab.actionStop": Record<never, never>;
+    "deviceSheet.portSpeed": Record<never, never>;
+    "deviceSheet.automatic": Record<never, never>;
+    "deviceSheet.automaticUpTo": { speed: 'text' };
+    "deviceSheet.withASpeedPickedItOffersOnlyThat": Record<never, never>;
+    "deviceSheet.thePluggedInDeviceCantDoThat": { speed: 'text' };
+    "deviceSheet.notASpeedOfThisPort": { speed: 'text' };
+    "devicesTab.only": { speed: 'text' };
   };
   internet: {
     "validate.username": Record<never, never>;
@@ -4648,6 +4670,8 @@ export interface Messages {
     "linesShown.label": Record<never, never>;
     pause: Record<never, never>;
     follow: Record<never, never>;
+    "banip.hide": Record<never, never>;
+    "banip.show": Record<never, never>;
     download: Record<never, never>;
     "box.empty": Record<never, never>;
     "box.noMatch": Record<never, never>;
@@ -6001,6 +6025,12 @@ export interface Messages {
     "priorityFinder.aRoutingPolicySkipsThisDevice": Record<never, never>;
     "priorityFinder.aVPNOrRoutingPolicyPicksThis": Record<never, never>;
     "priorityFinder.noConfirmedAddressesForThisDeviceCheck": Record<never, never>;
+    "priorityFinder.behind": { name: 'text' };
+    "priorityFinder.behindWhy": { name: 'text' };
+    "priorityFinder.behindAddress": Record<never, never>;
+    "priorityFinder.behindReserve": Record<never, never>;
+    "priorityFinder.behindFixed": { ip: 'text' };
+    "priorityFinder.useAddress": { ip: 'text' };
     "priorityFinder.thePreviousReadingOnlyIncludedConnectionsFor": Record<never, never>;
     "priorityFinder.connectionIs": Record<never, never>;
     "priorityFinder.connectionsAre": Record<never, never>;
@@ -9729,6 +9759,12 @@ export interface Messages {
     "model.theRouterChecksThemOnceMoreBefore": Record<never, never>;
     "model.theUpgradeStoppedBeforeItBegan": Record<never, never>;
     "model.theFirmwareWasntInstalledAndNothingWas": Record<never, never>;
+    "model.somethingHasChanged": Record<never, never>;
+    "model.itIsntWhatYouLookedThrough": Record<never, never>;
+    "model.couldntReadWhatsKept": Record<never, never>;
+    "model.theRoutersOwnListDidntCome": Record<never, never>;
+    "model.theFilesAreStillOnTheList": Record<never, never>;
+    "model.theUpgradeStoppedAndTheList": Record<never, never>;
     "model.couldntReadThePackageLists": Record<never, never>;
     "model.soItIsntKnownWhichPackagesCan": Record<never, never>;
     "model.couldntReadYourPackages": Record<never, never>;
@@ -9862,6 +9898,35 @@ export interface Messages {
     "arrival.safety.ChoosingChangesNothingTheRouter": Record<never, never>;
     "arrival.safety.UsuallyAFewSecondsYou": Record<never, never>;
     "imageSteps.downloadPackages": { packages: 'text' };
+    "files.title": Record<never, never>;
+    "files.about": Record<never, never>;
+    "files.list": Record<never, never>;
+    "files.notKept": Record<never, never>;
+    "files.looking": Record<never, never>;
+    "files.unknown": Record<never, never>;
+    "files.count": { count: 'number' };
+    "files.scheduled": Record<never, never>;
+    "files.cant.name": Record<never, never>;
+    "files.cant.disk": Record<never, never>;
+    "files.cant.many": Record<never, never>;
+    "files.cant.size": Record<never, never>;
+    "files.link": { target: 'text' };
+    "files.nowhere": Record<never, never>;
+    "files.service": Record<never, never>;
+    "files.replaces": Record<never, never>;
+    "files.starts": { path: 'text' };
+    "files.tooMuchTogether": Record<never, never>;
+    "files.tooMuchStorage": Record<never, never>;
+    "files.changed.title": Record<never, never>;
+    "files.changed.text": Record<never, never>;
+    "files.unread": Record<never, never>;
+    "files.backup": Record<never, never>;
+    "files.more": { count: 'number' };
+    "files.tooMuch": Record<never, never>;
+    "files.come": Record<never, never>;
+    "files.gone": Record<never, never>;
+    "files.failed.title": Record<never, never>;
+    "files.failed.text": Record<never, never>;
   };
   upnp: {
     "answer.on": Record<never, never>;

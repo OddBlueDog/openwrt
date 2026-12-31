@@ -77,6 +77,7 @@ import {
 import { dnsQueries } from './queries';
 import { dnsFilterQueries } from '../dnsfilter/queries';
 import { isProviderId, type Proto, protoLabels, type ProviderId, providers } from './providers';
+import { coversDotless, otherExceptions } from './rebind';
 import {
   backupDnssecWarning,
   describe,
@@ -565,7 +566,12 @@ function DnsSettings(): ReactElement {
           const outsideWarning = outside === undefined ? undefined : outsideNote(outside, data.form.mode);
           const notRunning = data.form.mode === 'encrypted' && status?.running === false;
           const lan = data.lanDhcp?.['.name'] ?? 'lan';
-          const foldErrors = errors.form.domain !== undefined || Object.keys(errors.records).length > 0;
+          const foldErrors =
+            errors.form.rebindExceptions !== undefined ||
+            errors.form.domain !== undefined ||
+            Object.keys(errors.records).length > 0;
+          const otherRebind = otherExceptions(data.rebindDomains);
+          const dotless = otherRebind.filter(coversDotless);
           return (
             <>
               <Answer columns={3} label={tx('dns', 'answer.label')}>
@@ -955,7 +961,9 @@ function DnsSettings(): ReactElement {
                       )}
                     </>
                   )}
-                  <MoreSettings summary={moreSummary(form, { uncovered, invalid: foldErrors })}>
+                  <MoreSettings
+                    summary={moreSummary(form, { uncovered, invalid: foldErrors, otherExceptions: otherRebind.length })}
+                  >
                     <Field
                       id="dns-intercept"
                       label={tx('dns', 'intercept.label')}
@@ -1020,6 +1028,47 @@ function DnsSettings(): ReactElement {
                         }}
                       />
                     </Field>
+                    {form.rebind && (
+                      <Field
+                        id="dns-rebind-exceptions"
+                        label={tx('dns', 'rebindExceptions.label')}
+                        {...explain(
+                          tx('dns', 'rebindExceptions.explain'),
+                          [`${DNSMASQ}.rebind_domain`],
+                          aghOn && <p>{tx('dns', 'rebindExceptions.adguard')}</p>,
+                        )}
+                        error={errors.form.rebindExceptions}
+                      >
+                        <Input
+                          id="dns-rebind-exceptions"
+                          className="font-mono placeholder:font-sans"
+                          value={form.rebindExceptions}
+                          placeholder={tx('dns', 'rebindExceptions.none')}
+                          spellCheck={false}
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          aria-invalid={errors.form.rebindExceptions !== undefined}
+                          onChange={(e) => {
+                            set('rebindExceptions', e.target.value);
+                          }}
+                        />
+                        {otherRebind.length > 0 && (
+                          <p className="text-xs text-muted-foreground">
+                            {tx('dns', 'rebindExceptions.others', { list: otherRebind.join(', ') })}
+                          </p>
+                        )}
+                        {dotless.length > 0 && (
+                          <p className="text-xs text-muted-foreground">
+                            {tx('dns', 'rebindExceptions.dotless', { list: dotless.join(', ') })}
+                          </p>
+                        )}
+                        {data.rebindUnused !== undefined && (
+                          <p className="text-xs text-warning">
+                            {tx('dns', 'rebindExceptions.unused', { value: data.rebindUnused })}
+                          </p>
+                        )}
+                      </Field>
+                    )}
                     <Field
                       id="dns-domain"
                       label={tx('dns', 'domain.label')}

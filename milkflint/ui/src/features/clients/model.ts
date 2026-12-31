@@ -39,7 +39,7 @@ export interface DeviceCounts {
 const BAND_ORDER = ['2.4 GHz', '5 GHz', '6 GHz'];
 
 /** How many devices are online, and how: on Wi-Fi (by band) or wired. */
-export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi' | 'unknown'>[]): DeviceCounts {
+export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi' | 'behind' | 'unknown'>[]): DeviceCounts {
   const bands = new Map<string, number>();
   let online = 0;
   let wifi = 0;
@@ -47,12 +47,14 @@ export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi' | 
   for (const d of devices) {
     if (!d.online) continue;
     online += 1;
-    if (d.wifi === undefined) {
+    // one behind a repeater reaches the router over the repeater's Wi-Fi
+    const radio = d.wifi ?? d.behind;
+    if (radio === undefined) {
       if (d.unknown !== true) wired += 1;
       continue;
     }
     wifi += 1;
-    const band = d.wifi.band ?? 'Wi-Fi';
+    const band = radio.band ?? 'Wi-Fi';
     bands.set(band, (bands.get(band) ?? 0) + 1);
   }
   const rank = (b: string): number => {
@@ -61,7 +63,7 @@ export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi' | 
   };
   return {
     known: devices.length,
-    ...(devices.some((d) => d.unknown === true) ? { unknown: true } : {}),
+    ...(devices.some((d) => d.unknown === true && d.behind === undefined) ? { unknown: true } : {}),
     online,
     wifi,
     wired,
@@ -69,15 +71,16 @@ export function deviceCounts(devices: readonly Pick<Device, 'online' | 'wifi' | 
   };
 }
 
-/** How it's connected now, in a few words: "5 GHz · Home" ("5 GHz · Home · Cameras" on an extra password), "Wired · LAN 2", "Offline". */
-export function connectionText(d: Pick<Device, 'online' | 'wifi' | 'wired' | 'unknown'>): string {
+/** How it's connected now, in a few words: "5 GHz · Home" ("5 GHz · Home · Cameras" on an extra password), "Wired · LAN 2", "Through hall-repeater", "Offline". */
+export function connectionText(d: Pick<Device, 'online' | 'wifi' | 'wired' | 'behind' | 'unknown'>): string {
   if (d.wifi !== undefined)
     return [d.wifi.band ?? 'Wi-Fi', d.wifi.ssid, d.wifi.subnet].filter((x) => x !== undefined && x !== '').join(' · ');
   if (!d.online) return tx('clients', d.unknown === true ? 'connection.unknown' : 'connection.offline');
+  if (d.behind !== undefined) return tx('clients', 'connection.through', { name: d.behind.name ?? d.behind.mac });
   if (d.unknown === true) return tx('clients', 'connection.unknownType');
   if (d.wired === undefined) return tx('clients', 'connection.wired');
-  // as an access point the internet port is one of the network's
-  const role = d.wired.port === 'eth1' ? 'wan' : 'lan';
+  // as an access point the internet port is one of the network's ("wan" on the EX5601)
+  const role = d.wired.port === 'eth1' || d.wired.port === 'wan' ? 'wan' : 'lan';
   return tx('clients', 'model.wired', { value: portLabel({ role, device: d.wired.port }) });
 }
 
@@ -93,9 +96,10 @@ export const sharedPortText = (): string => tx('clients', 'model.otherDevicesAre
 /** Which devices the list shows: all, those on Wi-Fi now, or those online on a cable (as the answer counts them). */
 export type DeviceKind = 'all' | 'wifi' | 'wired';
 
-export function ofKind(d: Pick<Device, 'online' | 'wifi' | 'unknown'>, kind: DeviceKind): boolean {
+export function ofKind(d: Pick<Device, 'online' | 'wifi' | 'behind' | 'unknown'>, kind: DeviceKind): boolean {
   if (kind === 'all') return true;
-  return kind === 'wifi' ? d.wifi !== undefined : d.online && d.wifi === undefined && d.unknown !== true;
+  const wifi = d.wifi !== undefined || (d.online && d.behind !== undefined);
+  return kind === 'wifi' ? wifi : d.online && !wifi && d.unknown !== true;
 }
 
 /** What the search found that a device's row doesn't show: an IPv6 address, a DUID, or a fixed address on another network. */
@@ -125,8 +129,8 @@ export function fullIpv6(s: string): string | undefined {
 
 /**
  * Whether a device matches what's typed in the search, and where: 'shown'
- * when its name, IPv4 address, MAC or Wi-Fi network does (what its row
- * shows), else the IPv6 address, DUID or fixed address (one on another
+ * when its name, IPv4 address, MAC, Wi-Fi network or the repeater it goes
+ * through does (what its row shows), else the IPv6 address, DUID or fixed address (one on another
  * network than the one shown) that does. A MAC or DUID matches however it's
  * written (colons, dashes or neither) and an IPv6 address in full or
  * shortened. Those need four characters or more, so a few digits typed
@@ -134,7 +138,7 @@ export function fullIpv6(s: string): string | undefined {
  * match.
  */
 export function searchMatch(
-  d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids' | 'fixed'>,
+  d: Pick<Device, 'name' | 'ip' | 'mac' | 'online' | 'wifi' | 'behind' | 'ipv6' | 'duids' | 'fixed'>,
   query: string,
   vendor?: string,
 ): 'shown' | HiddenMatch | undefined {
@@ -143,7 +147,9 @@ export function searchMatch(
   const has = (v: string | undefined): boolean => v?.toLowerCase().includes(q) === true;
   const hex = /^[0-9a-f:-]+$/.test(q) && bareHex(q).length >= 4 ? bareHex(q) : undefined;
   const hexHas = (v: string): boolean => hex !== undefined && bareHex(v).includes(hex);
-  if ([d.name, d.ip, d.mac, d.wifi?.ssid, vendor].some(has) || hexHas(d.mac)) return 'shown';
+  const through = d.online ? (d.behind?.name ?? d.behind?.mac) : undefined;
+  if ([d.name, d.ip, d.mac, d.wifi?.ssid, through, vendor].some(has) || hexHas(d.mac)) return 'shown';
+  if (d.online && d.behind !== undefined && d.behind.name === undefined && hexHas(d.behind.mac)) return 'shown';
   if (q.length < 4) return undefined;
   const fixed = d.fixed.find(has);
   if (fixed !== undefined) return { label: 'Fixed', value: fixed };
@@ -155,7 +161,7 @@ export function searchMatch(
 }
 
 /** Whether a device matches what's typed in the search (searchMatch, anywhere). */
-export function matches(d: Pick<Device, 'name' | 'ip' | 'mac' | 'wifi' | 'ipv6' | 'duids' | 'fixed'>, query: string): boolean {
+export function matches(d: Parameters<typeof searchMatch>[0], query: string): boolean {
   return searchMatch(d, query) !== undefined;
 }
 

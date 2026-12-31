@@ -107,6 +107,8 @@ export function DeviceSheet({
   // its speed limit as the router has it (read once, and again after a save: what's typed stays)
   const [moving, setMoving] = useState<AddressLine>();
   const vendor = useMacVendor(device.mac);
+  const { behind } = device;
+  const repeater = behind?.name ?? behind?.mac;
   const limit = limits?.limits.get(device.mac);
   const saved = useMemo(
     () => ({ ...opened, downMbit: mbitText(limit?.down ?? 0), upMbit: mbitText(limit?.up ?? 0) }),
@@ -222,13 +224,19 @@ export function DeviceSheet({
             {device.wired.shared && <p className="pb-2 text-sm text-muted-foreground">{sharedPortText()}</p>}
           </>
         )}
+        {repeater !== undefined && (
+          <p className="py-2 text-sm wrap-anywhere text-muted-foreground">
+            {tx('clients', 'connection.throughNote', { name: repeater })}
+          </p>
+        )}
         {device.leaseExpires !== undefined && device.leaseExpires > 0 && (
           <InfoRow label={tx('clients', 'sheet.lease')}>
             <T ns="clients" k="deviceSheet.left" values={{ value: formatDuration(device.leaseExpires) }} />
           </InfoRow>
         )}
-        {/* nothing is live for an offline device; in access point mode a wired device's bridged traffic isn't counted */}
-        {device.online && (links || device.wifi !== undefined) && (
+        {/* nothing is live for an offline device; in access point mode a wired device's bridged traffic isn't counted;
+            that of one behind a repeater is counted as the repeater's */}
+        {device.online && device.behind === undefined && (links || device.wifi !== undefined) && (
           <DeviceLive mac={device.mac} link={device.wifi !== undefined ? 'wifi' : 'wired'} />
         )}
         {lastSeen !== undefined && <InfoRow label={tx('clients', 'connection.lastSeen')}>{lastSeen}</InfoRow>}
@@ -317,6 +325,7 @@ export function DeviceSheet({
             error={errors['downMbit'] ?? errors['upMbit']}
             changed={values.downMbit !== saved.downMbit || values.upMbit !== saved.upMbit}
             subnet={subnet}
+            behind={repeater}
             wedOn={wed.on}
             hwOffload={limits.hwOffload}
             onChange={({ down, up }) => {
@@ -339,10 +348,14 @@ export function DeviceSheet({
                 kind: 'device',
                 name: device.name,
                 mac: device.mac,
-                confirmedMac: device.now !== undefined || device.leases.length > 0 || device.wifi !== undefined,
+                confirmedMac:
+                  device.behind === undefined &&
+                  (device.now !== undefined || device.leases.length > 0 || device.wifi !== undefined),
                 // Tracked connections can outlast a neighbour's reachable
                 // state. The finder cross-checks these with the frame MAC.
                 ips: [...(device.now === undefined ? [] : [device.now]), ...device.ipv6],
+                fixed: device.fixed,
+                behind: behind === undefined ? undefined : { mac: behind.mac, name: behind.name ?? behind.mac },
               }}
             />
             <p className="text-xs text-muted-foreground">{tx('clients', 'deviceSheet.findThisDevicesConnectionsOrChooseAn')}</p>
@@ -356,6 +369,9 @@ export function DeviceSheet({
                 ? tx('clients', 'sheet.more.control.none')
                 : `${control.who === undefined ? '' : `${control.who} · `}${control.text}${control.next === undefined ? '' : `. ${control.next}`}.`}
             </p>
+            {repeater !== undefined && (
+              <p className="text-xs text-muted-foreground">{tx('clients', 'deviceSheet.controlBehind', { name: repeater })}</p>
+            )}
           </div>
         </section>
       )}

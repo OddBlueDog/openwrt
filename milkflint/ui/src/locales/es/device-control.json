@@ -101,6 +101,7 @@
   "sheet.manual.label": "La dirección MAC de un dispositivo",
   "sheet.manual.placeholder": "O escribe una dirección MAC",
   "sheet.me": "Es el dispositivo que estás usando: sus horarios también dejarían sin conexión esta página.",
+  "sheet.behind": "{device} está detrás de {name}, que pone su propia dirección MAC en su tráfico. Ahí estas reglas no le afectan. Las reglas de {name} valen para todo lo que tiene detrás.",
   "sheet.when.label": "Sin internet",
   "sheet.when.times": "En horarios fijos",
   "sheet.when.always": "Siempre",

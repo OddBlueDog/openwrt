@@ -5,20 +5,25 @@
 import { vi } from 'vitest';
 import type { RestartPhase } from '@/features/backup-reset/api';
 import type { PackageStatus } from '@/features/packages/api';
-import type { Releases, Status } from '@/features/upgrade/model';
+import type { OwnFiles, Releases, Status } from '@/features/upgrade/model';
 import { UnreachableError } from '@/lib/ubus';
 import { milkflintSchemas } from '@/lib/ubus-schema.generated';
-import { status } from '../upgrade-fixtures';
+import { room, status } from '../upgrade-fixtures';
 
 type Method = keyof (typeof milkflintSchemas)['milkflint.upgrade'];
-type Act = Exclude<Method, 'status' | 'changes' | 'package_status'>;
+type Act = Exclude<Method, 'status' | 'changes' | 'files' | 'package_status'>;
 
 const YES = { started: true, error: null };
+const NO_FILES: OwnFiles = { known: true, problem: null, files: [], more: 0, room: room(100_000_000) };
 
 export const router = {
   status: status(),
   packages: {} as PackageStatus,
   releases: { newest: null, problem: null } as Releases,
+  /** The user's own files; a promise that never ends: still looking; an error: no answer. */
+  files: NO_FILES as OwnFiles | Promise<OwnFiles> | Error,
+  /** How often they were looked for. */
+  scans: 0,
   /** What it was asked to do, in order. */
   asked: [] as [Act, unknown][],
   /** What doing it changes, and its answer when that isn't yes. */
@@ -45,6 +50,8 @@ export function reset(): void {
     progress: { busy: false, current: null, error: null, failed: [] },
     error: null,
   };
+  router.files = NO_FILES;
+  router.scans = 0;
   router.asked = [];
   router.on = {};
   router.away = false;
@@ -62,7 +69,7 @@ export function now(next: Status): void {
   router.status = next;
 }
 
-function reply(method: Method, args: unknown): unknown {
+function reply(method: Exclude<Method, 'files'>, args: unknown): unknown {
   if (method === 'status') {
     router.looks += 1;
     return router.status;
@@ -88,7 +95,13 @@ export function call(
   }
   if (object === 'milkflint.upgrade') {
     const entry = milkflintSchemas[object][method as Method];
-    const answer = entry.reply.parse(reply(method as Method, entry.args.parse(args)));
+    if (method === 'files') {
+      router.scans += 1;
+      const { files } = router;
+      if (files instanceof Error) return Promise.reject(files);
+      return Promise.resolve(files).then((all) => entry.reply.parse(all));
+    }
+    const answer = entry.reply.parse(reply(method as Exclude<Method, 'files'>, entry.args.parse(args)));
     return router.takes === 0 ? Promise.resolve(answer) : new Promise((done) => setTimeout(done, router.takes, answer));
   }
   if (object === 'system') {

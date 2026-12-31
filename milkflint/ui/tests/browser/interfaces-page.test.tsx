@@ -1,7 +1,7 @@
 // The Interfaces & devices page in a real browser, against a pretend router:
 // each interface with its state and the page that keeps it, a restart as
-// ifup does it, a stop only after a confirm, and a port's MAC address saved
-// in a device section of its own, as LuCI adds one.
+// ifup does it, a stop only after a confirm, and a port's MAC address and
+// speed saved in a device section of its own, as LuCI adds one, and read back.
 import 'virtual:milkflint-themes.css';
 import '@/styles.css';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -11,7 +11,9 @@ import { InterfacesPage } from '@/features/interfaces/page';
 import type * as Ubus from '@/lib/ubus';
 import { renderWithProviders } from './render';
 
-const router = vi.hoisted(() => ({ runs: [] as string[], writes: [] as string[] }));
+type Sections = Record<string, Record<string, unknown>>;
+/** `added`: the device sections saved here, or there before the page opened */
+const router = vi.hoisted((): { runs: string[]; writes: string[]; added: Sections } => ({ runs: [], writes: [], added: {} }));
 
 vi.mock('@/lib/ubus', async (importOriginal) => {
   const real = await importOriginal<typeof Ubus>();
@@ -23,6 +25,15 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
     '.index': i,
     ...options,
   });
+  const write = (method: string, params: Record<string, unknown>): void => {
+    const name = typeof params['section'] === 'string' ? params['section'] : 'cfg09';
+    const values = params['values'] as Record<string, string> | undefined;
+    if (method === 'add') router.added[name] = section(name, 'device', 9, values ?? {}) as Sections[string];
+    else if (method === 'set') Object.assign(router.added[name] ?? {}, values);
+    else if (method === 'delete' && Array.isArray(params['options']))
+      for (const o of params['options'] as string[]) Reflect.deleteProperty(router.added[name] ?? {}, o);
+    else if (method === 'delete') Reflect.deleteProperty(router.added, name);
+  };
   const answers: Record<string, unknown> = {
     'uci get network': {
       values: {
@@ -58,7 +69,17 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
     },
     'network.device status': {
       'br-lan': { devtype: 'bridge', up: true, carrier: true, macaddr: '02:00:00:00:00:01', mtu: 1500 },
-      lan1: { devtype: 'dsa', up: true, carrier: true, speed: '1000F', macaddr: '02:00:00:00:00:01', mtu: 1500 },
+      lan1: {
+        devtype: 'dsa',
+        up: true,
+        carrier: true,
+        speed: '1000F',
+        macaddr: '02:00:00:00:00:01',
+        mtu: 1500,
+        'link-supported': ['100baseT-H', '100baseT-F', '1000baseT-F', '2500baseT-F'],
+        // a device that has no 100 Mbit/s
+        'link-partner-advertising': ['1000baseT-F', '10000baseT-F'],
+      },
       lan2: { devtype: 'dsa', up: true, carrier: false, macaddr: '02:00:00:00:00:01', mtu: 1500 },
       eth1: { devtype: 'ethernet', up: true, carrier: true, speed: '2500F', macaddr: '02:00:00:00:00:02', mtu: 1500 },
     },
@@ -68,11 +89,14 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
     call: (object: string, method: string, params: Record<string, unknown>, schema: { parse: (v: unknown) => unknown }) => {
       const key = `${object} ${method}${object === 'uci' && method === 'get' ? ` ${String(params['config'])}` : ''}`;
       if (!(key in answers)) return Promise.reject(new real.UbusError(object, method, real.UbusStatus.methodNotFound));
-      return Promise.resolve(schema.parse(answers[key]));
+      if (key !== 'uci get network') return Promise.resolve(schema.parse(answers[key]));
+      const { values } = answers[key] as { values: Sections };
+      return Promise.resolve(schema.parse({ values: { ...values, ...router.added } }));
     },
     exec: (object: string, method: string, params: Record<string, unknown> = {}) => {
       if (object === 'network.interface') router.runs.push(`${method} ${String(params['interface'])}`);
       if (object === 'uci' && method !== 'revert') router.writes.push(`${method} ${JSON.stringify(params)}`);
+      if (object === 'uci') write(method, params);
       return Promise.resolve();
     },
   };
@@ -81,6 +105,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 beforeEach(() => {
   router.runs = [];
   router.writes = [];
+  router.added = {};
 });
 
 afterEach(async () => {
@@ -138,4 +163,96 @@ test('a port’s own MAC address: a device section added for it, as LuCI adds on
       'add {"config":"network","type":"device","values":{"name":"lan1","macaddr":"02:AA:BB:CC:DD:EE"}}',
       'apply {"rollback":false}',
     ]);
+});
+
+test('a port’s speed: its slower ones, a warning when the plugged-in device can’t do it, and saved in its section', async () => {
+  const screen = await draw('/devices');
+  const table = screen.getByRole('table', { name: 'Devices' });
+  await table.getByRole('button', { name: 'Edit lan1' }).click();
+  const sheet = screen.getByRole('dialog');
+  const speed = sheet.getByRole('combobox', { name: 'Port speed' });
+  await expect.element(speed).toHaveTextContent('Automatic, up to 2.5 Gbit/s');
+  await speed.click();
+  await expect
+    .poll(() =>
+      screen
+        .getByRole('option')
+        .elements()
+        .map((o) => o.textContent),
+    )
+    .toEqual(['Automatic, up to 2.5 Gbit/s', '1 Gbit/s', '100 Mbit/s']);
+  await screen.getByRole('option', { name: '100 Mbit/s' }).click();
+  await expect.element(sheet.getByText(/can’t do 100 Mbit\/s, so it would lose its connection/)).toBeVisible();
+  await speed.click();
+  await screen.getByRole('option', { name: '1 Gbit/s', exact: true }).click();
+  await expect.poll(() => sheet.getByText(/would lose its connection/).elements()).toHaveLength(0);
+  await sheet.getByRole('button', { name: 'Save' }).click();
+  await expect
+    .poll(() => router.writes)
+    .toEqual(['add {"config":"network","type":"device","values":{"name":"lan1","speed":"1000"}}', 'apply {"rollback":false}']);
+});
+
+test('a port’s speed is there when its sheet is opened again, and Automatic takes it out', async () => {
+  const screen = await draw('/devices');
+  const open = screen.getByRole('table', { name: 'Devices' }).getByRole('button', { name: 'Edit lan1' });
+  const sheet = screen.getByRole('dialog');
+  const speed = sheet.getByRole('combobox', { name: 'Port speed' });
+  await open.click();
+  await speed.click();
+  await screen.getByRole('option', { name: '1 Gbit/s', exact: true }).click();
+  await sheet.getByRole('button', { name: 'Save' }).click();
+  await expect.element(sheet).not.toBeInTheDocument();
+  expect(router.added['cfg09']).toMatchObject({ name: 'lan1', speed: '1000' });
+
+  await open.click();
+  await expect.element(speed).toHaveTextContent('1 Gbit/s');
+  router.writes = [];
+  await speed.click();
+  await screen.getByRole('option', { name: /^Automatic/ }).click();
+  await sheet.getByRole('button', { name: 'Save' }).click();
+  await expect.element(sheet).not.toBeInTheDocument();
+  expect(router.writes).toEqual(['delete {"config":"network","section":"cfg09"}', 'apply {"rollback":false}']);
+
+  await open.click();
+  await expect.element(speed).toHaveTextContent('Automatic, up to 2.5 Gbit/s');
+});
+
+test.each(['0100', '0', '1000F'])(
+  'a speed the port can’t have, set by hand (%s), is shown as it is, and saving the MTU keeps it',
+  async (stored) => {
+    router.added = {
+      cfg09: { '.anonymous': true, '.type': 'device', '.name': 'cfg09', '.index': 9, name: 'lan1', speed: stored },
+    };
+    const screen = await draw('/devices');
+    const open = screen.getByRole('table', { name: 'Devices' }).getByRole('button', { name: 'Edit lan1' });
+    const sheet = screen.getByRole('dialog');
+    const speed = sheet.getByRole('combobox', { name: 'Port speed' });
+    await open.click();
+    await expect.element(speed).toHaveTextContent(`${stored} (not a speed of this port)`);
+    expect(sheet.getByText(/would lose its connection/).elements()).toHaveLength(0);
+    await sheet.getByRole('textbox', { name: 'MTU' }).fill('1492');
+    await sheet.getByRole('button', { name: 'Save' }).click();
+    await expect.element(sheet).not.toBeInTheDocument();
+    expect(router.writes).toEqual([
+      'set {"config":"network","section":"cfg09","values":{"mtu":"1492"}}',
+      'apply {"rollback":false}',
+    ]);
+    await open.click();
+    await expect.element(speed).toHaveTextContent(`${stored} (not a speed of this port)`);
+    // gone once another is picked, with the MTU left
+    await speed.click();
+    await screen.getByRole('option', { name: /^Automatic/ }).click();
+    await sheet.getByRole('button', { name: 'Save' }).click();
+    await expect.element(sheet).not.toBeInTheDocument();
+    expect(router.added['cfg09']).toMatchObject({ name: 'lan1', mtu: '1492' });
+    expect(router.added['cfg09']).not.toHaveProperty('speed');
+  },
+);
+
+test('a bridge has no speed to set', async () => {
+  const screen = await draw('/devices');
+  await screen.getByRole('table', { name: 'Devices' }).getByRole('button', { name: 'Edit br-lan' }).click();
+  const sheet = screen.getByRole('dialog');
+  await expect.element(sheet.getByRole('textbox', { name: 'MTU' })).toBeVisible();
+  expect(sheet.getByRole('combobox').elements()).toHaveLength(0);
 });

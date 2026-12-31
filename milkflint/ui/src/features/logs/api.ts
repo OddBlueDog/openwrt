@@ -17,10 +17,11 @@ export type LogLines = z.output<typeof readSchema>;
  * the radar log, the debug log, the DNS log, or the kernel's crash reports and the memory
  * errors KFENCE caught. With the logs
  * kept across reboots, the system and kernel logs come from the router's
- * saved copy, which goes back past the last restart.
+ * saved copy once there is one, which goes back past the last restart. `hideBanip` leaves
+ * banIP's lines out of those two before the last ones are taken.
  */
-export function readLog(kind: LogKind, lines: number): Promise<LogLines> {
-  return call('milkflint.logs', 'read', { kind, lines }, readSchema);
+export function readLog(kind: LogKind, lines: number, hideBanip = false): Promise<LogLines> {
+  return call('milkflint.logs', 'read', { kind, lines, ...(hideBanip ? { hide_banip: true } : {}) }, readSchema);
 }
 
 const statusSchema = z.object({
@@ -38,6 +39,8 @@ const statusSchema = z.object({
   snapshot: z.boolean().optional(),
   /** the DNS log (absent from older routers) */
   dns: z.boolean().optional(),
+  /** banIP's lines may be in the system and kernel logs (absent from older routers) */
+  banip: z.boolean().optional(),
   /** the memory error checker (KFENCE) is turned on (absent from older routers) */
   kfence: z.boolean().optional(),
   /** KFENCE is watching allocations now; null when the kernel has none (absent from older routers) */
@@ -46,7 +49,7 @@ const statusSchema = z.object({
   recording: z.boolean(),
   /** where the logs are written */
   dir: z.string(),
-  /** the saved system log's size, both halves; null when it isn't saved */
+  /** the saved system log's size, both halves; null when there's none, and the system and kernel logs are the live ones */
   system_bytes: z.number().nullable(),
   wifi_bytes: z.number().nullable(),
   radar_bytes: z.number().nullish(),

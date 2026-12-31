@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { Conn, Connections } from '../src/features/lan/connections-api.ts';
 import type { PriorityContext } from '../src/features/priorities/priority-context.ts';
 import {
+  byAddress,
   connectionProblem,
   indexDevices,
   matchOf,
@@ -13,8 +14,10 @@ import {
   reviewRules,
   ruleFromConnection,
   serviceGroups,
+  setApart,
   sourceOf,
   sourcesIn,
+  stillIts,
 } from '../src/features/priorities/priority-candidates.ts';
 import { newRule, rule, type PriorityRule } from '../src/features/priorities/priority-presets.ts';
 import { priorityData, priorityFormSchema, toChanges } from '../src/features/priorities/model.ts';
@@ -182,6 +185,65 @@ test('a changed or ambiguous owner must be reviewed and unknown IPv6 stays scope
     ruleFromConnection({ ...proposed(udp), source: { key: 'any', label: 'Any', ips: [owner] } }, index, context).value,
     undefined,
   );
+});
+
+test('behind a repeater, one address taken apart is a source of its own, with the repeater’s MAC still on its frames', () => {
+  const repeater = '02:aa:00:00:00:01';
+  const child = '02:bb:00:00:00:02';
+  const hall = { mac: repeater, name: 'Hall', ips: ['192.168.1.60', '192.168.1.61', '192.168.1.62'] };
+  const frames = indexDevices([hall], context);
+  const apart = byAddress('192.168.1.61', 'Server', [child, repeater]);
+  const own = setApart(frames, apart);
+  const at = (n: number): Conn => ({ ...udp, owner: `192.168.1.${String(n)}` });
+  assert.equal(sourceOf('192.168.1.61', frames).key, repeater);
+  assert.deepEqual(sourceOf('192.168.1.61', own), { key: '192.168.1.61', label: 'Server', ips: ['192.168.1.61'] });
+  // the repeater and what else is behind it stay as they are
+  for (const n of [60, 62]) assert.equal(sourceOf(at(n).owner, own).key, repeater);
+  assert.deepEqual([frames.known.size, own.known.size], [1, 2]);
+
+  // a rule for it is by that address, and takes none of the others' traffic
+  const draft = { ...proposal(at(61), 1000, apart.source), priority: 'gaming' as const };
+  const mine = ruleFromConnection(draft, own, context).value;
+  assert.ok(mine);
+  assert.equal(mine.device, '192.168.1.61');
+  assert.equal(possibleMatches([at(60), at(61), at(62)], [mine], own, context), 1);
+  // one for the repeater, by its MAC, takes them all, and so comes before it
+  const all = { ...mine, name: 'Hall', device: repeater };
+  assert.equal(possibleMatches([at(60), at(61), at(62)], [all], own, context), 3);
+  assert.equal(reviewRules([all], [mine], false, own).earlier, 0);
+  // one by its own MAC takes nothing
+  assert.equal(possibleMatches([at(60), at(61), at(62)], [{ ...mine, device: child }], own, context), 0);
+
+  // each with its own connections in the list
+  const rows = [at(60), at(61), at(61)].map((c, i) => ({ ...c, lport: 45000 + i }));
+  const devices = [60, 61].map((n) => ({ addr: `192.168.1.${String(n)}`, n: n - 59, bytes: 3, in: 1, out: 2 }));
+  assert.deepEqual(
+    sourcesIn(snapshot(rows, 1000, { devices }), own).map((s) => [s.key, s.n]),
+    [
+      [repeater, 1],
+      ['192.168.1.61', 2],
+    ],
+  );
+});
+
+test('an address somebody else has now, or two at once, isn’t taken apart; one nobody answers for, or its own, is', () => {
+  const [child, repeater, other] = ['02:bb:00:00:00:02', '02:aa:00:00:00:01', '02:cc:00:00:00:03'];
+  const apart = byAddress('192.168.1.61', 'Server', [child, repeater]);
+  const held = (...macs: string[]) =>
+    indexDevices(
+      macs.map((m) => ({ mac: m, name: undefined, ips: ['192.168.1.61'] })),
+      context,
+    );
+  for (const [index, still] of [
+    [held(repeater), true],
+    [held(child), true],
+    [held(), true],
+    [held(other), false],
+    [held(repeater, other), false],
+  ] as const) {
+    assert.equal(stillIts(apart, index), still);
+    assert.equal(setApart(index, apart).known.has('192.168.1.61'), still);
+  }
 });
 
 function snapshot(rows: Conn[], at = 1000, patch: Partial<Connections> = {}) {

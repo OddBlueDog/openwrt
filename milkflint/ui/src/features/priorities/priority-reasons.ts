@@ -4,7 +4,7 @@ import { tx } from '@/i18n/core';
 // Both follow the worker's chains (priorities/nft.rs).
 import { isIpv4, isMac } from '@/lib/schemas';
 import type { Conn } from '../lan/connections-api';
-import { type DeviceIndex, ruleTakes, sourceOf } from './priority-candidates';
+import { type DeviceIndex, ruleTakes } from './priority-candidates';
 import { devicePolicy, type PolicyPage, type PriorityContext, routeSkip, sourceNetwork } from './priority-context';
 import { type PriorityDevice, deviceKey } from './priority-devices';
 import { connectionProblem } from './priority-eligibility';
@@ -79,13 +79,13 @@ export function coveringRule(
 ): { index: number; rule: PriorityRule } | undefined {
   if (connectionProblem(c, context) !== undefined) return undefined;
   const owner = deviceKey(c.owner);
-  if (routeSkip(c.owner, index.names.get(owner)?.mac, context) === 'skipped') return undefined;
+  const frame = index.names.get(owner)?.mac;
+  if (routeSkip(c.owner, frame, context) === 'skipped') return undefined;
   const main = sourceNetwork(c.owner, context)?.main !== false;
-  const sourceKey = sourceOf(c.owner, index).key;
   const live = rules
     .map((rule, i) => ({ index: i, rule }))
     .filter(({ rule }) => rule.enabled && ruleProblem(rule) === undefined && (rule.matchDscp ?? 0) === 0);
   return [...live.filter(({ rule }) => rule.preset !== true), ...live.filter(({ rule }) => rule.preset === true)].find(
-    ({ rule }) => ruleTakes(rule, c, owner, sourceKey, main),
+    ({ rule }) => ruleTakes(rule, c, owner, frame, main),
   );
 }

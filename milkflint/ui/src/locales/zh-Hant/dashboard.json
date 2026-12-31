@@ -621,5 +621,6 @@
   "clients.online": "{count, plural, other {目前有 # 台裝置在線}}",
   "state.disabled": "已關閉",
   "state.notUp": "未連線",
-  "sqmCard.varies": "速度會變動：限速會隨線路狀況調整。"
+  "sqmCard.varies": "速度會變動：限速會隨線路狀況調整。",
+  "ports.slowerThanThePortItsSetTo": "低於連接埠的最高速率：已設為 {value}。"
 }

@@ -1,5 +1,5 @@
 {
-  "deviceSheet.aMACAddressOrMTUOfIts": "{kind}：为其设置单独的 MAC 地址或 MTU，取代原有的值。",
+  "deviceSheet.aMACAddressOrMTUOfIts": "{kind}：为其单独设置，取代原有的值。",
   "deviceSheet.mACAddress": "MAC 地址",
   "deviceSheet.emptyItsOwn": "留空：使用自身的地址。",
   "deviceSheet.emptyItsOwn2": "留空：使用自身的地址 {ownMac}。",
@@ -17,7 +17,7 @@
   "devicesTab.edit": "编辑",
   "devicesTab.edit2": "编辑 {name}",
   "devicesTab.devices": "设备",
-  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "路由器的网口、网桥和 VLAN。可为其设置单独的 MAC 地址或 MTU。",
+  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "路由器的网口、网桥和 VLAN。可为其设置单独的 MAC 地址或 MTU，也可设置网口的速率。",
   "devicesTab.noPortsBridgesOrVLANs": "没有网口、网桥或 VLAN。",
   "interfacesTab.starting": "正在启动",
   "interfacesTab.turnedOff": "已关闭",
@@ -62,7 +62,14 @@
   "model.sixPairsOf09AndA": "六组 0–9 和 a–f，用冒号分隔，例如 02:1a:2b:3c:4d:5e；第一组须为偶数。",
   "model.aNumberFrom576To9200": "576 到 9200 之间的数字。",
   "page.interfacesDevices": "接口与设备",
-  "page.everyNetworkInterfaceAndWhatItRuns": "所有网络接口及其所用的设备：可启动、停止或重启接口，或为网口设置单独的 MAC 地址或 MTU。",
+  "page.everyNetworkInterfaceAndWhatItRuns": "查看各网络接口及其底层设备。您可以启动、停止或重启接口，也可以为网口单独设置 MAC 地址、MTU 或速率。",
   "page.interfacesAndDevices": "接口和设备",
-  "interfacesTab.actionStop": "停止"
+  "interfacesTab.actionStop": "停止",
+  "deviceSheet.portSpeed": "网口速率",
+  "deviceSheet.automatic": "自动",
+  "deviceSheet.automaticUpTo": "自动，最高 {speed}",
+  "deviceSheet.withASpeedPickedItOffersOnlyThat": "选定速率后，网口只提供该速率。不支持该速率的设备将无法连接。",
+  "deviceSheet.thePluggedInDeviceCantDoThat": "当前接入的设备不支持 {speed}，将会失去连接。",
+  "deviceSheet.notASpeedOfThisPort": "{speed}（此网口没有该速率）",
+  "devicesTab.only": "仅 {speed}"
 }

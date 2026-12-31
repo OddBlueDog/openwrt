@@ -25,6 +25,33 @@ export function demoLinks(macs: readonly string[]): MilkflintReply<'milkflint.de
   return { devices: Object.fromEntries(macs.map((m) => m.toLowerCase()).map((mac) => [mac, link(mac)])) };
 }
 
+/** Queues set to a varying speed, as the router reports them: a little under the typical speed, up and down over a minute. */
+export function demoVaryingLines(
+  queues: readonly Record<string, unknown>[],
+  now: number,
+): MilkflintReply<'milkflint.autorate', 'status'> {
+  const wave = Math.sin((now / 60) * 2 * Math.PI);
+  const lines = queues
+    .filter((q) => q['enabled'] === '1' && q['autorate'] === '1')
+    .map((q) => {
+      const direction = (way: 'download' | 'upload') => {
+        const typical = Number(q[way]);
+        const min = Number(q[`autorate_${way}_min`] ?? typical);
+        const max = Number(q[`autorate_${way}_max`] ?? typical);
+        const shaped = Math.round(Math.min(max, Math.max(min, typical * (0.94 + 0.05 * wave))));
+        return typical > 0 ? { shaped, min, typical, max } : null;
+      };
+      return {
+        device: typeof q['interface'] === 'string' ? q['interface'] : '',
+        state: 'measuring' as const,
+        delay_ms: Math.round(4 - 3 * wave),
+        download: direction('download'),
+        upload: direction('upload'),
+      };
+    });
+  return { lines };
+}
+
 /** Filter the demo VM's detailed sample as the Connections reader does.
  * Give the demo ThinkPad a small game stream so a port hint and a second
  * snapshot can be tried without sending any traffic. */

@@ -101,6 +101,7 @@
   "sheet.manual.label": "L’indirizzo MAC di un dispositivo",
   "sheet.manual.placeholder": "Oppure scrivi un indirizzo MAC",
   "sheet.me": "È il dispositivo che stai usando: i suoi orari bloccherebbero anche questa pagina.",
+  "sheet.behind": "{device} si trova dietro {name}, che usa il proprio indirizzo MAC per il suo traffico. Lì queste regole non hanno effetto. Le regole per {name} valgono per tutti i dispositivi dietro.",
   "sheet.when.label": "Senza Internet",
   "sheet.when.times": "A orari stabiliti",
   "sheet.when.always": "Sempre",

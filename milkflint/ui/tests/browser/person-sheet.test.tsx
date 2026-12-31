@@ -11,6 +11,7 @@ import '@/styles.css';
 import { afterEach, expect, test, vi } from 'vitest';
 import { cleanup } from 'vitest-browser-react';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { clientsQueries } from '@/features/clients/queries';
 import { type DcData, loadDeviceControl } from '@/features/device-control/api';
 import { parsePeople } from '@/features/device-control/model';
 import { PersonSheet, type SheetData } from '@/features/device-control/person-sheet';
@@ -18,6 +19,9 @@ import { entries } from '@/features/device-control/view';
 import type { Change, Section } from '@/lib/api/uci';
 import type * as Ubus from '@/lib/ubus';
 import { renderWithProviders } from './render';
+
+/** What the router answers instead of the busy household's, by `object method`. */
+const router = vi.hoisted((): { told: Record<string, unknown> } => ({ told: {} }));
 
 /** What turning Filtered Milk on is answered with, and what was asked. */
 const filterAnswers = vi.hoisted((): { next: unknown; asked: unknown[] } => ({ next: { ok: true }, asked: [] }));
@@ -32,7 +36,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
         return schema.parse(filterAnswers.next);
       }
       const { answer } = await import('./router');
-      const raw = answer('busy', object, method, params);
+      const raw = router.told[`${object} ${method}`] ?? answer('busy', object, method, params);
       if (raw === undefined) throw new real.UbusError(object, method, real.UbusStatus.methodNotFound);
       return schema.parse(raw);
     },
@@ -42,6 +46,7 @@ vi.mock('@/lib/ubus', async (importOriginal) => {
 afterEach(async () => {
   await cleanup();
   filterAnswers.asked.length = 0;
+  router.told = {};
 });
 
 const sheetData = (d: DcData): SheetData => ({
@@ -149,6 +154,46 @@ test('a group with only apps blocked opens ready to save; what holds a save back
   await expect.element(screen.getByText('Pick at least one app.').last()).toBeVisible();
   await screen.getByRole('checkbox', { name: 'TikTok' }).click();
   await expect.element(save).toBeEnabled();
+});
+
+test('a device behind a repeater: the sheet says the rules don’t reach it, once it’s chosen and when it’s edited later', async () => {
+  const [repeater, server] = ['02:aa:00:00:00:01', '02:bb:00:00:00:02'];
+  const n = (ip: string, mac: string) => ({ ip, mac, dev: 'br-lan', state: 2, active: true, answered: 5, via_wifi: true });
+  const lease = (macaddr: string, ipaddr: string, hostname: string) => ({ macaddr, ipaddr, hostname, expires: 39000 });
+  const told = (at: string): Record<string, unknown> => ({
+    'milkflint neighbors': { neighbors: [n('192.168.1.50', repeater), n('192.168.1.60', at)] },
+    'luci-rpc getDHCPLeases': {
+      dhcp_leases: [lease(repeater, '192.168.1.50', 'hall-repeater'), lease(server, '192.168.1.60', 'server')],
+    },
+  });
+  const note = /^server is behind hall-repeater, which puts its own MAC address on its traffic/;
+  router.told = told(repeater);
+  const screen = await draw(vi.fn<(changes: Change[]) => Promise<string | undefined>>());
+  // the repeater's own rules do work
+  await screen.getByRole('checkbox', { name: /hall-repeater/ }).click();
+  await screen.getByRole('checkbox', { name: /server/ }).click();
+  await expect.element(screen.getByText(note)).toBeVisible();
+  expect(screen.getByText(/^hall-repeater is behind/).elements()).toHaveLength(0);
+  await screen.getByRole('checkbox', { name: /server/ }).click();
+  await expect.element(screen.getByText(note)).not.toBeInTheDocument();
+  await cleanup();
+
+  const saved: Section[] = [
+    { '.type': 'person', '.name': 'devctl_k1ds', name: 'Kids', device: [server] },
+    { '.type': 'devctl_apps', '.name': 'devctl_k1ds_a1', target: 'devctl_k1ds', app: ['tiktok'] },
+  ];
+  const editing = { milkflint: saved, editing: 'devctl_k1ds' };
+  const later = await draw(vi.fn<(changes: Change[]) => Promise<string | undefined>>(), vi.fn(), editing);
+  await expect.element(later.getByText(note)).toBeVisible();
+  await cleanup();
+
+  // joined to this router again
+  router.told = told(server);
+  const direct = await draw(vi.fn<(changes: Change[]) => Promise<string | undefined>>(), vi.fn(), editing);
+  await vi.waitFor(() => {
+    expect(direct.client.getQueryState(clientsQueries.devices().queryKey)?.status).toBe('success');
+  });
+  expect(direct.getByText(note).elements()).toHaveLength(0);
 });
 
 test('Filtered Milk is turned on before the save that needs it; refused, nothing is saved', async () => {

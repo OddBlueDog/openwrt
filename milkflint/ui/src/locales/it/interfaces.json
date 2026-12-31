@@ -1,5 +1,5 @@
 {
-  "deviceSheet.aMACAddressOrMTUOfIts": "{kind}: indirizzo MAC o MTU personalizzati al posto dei valori attuali.",
+  "deviceSheet.aMACAddressOrMTUOfIts": "{kind}: impostazioni personalizzate al posto dei valori attuali.",
   "deviceSheet.mACAddress": "Indirizzo MAC",
   "deviceSheet.emptyItsOwn": "Vuoto per usare il valore originale.",
   "deviceSheet.emptyItsOwn2": "Vuoto per usare l’indirizzo originale, {ownMac}.",
@@ -17,7 +17,7 @@
   "devicesTab.edit": "Modifica",
   "devicesTab.edit2": "Modifica {name}",
   "devicesTab.devices": "Dispositivi",
-  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "Porte, bridge e VLAN del router. Puoi assegnare a ciascuno un indirizzo MAC o una MTU personalizzati.",
+  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "Porte, bridge e VLAN del router. Puoi assegnare a ciascuno un indirizzo MAC o una MTU personalizzati, oppure impostare la velocità di una porta.",
   "devicesTab.noPortsBridgesOrVLANs": "Nessuna porta, bridge o VLAN.",
   "interfacesTab.starting": "Avvio",
   "interfacesTab.turnedOff": "Disattivata",
@@ -62,7 +62,14 @@
   "model.sixPairsOf09AndA": "Sei coppie di cifre da 0 a 9 e lettere da a a f, separate da due punti, come 02:1a:2b:3c:4d:5e. La prima coppia deve essere pari.",
   "model.aNumberFrom576To9200": "Un numero da 576 a 9200.",
   "page.interfacesDevices": "Interfacce e dispositivi",
-  "page.everyNetworkInterfaceAndWhatItRuns": "Tutte le interfacce di rete e i dispositivi sottostanti. Avvia, ferma o riavvia un’interfaccia o assegna a una porta un indirizzo MAC o una MTU personalizzati.",
+  "page.everyNetworkInterfaceAndWhatItRuns": "Le interfacce di rete e i relativi dispositivi. Avvia, arresta o riavvia un’interfaccia oppure imposta l’indirizzo MAC, l’MTU o la velocità di una porta.",
   "page.interfacesAndDevices": "Interfacce e dispositivi",
-  "interfacesTab.actionStop": "Ferma"
+  "interfacesTab.actionStop": "Ferma",
+  "deviceSheet.portSpeed": "Velocità della porta",
+  "deviceSheet.automatic": "Automatica",
+  "deviceSheet.automaticUpTo": "Automatica, fino a {speed}",
+  "deviceSheet.withASpeedPickedItOffersOnlyThat": "Se scegli una velocità, la porta offre solo quella. Un dispositivo che non la supporta resta senza connessione.",
+  "deviceSheet.thePluggedInDeviceCantDoThat": "Il dispositivo collegato ora non supporta {speed}, quindi perderebbe la connessione.",
+  "deviceSheet.notASpeedOfThisPort": "{speed} (non è una velocità di questa porta)",
+  "devicesTab.only": "solo {speed}"
 }

@@ -109,7 +109,7 @@
   "rules.showOpenWrt": "Regeln von OpenWrt anzeigen",
   "rules.blockDevice": "Gerät sperren",
   "rules.grip.title": "Zum Verschieben ziehen oder auswählen und ↑ ↓ drücken",
-  "rules.autosave": "Jede Verschiebung wird automatisch gespeichert. Mit „Fertig“ beendest du das Sortieren.",
+  "rules.autosave": "Jede Verschiebung wird automatisch gespeichert. Mit „Fertig“ beenden Sie das Sortieren.",
   "sheet.cond.destPort": "Zielports",
   "sheet.cond.srcPort": "Quellports",
   "sheet.cond.srcIp": "Quelladressen",

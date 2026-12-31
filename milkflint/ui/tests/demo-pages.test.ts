@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
-import { FakeRouter } from '@/demo/fake-router';
+import { banipLine, FakeRouter } from '@/demo/fake-router';
 import { recordingSchema } from '@/demo/recording';
 import { loadClients } from '@/features/clients/api';
 import {
@@ -21,11 +21,14 @@ import { totals } from '@/features/data-statistics/model';
 import { getHistory as trafficHistory } from '@/features/data-statistics/history';
 import { getLastLookups, getStatus, getCatalog, getHours } from '@/features/dnsfilter/api';
 import { getConnections } from '@/features/lan/connections-api';
+import { getLogStatus, readLog } from '@/features/logs/api';
 import { getHistory as qualityHistory } from '@/features/network-quality/api';
-import { getCakeRtt } from '@/features/sqm/api';
+import { getApps } from '@/features/device-control/api';
+import { getAutorate, getCakeRtt } from '@/features/sqm/api';
 import { getExitNodes, getStatus as tailscaleStatus, loadTailscale, login } from '@/features/tailscale/api';
 import { toChanges } from '@/features/tailscale/build';
 import { getTuningStatus } from '@/features/tuning/api';
+import { getReadings, getUps } from '@/features/ups/api';
 import { getBoard } from '@/lib/api/system';
 import { getLanguage, saveLanguage } from '@/lib/api/language';
 import { getStats } from '@/lib/api/stats';
@@ -77,8 +80,7 @@ test('demo Home starts with the traffic map and keeps the default widgets and de
   const extras = ['dnsfilter-insights', 'device-control', 'dnsfilter', 'banip'];
   assert.deepEqual(
     widgets.filter((w) => !extras.includes(w.id)),
-    // the demo's router has no UPS
-    honeyMilk.dashboard.widgets.filter((w) => w.id !== 'ups'),
+    honeyMilk.dashboard.widgets,
   );
   assert.deepEqual(
     widgets.filter((w) => extras.includes(w.id)).map((w) => w.id),
@@ -105,7 +107,7 @@ test('the demo traffic map follows Smart Queue until a line speed is saved', asy
 
 test('the published demo supplies the main pages without contacting a router', async (t) => {
   demoRouter(t);
-  assert.equal((await getBoard()).release?.version, '1.0.0b11');
+  assert.equal((await getBoard()).release?.version, '1.0.0b13');
   assert.ok((await getHomeHistory()).samples.length > 1);
   const stats = await getStats();
   const history = await getSensorHistory();
@@ -195,4 +197,69 @@ test('the demo’s Tailscale is set up, signed in and shared as on a router', as
     (await getExitNodes()).map((n) => n.name),
     ['server'],
   );
+});
+
+test('the demo has a UPS on mains, and the apps a router can block', async (t) => {
+  demoRouter(t);
+  const ups = await getUps();
+  assert.equal(ups?.power, 'mains');
+  assert.equal(ups.charge, 100);
+  assert.ok((await getReadings()).length > 0);
+  const apps = await getApps();
+  assert.ok(apps.some((a) => a.id === 'youtube' && a.name === 'YouTube'));
+  assert.ok(
+    apps.every((a) => !('domains' in a)),
+    'names only',
+  );
+});
+
+test("the demo's varying speed runs once it's saved, inside its limits", async (t) => {
+  demoRouter(t);
+  assert.equal(await getAutorate(), null);
+  const values = {
+    autorate: '1',
+    autorate_download_min: '100000',
+    autorate_download_max: '500000',
+    autorate_upload_min: '10000',
+    autorate_upload_max: '50000',
+  };
+  await applyChanges([{ op: 'set', config: 'sqm', section: 'eth1', values }]);
+  const [line, ...others] = (await getAutorate()) ?? [];
+  assert.equal(others.length, 0);
+  assert.equal(line?.state, 'measuring');
+  assert.deepEqual([line.download?.min, line.download?.typical, line.download?.max], [100_000, 450_000, 500_000]);
+  for (const d of [line.download, line.upload]) assert.ok(d !== null && d.shaped >= d.min && d.shaped <= d.max);
+  await applyChanges([{ op: 'set', config: 'sqm', section: 'eth1', values: { autorate: '0' } }]);
+  assert.equal(await getAutorate(), null);
+});
+
+test("the demo's logs, with banIP's lines and without, however many are asked for", async (t) => {
+  demoRouter(t);
+  assert.equal((await getLogStatus()).banip, true);
+  for (const kind of ['system', 'kernel'] as const) {
+    const all = (await readLog(kind, 2000)).lines;
+    const rest = (await readLog(kind, 200, true)).lines;
+    // what it dropped, and in the system log its own lines too
+    assert.ok(all.some((l) => l.includes('banIP/')));
+    assert.equal(
+      all.some((l) => l.includes(' banIP-')),
+      kind === 'system',
+    );
+    assert.ok(rest.length > 0 && !rest.some((l) => l.includes('banIP')));
+  }
+  assert.match((await readLog('kernel', 5000)).lines[0] ?? '', /Linux version/);
+  assert.ok((await readLog('banip', 500, true)).lines.length > 0);
+});
+
+test("the demo's router tells banIP's lines as the router does", () => {
+  const cases = z
+    .object({ banip: z.array(z.string()), other: z.array(z.string()) })
+    .parse(
+      JSON.parse(
+        readFileSync(new URL('../../rust/crates/milkflint-collectors/src/logs/model/banip-lines.json', import.meta.url), 'utf8'),
+      ),
+    );
+  assert.ok(cases.banip.length > 5 && cases.other.length > 5);
+  for (const line of cases.banip) assert.ok(banipLine(line), line);
+  for (const line of cases.other) assert.ok(!banipLine(line), line);
 });

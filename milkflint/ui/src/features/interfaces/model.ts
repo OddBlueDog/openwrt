@@ -5,16 +5,16 @@ import { tx } from '@/i18n/core';
 // its page) and edited there; one made in LuCI is edited in LuCI. This page
 // shows them all as netifd runs them, and starts, stops and restarts them.
 // A device (one of the router's ports, a bridge, a VLAN) can have a MAC
-// address and an MTU of its own: options of the device section with its
-// name, which LuCI's Devices tab and the other pages share, so only those
-// two options are touched.
+// address and an MTU of its own, and a port one speed to offer: options of
+// the device section with its name, which LuCI's Devices tab and the other
+// pages share, so only those options are touched.
 import { z } from 'zod';
 import { type BuiltinPort, type NetworkDevice, type NetworkInterface, PPP_ERRORS, USER_REQUEST } from '@/lib/api/network';
 import { sectionChanges } from '@/lib/api/owned';
 import { bool, type Change, list, type Section, str } from '@/lib/api/uci';
 import { isInternetLink } from '@/lib/api/uplinks';
 import { isMac } from '@/lib/schemas';
-import { portLabel } from '../dashboard/ports';
+import { fastest, portLabel, speedText } from '../dashboard/ports';
 import { zoneTitles } from '../firewall/model';
 import type { FeatureId } from '../ids';
 import { isWanPort, wanZone } from '../multi-wan/sections';
@@ -189,6 +189,10 @@ export interface DeviceRow {
   /** the MAC address and MTU set in its section */
   macaddr: string | undefined;
   mtu: string | undefined;
+  /** the one speed its section has it offer, Mbit/s */
+  speed: string | undefined;
+  /** the speeds it can be set to, Mbit/s, fastest first: those slower than its fastest. None for what has no cable of its own */
+  speeds: number[];
   /** a bridge's ports */
   ports: string[];
   /** the internet comes in on it: the WAN port, or the device wan runs on */
@@ -196,6 +200,8 @@ export interface DeviceRow {
 }
 
 const VLAN_TYPES = new Set(['8021q', '8021ad']);
+/** What netifd calls a port: of a switch, or on its own. */
+const PORT_TYPES = new Set(['dsa', 'ethernet']);
 
 function kindOf(section: Section | undefined, live: NetworkDevice | undefined, port: BuiltinPort | undefined): string {
   if (port !== undefined) {
@@ -211,6 +217,60 @@ function kindOf(section: Section | undefined, live: NetworkDevice | undefined, p
     return vid === undefined || on === undefined ? 'VLAN' : tx('interfaces', 'model.vLANOn', { vid, on });
   if (live?.devtype === 'vlan') return 'VLAN';
   return type ?? tx('interfaces', 'model.ethernet');
+}
+
+/** "1000baseT-F": the speeds of a link's full-duplex modes, Mbit/s, fastest first. */
+function speedsOf(modes: readonly string[] | undefined): number[] {
+  const all = (modes ?? []).flatMap((m) => {
+    const speed = /^(\d+)base.*-F$/.exec(m)?.[1];
+    return speed === undefined ? [] : [Number(speed)];
+  });
+  return [...new Set(all)].sort((a, b) => b - a);
+}
+
+/**
+ * What a port can be set to: any speed from 100 Mbit/s that isn't its
+ * fastest. At its fastest alone it would have no link with slower devices,
+ * and Automatic takes it anyway. Only a port has one to set: a VLAN or a
+ * macvlan reports the speeds of the port below it.
+ */
+function settableSpeeds(live: NetworkDevice | undefined): number[] {
+  if (!PORT_TYPES.has(live?.devtype ?? '')) return [];
+  const max = fastest(live?.['link-supported']) ?? 0;
+  return speedsOf(live?.['link-supported']).filter((s) => s >= 100 && s < max);
+}
+
+/** A link's modes at one speed: "100baseT-F" and "100baseT-H" (half duplex). */
+const modesAt = (modes: readonly string[] | undefined, speed: string): string[] =>
+  (modes ?? []).filter((m) => m.startsWith(`${speed}base`));
+
+/**
+ * Whether the device plugged in now would lose its link at this speed. Set to
+ * one, the port offers its modes at that speed, half duplex too, and the two
+ * ends need one in common. While either end's modes aren't known it isn't said.
+ */
+export function losesLink(row: DeviceRow, speed: string): boolean {
+  const ours = modesAt(row.live?.['link-supported'], speed);
+  const theirs = row.live?.['link-partner-advertising'] ?? [];
+  return row.live?.carrier === true && ours.length > 0 && theirs.length > 0 && !ours.some((m) => theirs.includes(m));
+}
+
+/**
+ * The speeds a port's drop-down has, fastest first. One set elsewhere that
+ * isn't among them stays as it's written until another is picked: the port's
+ * fastest, 10 Mbit/s, or what is no speed of the port's at all (0100, 1000F).
+ */
+export function speedChoices(row: DeviceRow): { value: string; label: string }[] {
+  const { speed } = row;
+  const choices = row.speeds.map((s) => ({ value: String(s), label: speedText(s) }));
+  if (speed === undefined || choices.some((c) => c.value === speed)) return choices;
+  const supported = row.live?.['link-supported'] ?? [];
+  const known = /^[1-9]\d*$/.test(speed);
+  const text = known ? speedText(Number(speed)) : speed;
+  const has = known && (supported.length === 0 || modesAt(supported, speed).length > 0);
+  const label = has ? text : tx('interfaces', 'deviceSheet.notASpeedOfThisPort', { speed: text });
+  const mbit = (c: { value: string }): number => Number.parseInt(c.value, 10);
+  return [...choices, { value: speed, label }].sort((x, y) => mbit(y) - mbit(x));
 }
 
 /**
@@ -267,6 +327,8 @@ export function deviceRows(
       live: d,
       macaddr: str(s, 'macaddr'),
       mtu: str(s, 'mtu'),
+      speed: str(s, 'speed'),
+      speeds: settableSpeeds(d),
       ports: s === undefined ? (d?.['bridge-members'] ?? []) : list(s, 'ports'),
       internet: port?.role === 'wan' || wanDevices.includes(name),
     };
@@ -278,11 +340,12 @@ export function isUnicastMac(v: string): boolean {
   return isMac(v) && (Number.parseInt(v.slice(0, 2), 16) & 1) === 0 && !/^(00:){5}00$/.test(v);
 }
 
-/** A device's own settings: empty is what it has without them. */
+/** A device's own settings: empty is what it has without them (any speed, for a port). */
 export const deviceFormSchema = z
   .object({
     macaddr: z.string(),
     mtu: z.string(),
+    speed: z.string(),
   })
   .superRefine((f, ctx) => {
     if (f.macaddr !== '' && !isUnicastMac(f.macaddr)) {
@@ -300,18 +363,25 @@ export const deviceFormSchema = z
 export type DeviceForm = z.infer<typeof deviceFormSchema>;
 
 export function deviceForm(row: DeviceRow): DeviceForm {
-  return { macaddr: row.macaddr ?? '', mtu: row.mtu ?? '' };
+  return { macaddr: row.macaddr ?? '', mtu: row.mtu ?? '', speed: row.speed ?? '' };
 }
 
 /**
- * The changes that give the device these settings: its section's two
+ * The changes that give the device these settings: its section's
  * options set or unset (a section added for it when it has none, as LuCI
  * adds one), and a plain device's section dropped when nothing but its name
  * would be left in it.
  */
 export function deviceChanges(row: DeviceRow, f: DeviceForm, network: readonly Section[]): Change[] {
-  const values = { macaddr: f.macaddr, mtu: f.mtu };
   const s = network.find((x) => x['.name'] === row.section);
+  const values: Record<string, string> = { macaddr: f.macaddr, mtu: f.mtu, speed: f.speed };
+  // a new speed is agreed with the other end, also on a port set by hand to
+  // a fixed speed or to half duplex. (netifd leaves the agreeing as it is
+  // when the option goes, so it's set.)
+  if (f.speed !== (row.speed ?? '')) {
+    if (str(s, 'duplex') !== undefined) values['duplex'] = '';
+    if (!bool(s, 'autoneg', true)) values['autoneg'] = '1';
+  }
   if (s === undefined) {
     const set = Object.fromEntries(Object.entries(values).filter(([, v]) => v !== ''));
     return Object.keys(set).length === 0
@@ -320,7 +390,7 @@ export function deviceChanges(row: DeviceRow, f: DeviceForm, network: readonly S
   }
   const changes = sectionChanges({ config: 'network', type: 'device', name: s['.name'], values }, s);
   const kept = Object.keys(s).filter((k) => !k.startsWith('.') && k !== 'name' && !(k in values));
-  return changes.length > 0 && kept.length === 0 && values.macaddr === '' && values.mtu === ''
+  return changes.length > 0 && kept.length === 0 && Object.values(values).every((v) => v === '')
     ? [{ op: 'delete', config: 'network', section: s['.name'] }]
     : changes;
 }

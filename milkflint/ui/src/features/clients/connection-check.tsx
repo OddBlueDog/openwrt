@@ -33,7 +33,13 @@ export function ConnectionCheck({ device }: { device: Device }): ReactElement | 
       const current = devices.find((d) => d.mac === device.mac);
       if (current?.online !== true && current?.otherMac === undefined) {
         setMessage(
-          tx('clients', current?.unknown === true || result.error !== undefined ? 'connection.failed' : 'connection.noReply'),
+          // of one behind a repeater, only a reply says anything
+          tx(
+            'clients',
+            (current?.unknown === true && current.behind === undefined) || result.error !== undefined
+              ? 'connection.failed'
+              : 'connection.noReply',
+          ),
         );
       }
     } catch {

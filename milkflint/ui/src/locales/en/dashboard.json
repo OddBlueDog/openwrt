@@ -621,5 +621,6 @@
   "clients.online": "{count, plural, one {# device online now} other {# devices online now}}",
   "state.disabled": "off",
   "state.notUp": "down",
-  "sqmCard.varies": "Varying speed: the limits move with your line."
+  "sqmCard.varies": "Varying speed: the limits move with your line.",
+  "ports.slowerThanThePortItsSetTo": "Slower than the port can go: it’s set to {value}."
 }

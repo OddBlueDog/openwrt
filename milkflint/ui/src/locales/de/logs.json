@@ -38,6 +38,8 @@
   "linesShown.label": "Zeilen",
   "pause": "Pausieren",
   "follow": "Mitlaufen",
+  "banip.hide": "banIP ausblenden",
+  "banip.show": "banIP einblenden",
   "download": "Herunterladen",
   "box.empty": "Noch nichts protokolliert.",
   "box.noMatch": "Keine Zeile passt zum Filter.",

@@ -1,5 +1,5 @@
 {
-  "deviceSheet.aMACAddressOrMTUOfIts": "{kind} : une adresse MAC ou une MTU propre, à la place de celle d’origine.",
+  "deviceSheet.aMACAddressOrMTUOfIts": "{kind} : ses propres réglages, à la place de ceux d’origine.",
   "deviceSheet.mACAddress": "Adresse MAC",
   "deviceSheet.emptyItsOwn": "Vide : la sienne.",
   "deviceSheet.emptyItsOwn2": "Vide : la sienne, {ownMac}.",
@@ -17,7 +17,7 @@
   "devicesTab.edit": "Modifier",
   "devicesTab.edit2": "Modifier {name}",
   "devicesTab.devices": "Périphériques",
-  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "Les ports, ponts et VLAN du routeur. Donnez à l’un d’eux sa propre adresse MAC ou MTU.",
+  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "Les ports, ponts et VLAN du routeur. Donnez à l’un d’eux sa propre adresse MAC ou MTU, ou réglez la vitesse d’un port.",
   "devicesTab.noPortsBridgesOrVLANs": "Aucun port, pont ou VLAN.",
   "interfacesTab.starting": "Démarrage",
   "interfacesTab.turnedOff": "Désactivée",
@@ -62,7 +62,14 @@
   "model.sixPairsOf09AndA": "Six paires de caractères 0–9 et a–f séparées par des deux-points, par ex. 02:1a:2b:3c:4d:5e ; la première doit être un nombre pair.",
   "model.aNumberFrom576To9200": "Un nombre de 576 à 9200.",
   "page.interfacesDevices": "Interfaces et périphériques",
-  "page.everyNetworkInterfaceAndWhatItRuns": "Toutes les interfaces réseau et ce sur quoi elles reposent : démarrez, arrêtez ou redémarrez-en une, ou donnez à un port sa propre adresse MAC ou MTU.",
+  "page.everyNetworkInterfaceAndWhatItRuns": "Consultez les interfaces réseau et leurs périphériques. Démarrez, arrêtez ou redémarrez une interface, ou attribuez une adresse MAC, une MTU ou une vitesse à un port.",
   "page.interfacesAndDevices": "Interfaces et périphériques",
-  "interfacesTab.actionStop": "Arrêter"
+  "interfacesTab.actionStop": "Arrêter",
+  "deviceSheet.portSpeed": "Vitesse du port",
+  "deviceSheet.automatic": "Automatique",
+  "deviceSheet.automaticUpTo": "Automatique, jusqu’à {speed}",
+  "deviceSheet.withASpeedPickedItOffersOnlyThat": "Si vous choisissez une vitesse, le port ne propose que celle-ci. Un appareil qui ne la prend pas en charge n’a pas de connexion.",
+  "deviceSheet.thePluggedInDeviceCantDoThat": "L’appareil branché actuellement ne prend pas en charge {speed} : il perdrait sa connexion.",
+  "deviceSheet.notASpeedOfThisPort": "{speed} (pas une vitesse de ce port)",
+  "devicesTab.only": "{speed} uniquement"
 }

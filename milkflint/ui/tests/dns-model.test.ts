@@ -18,6 +18,8 @@ import {
   plan,
   toChanges,
 } from '../src/features/dns/model.ts';
+import { moreSummary } from '../src/features/dns/answer.ts';
+import { coversDotless, exceptionsText, otherExceptions, parseExceptions } from '../src/features/dns/rebind.ts';
 import { isIpv6 } from '../src/lib/api/network.ts';
 
 import type { Change } from '../src/lib/api/uci.ts';
@@ -42,6 +44,7 @@ const form = (over: Partial<DnsForm> = {}): DnsForm => ({
   intercept: false,
   blockDot: false,
   rebind: true,
+  rebindExceptions: '',
   domain: 'lan',
   records: [],
   devices: { own: false, ipv4: '', ipv6: '' },
@@ -53,6 +56,8 @@ const data = (f: DnsForm = form(), over: Partial<DnsData> = {}): DnsData => ({
   dnsmasq: 'cfg01',
   servers: [],
   cacheRr: ['HTTPS'],
+  rebindDomains: [],
+  rebindUnused: undefined,
   managed: [],
   hasMilkflintDns: true,
   hasProxyCache: true,
@@ -611,4 +616,152 @@ test('a server or a host record written with leading zeros says how to write it'
   assert.ok(!isAddress('192.0.2.053') && isAddress('192.0.2.53') && isAddress('2620:fe::fe'));
   const record = errors(form({ records: [{ key: 'r1', section: undefined, name: 'nas', ip: '192.168.1.020' }] })).records;
   assert.deepEqual(Object.values(record), ['Write it without leading zeros: 192.168.1.20.']);
+});
+
+const TAILNET = '/tail1234.ts.net/';
+const withTailnet = ['9.9.9.9', '/tail1234.ts.net/100.100.100.100'];
+
+/** dnsmasq's rebind_domain after a save with `text` in the field; undefined when the save leaves it alone. */
+function savedExceptions(
+  rebindDomains: string[],
+  text: string,
+  { rebind = true, servers = withTailnet }: { rebind?: boolean; servers?: string[] } = {},
+): string[] | 'unset' | undefined {
+  const d = data(form({ rebindExceptions: exceptionsText({ entries: rebindDomains, servers }) }), { rebindDomains, servers });
+  const changes = toChanges(form({ rebind, rebindExceptions: text }), d);
+  if (changes.some((c) => c.op === 'unset' && c.config === 'dhcp' && c.options.includes('rebind_domain'))) return 'unset';
+  const v = set(changes, 'dhcp', 'cfg01')['rebind_domain'];
+  return v === undefined ? undefined : [v].flat();
+}
+
+test('rebinding exceptions: added, changed and taken out, others’ entries kept', () => {
+  assert.deepEqual(savedExceptions([], 'Plex.direct, https://nas.example.com:5001/ *.example.org'), [
+    '/plex.direct/',
+    '/nas.example.com/',
+    '/example.org/',
+  ]);
+  assert.deepEqual(savedExceptions([], '/plex.direct/,/a.example/b.example/'), ['/plex.direct/', '/a.example/', '/b.example/']);
+  // a Chinese keyboard's commas
+  assert.deepEqual(savedExceptions([], 'plex.direct，a.example、b.example'), ['/plex.direct/', '/a.example/', '/b.example/']);
+  assert.equal(savedExceptions([], ''), undefined);
+  assert.equal(savedExceptions(['/plex.direct/'], ''), 'unset');
+
+  // Tailscale's own is neither shown nor taken out
+  assert.equal(exceptionsText({ entries: [TAILNET, '/plex.direct/'], servers: withTailnet }), 'plex.direct');
+  assert.deepEqual(savedExceptions([TAILNET, '/plex.direct/'], ''), [TAILNET]);
+  assert.equal(savedExceptions([TAILNET], ''), undefined);
+
+  // made by hand: without slashes, two in one, and ones the page wouldn't take
+  const byHand = ['Plex.direct', '/a.example/b.example/', '/home/', '/bad_name.example/'];
+  assert.equal(exceptionsText({ entries: byHand, servers: withTailnet }), 'plex.direct, a.example, b.example');
+  assert.deepEqual(otherExceptions([...byHand, TAILNET]), ['/home/', '/bad_name.example/']);
+  assert.equal(savedExceptions(byHand, exceptionsText({ entries: byHand, servers: withTailnet })), undefined);
+  assert.deepEqual(savedExceptions(byHand, 'b.example, c.example'), [
+    '/home/',
+    '/bad_name.example/',
+    '/b.example/',
+    '/c.example/',
+  ]);
+
+  // with the protection off they stay for when it's on again
+  assert.equal(savedExceptions(['/plex.direct/'], '', { rebind: false }), undefined);
+});
+
+test('the exceptions field: what’s typed is a domain, a list of them as dnsmasq has it, or an error', () => {
+  const good: [string, string[]][] = [
+    ['', []],
+    [' , ，\n', []],
+    ['plex.direct', ['plex.direct']],
+    // each once, however it's written
+    ['plex.direct Plex.Direct. *.plex.direct /plex.direct/ https://plex.direct', ['plex.direct']],
+    // a whole address is one host, whatever its path looks like
+    ['https://a.example/b.example', ['a.example']],
+    ['HTTPS://nas.example.com:5001/photos/?a=1#top', ['nas.example.com']],
+    ['nas.example.com:5001', ['nas.example.com']],
+    ['nas.example.com/', ['nas.example.com']],
+    ['nas.example.com:5001/', ['nas.example.com']],
+    // as dnsmasq's list has it
+    ['/a.example/b.example/', ['a.example', 'b.example']],
+    ['/a.example/b.example', ['a.example', 'b.example']],
+    // separators pasted with it, and left over
+    ['a.example,,b.example,', ['a.example', 'b.example']],
+    ['a.example\n\tb.example\r\n', ['a.example', 'b.example']],
+  ];
+  for (const [text, sites] of good) assert.deepEqual(parseExceptions(text), { sites, bad: [] }, JSON.stringify(text));
+
+  const wrong = [
+    // nothing left once cleaned
+    ...['/', '//', '///', '.', '..', '*.', 'https://', 'https:///a.example', ':8080', '/?a', '#', '-', '*'],
+    // names without a dot, which the field doesn't set
+    ...['//a.example/', '/a.example//', '/a.example//b.example/', '/a.example/home/'],
+    // a path, or a second domain
+    ...['a.example/b.example', 'a.example/home', 'nas.example.com/index.html', 'a.example//'],
+  ];
+  for (const typed of wrong) {
+    assert.deepEqual(parseExceptions(typed), { sites: [], bad: [typed] }, typed);
+    assert.deepEqual(parseExceptions(`plex.direct ${typed}`), { sites: ['plex.direct'], bad: [typed] }, typed);
+  }
+});
+
+test('a wrong exception is never saved, nor the rest of the edit it’s in', () => {
+  const saved = ['/plex.direct/', '/home/', TAILNET];
+  for (const typed of ['/', 'https://', '*.', 'a.example/b.example', 'a.example, /', '/a.example/home/']) {
+    const error = validate(form({ rebindExceptions: typed }), data()).form.rebindExceptions;
+    assert.match(error ?? '', /^Not a domain: /, typed);
+    // the page won't save it; and if it did, nothing would go or come
+    assert.equal(savedExceptions(saved, typed), undefined, typed);
+    // with the protection off the field isn't there to be put right, so it's no reason not to save the rest
+    assert.equal(validate(form({ rebind: false, rebindExceptions: typed }), data()).form.rebindExceptions, undefined);
+    assert.equal(savedExceptions(saved, typed, { rebind: false }), undefined);
+  }
+});
+
+test('exceptions the field can’t hold are listed as written, and outlive every edit', () => {
+  // names without a dot, alone and beside a domain; a domain beside a name the field doesn't take
+  const others = ['/', '//', '//a.example/', '/a.example//b.example/', '/A.example/home/', 'home'];
+  assert.deepEqual(otherExceptions(['/plex.direct/', ...others, TAILNET]), others);
+  assert.deepEqual(others.filter(coversDotless), ['/', '//', '//a.example/', '/a.example//b.example/']);
+  assert.equal(exceptionsText({ entries: ['/plex.direct/', ...others], servers: [] }), 'plex.direct');
+  assert.equal(savedExceptions(['/plex.direct/', ...others], 'plex.direct'), undefined);
+  assert.deepEqual(savedExceptions(['/plex.direct/', ...others], ''), others);
+  // a domain one of them has too can still be typed, and is there the next time
+  const after = savedExceptions(others, 'a.example');
+  assert.deepEqual(after, [...others, '/a.example/']);
+  assert.equal(exceptionsText({ entries: [...others, '/a.example/'], servers: [] }), 'a.example');
+  // counted under More settings
+  const summary = moreSummary(form({ rebindExceptions: 'plex.direct' }), {
+    uncovered: false,
+    invalid: false,
+    otherExceptions: otherExceptions(others).length,
+  });
+  assert.match(summary ?? '', /\b7 rebinding exceptions\b/);
+});
+
+test('Tailscale’s own exception stays when the entry it shares with another is changed', () => {
+  const shared = '/tail1234.ts.net/plex.direct/';
+  assert.equal(exceptionsText({ entries: [shared], servers: withTailnet }), 'plex.direct');
+  assert.equal(savedExceptions([shared], 'plex.direct'), undefined);
+  assert.deepEqual(savedExceptions([shared], ''), [TAILNET]);
+  assert.deepEqual(savedExceptions([shared], 'a.example'), [TAILNET, '/a.example/']);
+  assert.deepEqual(savedExceptions(['/tail1234.ts.net/plex.direct/a.example/'], 'a.example'), [TAILNET, '/a.example/']);
+  // once, beside a line of its own
+  assert.deepEqual(savedExceptions([shared, TAILNET], ''), [TAILNET]);
+  assert.deepEqual(savedExceptions([shared, TAILNET], 'a.example'), [TAILNET, '/a.example/']);
+  // not there before (taken out by hand): not put there now
+  assert.equal(savedExceptions(['/plex.direct/'], ''), 'unset');
+  assert.deepEqual(savedExceptions(['/plex.direct/'], 'a.example'), ['/a.example/']);
+  // the tailnet renamed, or its names turned off: the old one is an exception like any other, shown and gone with the rest
+  const renamed = ['/tail9.ts.net/100.100.100.100'];
+  assert.equal(exceptionsText({ entries: [shared], servers: renamed }), 'tail1234.ts.net, plex.direct');
+  assert.equal(savedExceptions([shared], '', { servers: renamed }), 'unset');
+  assert.deepEqual(savedExceptions([shared], 'plex.direct', { servers: [] }), ['/plex.direct/']);
+});
+
+test('a rebinding exception that isn’t a domain is an error, while the protection is on', () => {
+  const error = (over: Partial<DnsForm>): string | undefined => validate(form(over), data()).form.rebindExceptions;
+  assert.equal(error({ rebindExceptions: '' }), undefined);
+  assert.equal(error({ rebindExceptions: 'plex.direct,nas.example.com' }), undefined);
+  for (const bad of ['com', '192.168.1.5', 'fd00::5', 'my_nas.example', '/home/', '/a.example/home/'])
+    assert.match(error({ rebindExceptions: `plex.direct, ${bad}` }) ?? '', /^Not a domain: /, bad);
+  assert.equal(error({ rebind: false, rebindExceptions: 'com' }), undefined);
 });

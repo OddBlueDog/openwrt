@@ -2,7 +2,7 @@
 // reloads, and when it doesn't.
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
-import { askToRestart, downloadBackup, factoryReset } from '@/features/backup-reset/api';
+import { askToRestart, backupName, downloadBackup, factoryReset } from '@/features/backup-reset/api';
 import { getSessionId, setSessionId, UbusError, UbusStatus } from '@/lib/ubus';
 import { fakeRouter } from './fake-router.ts';
 
@@ -87,6 +87,26 @@ test('the backup posts the current login to cgi-io and keeps the exact archive b
     return Promise.resolve(new Response(file));
   });
   assert.deepEqual(new Uint8Array(await (await downloadBackup()).arrayBuffer()), file);
+});
+
+test('a backup is named after its router and the day it was made', () => {
+  const day = new Date(2026, 0, 5, 0, 30);
+  for (const [router, name] of [
+    ['Upstairs', 'mf-Upstairs-backup-2026-01-05.tar.gz'],
+    ['flint-2.home', 'mf-flint-2.home-backup-2026-01-05.tar.gz'],
+    ['Büro', 'mf-Büro-backup-2026-01-05.tar.gz'],
+    ['../my router: "1"', 'mf-my-router-1-backup-2026-01-05.tar.gz'],
+    ['', 'mf-backup-2026-01-05.tar.gz'],
+    ['..', 'mf-backup-2026-01-05.tar.gz'],
+    [undefined, 'mf-backup-2026-01-05.tar.gz'],
+    // a long one is cut by letters, and the end stays: a name has 255 bytes on most computers
+    ['ü'.repeat(80), `mf-${'ü'.repeat(50)}-backup-2026-01-05.tar.gz`],
+    ['𠮷'.repeat(80), `mf-${'𠮷'.repeat(50)}-backup-2026-01-05.tar.gz`],
+    [`${'a'.repeat(49)}.b`, `mf-${'a'.repeat(49)}-backup-2026-01-05.tar.gz`],
+  ] as const) {
+    assert.equal(backupName(router, day), name);
+    assert.ok(new TextEncoder().encode(name).length <= 255, name);
+  }
 });
 
 test('a CGI error is never downloaded as a backup', async (t) => {

@@ -178,12 +178,26 @@ test('what the hover says: the MAC, totals and faults as the household sees them
 });
 
 test('why a link is slower than the port: the other end, or the cable', () => {
-  const port = { link: true, mbit: 100, maxMbit: 1000, partnerMbit: 100 };
+  const port = { link: true, mbit: 100, maxMbit: 1000, offersMbit: 1000, partnerMbit: 100 };
   assert.match(speedNote(port) ?? '', /other end goes up to 100 Mbit\/s/);
   assert.match(speedNote({ ...port, partnerMbit: 1000 }) ?? '', /cable/);
   assert.match(speedNote({ ...port, partnerMbit: undefined }) ?? '', /cable|other end/);
   assert.equal(speedNote({ ...port, mbit: 1000 }), undefined);
   assert.equal(speedNote({ ...port, link: false }), undefined);
+});
+
+test('a port set to a slower speed says that, not that the cable is at fault', () => {
+  const set = {
+    ...devices['eth1'],
+    'link-advertising': ['1000baseT-F'],
+    'link-partner-advertising': ['1000baseT-F', '2500baseT-F'],
+  };
+  const [wan] = portsOf([{ role: 'wan', device: 'eth1' }], { ...devices, eth1: set }, interfaces, () => undefined);
+  assert.ok(wan);
+  assert.equal(wan.offersMbit, 1000);
+  assert.match(speedNote(wan) ?? '', /set to 1 Gbit\/s/);
+  // slower than what it's set to: that's the cable or the other end again
+  assert.match(speedNote({ ...wan, mbit: 100 }) ?? '', /cable/);
 });
 
 test('A socket reassigned to Multi-WAN keeps its label but receives downloads', () => {

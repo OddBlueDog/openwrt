@@ -6,6 +6,9 @@
 
 const HOST = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
+/** What stands between the entries of a typed list. */
+export const LIST_GAP = /[\s,，、]+/;
+
 /** A host name: two labels or more, lower case, the last of them not a number (so no addresses). */
 export function validHost(s: string): boolean {
   return s.length <= 253 && HOST.test(s);
@@ -24,7 +27,7 @@ function clean(raw: string): string {
 }
 
 /**
- * Host names typed into a list (commas, spaces or new lines between them):
+ * Host names typed into a list (commas, a Chinese keyboard's too, spaces or new lines between them):
  * the good ones once each, the first `max` of them (`over` when there were
  * more), and the rest as typed. Names in `known` are left out without a word
  * (Test Bench's fixed list).
@@ -37,7 +40,7 @@ export function parseSites(
   const sites: string[] = [];
   const bad: string[] = [];
   let over = false;
-  for (const raw of text.split(/[\s,]+/)) {
+  for (const raw of text.split(LIST_GAP)) {
     const name = clean(raw);
     if (name === '') continue;
     if (!validHost(name)) bad.push(raw.trim());

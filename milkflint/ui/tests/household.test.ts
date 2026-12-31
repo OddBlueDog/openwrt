@@ -55,8 +55,10 @@ import { l2Wanted, vlanOf } from '../src/features/vlans/bridge.ts';
 import { toForm } from '../src/features/vlans/model.ts';
 import { vnetWanted, withAddress } from '../src/features/vlans/vnet.ts';
 import { loadClient } from '../src/features/vpn-client/api.ts';
-import { drift as vpnDrift } from '../src/features/vpn-client/model.ts';
+import { type ClientData, type TunnelForm, drift as vpnDrift } from '../src/features/vpn-client/model.ts';
+import { type Profile, saveAsChanges, saveWithProfile, withProfile } from '../src/features/vpn-client/profiles.ts';
 import { reconcile } from '../src/lib/api/owned.ts';
+import { newAwg } from '../src/lib/api/amneziawg.ts';
 import { list, type Section, str } from '../src/lib/api/uci.ts';
 import { formErrors } from '../src/lib/form/errors.ts';
 import { type FakeRouter, fakeRouter, pppSession } from './fake-router.ts';
@@ -129,8 +131,8 @@ afterEach(() => {
   router = undefined;
 });
 /** The router as shipped, the DNS page's own settings written once (as its first save, or the image's defaults, leaves them). */
-async function start(): Promise<FakeRouter> {
-  router = fakeRouter(flint());
+async function start(reply?: Parameters<typeof fakeRouter>[1]): Promise<FakeRouter> {
+  router = fakeRouter(flint(), reply);
   const dns = await loadDns();
   router.apply(dnsChanges(dns.form, dns));
   return router;
@@ -469,6 +471,154 @@ test('a household sets everything up, page by page: each save leaves the config 
     [iot, 'full', false, true, false],
     [work, 'full', false, false, false],
   ]);
+});
+
+test('a tunnel’s Smart Queue goes off and on with it, and stays off once it’s turned off by hand', async () => {
+  // the driver is in the image
+  const wgStatus = { amneziawg: true, installed: true, now: 0, interfaces: [], nftset: true, tunnels: {} };
+  const r = await start((method) => (method === 'milkflint.vpn.status' ? [0, wgStatus] : undefined));
+  const p = pages(r.apply);
+  const set = (config: string, name: string, option: string, value: string): void => {
+    const s = r.configs[config]?.find((x) => x['.name'] === name);
+    assert.ok(s !== undefined, `${config}.${name}`);
+    s[option] = value;
+  };
+  const queue = (t: string): string | undefined =>
+    str(
+      r.configs['sqm']?.find((s) => s['.name'] === t),
+      'enabled',
+    );
+  const shaped = { shaper: true, downMbit: '100', upMbit: '20' };
+  const wg = await p.addTunnel(PROVIDER, { who: 'only', macs: ['02:00:00:00:00:50'], ...shaped });
+  const ovpn = await p.addOvpnTunnel('vpn.example.net', { who: 'only', macs: ['02:00:00:00:00:51'], ...shaped });
+  const awg = await p.addTunnel(
+    { ...PROVIDER, address: '10.64.12.8/32' },
+    { who: 'only', macs: ['02:00:00:00:00:52'], awg: newAwg(), ...shaped },
+  );
+  assert.equal(
+    str(
+      r.configs['network']?.find((s) => s['.name'] === awg),
+      'proto',
+    ),
+    'amneziawg',
+  );
+  for (const t of [wg, ovpn, awg]) {
+    assert.equal(queue(t), '1');
+    await p.tunnelOn(t, false);
+    await check(r, `${t} turned off`);
+    assert.equal(queue(t), '0');
+    await p.tunnelOn(t, true);
+    await check(r, `${t} turned on again`);
+    assert.equal(queue(t), '1');
+
+    // the tunnel turned off in LuCI, its queue left on
+    const off = (): void => {
+      if (t === ovpn) set('openvpn', t, 'enabled', '0');
+      else set('network', t, 'disabled', '1');
+    };
+    off();
+    await p.tunnelOn(t, true);
+    assert.equal(queue(t), '1');
+    // and the queue too
+    set('sqm', t, 'enabled', '0');
+    off();
+    assert.equal((await loadClient()).tunnels.find((x) => x.name === t)?.shaper, false);
+    // with no zone to say who turned it off, it's taken for the page
+    const { firewall } = r.configs;
+    r.configs['firewall'] = (firewall ?? []).filter((s) => s['.name'] !== t);
+    assert.equal((await loadClient()).tunnels.find((x) => x.name === t)?.shaper, true);
+    r.configs['firewall'] = firewall ?? [];
+    await p.tunnelOn(t, true);
+    await check(r, `${t} on again without its queue`);
+    assert.equal(queue(t), undefined);
+
+    // turned off by hand while the tunnel is on
+    await p.editTunnel(t, shaped);
+    set('sqm', t, 'enabled', '0');
+    await p.tunnelOn(t, false);
+    await p.tunnelOn(t, true);
+    assert.equal(queue(t), undefined);
+  }
+});
+
+test('a save on one tunnel keeps another’s Smart Queue as it is: on, off with its tunnel, and gone once turned off by hand', async () => {
+  const r = await start();
+  const p = pages(r.apply);
+  const queue = (t: string): Section | undefined => r.configs['sqm']?.find((s) => s['.name'] === t);
+  const shaped = { shaper: true, downMbit: '100', upMbit: '20' };
+  const one = await p.addTunnel(PROVIDER, { who: 'only', macs: ['02:00:00:00:00:50'], ...shaped });
+  const two = await p.addTunnel(
+    { ...PROVIDER, address: '10.64.12.8/32' },
+    { who: 'only', macs: ['02:00:00:00:00:51'], ...shaped },
+  );
+  const mine = queue(one);
+  assert.ok(mine !== undefined);
+  // an option of somebody's own, for LuCI's page to keep
+  mine['qdisc'] = 'cake';
+  mine['debug_logging'] = '1';
+
+  await p.editTunnel(two, { downMbit: '50' });
+  assert.deepEqual([str(queue(one), 'enabled'), str(queue(one), 'debug_logging')], ['1', '1']);
+  // off with its tunnel: its rates are there for the next time, whatever is saved meanwhile
+  await p.tunnelOn(one, false);
+  await p.editTunnel(two, { downMbit: '40' });
+  await p.tunnelOn(two, false);
+  await p.tunnelOn(two, true);
+  assert.deepEqual(
+    ['enabled', 'download', 'upload', 'debug_logging'].map((o) => str(queue(one), o)),
+    ['0', '100000', '20000', '1'],
+  );
+  await p.tunnelOn(one, true);
+  await check(r, 'both on, after saves on the other');
+  assert.deepEqual([str(queue(one), 'enabled'), str(queue(one), 'download')], ['1', '100000']);
+
+  // turned off by hand, the next save on either takes it away: left there,
+  // nothing would tell it from one that went off with its tunnel
+  const off = queue(one);
+  assert.ok(off !== undefined);
+  off['enabled'] = '0';
+  await p.editTunnel(two, { downMbit: '30' });
+  await check(r, 'a queue turned off by hand, and a save on the other');
+  assert.deepEqual([queue(one), str(queue(two), 'download')], [undefined, '30000']);
+});
+
+test('a tunnel switched to another profile has that one’s Smart Queue', async () => {
+  const r = await start();
+  const p = pages(r.apply);
+  const queue = (t: string): (string | undefined)[] | undefined => {
+    const s = r.configs['sqm']?.find((x) => x['.name'] === t);
+    return s && ['enabled', 'download', 'upload'].map((o) => str(s, o));
+  };
+  const find = async (name: string): Promise<{ d: ClientData; t: TunnelForm; profile: (name: string) => Profile }> => {
+    const d = await loadClient();
+    const t = d.tunnels.find((x) => x.name === name);
+    assert.ok(t !== undefined);
+    const profile = (label: string): Profile => d.profiles.find((x) => x.name === label) ?? assert.fail(`no profile ${label}`);
+    return { d, t, profile };
+  };
+  const t = await p.addTunnel(PROVIDER, { who: 'only', macs: [IPAD], shaper: true, downMbit: '100', upMbit: '20' });
+  let now = await find(t);
+  r.apply(saveAsChanges('Fast', now.t, now.d));
+  now = await find(t);
+  const plain = { ...now.t, shaper: false };
+  r.apply([...saveWithProfile(plain, now.d, undefined), ...saveAsChanges('Plain', plain, now.d)]);
+  assert.equal(queue(t), undefined);
+
+  const use = async (label: string): Promise<void> => {
+    const { d, t: cur, profile } = await find(t);
+    r.apply(saveWithProfile(withProfile(cur, profile(label)), d, profile(label)));
+    await check(r, `the profile ${label}`);
+  };
+  await use('Fast');
+  assert.deepEqual(queue(t), ['1', '100000', '20000']);
+  // switched while the tunnel is off: the queue comes and goes with the profile, off
+  await p.tunnelOn(t, false);
+  await use('Plain');
+  assert.equal(queue(t), undefined);
+  await use('Fast');
+  assert.deepEqual(queue(t), ['0', '100000', '20000']);
+  await p.tunnelOn(t, true);
+  assert.deepEqual(queue(t), ['1', '100000', '20000']);
 });
 
 test('a subnet given to a tunnel and to Remote access, then removed: nothing names it, and its name taken again starts clean', async () => {

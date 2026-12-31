@@ -150,6 +150,6 @@
   "page.removed": "{label} entfernt.",
   "page.pausedCount": "{count, plural, one {# Hostname} other {# Hostnamen}} pausiert",
   "page.activeCount": "{count, plural, one {# Hostname} other {# Hostnamen}} aktiv",
-  "model.missingInterface": "Die Verbindung „{name}“ existiert nicht mehr. Wähle eine andere Verbindung oder nutze „Das Internet fragen“.",
+  "model.missingInterface": "Die Verbindung „{name}“ existiert nicht mehr. Wählen Sie eine andere Verbindung oder nutzen Sie „Das Internet fragen“.",
   "page.missingInterface": "Fehlende Verbindung"
 }

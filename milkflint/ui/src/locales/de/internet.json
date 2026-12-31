@@ -74,7 +74,7 @@
   "answer.state.down.usb": "Prüfen Sie das Modem oder Smartphone und die Verbindungseinstellungen unten.",
   "validate.usbBackup": "Multi-WAN nutzt den USB-Anschluss als zweite Verbindung. Entfernen Sie diese zuerst auf der Seite „Multi-WAN“.",
   "validate.multiWan": "Schalten Sie Multi-WAN aus, bevor Sie den Verbindungstyp oder die IP-Version ändern. Schalten Sie es danach wieder ein.",
-  "validate.vlanPort": "Lege in LuCI zuerst ein Netzwerkgerät fest, bevor du eine VLAN-ID angibst.",
+  "validate.vlanPort": "Legen Sie in LuCI zuerst ein Netzwerkgerät fest, bevor Sie eine VLAN-ID angeben.",
   "page.smartQueueTurnsOff": "Smart Queue wird dabei ausgeschaltet, da seine Geschwindigkeiten zur jetzigen Verbindung gehören. Stellen Sie sie für die neue ein und schalten Sie es dann wieder ein.",
   "connections.label": "Internetverbindungen",
   "connections.primary": "Primär",
@@ -88,5 +88,5 @@
   "connections.unsavedText": "Du hast ungespeicherte Änderungen für {name}. Ein Wechsel der Verbindung verwirft sie.",
   "connections.discard": "Verwerfen",
   "settings.titleFor": "Verbindungseinstellungen — {name}",
-  "vlan.explainPort": "Nur wenn dein Anbieter eine verlangt, z. B. 911 oder 101; sonst leer lassen. Die Verbindung läuft dann über ein 802.1q-VLAN-Gerät auf {port}."
+  "vlan.explainPort": "Nur wenn Ihr Anbieter eine verlangt, z. B. 911 oder 101; sonst leer lassen. Die Verbindung läuft dann über ein 802.1q-VLAN-Gerät auf {port}."
 }

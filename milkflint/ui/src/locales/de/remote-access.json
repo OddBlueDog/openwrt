@@ -63,7 +63,7 @@
   "endpoint.fixed": "Ihr Anbieter weist diesem Router eine feste Adresse zu, sodass sich Geräte darauf verlassen können.",
   "endpoint.useActive": "Aktive Adresse",
   "endpoint.ddnsPaused": "Dieser Dynamic-DNS-Hostname ist pausiert, daher wird seine Adresse nicht aktualisiert.",
-  "endpoint.ddnsPinnedMultiWan": "Dieser Hostname ist an {link} gebunden. Stelle ihn unter Dynamic DNS auf „Das Internet fragen“, damit er dem Multi-WAN-Failover folgt.",
+  "endpoint.ddnsPinnedMultiWan": "Dieser Hostname ist an {link} gebunden. Stellen Sie ihn unter Dynamic DNS auf „Das Internet fragen“, damit er dem Multi-WAN-Failover folgt.",
   "endpoint.ddnsWebBalance": "Multi-WAN verteilt Verbindungen auf mehrere Leitungen, sodass „Das Internet fragen“ zwischen Adressen wechseln kann.",
   "ddns.title": "Dynamisches DNS",
   "ddns.fixed": "Ihre Adresse ist fest, daher brauchen Sie es nicht.",

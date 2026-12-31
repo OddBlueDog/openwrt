@@ -16,6 +16,7 @@ import {
   ifaceAddress,
   ipToInt,
   isReachable,
+  type Lease,
   type Lease6,
   prefixLength,
   validClientMac,
@@ -27,7 +28,7 @@ import type { MilkflintReply } from '@/lib/ubus-schema.generated';
 import { bandOf, getAccessPoints, stationSnr } from '@/lib/api/wireless';
 import { extraLabels, isExtraNetwork, networkLabel } from '../networks';
 import { type DeviceLimit, hwOffloadOn, readLimits } from './limits';
-import { addressLines, localPool, networkOf } from './reservations';
+import { addressLines, localPool, networkOf, reservedIp } from './reservations';
 
 export { networkOf } from './reservations';
 
@@ -72,6 +73,8 @@ export interface Device {
   checkVia?: string;
   /** The MAC actually answering for the address displayed on this row. */
   otherMac?: string;
+  /** The Wi-Fi repeater it's behind, which answers for it with its own MAC. */
+  behind?: { mac: string; name: string | undefined; band: string | undefined };
   /** seconds left on the DHCP lease of the address it has now */
   leaseExpires: number | undefined;
   /** its dhcp host sections (its name; its fixed addresses, one each), in the config's order */
@@ -177,6 +180,73 @@ export function shownAddress(d: Pick<Device, 'online' | 'now' | 'fixed'>, networ
   return there ?? d.fixed[0] ?? d.now;
 }
 
+/** How long a device behind a repeater counts as online after its address last answered, seconds. */
+const BEHIND_FRESH = 300;
+
+/** What the neighbour table says of an address on one of the router's networks. */
+interface Answer {
+  /** the MAC it was last seen with */
+  mac: string;
+  /** it answers with it now */
+  active: boolean;
+  /** seconds since it answered itself, whatever else is heard from that MAC */
+  answered: number | null | undefined;
+}
+
+/** Whose an address is. */
+interface Holder {
+  mac: string;
+  /** the MAC of the repeater that answers for it */
+  through?: string;
+  /** it's there now */
+  live: boolean;
+}
+
+/**
+ * Whose each address is, settled for each on its own before any device is
+ * changed: one device's, whichever order the router lists them in.
+ *
+ * It's that of the MAC that answers for it. But many Wi-Fi repeaters put
+ * their own MAC on what's behind them, whose lease still has the device's:
+ * such an address is the device's (the newest lease's, should two have it),
+ * not the repeater's, whose row would take it over otherwise. Only for one
+ * that's on Wi-Fi, and a device not seen itself: any other is an address
+ * somebody gave to a second device, which the page warns about. (One given to
+ * a device on Wi-Fi looks the same, until the lease ends.) The repeater being
+ * there doesn't say that the device is: its own address has to have answered
+ * lately.
+ *
+ * The router's restart loses the leases. A fixed address nobody has a lease of
+ * says the same then, if it's one device's alone and the other MAC has more
+ * addresses than this one, as a repeater does: with this one alone it's a
+ * device somebody gave it to.
+ */
+function holdersOf(
+  answers: ReadonlyMap<string, Answer>,
+  /** the newest first */
+  leases: readonly Lease[],
+  hosts: readonly Section[],
+  isWifi: (mac: string) => boolean,
+  seenItself: (mac: string) => boolean,
+): Map<string, Holder> {
+  const leased = leases.flatMap((l) => (l.ipaddr === undefined ? [] : [{ mac: clientMac(l.macaddr), ip: l.ipaddr }]));
+  const held = [...[...answers].map(([ip, a]) => ({ mac: a.mac, ip })), ...leased];
+  const fixedFor = (ip: string, by: string): string | undefined => {
+    const [mac, ...more] = new Set(hosts.filter((h) => reservedIp(h) === ip).flatMap((h) => list(h, 'mac').map(clientMac)));
+    // a lease elsewhere says more than the fixed address, which it gets at its next renewal
+    if (mac === undefined || more.length > 0 || leased.some((l) => l.mac === mac)) return undefined;
+    return held.some((h) => h.mac === by && h.ip !== ip) ? mac : undefined;
+  };
+  return new Map(
+    [...answers].map(([ip, a]): [string, Holder] => {
+      const lease = leased.find((l) => l.ip === ip);
+      const mac = lease === undefined ? fixedFor(ip, a.mac) : lease.mac;
+      if (mac === undefined || mac === a.mac || !isWifi(a.mac) || seenItself(mac)) return [ip, { mac: a.mac, live: a.active }];
+      return [ip, { mac, through: a.mac, live: typeof a.answered === 'number' && a.answered < BEHIND_FRESH }];
+    }),
+  );
+}
+
 /** What `forget` did: neighbour entries deleted, leases dnsmasq dropped, and the MACs it left (answering now) or whose lease dnsmasq kept. */
 export interface Forgot {
   neighbors: number;
@@ -200,7 +270,9 @@ export function forgetDevices(macs: readonly string[]): Promise<Forgot> {
  * and the addresses the router has seen them use (SLAAC), link-local ones
  * left out. A lease goes to the device the neighbour table saw with one of
  * its addresses (the MAC it uses now), else to the MAC luci-rpc gave it; a
- * lease for neither adds no device.
+ * lease for neither adds no device. A repeater's MAC is the one seen for what's
+ * behind it (or that of one it was behind before), whose leases say whose they
+ * are; the addresses it made itself don't, and stay with the repeater.
  */
 export function addIpv6(devices: ReadonlyMap<string, Device>, v6: readonly Lease6[], hints: HostHints): void {
   const add = (d: Device, addrs: readonly string[]): void => {
@@ -211,19 +283,25 @@ export function addIpv6(devices: ReadonlyMap<string, Device>, v6: readonly Lease
   };
   const macOf = new Map<string, string>();
   for (const [mac, h] of Object.entries(hints)) for (const a of h.ip6addrs ?? []) macOf.set(a.toLowerCase(), clientMac(mac));
+  const behind = new Set<string>();
   for (const l of v6) {
-    const mac =
-      l.ip6addrs.map((a) => macOf.get(a.toLowerCase())).find((m) => m !== undefined) ??
-      (l.macaddr === undefined ? undefined : clientMac(l.macaddr));
-    const d = mac === undefined ? undefined : devices.get(mac);
+    const seenAs = l.ip6addrs.map((a) => macOf.get(a.toLowerCase())).find((m) => m !== undefined);
+    const own = l.macaddr === undefined ? undefined : devices.get(clientMac(l.macaddr));
+    const through = own?.behind !== undefined;
+    const d = through || seenAs === undefined ? own : devices.get(seenAs);
     if (d === undefined) continue;
+    if (through) for (const a of l.ip6addrs) behind.add(a.toLowerCase());
     add(d, l.ip6addrs);
     const duid = l.duid?.toLowerCase();
     if (duid !== undefined && duid !== '' && !d.duids.includes(duid)) d.duids.push(duid);
   }
   for (const [mac, h] of Object.entries(hints)) {
     const d = devices.get(clientMac(mac));
-    if (d !== undefined) add(d, h.ip6addrs ?? []);
+    if (d === undefined) continue;
+    add(
+      d,
+      (h.ip6addrs ?? []).filter((a) => !behind.has(a.toLowerCase())),
+    );
   }
   for (const d of devices.values()) {
     const global = new Set(globalIpv6(d.ipv6));
@@ -275,11 +353,9 @@ export async function loadClients(): Promise<ClientsData> {
   // Devices that answered recently on the router's networks. (The router's
   // own addresses and anything outside them, like the WAN gateway, aren't
   // clients.)
-  const answering = new Map<string, string[]>();
-  const seen = new Map<string, string>();
+  const answers = new Map<string, Answer>();
   // A static client on a MilkFlint subnet can be active with DHCP off.
   const inside = [...networks, ...unserved.filter((n) => isExtraNetwork(n.name))];
-  const liveOwner = new Map<string, string>();
   const viaWifi = new Set<string>();
   const checkVia = new Map(
     network.filter((s) => s['.type'] === 'interface' && str(s, 'proto') === 'static').map((s) => [s['.name'], str(s, 'device')]),
@@ -287,13 +363,13 @@ export async function loadClients(): Promise<ClientsData> {
   for (const n of neighbors ?? []) {
     if (networkOf(n.ip, inside) === undefined || !validClientMac(clientMac(n.mac))) continue;
     const d = get(n.mac);
-    seen.set(d.mac, n.ip);
-    if (isReachable(n)) {
+    const active = isReachable(n);
+    if (active) {
       d.online = true;
       if (n.via_wifi === true) viaWifi.add(d.mac);
-      liveOwner.set(n.ip, d.mac);
-      answering.set(d.mac, [...(answering.get(d.mac) ?? []), n.ip]);
     }
+    // one that was on another network before may still be listed there
+    if (active || answers.get(n.ip)?.active !== true) answers.set(n.ip, { mac: d.mac, active, answered: n.answered });
   }
   for (const [mac, h] of Object.entries(hints)) {
     const d = devices.get(clientMac(mac));
@@ -302,7 +378,8 @@ export async function loadClients(): Promise<ClientsData> {
   // the newest first: one that never runs out, then the most time left
   const left = (e: number | false | undefined): number => (e === false ? Infinity : (e ?? 0));
   const expires = new Map<string, number | undefined>();
-  for (const l of [...leases.v4].sort((a, b) => left(b.expires) - left(a.expires))) {
+  const newest = [...leases.v4].sort((a, b) => left(b.expires) - left(a.expires));
+  for (const l of newest) {
     const d = get(l.macaddr);
     d.name = l.hostname ?? d.name;
     if (l.ipaddr === undefined) continue;
@@ -331,29 +408,56 @@ export async function loadClients(): Promise<ClientsData> {
       if (!d.hosts.includes(host)) d.hosts.push(host);
     }
   }
+  const itself = new Set([...answers.values()].filter((a) => a.active).map((a) => a.mac));
+  const holders = holdersOf(
+    answers,
+    newest,
+    hosts,
+    (mac) => devices.get(mac)?.wifi !== undefined || viaWifi.has(mac),
+    (mac) => devices.get(mac)?.wifi !== undefined || itself.has(mac) || wired?.devices[mac]?.recent === true,
+  );
+  // a name the router only looked up by an address behind a repeater is that device's as well
+  for (const { mac, through } of holders.values()) {
+    if (through === undefined) continue;
+    const own = newest.some((l) => clientMac(l.macaddr) === through && l.hostname !== undefined);
+    const names = [get(mac).name, ...get(mac).hosts.map((h) => str(h, 'name'))].map((n) => n?.toLowerCase());
+    const repeater = get(through);
+    if (!own && names.includes(repeater.name?.toLowerCase())) repeater.name = undefined;
+  }
   for (const d of devices.values()) {
+    const its = [...holders].filter(([, h]) => h.mac === d.mac);
+    const live = its.filter(([, h]) => h.live).map(([ip]) => ip);
+    if (live.length > 0) d.online = true;
     // A learned port can outlive a client by minutes. Only recent source
     // traffic counts, and association always wins when a device moves to Wi-Fi.
     const link = wired?.devices[d.mac];
     if (link?.recent === true) d.online = true;
-    if (
-      (!d.online && neighbors === undefined) ||
-      ((wifiIncomplete || viaWifi.has(d.mac)) && d.wifi === undefined && link?.recent !== true)
-    )
-      d.unknown = true;
-    d.wired = d.online && d.wifi === undefined && d.unknown !== true ? link : undefined;
     // A lease can outlive an IP change. Never attribute another live
     // device's address to this MAC just because its lease hasn't expired.
-    const possible = (ip: string) => !liveOwner.has(ip) || liveOwner.get(ip) === d.mac;
-    const last = seen.get(d.mac);
+    const other = (ip: string): string | undefined => {
+      const h = holders.get(ip);
+      return h?.live === true && h.mac !== d.mac ? h.mac : undefined;
+    };
+    // Behind a repeater only the address that answered itself says anything.
+    const through = live.some((ip) => holders.get(ip)?.through !== undefined);
     d.now = currentAddress(
-      d.leases.filter(possible),
-      answering.get(d.mac) ?? [],
-      last !== undefined && possible(last) ? last : undefined,
+      d.leases.filter((ip) => (through ? live.includes(ip) : other(ip) === undefined)),
+      live,
+      its.at(-1)?.[0],
       inside,
     );
     d.leaseExpires = d.now === undefined ? undefined : expires.get(`${d.mac} ${d.now}`);
     d.fixed = addressLines(d.hosts, networks).map((l) => l.ip);
+    // one online keeps the address it has now (it moves at its next renewal, or on another network not at all)
+    d.ip = shownAddress(d, networks);
+    const by = [d.now, d.ip].map((ip) => its.find(([x]) => x === ip)?.[1].through).find((mac) => mac !== undefined);
+    if (by !== undefined) d.behind = { mac: by, name: undefined, band: devices.get(by)?.wifi?.band };
+    if (
+      (!d.online && (neighbors === undefined || d.behind !== undefined)) ||
+      ((wifiIncomplete || viaWifi.has(d.mac)) && d.wifi === undefined && d.behind === undefined && link?.recent !== true)
+    )
+      d.unknown = true;
+    d.wired = d.online && d.wifi === undefined && d.behind === undefined && d.unknown !== true ? link : undefined;
     // the name you gave it wins
     for (const h of d.hosts) {
       const given = str(h, 'name');
@@ -362,11 +466,9 @@ export async function loadClients(): Promise<ClientsData> {
         break;
       }
     }
-    // one online keeps the address it has now (it moves at its next renewal, or on another network not at all)
-    d.ip = shownAddress(d, networks);
     if (d.ip !== undefined) {
-      const other = liveOwner.get(d.ip);
-      if (other !== undefined && other !== d.mac) d.otherMac = other;
+      const taken = other(d.ip);
+      if (taken !== undefined) d.otherMac = taken;
       const local = networkOf(d.ip, inside);
       if (local !== undefined && local.gateway !== d.ip && isPrivateIpv4(ipToInt(d.ip) ?? 0)) {
         const via = checkVia.get(local.name);
@@ -374,6 +476,7 @@ export async function loadClients(): Promise<ClientsData> {
       }
     }
   }
+  for (const d of devices.values()) if (d.behind !== undefined) d.behind.name = devices.get(d.behind.mac)?.name;
   addIpv6(devices, leases.v6, hints);
 
   const sorted = [...devices.values()].sort((a, b) => {

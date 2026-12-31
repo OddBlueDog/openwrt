@@ -1,5 +1,5 @@
 {
-  "deviceSheet.aMACAddressOrMTUOfIts": "{kind}: una dirección MAC o un MTU propios, en lugar de los que tiene.",
+  "deviceSheet.aMACAddressOrMTUOfIts": "{kind}: ajustes propios, en lugar de los que tiene.",
   "deviceSheet.mACAddress": "Dirección MAC",
   "deviceSheet.emptyItsOwn": "Vacío: la suya propia.",
   "deviceSheet.emptyItsOwn2": "Vacío: la suya propia, {ownMac}.",
@@ -17,7 +17,7 @@
   "devicesTab.edit": "Editar",
   "devicesTab.edit2": "Editar {name}",
   "devicesTab.devices": "Dispositivos",
-  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "Los puertos, puentes y VLAN del router. Puedes dar a cualquiera una dirección MAC o un MTU propios.",
+  "devicesTab.theRoutersPortsBridgesAndVLANsGive": "Los puertos, puentes y VLAN del router. Puedes dar a cualquiera una dirección MAC o una MTU propias, o definir la velocidad de un puerto.",
   "devicesTab.noPortsBridgesOrVLANs": "No hay puertos, puentes ni VLAN.",
   "interfacesTab.starting": "Iniciando",
   "interfacesTab.turnedOff": "Desactivada",
@@ -62,7 +62,14 @@
   "model.sixPairsOf09AndA": "Seis pares de 0–9 y a–f separados por dos puntos, como 02:1a:2b:3c:4d:5e; el primer par debe ser un número par.",
   "model.aNumberFrom576To9200": "Un número entre 576 y 9200.",
   "page.interfacesDevices": "Interfaces y dispositivos",
-  "page.everyNetworkInterfaceAndWhatItRuns": "Todas las interfaces de red y sobre qué funcionan: inicia, detén o reinicia una, o da a un puerto su propia dirección MAC o su propio MTU.",
+  "page.everyNetworkInterfaceAndWhatItRuns": "Consulta las interfaces de red y sus dispositivos. Inicia, detén o reinicia una interfaz, o asigna una dirección MAC, una MTU o una velocidad a un puerto.",
   "page.interfacesAndDevices": "Interfaces y dispositivos",
-  "interfacesTab.actionStop": "Detener"
+  "interfacesTab.actionStop": "Detener",
+  "deviceSheet.portSpeed": "Velocidad del puerto",
+  "deviceSheet.automatic": "Automática",
+  "deviceSheet.automaticUpTo": "Automática, hasta {speed}",
+  "deviceSheet.withASpeedPickedItOffersOnlyThat": "Si eliges una velocidad, el puerto solo ofrece esa. Un dispositivo que no la admita se queda sin conexión.",
+  "deviceSheet.thePluggedInDeviceCantDoThat": "El dispositivo conectado ahora no admite {speed}, así que perdería la conexión.",
+  "deviceSheet.notASpeedOfThisPort": "{speed} (no es una velocidad de este puerto)",
+  "devicesTab.only": "solo {speed}"
 }

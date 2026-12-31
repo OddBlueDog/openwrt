@@ -579,6 +579,22 @@ test('known device selection groups IPv4 and IPv6, finds names and retains a fal
   assert.equal(matchesDevice(pc, 'office'), false);
 });
 
+test('a rule on an address behind a repeater is called by the device there, not by the repeater', () => {
+  const repeater = '02:aa:00:00:00:01';
+  const devices = priorityDevices(
+    new Map([
+      ['192.168.1.50', { mac: repeater, name: 'Hall' }],
+      ['192.168.1.60', { mac: repeater, name: 'Hall', leasedTo: { mac: '02:bb:00:00:00:02', name: 'Server' } }],
+      // one that gave no name isn't given the repeater's
+      ['192.168.1.61', { mac: repeater, name: 'Hall', leasedTo: { mac: '02:bb:00:00:00:03' } }],
+    ]),
+  );
+  assert.deepEqual(
+    [repeater, '192.168.1.50', '192.168.1.60', '192.168.1.61'].map((a) => deviceFor(devices, a)?.name),
+    ['Hall', 'Hall', 'Server', undefined],
+  );
+});
+
 test('manual additions deduplicate, reject invalid batches intact and accept pasted lists', () => {
   const selected = ['02:00:00:00:00:aa'];
   assert.deepEqual(parseDeviceInput('02-00-00-00-00-AA,192.168.1.34\nFD00:0::1,fd00::1', selected).add, [

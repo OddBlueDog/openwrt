@@ -2,7 +2,7 @@
 // Do not edit by hand; update the Rust wire structs and re-run `pnpm schema:generate`.
 import { z } from 'zod';
 
-export const milkflintSchemaCoverage = { typed: 47, total: 193 } as const;
+export const milkflintSchemaCoverage = { typed: 48, total: 194 } as const;
 
 export const milkflintSchemas = {
   'milkflint.airtime': {
@@ -252,6 +252,8 @@ export const milkflintSchemas = {
         kind: z.string().nullable().optional(),
         /** How many of the newest lines: 1 to 5000, else 500. */
         lines: z.number().nullable().optional(),
+        /** Leave banIP's lines out of the system and kernel logs, before the newest are counted. */
+        hide_banip: z.boolean().nullable().optional(),
       }),
       reply: z.object({
         /** Oldest first. */
@@ -283,6 +285,8 @@ export const milkflintSchemas = {
         snapshot: z.boolean(),
         /** The DNS log. */
         dns: z.boolean(),
+        /** banIP is on or has run since the last restart: its lines may be in the system and kernel logs. */
+        banip: z.boolean(),
         /** The memory error checker is turned on. */
         kfence: z.boolean(),
         /** KFENCE watches allocations now; `null` when the kernel has none. */
@@ -291,7 +295,7 @@ export const milkflintSchemas = {
         recording: z.boolean(),
         /** Where the logs are written. */
         dir: z.string(),
-        /** The saved system log's size (both halves); `null` when not saved. */
+        /** The saved system log's size (both halves); `null` when there's none, and what's read is the live one. */
         system_bytes: z.number().nullable(),
         /** The Wi-Fi log's. */
         wifi_bytes: z.number().nullable(),
@@ -850,7 +854,11 @@ export const milkflintSchemas = {
               'memory',
               'storage',
               'packages',
+              'files',
+              'changed',
+              'listing',
               'flash',
+              'unrestored',
             ]),
             /** What the program that failed said, when it said something. */
             detail: z.string().nullable(),
@@ -949,7 +957,11 @@ export const milkflintSchemas = {
               'memory',
               'storage',
               'packages',
+              'files',
+              'changed',
+              'listing',
               'flash',
+              'unrestored',
             ])
             .nullable(),
           /** The packages that didn't install. */
@@ -971,6 +983,77 @@ export const milkflintSchemas = {
             next: z.string().nullable(),
           }),
         ),
+      }),
+    },
+    files: {
+      args: z.object({}),
+      reply: z.object({
+        /** The router could tell which they are, all of them. */
+        known: z.boolean(),
+        /** Why it couldn't. */
+        problem: z
+          .object({
+            /** What went wrong. */
+            code: z.enum([
+              'busy',
+              'no_image',
+              'image',
+              'missing',
+              'database',
+              'lock',
+              'feed',
+              'offline',
+              'answer',
+              'limit',
+              'no_release',
+              'cut',
+              'checksum',
+              'signature',
+              'memory',
+              'storage',
+              'packages',
+              'files',
+              'changed',
+              'listing',
+              'flash',
+              'unrestored',
+            ]),
+            /** What the program that failed said, when it said something. */
+            detail: z.string().nullable(),
+          })
+          .nullable(),
+        /** Those a crontab names first, then by name. */
+        files: z.array(
+          z.object({
+            /** Where it is. */
+            path: z.string(),
+            /** What it is. */
+            kind: z.enum(['file', 'folder', 'link', 'service']),
+            /** Where it leads, for a link. */
+            target: z.string().nullable(),
+            /** The files in it (1 for a file, and a service's links). */
+            files: z.number(),
+            /** Their bytes. */
+            size: z.number(),
+            /** A line of a crontab names it. */
+            scheduled: z.boolean(),
+            /** The new firmware has a file of that name, or of one in it: the user's would take its place. */
+            replaces: z.boolean(),
+            /** Why it can't come along; none when it can. */
+            cant: z.enum(['name', 'disk', 'many', 'size']).nullable(),
+          }),
+        ),
+        /** How many more there are. */
+        more: z.number(),
+        /** The room there is for them. */
+        room: z.object({
+          /** In memory, while the settings' archive is made. */
+          now: z.number(),
+          /** In memory at the new firmware's first start. */
+          start: z.number(),
+          /** On the new firmware's storage. */
+          storage: z.number(),
+        }),
       }),
     },
     check: {
@@ -1001,7 +1084,11 @@ export const milkflintSchemas = {
             'memory',
             'storage',
             'packages',
+            'files',
+            'changed',
+            'listing',
             'flash',
+            'unrestored',
           ])
           .nullable(),
       }),
@@ -1048,7 +1135,11 @@ export const milkflintSchemas = {
               'memory',
               'storage',
               'packages',
+              'files',
+              'changed',
+              'listing',
               'flash',
+              'unrestored',
             ]),
             /** What the program that failed said, when it said something. */
             detail: z.string().nullable(),
@@ -1084,7 +1175,11 @@ export const milkflintSchemas = {
             'memory',
             'storage',
             'packages',
+            'files',
+            'changed',
+            'listing',
             'flash',
+            'unrestored',
           ])
           .nullable(),
       }),
@@ -1117,7 +1212,11 @@ export const milkflintSchemas = {
             'memory',
             'storage',
             'packages',
+            'files',
+            'changed',
+            'listing',
             'flash',
+            'unrestored',
           ])
           .nullable(),
       }),
@@ -1137,6 +1236,23 @@ export const milkflintSchemas = {
         force: z.boolean().nullable().optional(),
         /** `true`: take the downloaded packages along. */
         packages: z.boolean().nullable().optional(),
+        /** The user's own files to keep, each as `files` described it. */
+        files: z
+          .array(
+            z.object({
+              /** Where it is. */
+              path: z.string(),
+              /** What it was. */
+              kind: z.enum(['file', 'folder', 'link', 'service']),
+              /** Where it led, for a link. */
+              target: z.string().nullable().optional(),
+            }),
+          )
+          .optional(),
+        /** The image that was reviewed, by its SHA-256: another one isn't installed in its place. */
+        image: z.string().nullable().optional(),
+        /** The packages that were reviewed: downloaded ones that differ don't come along in their place. */
+        names: z.array(z.string()).nullable().optional(),
       }),
       reply: z.object({
         /** It's under way. */
@@ -1161,7 +1277,11 @@ export const milkflintSchemas = {
             'memory',
             'storage',
             'packages',
+            'files',
+            'changed',
+            'listing',
             'flash',
+            'unrestored',
           ])
           .nullable(),
       }),
@@ -1258,7 +1378,11 @@ export const milkflintSchemas = {
               'memory',
               'storage',
               'packages',
+              'files',
+              'changed',
+              'listing',
               'flash',
+              'unrestored',
             ])
             .nullable(),
           /** The packages that didn't install. */
@@ -1284,7 +1408,11 @@ export const milkflintSchemas = {
             'memory',
             'storage',
             'packages',
+            'files',
+            'changed',
+            'listing',
             'flash',
+            'unrestored',
           ])
           .nullable(),
       }),
@@ -1317,7 +1445,11 @@ export const milkflintSchemas = {
             'memory',
             'storage',
             'packages',
+            'files',
+            'changed',
+            'listing',
             'flash',
+            'unrestored',
           ])
           .nullable(),
       }),

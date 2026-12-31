@@ -101,6 +101,7 @@
   "sheet.manual.label": "设备的 MAC 地址",
   "sheet.manual.placeholder": "或输入 MAC 地址",
   "sheet.me": "这是您正在使用的设备：它的时间安排也会让此页面断开。",
+  "sheet.behind": "{device} 位于 {name} 后面，其流量使用的是 {name} 的 MAC 地址，因此这些规则对它不起作用。{name} 的规则对其后面的所有设备生效。",
   "sheet.when.label": "断网",
   "sheet.when.times": "按设定时间",
   "sheet.when.always": "始终",

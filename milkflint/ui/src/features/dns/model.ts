@@ -19,6 +19,7 @@ import {
 import { type DeviceDns, deviceDnsChanges, validateDeviceDns } from './device-dns';
 import { addBlockDot, addIntercept, BLOCK_DOT, type InterceptZone, interceptSection } from './intercept';
 import { isProviderId, protoOf, type ProviderId } from './providers';
+import { exceptionEntries, parseExceptions } from './rebind';
 import {
   type BackupUse,
   MAX_SERVERS,
@@ -99,6 +100,8 @@ const dnsFields = z.object({
   /** Devices' DNS over TLS and QUIC (port 853) to the internet is refused (the firewall rule milkflint_dns_block_dot). */
   blockDot: z.boolean(),
   rebind: z.boolean(),
+  /** The domains rebinding protection leaves alone, with commas between them. */
+  rebindExceptions: z.string(),
   domain: z.string(),
   records: z.array(dnsRecordFields),
   /** The DNS server the home network's devices are told to use. */
@@ -116,6 +119,10 @@ export interface DnsData {
   servers: string[];
   /** What dnsmasq's cache_rr holds now: any others, set in LuCI, are kept. */
   cacheRr: string[];
+  /** The exceptions in force, dnsmasq's rebind_domain list: entries made by Tailscale or by hand are kept. */
+  rebindDomains: string[];
+  /** rebind_domain written as an option, not a list, which the router ignores: only new exceptions replace it. */
+  rebindUnused: string | undefined;
   managed: string[];
   hasMilkflintDns: boolean;
   hasProxyCache: boolean;
@@ -241,7 +248,9 @@ export function plan(f: DnsForm): { dnsmasq: string[]; proxy: ProxyServers | und
 
 const NAME = /^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 
-type FormErrors = Partial<Record<'custom' | 'others' | 'domain' | 'cacheSize' | 'ownIpv4' | 'ownIpv6', string>>;
+type FormErrors = Partial<
+  Record<'custom' | 'others' | 'rebindExceptions' | 'domain' | 'cacheSize' | 'ownIpv4' | 'ownIpv6', string>
+>;
 
 const addressListText = (): string => tx('dns', 'validate.addressList');
 const encryptedUrlText = (): string => tx('dns', 'model.anAddressStartingHttpsH3TlsQuic');
@@ -279,6 +288,10 @@ export function dnsFormSchema(data: DnsData): z.ZodType<DnsForm, DnsForm> {
         });
       }
     }
+    if (f.rebind) {
+      const { bad } = parseExceptions(f.rebindExceptions);
+      if (bad.length > 0) issue(['rebindExceptions'], tx('dns', 'validate.rebindExceptions', { value: bad.join(', ') }));
+    }
     if (!NAME.test(f.domain)) issue(['domain'], tx('dns', 'model.enterALocalDomainEGLan'));
     if (
       f.cacheOn &&
@@ -307,7 +320,7 @@ export function dnsErrors(
 ): { form: FormErrors; others: Record<string, string>; records: Record<string, string> } {
   const e = formErrors(dnsFormSchema(data), f);
   const form: FormErrors = {};
-  for (const key of ['custom', 'others', 'domain', 'cacheSize'] as const) {
+  for (const key of ['custom', 'others', 'rebindExceptions', 'domain', 'cacheSize'] as const) {
     const message = e[key];
     if (message !== undefined) form[key] = message;
   }
@@ -366,12 +379,18 @@ export function toChanges(f: DnsForm, data: DnsData): Change[] {
     const cacheRr = [...data.cacheRr.filter((t) => !isHttpsRr(t)), ...(f.cacheHttps ? ['HTTPS'] : [])];
     // with encrypted DNS, dnsproxy reuses expired answers (below); dnsmasq doing it too would answer from older ones still
     const stale = f.cacheOn && f.quick && f.mode !== 'encrypted';
+    // with the protection off they aren't in use, or on the page: they stay as they are
+    const exceptions = f.rebind
+      ? exceptionEntries({ entries: data.rebindDomains, servers: data.servers }, f.rebindExceptions)
+      : data.rebindDomains;
+    const newExceptions = exceptions.join('\n') !== data.rebindDomains.join('\n');
     changes.push({
       op: 'set',
       config: 'dhcp',
       section: data.dnsmasq,
       values: {
         rebind_protection: f.rebind ? '1' : '0',
+        ...(newExceptions && exceptions.length > 0 ? { rebind_domain: exceptions } : {}),
         domain: f.domain,
         local: `/${f.domain}/`,
         cachesize: !f.cacheOn ? '0' : f.cacheSize === '' ? DEFAULT_CACHE_SIZE : String(Number(f.cacheSize)),
@@ -384,6 +403,7 @@ export function toChanges(f: DnsForm, data: DnsData): Change[] {
     });
     const unset = [
       ...(servers.length === 0 ? ['server'] : []),
+      ...(newExceptions && exceptions.length === 0 ? ['rebind_domain'] : []),
       ...(cacheRr.length === 0 && data.cacheRr.length > 0 ? ['cache_rr'] : []),
       ...(!stale && data.hasStaleCache ? ['use_stale_cache'] : []),
       ...(f.mode === 'auto' && data.form.mode !== 'auto' ? ['noresolv'] : []),

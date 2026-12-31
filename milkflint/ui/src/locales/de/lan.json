@@ -22,7 +22,7 @@
   "leasetime.label": "Lease-Zeit",
   "leasetime.hint": "Wie lange ein Gerät seine Adresse behält, ohne sich zu melden.",
   "move.warningTitle": "Die Routeradresse ändert sich",
-  "move.targets": "Portweiterleitungen und statische Routen zu Geräten außerhalb des neuen Adressbereichs werden deaktiviert. Aktualisiere die Adressen, bevor du sie wieder aktivierst.",
+  "move.targets": "Portweiterleitungen und statische Routen zu Geräten außerhalb des neuen Adressbereichs werden deaktiviert. Aktualisieren Sie die Adressen, bevor Sie sie wieder aktivieren.",
   "move.confirm.title": "Routeradresse auf {ipaddr} ändern?",
   "move.confirm.action": "Routeradresse ändern",
   "addressesTab.sLAACAddressesAreTheOnesTheRouter": "SLAAC-Adressen sind die, deren Nutzung der Router vor Kurzem gesehen hat: Ein ruhiges Gerät fällt aus der Liste, und Smartphones wechseln ihre privaten Adressen etwa einmal am Tag. Ein Gerät kann daher mehrere haben.",

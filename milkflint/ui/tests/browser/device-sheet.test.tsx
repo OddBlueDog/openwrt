@@ -247,6 +247,36 @@ test('a limit the router has fills the boxes; emptied, its section goes', async 
   expect(saved.at(-1)).toContainEqual({ op: 'delete', config: 'milkflint', section: 'sl_aa0000000120' });
 });
 
+test('behind a repeater: the sheet says a limit and Device control don’t reach it, and what is saved is its own', async () => {
+  const saved: Change[][] = [];
+  const repeater = '02:aa:00:00:00:01';
+  const server: Device = { ...wired, behind: { mac: repeater, name: 'hall-repeater', band: '5 GHz' } };
+  const said = [
+    /^A limit set here has no effect while the device is behind hall-repeater/,
+    /^Device control goes by MAC address/,
+  ];
+  const screen = await open(server, true, { onSave: (c) => saved.push(c) });
+  for (const text of said) await expect.element(screen.getByText(text)).toBeVisible();
+  await screen.getByLabelText('Download').fill('25');
+  await screen.getByRole('switch', { name: 'Always give it the same address' }).click();
+  await screen.getByRole('button', { name: 'Save & apply' }).click();
+  expect(saved[0]?.map((c) => (c.op === 'add' ? [c.type, c.values['mac'], c.values['ip']] : c))).toEqual([
+    ['host', MAC, '192.168.1.50'],
+    ['speed_limit', MAC, undefined],
+  ]);
+  await cleanup();
+
+  // with a limit from before it moved there; a repeater that gave no name is called by its MAC
+  const limits = limitsOf({ limits: new Map([[MAC, { section: 'sl_aa0000000120', down: 20000, up: 0 }]]) });
+  const limited = await open({ ...server, behind: { mac: repeater, name: undefined, band: undefined } }, true, { limits });
+  await expect.element(limited.getByText(/has no effect while the device is behind 02:aa:00:00:00:01/)).toBeVisible();
+  await cleanup();
+
+  const direct = await open(wired, true, { limits });
+  await expect.element(direct.getByLabelText('Download')).toHaveValue('20');
+  for (const text of said) expect(direct.getByText(text).elements()).toHaveLength(0);
+});
+
 test('with WED on, a limit saved turns WED and hardware flow offloading off', async () => {
   const saved: Change[][] = [];
   const screen = await open(wired, true, { wed: true, onSave: (c) => saved.push(c) });

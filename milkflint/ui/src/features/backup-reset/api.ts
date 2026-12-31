@@ -1,6 +1,8 @@
 import { LocalizedError, msg } from '@/i18n/core';
-import { reboot } from '@/lib/api/system';
+import { getBoard, reboot } from '@/lib/api/system';
 import { exec, getSessionId, routerHealth, SessionExpiredError, UbusError, UbusStatus } from '@/lib/ubus';
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => window.setTimeout(r, ms));
 
 /** Download a configuration backup (OpenWrt's cgi-io, like LuCI). */
 export async function downloadBackup(): Promise<Blob> {
@@ -17,13 +19,41 @@ export async function downloadBackup(): Promise<Blob> {
   return archive;
 }
 
-/** Download a backup and hand it to the browser as router-backup-<date>.tar.gz. */
+/** Letters of the router's name in a backup's. */
+const NAME_LETTERS = 50;
+/** How long a backup that's here waits for the router's name, in ms. */
+const NAME_WAIT = 2000;
+
+/**
+ * The backup's file name, mf-<the router's name>-backup-<date>.tar.gz, so
+ * that those of several routers can share a folder. The date is the browser's.
+ */
+export function backupName(router: string | undefined, now: Date): string {
+  // what a file name can't have on some computer becomes a hyphen
+  const safe = (router ?? '').replace(/[^\p{L}\p{N}._-]+/gu, '-');
+  // and a long one is cut, by letters: a name has 255 bytes, and a letter up to four
+  const name = Array.from(safe)
+    .slice(0, NAME_LETTERS)
+    .join('')
+    .replace(/^[.-]+|[.-]+$/g, '');
+  const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+  return `${['mf', name, 'backup', date].filter((part) => part !== '').join('-')}.tar.gz`;
+}
+
+/** Download a backup and hand it to the browser under backupName's name. */
 export async function saveBackup(): Promise<void> {
-  const url = URL.createObjectURL(await downloadBackup());
+  const name = getBoard().then(
+    (b) => b.hostname,
+    () => undefined,
+  );
+  const archive = await downloadBackup();
+  // a name that doesn't come isn't worth the backup
+  const router = await Promise.race([name, sleep(NAME_WAIT).then(() => undefined)]);
+  const url = URL.createObjectURL(archive);
   try {
     const a = document.createElement('a');
     a.href = url;
-    a.download = `router-backup-${new Date().toISOString().slice(0, 10)}.tar.gz`;
+    a.download = backupName(router, new Date());
     a.click();
   } finally {
     URL.revokeObjectURL(url);
@@ -62,8 +92,6 @@ export async function askToRestart(what: 'restart' | 'reset'): Promise<void> {
 
 /** Where a restart has got to, as seen from the browser. */
 export type RestartPhase = 'starting' | 'offline' | 'back';
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => window.setTimeout(r, ms));
 
 /**
  * Follow the router through a restart, then reload the page. It checks the

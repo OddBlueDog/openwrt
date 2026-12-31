@@ -7,7 +7,17 @@ import { onSignedOut } from '@/lib/session';
 import type { Conn } from './lan/connections-api';
 
 export type PriorityEntry =
-  | { kind: 'device'; mac: string; name?: string | undefined; ips: string[]; confirmedMac?: boolean }
+  | {
+      kind: 'device';
+      mac: string;
+      name?: string | undefined;
+      ips: string[];
+      confirmedMac?: boolean;
+      /** the Wi-Fi repeater it's behind, whose MAC its frames carry: no rule can go by the device's own, nor single it out by that one */
+      behind?: { mac: string; name: string } | undefined;
+      /** those of `ips` that stay the device's */
+      fixed?: string[];
+    }
   | { kind: 'connection'; connection: Conn; at: number }
   | { kind: 'wifi'; iface: string };
 

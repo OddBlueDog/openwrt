@@ -6,7 +6,7 @@
 import { useMutation, type UseMutationResult, useQueryClient } from '@tanstack/react-query';
 import { type Board, getBoard, getInfo, type SystemInfo } from '@/lib/api/system';
 import { type LiveQuery, liveQuery, type RouterQuery, settingsQuery } from '@/lib/query/options';
-import { UnreachableError } from '@/lib/ubus';
+import { UbusError, UbusStatus, UnreachableError } from '@/lib/ubus';
 import { type RestartPhase, waitForRouterAndReload } from '../backup-reset/api';
 import {
   cancelDownload,
@@ -16,13 +16,14 @@ import {
   downloadPackages,
   fetchRelease,
   getChanges,
+  getOwnFiles,
   getReleases,
   getStatus,
   type Install,
   startUpgrade,
   uploadImage,
 } from './api';
-import type { Releases, Status } from './model';
+import type { OwnFiles, Releases, Status } from './model';
 
 /** How soon to ask again: at once while something runs, else now and then (another tab may start something). */
 const pace = (s: Status | undefined): number => {
@@ -51,6 +52,11 @@ export const upgradeQueries = {
   /** what this image's own packages change */
   changes: (sha256: string): RouterQuery<Awaited<ReturnType<typeof getChanges>>> =>
     settingsQuery(['upgrade', 'changes', sha256], getChanges),
+  /** the user's own files, looked for once per image: none until there is one */
+  ownFiles: (sha256: string | undefined): RouterQuery<OwnFiles> & { enabled: boolean } => ({
+    ...settingsQuery(['upgrade', 'files', sha256 ?? ''], getOwnFiles),
+    enabled: sha256 !== undefined,
+  }),
 };
 
 /** A step the router takes: the page asks where it is straight after, however it went. */
@@ -111,21 +117,31 @@ export function useDismissLast(): UseMutationResult<void, Error, void> {
 export interface Taken {
   /** when the call ended: only a later answer can say that the upgrade stopped */
   at: number;
-  /** the connection went before the router's answer came */
+  /** the router's answer never came */
   lost: boolean;
 }
 
+/** No answer isn't a no: the connection went, or the router took longer than a call may. */
+const unanswered = (error: unknown): boolean =>
+  error instanceof UnreachableError || (error instanceof UbusError && error.code === UbusStatus.timeout);
+
 /**
- * Hand the image to sysupgrade. A connection lost meanwhile isn't a refusal:
- * the router may be going down already, so it ends as if it had been taken.
+ * Hand the image to sysupgrade. A call that got no answer isn't a refusal:
+ * the router may be going down already, or still be at it, so it ends as if
+ * it had been taken, and the status says how it went.
  */
 export function useStartUpgrade(): UseMutationResult<Taken, Error, Install> {
+  const client = useQueryClient();
   return useStep(async (install: Install) => {
     let lost = false;
     try {
       await startUpgrade(install);
     } catch (error) {
-      if (!(error instanceof UnreachableError)) throw error;
+      if (!unanswered(error)) {
+        // it may be about one of the files, which has changed or gone since
+        void client.invalidateQueries({ queryKey: ['upgrade', 'files'] });
+        throw error;
+      }
       lost = true;
     }
     return { at: Date.now(), lost };

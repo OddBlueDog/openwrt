@@ -67,6 +67,10 @@ function useOutcome(settled: boolean): Outcome | undefined {
   return outcome;
 }
 
+/** Whether the last upgrade came to nothing once sysupgrade had it. */
+const hasStopped = (status: Status | undefined): boolean =>
+  status?.problem?.code === 'flash' || status?.problem?.code === 'unrestored';
+
 /** Handing the image over, and whether an upgrade is under way, whoever started it. */
 function useInstall(status: Status | undefined, at: number | undefined) {
   const start = useStartUpgrade();
@@ -75,9 +79,17 @@ function useInstall(status: Status | undefined, at: number | undefined) {
   const pressed = started.read();
   const since = Math.max(start.data?.at ?? 0, Number.isNaN(pressed) ? 0 : pressed);
   const underWay = start.isPending || status?.stage === 'starting' || (status !== undefined && (at ?? 0) < since);
-  const stopped = !underWay && status?.problem?.code === 'flash';
-  // the connection went as it was asked, and the router, still up with the image, knows of nothing
-  const missed = !underWay && !stopped && start.data?.lost === true && status !== undefined && status.image !== null;
+  const code = status?.problem?.code;
+  const stopped = !underWay && hasStopped(status);
+  // no answer came, and the router, still up with the image, knows of nothing: what it
+  // says of its software sources is from before
+  const missed =
+    !underWay &&
+    !stopped &&
+    start.data?.lost === true &&
+    status !== undefined &&
+    status.image !== null &&
+    (code === undefined || code === 'feed' || code === 'database');
   // what went wrong is said until something else is done with the image
   if (asked !== undefined && !underWay && (status?.image?.sha256 !== asked.sha256 || status.stage !== asked.stage)) {
     setAsked(undefined);
@@ -90,7 +102,14 @@ function useInstall(status: Status | undefined, at: number | undefined) {
     started.write(Date.now());
     setAsked(going);
     start.mutate(
-      { keep: going.keep, force: going.force, packages: going.brings.length > 0 },
+      {
+        keep: going.keep,
+        force: going.force,
+        packages: going.brings.length > 0,
+        files: going.files.map(({ path, kind, target }) => ({ path, kind, target })),
+        image: going.sha256,
+        names: [...going.brings],
+      },
       {
         onError: () => {
           started.write(undefined);
@@ -131,7 +150,7 @@ export function UpgradePage(): ReactElement {
   const status = live.data;
   const { underWay, asked, install, error: installError } = useInstall(status, live.at);
   useRestart(underWay ? 'under way' : status === undefined ? undefined : 'stopped', setPhase);
-  const outcome = useOutcome(status !== undefined && !underWay && status.problem?.code !== 'flash');
+  const outcome = useOutcome(status !== undefined && !underWay && !hasStopped(status));
   const arrival = useImageArrival(status);
   const steps = useImageSteps({ status, install, installError, heading });
 

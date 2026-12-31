@@ -49,6 +49,16 @@ config_get() {
 	*) eval "\${1}=\\\${CONFIG_\${2}_\${3}:-\\\${4}}" ;;
 	esac
 }
+config_get_bool() {
+	local _tmp
+	config_get _tmp "$2" "$3" "$4"
+	case "$_tmp" in
+	1 | on | true | yes | enabled) _tmp=1 ;;
+	0 | off | false | no | disabled) _tmp=0 ;;
+	*) _tmp="$4" ;;
+	esac
+	eval "$1=$_tmp"
+}
 config_foreach() {
 	local fn="$1" type="$2" section cfgtype
 	[ "$#" -ge 2 ] && shift 2 || shift

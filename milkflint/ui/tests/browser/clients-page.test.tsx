@@ -20,7 +20,15 @@ import { refreshDevices } from '@/features/clients/queries';
 
 /** The neighbour table (devices that left linger in it), and what forget was asked. */
 const pretend = vi.hoisted(() => ({
-  neighbors: [] as { ip: string; mac: string; dev: string; state: number; active?: boolean; via_wifi?: boolean }[],
+  neighbors: [] as {
+    ip: string;
+    mac: string;
+    dev: string;
+    state: number;
+    active?: boolean;
+    answered?: number;
+    via_wifi?: boolean;
+  }[],
   forgot: [] as string[][],
   failNeighbors: false,
   roaming: false,
@@ -494,6 +502,24 @@ test('a recent shared Ethernet port works without ARP, but a historic link or a 
   expect(list.devices.find((d) => d.mac === TV)).toMatchObject({ online: false, wired: undefined });
   pretend.links = {};
   expect((await loadClients()).devices.find((d) => d.mac === STUDIO)?.online).toBe(false);
+});
+
+test('a device behind a repeater that uses its own MAC says so, in the list and its panel, and counts as Wi-Fi', async () => {
+  const repeater = '02:aa:01:00:00:77';
+  pretend.neighbors = [
+    { ip: '192.168.1.20', mac: repeater, dev: 'br-lan', state: 2, active: true, answered: 0, via_wifi: true },
+    { ip: '192.168.1.77', mac: repeater, dev: 'br-lan', state: 2, active: true, answered: 0, via_wifi: true },
+  ];
+  const screen = await draw();
+  const row = screen.getByRole('row').filter({ hasText: 'studio-mac' });
+  await expect.element(row.getByText(`Through ${repeater}`)).toBeVisible();
+  await expect.element(row.getByText('192.168.1.20')).toBeVisible();
+  await screen.getByRole('radio', { name: 'Wired' }).click();
+  await expect.element(row).not.toBeInTheDocument();
+  await screen.getByRole('radio', { name: 'Wi-Fi' }).click();
+  await row.getByRole('button', { name: 'Edit studio-mac' }).click();
+  const sheet = screen.getByRole('dialog', { name: 'studio-mac' });
+  await expect.element(sheet.getByText(/puts its own MAC address on the devices behind it/)).toBeVisible();
 });
 
 test('a MAC learned on a radio is not wired while its station record is missing', async () => {

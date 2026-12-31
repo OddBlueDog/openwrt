@@ -556,6 +556,15 @@ test('wed flowtable: the firewall loads again only when its flow table would lis
     run(['flowtable'], hw).calls.filter((c) => !c.startsWith('log ')),
     ['fw4 -q reload'],
   );
+  // that closed the ports UPnP had opened: it's told, once the firewall is there
+  mkdirSync(join(root, 'etc/init.d'), { recursive: true });
+  const upnp = join(root, 'etc/init.d/miniupnpd');
+  writeFileSync(upnp, '#!/bin/sh\necho "miniupnpd $*" >> "$CALLS"\n');
+  chmodSync(upnp, 0o755);
+  assert.deepEqual(
+    run(['flowtable'], hw).calls.filter((c) => !c.startsWith('log ')),
+    ['fw4 -q reload', 'miniupnpd refresh'],
+  );
   // the same interfaces, in another order
   writeFileSync(join(root, 'nft-flowtable'), table('"phy1-ap0", "eth1", "lan2", "lan1"'));
   assert.deepEqual(run(['flowtable'], hw).calls, []);
@@ -563,6 +572,7 @@ test('wed flowtable: the firewall loads again only when its flow table would lis
   writeFileSync(join(root, 'nft-flowtable'), table('"eth1"'));
   assert.deepEqual(run(['flowtable'], household()).calls, []);
   assert.equal(existsSync(join(root, 'var/run/milkflint-wed-flowtable.lock')), false);
+  rmSync(upnp);
 });
 
 test('wed flowtable: with only the bridge’s own offloading on, a network that wasn’t there when the firewall loaded gets its rules', () => {

@@ -19,10 +19,10 @@ import { RowButton } from '../firewall/table-parts';
 import { DeviceAddresses } from './addresses';
 import type { Device } from './api';
 import { type DeviceLimit, limitText } from './limits';
-import { connectionText, deviceLabel, type HiddenMatch, linkRate, sharedPortText } from './model';
+import { connectionText, deviceLabel, type HiddenMatch, linkRate, ofKind, sharedPortText } from './model';
 
 function KindIcon({ d }: { d: Device }): ReactElement {
-  const Icon = d.wifi !== undefined ? WifiIcon : d.online && d.unknown !== true ? CableIcon : MonitorSmartphoneIcon;
+  const Icon = ofKind(d, 'wifi') ? WifiIcon : ofKind(d, 'wired') ? CableIcon : MonitorSmartphoneIcon;
   return <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />;
 }
 

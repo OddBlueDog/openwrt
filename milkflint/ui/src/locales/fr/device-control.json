@@ -101,6 +101,7 @@
   "sheet.manual.label": "Adresse MAC d’un appareil",
   "sheet.manual.placeholder": "Ou saisissez une adresse MAC",
   "sheet.me": "C’est l’appareil que vous utilisez : ses horaires couperaient aussi cette page.",
+  "sheet.behind": "{device} est derrière {name}, qui met sa propre adresse MAC sur son trafic. Ces règles ne l’atteignent pas à cet endroit. Les règles de {name} s’appliquent à tous les appareils situés derrière lui.",
   "sheet.when.label": "Internet coupé",
   "sheet.when.times": "À heures fixes",
   "sheet.when.always": "Toujours",

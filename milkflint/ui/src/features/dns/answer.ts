@@ -7,6 +7,7 @@ import { keepLabel } from './cache-stages';
 import { splitAddresses } from './device-dns';
 import { blockDotOn, DEFAULT_CACHE_SIZE, type DnsForm, type Mode, serverPicks } from './model';
 import { type OutsideDns, outsideName } from './programs';
+import { parseExceptions } from './rebind';
 import { describe, joinNames, shortName } from './upstreams';
 
 export interface DnsAnswer {
@@ -138,14 +139,19 @@ export function outsideNote(o: OutsideDns, mode: Mode): { title: string; text: s
  * What's under the devices card's More settings that isn't at its usual
  * value, so nothing unusual hides behind the fold; undefined when all is.
  */
-export function moreSummary(f: DnsForm, flags: { uncovered: boolean; invalid: boolean }): string | undefined {
+export function moreSummary(
+  f: DnsForm,
+  flags: { uncovered: boolean; invalid: boolean; otherExceptions: number },
+): string | undefined {
   const names = f.records.length;
+  const exceptions = f.rebind ? parseExceptions(f.rebindExceptions).sites.length + flags.otherExceptions : 0;
   const odd = [
     flags.invalid ? tx('dns', 'more.needsFix') : undefined,
     flags.uncovered ? tx('dns', 'more.uncovered') : undefined,
     f.intercept && !f.devices.own ? tx('dns', 'more.intercept') : undefined,
     blockDotOn(f) ? tx('dns', 'answer.blocksTheirDNSOverTLS') : undefined,
     f.rebind ? undefined : tx('dns', 'more.rebindOff'),
+    exceptions === 0 ? undefined : tx('dns', 'more.rebindExceptions', { count: exceptions }),
     f.domain === 'lan' ? undefined : tx('dns', 'answer.domain', { domain: f.domain }),
     names === 0 ? undefined : tx('dns', 'answer.customNames', { count: names }),
   ].filter((x) => x !== undefined);

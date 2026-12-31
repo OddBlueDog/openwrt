@@ -101,6 +101,7 @@
   "sheet.manual.label": "裝置的 MAC 位址",
   "sheet.manual.placeholder": "或輸入 MAC 位址",
   "sheet.me": "這是您正在使用的裝置：它的時間安排也會讓此頁面中斷。",
+  "sheet.behind": "{device} 位於 {name} 後面，其流量使用的是 {name} 的 MAC 位址，因此這些規則對它不起作用。{name} 的規則對其後面的所有裝置生效。",
   "sheet.when.label": "中斷網路連線",
   "sheet.when.times": "按設定時間",
   "sheet.when.always": "始終",

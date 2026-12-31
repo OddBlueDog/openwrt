@@ -9,17 +9,21 @@
 //   node scripts/demo-dress.ts
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
 import { type Entry, recordingSchema } from '../src/demo/recording.ts';
 import type { DashboardWidget } from '../src/theme/contract.ts';
 import { honeyMilk } from '../src/theme/themes/honey-milk.ts';
 
 const raw = fileURLToPath(new URL('../demo/recording.raw.json', import.meta.url));
 const out = fileURLToPath(new URL('../demo/recording.json', import.meta.url));
+const appsFile = fileURLToPath(
+  new URL('../../source/feed/milkflint-ui/files/features/device-control/apps.json', import.meta.url),
+);
 const config = readFileSync(fileURLToPath(new URL('../../source/config.seed', import.meta.url)), 'utf8');
 const version = /^CONFIG_VERSION_NUMBER="([^"]+)"/m.exec(config)?.[1] ?? 'demo';
 
 const revision = 'r33553-be3d18fc70';
-const kernel = '6.12.122';
+const kernel = '6.12.124';
 const recording = recordingSchema.parse(JSON.parse(readFileSync(raw, 'utf8')));
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -100,14 +104,24 @@ for (const name of Object.keys(recording.calls).filter((n) => n.startsWith('netw
 // --- the Ethernet ports: the router's lan1 to lan5 and its 2.5 Gbit WAN, for
 // the VM's one LAN port (eth0, which stays as the switch's link to the CPU).
 // Each LAN port carries a fixed share of eth0's traffic, so its counters
-// still only grow.
-const PORTS: { name: string; speed: string | null; share: number }[] = [
-  { name: 'lan1', speed: '1000F', share: 0.7 },
-  { name: 'lan2', speed: '1000F', share: 0.2 },
-  { name: 'lan3', speed: null, share: 0 },
-  { name: 'lan4', speed: '100F', share: 0.02 },
-  { name: 'lan5', speed: '2500F', share: 0.08 },
+// still only grow. A virtual port has no list of speeds, a real one has.
+const PORTS: { name: string; speed: string | null; max: number; share: number }[] = [
+  { name: 'lan1', speed: '1000F', max: 1000, share: 0.7 },
+  { name: 'lan2', speed: '1000F', max: 1000, share: 0.2 },
+  { name: 'lan3', speed: null, max: 1000, share: 0 },
+  { name: 'lan4', speed: '100F', max: 1000, share: 0.02 },
+  { name: 'lan5', speed: '2500F', max: 2500, share: 0.08 },
 ];
+const modes = (max: number): string[] =>
+  ['10baseT-H', '10baseT-F', '100baseT-H', '100baseT-F', '1000baseT-F', '2500baseT-F'].filter(
+    (m) => Number.parseInt(m, 10) <= max,
+  );
+/** What a port reports of its speeds: its own, and those of the device at the other end, which goes as fast as the link. */
+const speeds = (max: number, link: string | null): Record<string, string[]> => ({
+  'link-supported': modes(max),
+  'link-advertising': modes(max),
+  'link-partner-advertising': link === null ? [] : modes(Number.parseInt(link, 10)),
+});
 for (const a of answers('luci.getBuiltinEthernetPorts')) {
   if (isObject(a)) a['result'] = [...PORTS.map((p) => ({ role: 'lan', device: p.name })), { role: 'wan', device: 'eth1' }];
 }
@@ -127,12 +141,13 @@ for (const a of answers('network.device.status')) {
       macaddr: eth0['macaddr'] ?? null,
       carrier: p.speed !== null,
       ...(p.speed === null ? {} : { speed: p.speed, duplex: 'full' }),
+      ...speeds(p.max, p.speed),
       statistics: scaled(eth0['statistics'] ?? {}, p.share),
     };
   }
   eth0['speed'] = '10000F';
   const wan = a['eth1'];
-  if (isObject(wan)) wan['speed'] = '2500F';
+  if (isObject(wan)) Object.assign(wan, { speed: '2500F' }, speeds(2500, '2500F'));
   const bridge = a['br-lan'];
   const members: unknown = isObject(bridge) ? bridge['bridge-members'] : undefined;
   const others: unknown[] = Array.isArray(members) ? members.filter((m: unknown) => m !== 'eth0') : [];
@@ -215,15 +230,32 @@ for (const a of answers('milkflint.processes')) {
     .filter((p) => !/ui-vm|demo-load|iperf|curl/.test(String(p['name'])))
     .map((p) => ({ ...p, cmd: '' }));
 }
+const blocked = 'banIP/outbound/reject/debl.v4: IN=br-lan OUT=eth1 SRC=192.168.1.159 DST=203.0.113.66';
+for (const a of answers('milkflint.logs.status')) if (isObject(a)) a['banip'] = true;
+/** A line as the system log has it, from `minutes` before the recording: "Thu Dec 31 12:00:00 2026 daemon.info ...". */
+const logged = (minutes: number, said: string): string => {
+  const [day, date, month, year, time] = new Date((recording.recordedAt - minutes * 60) * 1000).toUTCString().split(/,? /);
+  return `${String(day)} ${String(month)} ${String(date).replace(/^0/, ' ')} ${String(time)} ${String(year)} ${said}`;
+};
+const banip = [
+  logged(16, 'user.info banIP-1.9.2-r1006[4127]: start banIP processing (start)'),
+  logged(15, 'user.info banIP-1.9.2-r1006[4127]: finished banIP processing'),
+];
 const logs: Record<string, string[]> = {
   system: [
-    'netifd: Interface lan is now up',
-    'netifd: Interface wan is now up',
-    'dnsmasq-dhcp: DHCPACK(br-lan) 192.168.1.159 02:00:00:00:03:00 thinkpad',
+    logged(19, "daemon.notice netifd: Interface 'lan' is now up"),
+    logged(18, "daemon.notice netifd: Interface 'wan' is now up"),
+    ...banip,
+    logged(4, 'daemon.info dnsmasq-dhcp[1]: DHCPACK(br-lan) 192.168.1.159 02:00:00:00:03:00 thinkpad'),
+    logged(3, `kern.warn kernel: [  912.300000] ${blocked}`),
   ],
-  kernel: [`[    0.000000] Linux version ${kernel}`, '[   12.140000] br-lan: port 1(lan1) entered forwarding state'],
+  kernel: [
+    `[    0.000000] Linux version ${kernel}`,
+    '[   12.140000] br-lan: port 1(lan1) entered forwarding state',
+    `[  912.300000] ${blocked}`,
+  ],
   wifi: ['phy0-ap0: AP-ENABLED', 'phy1-ap0: AP-ENABLED', 'phy1-ap0: AP-STA-CONNECTED 02:00:00:00:02:00'],
-  banip: ['banIP: Blocklists loaded', 'banIP: Outbound connection to 203.0.113.66 blocked'],
+  banip,
 };
 calls['milkflint.banip.log'] = [reply({ ok: true, lines: logs['banip'] })];
 calls['milkflint.banip.mail_get'] = [reply({ installed: false, profile: '', password: false, elsewhere: false })];
@@ -395,6 +427,42 @@ if (milkflint) {
   if (milkflint['datastats']) milkflint['datastats']['history'] = '1';
 }
 calls['milkflint.cake_rtt'] = [reply({ track: true, wan: ['eth1'], rwnd_clamp: 2, conns: 14, held: 2 })];
+
+// The apps a router can block: its own list's names.
+const appList = z
+  .object({ apps: z.array(z.object({ id: z.string(), name: z.string(), category: z.string() })) })
+  .parse(JSON.parse(readFileSync(appsFile, 'utf8')));
+calls['milkflint.devicecontrol.apps'] = [reply(appList)];
+
+// A made-up UPS on a USB port, on mains and charged.
+calls['milkflint.ups.status'] = [
+  reply({
+    source: 'usb',
+    link: 'connected',
+    name: 'APC Back-UPS ES 700G',
+    serial: '5B0000T00000',
+    power: 'mains',
+    since: 288_000,
+    charging: false,
+    replace: false,
+    overload: false,
+    charge: 100,
+    runtime: 2_460,
+    load: 14,
+    watts: 57,
+    input_volts: 238,
+    battery_volts: 13.6,
+    drives_unmounted: false,
+  }),
+];
+calls['milkflint.ups.readings'] = [
+  reply({
+    readings: [
+      { usage: '84.4 84.24 85.66', report: 12, value: 100 },
+      { usage: '84.4 84.24 85.68', report: 12, value: 2_460 },
+    ],
+  }),
+];
 
 // --- the internet side: QEMU's user network (10.0.2.x) becomes a provider's
 // addresses, from the range set aside for examples (RFC 5737)
