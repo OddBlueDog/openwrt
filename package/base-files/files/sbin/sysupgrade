@@ -267,9 +267,30 @@ fi
 
 include /lib/upgrade
 
+# The archive has files alone: a folder of the user's would come back as root's
+# with mode 755. Gives a script for the first start that gives those their mode
+# and owner again. The firmware's own folders are as the new firmware has them.
+kept_folders() {
+	ucode -e '
+		const fs = require("fs"), seen = { "": true };
+		for (let line = fs.stdin.read("line"); length(line); line = fs.stdin.read("line"))
+			for (let dir = rtrim(line, "\n"), at = rindex(dir, "/"); at >= 0; at = rindex(dir, "/")) {
+				dir = substr(dir, 0, at);
+				if (seen[dir])
+					break;
+				seen[dir] = true;
+				const s = fs.stat("/" + dir), mode = s?.mode & 07777;
+				if (s?.type != "directory" || (mode == 0755 && !s.uid && !s.gid) || fs.access("/rom/" + dir))
+					continue;
+				const name = "\x27/" + replace(dir, "\x27", "\x27\\\x27\x27") + "\x27";
+				printf("[ -d /rom%s ] || { chown %d:%d %s; chmod %o %s; }\n", name, s.uid, s.gid, name, mode, name);
+			}
+	' < "$CONFFILES" 2>/dev/null
+}
+
 create_backup_archive() {
 	local conf_tar="$1"
-	local disabled
+	local disabled folders
 	local err
 
 	[ "$(rootfs_type)" = "tmpfs" ] && {
@@ -298,6 +319,12 @@ create_backup_archive() {
 			done
 			disabled="$disabled\nexit 0"
 			tar_print_member "/etc/uci-defaults/10_disable_services" "$(echo -e $disabled)" "$(date -r /etc/rc.d "+%s")" || ret=1
+		fi
+
+		folders="$(kept_folders)"
+		if [ $ret -eq 0 ] && [ -n "$folders" ]; then
+			tar_print_member "/etc/uci-defaults/10_kept_folders" "$folders
+exit 0" || ret=1
 		fi
 
 		# Part of archive with installed packages info
