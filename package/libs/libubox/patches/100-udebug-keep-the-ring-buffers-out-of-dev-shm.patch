@@ -1,0 +1,30 @@
+Subject: udebug: keep the ring buffers out of /dev/shm
+
+/dev/shm is in /tmp on OpenWrt. ftruncate only gives a buffer its size, and
+its pages come from there one by one as they are first written to. With /tmp
+full there is none to have, and the write kills the program with a SIGBUS:
+procd, which restarts the router then, netifd or logd. All three have their
+buffers from the start, whether or not udebugd is there to read them.
+
+A memfd has the same pages without the filesystem's limit. The buffers were
+unlinked at once and handed over as file descriptors before too.
+
+--- a/udebug.c
++++ b/udebug.c
+@@ -70,6 +70,16 @@
+ 	if (template < name || memcmp(template, "XXXXXX", 6) != 0)
+ 		return -1;
+ 
++#ifdef MFD_CLOEXEC
++	/*
++	 * shm_open makes a file in /dev/shm. When that is full, the first
++	 * write to each page of it is a SIGBUS.
++	 */
++	fd = memfd_create(name + 1, MFD_CLOEXEC);
++	if (fd >= 0)
++		return fd;
++#endif
++
+ 	for (int i = 0; i < 100; i++) {
+ 		__randname(template);
+ 		fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
