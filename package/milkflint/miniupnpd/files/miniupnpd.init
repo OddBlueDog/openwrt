@@ -56,20 +56,34 @@ upnpd_write_bool() {
 	fi
 }
 
-# Turned off (MilkFlint): the ports devices opened close now, not at the next
-# firewall reload, and don't come back when it's turned on again. A reload
-# with enabled 0 opens no instance, so procd would only stop miniupnpd after
-# this, and miniupnpd leaves its rules behind when it exits: it's stopped
-# first, then its chains are emptied and its lease files, from which it
-# restores every mapping and IPv6 pinhole when it starts, go.
-upnpd_off() {
-	local lease lease6
+# Not started this time (MilkFlint): the ports devices opened close now, not
+# at the next firewall reload. A start that opens no instance has procd stop
+# miniupnpd only after this, and miniupnpd leaves its rules behind when it
+# exits: it's stopped first, then its chains are emptied.
+upnpd_stop() {
 	ubus call service delete '{"name":"miniupnpd"}' > /dev/null 2>&1
 	stop_service
+}
+
+# Turned off: the ports don't come back when it's turned on again. Its lease
+# files, from which it restores every mapping and IPv6 pinhole when it
+# starts, go too.
+upnpd_off() {
+	local lease lease6
+	upnpd_stop
 	config_get lease config upnp_lease_file
 	config_get lease6 config upnp_lease_file6
 	[ -z "$lease" ] || rm -f "$lease"
 	[ -z "$lease6" ] || rm -f "$lease6"
+}
+
+# The network with a default route in the main table (254), or none.
+# network_find_wan takes a VPN tunnel too: netifd says the table its routes
+# are in beside them, as the network's own, and not in each route. It also
+# takes half the internet (0.0.0.0/1), as a VPN may route it, for all of it.
+# 1: variable, 2: target, 3: the option with the network's own table
+upnpd_default() {
+	__network_ifstatus "$1" "" "[(!@.$3 || @.$3=254) && @.route[@.target='$2' && @.mask=0 && (!@.table || @.table=254)]].interface" "" 1
 }
 
 # mwan3 can fail over while both default routes and both links stay up.
@@ -77,6 +91,10 @@ upnpd_off() {
 upnpd_wan() {
 	local external_iface external_iface6 external_zone policies
 	. /lib/functions/network.sh
+	# refresh has asked before the start does, which may have had to wait: a
+	# new look, and nothing left of the one before
+	network_flush_cache
+	ifname= ifname6=
 	config_get external_iface config external_iface
 	config_get external_iface6 config external_iface6
 	config_get external_zone config external_zone
@@ -87,8 +105,8 @@ upnpd_wan() {
 			[ -n "$external_iface" ] || external_iface=$(jsonfilter -s "$policies" -e '@.policies.ipv4.mf_ipv4[0].interface')
 			[ -n "$external_iface6" ] || external_iface6=$(jsonfilter -s "$policies" -e '@.policies.ipv6.mf_ipv6[0].interface')
 		fi
-		[ -n "$external_iface" ] || network_find_wan external_iface
-		[ -n "$external_iface6" ] || network_find_wan6 external_iface6
+		[ -n "$external_iface" ] || upnpd_default external_iface 0.0.0.0 ip4table
+		[ -n "$external_iface6" ] || upnpd_default external_iface6 :: ip6table
 	else
 		ifname=$($FW -q zone "$external_zone" 2>/dev/null | head -1)
 		ifname6=$ifname
@@ -97,7 +115,33 @@ upnpd_wan() {
 	[ -z "$external_iface6" ] || network_get_device ifname6 "$external_iface6"
 }
 
-extra_command "refresh" "Follow a changed WAN"
+# What it's started for, a comment in its config: both devices, each with its
+# number, which is what miniupnpd's rules match it by. One made anew under the
+# same name, as PPPoE's is each time it connects, has another number, and the
+# old rules match nothing.
+upnpd_line() {
+	local dev line='#'
+	for dev in "$ifname" "$ifname6"; do
+		line="$line $dev:$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)"
+	done
+	echo "$line"
+}
+
+# Every reload of the firewall empties miniupnpd's chains, which it isn't
+# told: whether what devices opened is gone from there. It opens it again when
+# it starts, from its lease files, which list nothing that isn't open.
+upnpd_lost() {
+	local lease lease6 rules
+	[ "$FW" = "fw4" ] || return 1
+	config_get lease config upnp_lease_file
+	config_get lease6 config upnp_lease_file6
+	[ -n "$lease" ] && [ -s "$lease" ] || { [ -n "$lease6" ] && [ -s "$lease6" ]; } || return 1
+	# (no chain: no firewall either, and starting it wouldn't help)
+	rules=$(nft list chain inet fw4 upnp_forward 2>/dev/null) || return 1
+	case "$rules" in *accept*) return 1 ;; esac
+}
+
+extra_command "refresh" "Follow a changed WAN, and a firewall that was reloaded"
 refresh() {
 	local active config_file ifname ifname6 conf=/var/etc/miniupnpd.conf
 	enabled || return 0
@@ -106,8 +150,12 @@ refresh() {
 	config_get config_file config config_file
 	[ "$active" = 1 ] && [ -z "$config_file" ] || return 0
 	upnpd_wan
-	[ -n "$ifname$ifname6" ] || return 0
-	running && grep -Fxsq "ext_ifname=$ifname" "$conf" && grep -Fxsq "ext_ifname6=$ifname6" "$conf" && return 0
+	if [ -n "$ifname$ifname6" ]; then
+		running && grep -Fxsq "$(upnpd_line)" "$conf" && ! upnpd_lost && return 0
+	else
+		# nothing to follow: the start stops it, and once is enough
+		running || return 0
+	fi
 	restart
 }
 
@@ -149,6 +197,15 @@ upnpd() {
 
 	upnpd_wan
 
+	# With no way out there's nothing to open, and what's open is on a line
+	# that's gone. refresh starts it when there's one again, and it opens
+	# what's in its lease files. (A config file of the user's says its own.)
+	if [ -z "$config_file$ifname$ifname6" ]; then
+		logger -t "upnp daemon" "no internet connection, waiting for one"
+		upnpd_stop
+		return 1
+	fi
+
 	if [ -n "$config_file" ]; then
 		conf="$config_file"
 	else
@@ -157,6 +214,7 @@ upnpd() {
 		mkdir -p /var/etc
 
 		{
+		upnpd_line
 		echo "ext_ifname=$ifname"
 		echo "ext_ifname6=$ifname6"
 		[ -n "$external_ip" ] && echo "ext_ip=$external_ip"
@@ -217,15 +275,11 @@ upnpd() {
 		} > "$tmpconf"
 	fi
 
-	if [ -n "$ifname" ]; then
-		# start firewall
-		if [ "$FW" = "fw4" ]; then
-			nft -s -t -n list chain inet fw4 upnp_forward >/dev/null 2>&1 || fw4 reload
-		else
-			iptables -L MINIUPNPD >/dev/null 2>&1 || fw3 reload
-		fi
+	# start firewall
+	if [ "$FW" = "fw4" ]; then
+		nft -s -t -n list chain inet fw4 upnp_forward >/dev/null 2>&1 || fw4 reload
 	else
-		logger -t "upnp daemon" "external interface not found, not starting"
+		iptables -L MINIUPNPD >/dev/null 2>&1 || fw3 reload
 	fi
 
 	procd_open_instance
@@ -256,4 +310,10 @@ start_service() {
 
 service_triggers() {
 	procd_add_reload_trigger "upnpd"
+	# The firewall reloads for the same change, and procd runs one command at
+	# a time: two seconds later this one waits behind it.
+	PROCD_RELOAD_DELAY=2000
+	procd_open_trigger
+	procd_add_config_trigger "config.change" "firewall" /etc/init.d/miniupnpd refresh
+	procd_close_trigger
 }

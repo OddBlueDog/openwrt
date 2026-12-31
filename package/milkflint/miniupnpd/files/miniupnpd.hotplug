@@ -1,6 +1,9 @@
+# After 20-firewall, whose reload closes what was opened. An address change
+# that it passes over is nothing here either.
+[ "$ACTION" != ifupdate ] || [ -n "$IFUPDATE_ADDRESSES$IFUPDATE_DATA" ] || exit 0
 # A mwan3 policy can change without a link or address change.
 case "$ACTION" in
-	ifup|ifdown|connected|disconnected)
+	ifup|ifdown|ifupdate|connected|disconnected)
 		[ "$MWAN3_SHUTDOWN" = 1 ] || /etc/init.d/miniupnpd refresh
 		;;
 esac

@@ -229,6 +229,8 @@ flowtable() {
 	fi
 	log "The firewall's flow table doesn't list every interface there is now: loading the firewall again."
 	fw4 -q reload
+	# which closed the ports UPnP had opened
+	[ ! -x "$R/etc/init.d/miniupnpd" ] || "$R/etc/init.d/miniupnpd" refresh
 }
 
 # whether a radio is attached to the SoC's WED right now: its debugfs prints

@@ -27,6 +27,7 @@ db=/lib/apk/db/installed
 # BEGIN generated
 origins='
 feeds/base/base-files
+feeds/base/libs/libubox
 feeds/base/network/config/firewall4
 feeds/base/network/config/netifd
 feeds/base/network/config/wifi-scripts

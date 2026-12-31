@@ -2,7 +2,7 @@
 	"milkflint-upgrade": {
 		"description": "MilkFlint web interface: firmware upgrade",
 		"read": {
-			"ubus": { "milkflint.upgrade": [ "status", "changes", "package_status" ] }
+			"ubus": { "milkflint.upgrade": [ "status", "changes", "files", "package_status" ] }
 		},
 		"write": {
 			"cgi-io": [ "upload" ],

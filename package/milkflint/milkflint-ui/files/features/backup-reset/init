@@ -1,0 +1,68 @@
+#!/bin/sh /etc/rc.common
+# A backup carries the account files (/etc/passwd, group and shadow) of the
+# router it was made on. Put back on a newer version, they don't have the
+# accounts and groups of the packages added since, and a service that runs as
+# one of those doesn't start: Filtered Milk and AdGuard Home, with a backup
+# from before them. An upgrade adds them at its first start; after a restore
+# nothing does. So before the services start, a package whose account or group
+# is missing gets it, as installing it would. Nothing is written otherwise.
+# (12, by name just after the log's own start: it says what it added, or couldn't.)
+START=12
+
+# The first account or group of a package's list that isn't there; nothing when
+# all are. An entry is "user=uid:group=gid", or ":group=gid" for a group alone.
+lacks() {
+	local entry user group
+	for entry in $(cat "$1"); do
+		user=${entry%%[=:]*}
+		group=${entry#*:}
+		[ "$group" != "$entry" ] || group=
+		group=${group%%[=:]*}
+		if [ -n "$user" ] && ! user_exists "$user"; then
+			echo "account $user"
+			return
+		elif [ -n "$group" ] && ! group_exists "$group"; then
+			echo "group $group"
+			return
+		fi
+	done
+}
+
+# Whose number the accounts of a package's list now have as well: a backup's
+# own account may have had it already, and each can read what's the other's.
+shared() {
+	local entry user
+	for entry in $(cat "$1"); do
+		user=${entry%%[=:]*}
+		[ -z "$user" ] || awk -F: -v user="$user" '
+			{ id[$1] = $3 }
+			END { for (u in id) if (u != user && id[u] == id[user]) print user " " id[user] " " u }' /etc/passwd
+	done
+}
+
+say() {
+	# the log has only just been started, and loses what comes before it listens
+	[ -n "$listening" ] || ubus -t 5 wait_for log
+	listening=1
+	logger -t milkflint "$1"
+}
+
+start() {
+	local list missing still listening user number other
+	for list in /lib/apk/packages/*.rusers; do
+		[ -f "$list" ] || continue
+		missing=$(lacks "$list")
+		[ -n "$missing" ] || continue
+		# in a shell of its own: it names a package, and sets what it likes
+		(unset pkgname; add_group_and_user "$list")
+		still=$(lacks "$list")
+		if [ -n "$still" ]; then
+			say "couldn't add the $still, which a package needs and the router doesn't have"
+			continue
+		fi
+		say "added the $missing, which a package needs and the router didn't have"
+		shared "$list" | while read -r user number other; do
+			say "the account $user has the same number ($number) as $other, which the backup had"
+		done
+	done
+}
