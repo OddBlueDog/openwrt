@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 
 use milkflint_core::names::digits;
 use milkflint_core::uc::{self, truthy};
-use milkflint_sys::uci::UciValue;
+use milkflint_sys::uci::{UciValue, list_items};
 pub use milkflint_sys::vpn::split_macs;
 use milkflint_sys::vpn::{DNSMASQ_LOCAL, IFACE, Tunnel, as_list, tailnet_endings};
 use milkflint_sys::zones;
@@ -44,6 +44,21 @@ fn name_ok(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// The domains of one of dnsmasq's `rebind_domain` entries, as it splits them.
+///
+/// "/a.example/b.example/" is two, with or without the slashes at the ends.
+/// An empty one stands for every name without a dot: "/" is that alone, and
+/// "//a.example/" has it beside its domain. What isn't a name is left out.
+fn rebind_domains(entry: &str) -> impl Iterator<Item = &str> {
+    let list = uc::trim(entry);
+    let list = list.strip_prefix('/').unwrap_or(list);
+    let list = list.strip_suffix('/').unwrap_or(list);
+    list.split('/').map(uc::trim).filter(|d| {
+        d.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
 }
 
 /// An option as a template writes it (`${v}`): a list as `%J`.
@@ -164,14 +179,14 @@ pub fn dnsmasq_args(cfg: &Configs, t: &Tunnel, mode: Mode) -> Option<Vec<String>
             out.push(format!("--rebind-domain-ok=/{domain}/"));
         }
         out.extend(custom.iter().map(|d| format!("--rebind-domain-ok=/{d}/")));
-        for d in as_list(cfg.dnsmasq("rebind_domain")) {
-            // replace(d, /^\/|\/$/g, ''): one leading and one trailing slash
-            let one = d.strip_prefix('/').unwrap_or(&d);
-            let clean = uc::trim(one.strip_suffix('/').unwrap_or(one));
-            if name_ok(clean) {
-                out.push(format!("--rebind-domain-ok=/{clean}/"));
-            }
-        }
+        // the exceptions the router's own DNS has, no more: its init script
+        // passes over one that isn't in a list
+        out.extend(
+            list_items(cfg.dnsmasq("rebind_domain"))
+                .iter()
+                .flat_map(|entry| rebind_domains(entry))
+                .map(|d| format!("--rebind-domain-ok=/{d}/")),
+        );
         // the VPN's own domains, as its server pushed them (a work
         // network's names): their private addresses are its DNS's to give
         out.extend(

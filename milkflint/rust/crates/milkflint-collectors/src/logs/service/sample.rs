@@ -11,7 +11,7 @@ use milkflint_sys::{Cmd, Output, Runner};
 use serde_json::{Value, json};
 
 use super::super::model::fmt::{int, int_of, ms_of_us, number, s_arg};
-use super::super::model::rrm::{beacon, beacon_text, lm_text};
+use super::super::model::rrm::lm_text;
 use super::super::model::wifi::{
     Counters, Delta, Extra, Sleep, airtime_of, band, channel_text, delta, mu_counters, mu_text,
     phy_queued, queued, sleep_of, station_text, survey, trouble_of, twt_count,
@@ -377,12 +377,8 @@ impl<R: Runner + 'static> Keeper<R> {
             );
             self.wifi_line("info", &line);
         }
-        let lines = std::mem::take(&mut self.beacon_lines);
-        for l in lines {
-            let Some(b) = beacon(&l) else {
-                continue;
-            };
-            let line = format!("{} {}: {}", b.dev, self.named(&b.mac), beacon_text(&b));
+        for b in std::mem::take(&mut self.beacons) {
+            let line = format!("{} {}: {}", b.dev, self.named(&b.mac), b.said);
             self.wifi_line("info", &line);
         }
     }

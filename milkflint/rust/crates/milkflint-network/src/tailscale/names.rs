@@ -13,7 +13,7 @@
 //! restart, so names work at once after one. Only the entries with
 //! Tailscale's own address are this feature's; every other is left alone.
 
-use milkflint_sys::uci::{Batch, Package, values};
+use milkflint_sys::uci::{Batch, Package, list_items, values};
 use milkflint_sys::vpn::{TAILNET_DNS, tailnet_ending};
 
 const PACKAGE: &str = "dhcp";
@@ -38,7 +38,10 @@ pub fn changes(dhcp: &Package, ending: Option<&str>) -> Option<Batch> {
     // no dnsmasq: another program answers DNS
     let _ = dhcp.of_type("dnsmasq").next()?;
     let servers = values(dhcp.get(DNSMASQ, "server"));
-    let allowed = values(dhcp.get(DNSMASQ, "rebind_domain"));
+    // one written as an option isn't in force (dnsmasq's init script reads
+    // only a list): the tailnet's replaces it, rather than bring it to life
+    let saved = dhcp.get(DNSMASQ, "rebind_domain");
+    let allowed = list_items(saved).to_vec();
     let had: Vec<String> = servers
         .iter()
         .filter_map(|s| tailnet_ending(s))
@@ -64,14 +67,14 @@ pub fn changes(dhcp: &Package, ending: Option<&str>) -> Option<Batch> {
     }
 
     let mut b = Batch::new();
-    for (option, was, now) in [
-        ("server", &servers, &new_servers),
-        ("rebind_domain", &allowed, &new_allowed),
+    for (option, was, now, present) in [
+        ("server", &servers, &new_servers, !servers.is_empty()),
+        ("rebind_domain", &allowed, &new_allowed, saved.is_some()),
     ] {
         if was == now {
             continue;
         }
-        let _: &mut Batch = b.set_list_as_ucode(PACKAGE, DNSMASQ, option, now, !was.is_empty());
+        let _: &mut Batch = b.set_list_as_ucode(PACKAGE, DNSMASQ, option, now, present);
     }
     (!b.is_empty()).then_some(b)
 }
@@ -152,6 +155,52 @@ mod tests {
         .unwrap();
         assert!(s.contains("delete dhcp.@dnsmasq[0].server"));
         assert!(s.contains("delete dhcp.@dnsmasq[0].rebind_domain"));
+    }
+
+    /// `rebind_domain` as `options` and then `ending` leave it: the values
+    /// written, none when it's deleted or left alone.
+    fn written(options: &str, ending: Option<&str>) -> Vec<String> {
+        let script = script(options, ending).unwrap_or_default();
+        script
+            .lines()
+            .filter(|l| !l.starts_with("delete "))
+            .filter_map(|l| l.split_once("rebind_domain="))
+            .map(|(_, v)| v.trim_matches('\'').to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_hand_written_entry_with_the_tailnets_name_in_it_is_left_whole() {
+        let options = "\tlist server '/tail1.ts.net/100.100.100.100'\n\
+                       \tlist rebind_domain '/tail1.ts.net/plex.direct/'\n";
+        // the tailnet's own line goes beside it, once
+        assert_eq!(
+            written(options, Some("tail1.ts.net")),
+            ["/tail1.ts.net/plex.direct/", "/tail1.ts.net/"]
+        );
+        let both = format!("{options}\tlist rebind_domain '/tail1.ts.net/'\n");
+        assert_eq!(script(&both, Some("tail1.ts.net")), None, "and it's done");
+        // renamed, or taken away: only that line changes
+        assert_eq!(
+            written(&both, Some("tail9.ts.net")),
+            ["/tail1.ts.net/plex.direct/", "/tail9.ts.net/"]
+        );
+        assert_eq!(written(&both, None), ["/tail1.ts.net/plex.direct/"]);
+    }
+
+    #[test]
+    fn an_exception_not_in_force_isnt_brought_to_life() {
+        // dnsmasq's init script reads only a list: this one does nothing now
+        let options = "\toption rebind_domain '/old.example/'\n";
+        let s = script(options, Some("tail1.ts.net")).unwrap();
+        assert!(!s.contains("old.example"), "{s}");
+        // add_list to an option would keep its value: it's deleted first
+        let at = |l: &str| s.lines().position(|x| x == l);
+        let deleted = at("delete dhcp.@dnsmasq[0].rebind_domain");
+        let added = at("add_list dhcp.@dnsmasq[0].rebind_domain='/tail1.ts.net/'");
+        assert!(deleted.is_some() && deleted < added, "{s}");
+        // and with no names to add, it's nobody's business here
+        assert_eq!(script(options, None), None);
     }
 
     #[test]

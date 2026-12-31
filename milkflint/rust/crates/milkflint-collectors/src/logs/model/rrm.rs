@@ -2,7 +2,6 @@
 //! beacon reports.
 
 use super::fmt::{add, fixed, hex, int};
-use super::lines::find;
 
 /// 802.11's RCPI in dBm, where measured.
 pub fn rcpi_dbm(v: Option<f64>) -> Option<f64> {
@@ -62,10 +61,8 @@ pub struct Beacon {
     pub dev: String,
     /// The device.
     pub mac: String,
-    /// Its answer's mode (two hex digits; non-zero is a refusal).
-    pub mode: String,
-    /// The report's bytes.
-    pub report: Vec<i64>,
+    /// What it said: the line after `<who>: `.
+    pub said: String,
 }
 
 fn is_hex_lower(b: u8) -> bool {
@@ -99,23 +96,22 @@ pub fn beacon(rest: &[u8]) -> Option<Beacon> {
             .0
             .iter()
             .map(|p| hex(p).unwrap_or(0))
-            .collect();
+            .collect::<Vec<_>>();
         Some(Beacon {
             dev: String::from_utf8_lossy(dev).into_owned(),
             mac: String::from_utf8_lossy(mac).into_owned(),
-            mode: String::from_utf8_lossy(mode).into_owned(),
-            report,
+            said: beacon_text(&String::from_utf8_lossy(mode), &report),
         })
     })
 }
 
-/// A beacon report's line after `<who>: `.
-pub fn beacon_text(b: &Beacon) -> String {
-    let mode = hex(b.mode.as_bytes()).unwrap_or(0);
-    if mode != 0 || b.report.len() < 21 {
-        return format!("wouldn't give a beacon report (mode {})", b.mode);
+/// What the answer's mode (two hex digits; non-zero is a refusal) and the
+/// report's bytes say.
+fn beacon_text(mode: &str, report: &[i64]) -> String {
+    if hex(mode.as_bytes()).unwrap_or(0) != 0 || report.len() < 21 {
+        return format!("wouldn't give a beacon report (mode {mode})");
     }
-    let byte = |i: usize| b.report.get(i).copied().unwrap_or(0);
+    let byte = |i: usize| report.get(i).copied().unwrap_or(0);
     let bssid = (15..21)
         .map(|i| format!("{:02x}", byte(i)))
         .collect::<Vec<_>>()
@@ -126,12 +122,6 @@ pub fn beacon_text(b: &Beacon) -> String {
         "its scan table has {bssid} on ch {} at {heard} (beacon report)",
         byte(1)
     )
-}
-
-/// Whether hostapd's line is a beacon report (they're kept for the next
-/// sample).
-pub fn is_beacon_line(rest: &[u8]) -> bool {
-    find(rest, b"BEACON-RESP-RX ").is_some()
 }
 
 #[cfg(test)]
@@ -179,20 +169,17 @@ mod tests {
         );
         let b = beacon(line.as_bytes()).unwrap();
         assert_eq!(
-            (b.dev.as_str(), b.mac.as_str(), b.mode.as_str()),
-            ("phy1-ap0", "02:00:00:00:02:00", "00")
+            (b.dev.as_str(), b.mac.as_str()),
+            ("phy1-ap0", "02:00:00:00:02:00")
         );
         assert_eq!(
-            beacon_text(&b),
+            b.said,
             "its scan table has 11:22:33:44:55:66 on ch 36 at -10.0 dBm, SNR 30.0 dB (beacon report)"
         );
         let refused =
             beacon(b"daemon.notice hostapd: phy1-ap0: BEACON-RESP-RX 02:00:00:00:02:00 1 04")
                 .unwrap();
-        assert_eq!(
-            beacon_text(&refused),
-            "wouldn't give a beacon report (mode 04)"
-        );
+        assert_eq!(refused.said, "wouldn't give a beacon report (mode 04)");
         assert_eq!(
             beacon(b"hostapd: phy1-ap0: BEACON-RESP-RX 02:00:00:00:02:0 1 00"),
             None
@@ -202,13 +189,12 @@ mod tests {
             beacon(b"hostapd: : BEACON-RESP-RX 02:00:00:00:02:00 1 00"),
             None
         );
-        assert!(is_beacon_line(line.as_bytes()));
     }
 
     proptest! {
         #[test]
         fn never_panics(bytes in prop::collection::vec(any::<u8>(), 0..200), r in any::<f64>(), n in any::<f64>(), o in any::<f64>()) {
-            if let Some(b) = beacon(&bytes) { let _ = beacon_text(&b); }
+            let _ = beacon(&bytes);
             let _ = lm_text(Some(r), Some(n), Some(o));
         }
     }

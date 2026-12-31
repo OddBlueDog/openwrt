@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use milkflint_sys::netlink::cake::{Cake, Kind};
 use milkflint_sys::{Clock, Root, SystemClock};
+use milkflint_ubus::testing::Logged;
 
 use super::*;
 use crate::autorate::icmp::packet;
@@ -421,9 +422,20 @@ fn a_queue_that_turns_up_harmful_is_said_to_be() {
 #[test]
 fn unreadable_settings_change_nothing() {
     let mut r = Router::new();
-    r.sqm("config queue 'x\n");
-    r.refresh();
-    assert_eq!(r.engine.status(Duration::ZERO).lines.len(), 1);
+    let logged = Logged::by(env!("CARGO_CRATE_NAME"));
+    for _ in 0..2 {
+        r.sqm("config queue 'x\n");
+        r.refresh();
+        r.refresh();
+        assert_eq!(r.engine.status(Duration::ZERO).lines.len(), 1);
+        // once, and again only when they could be read since
+        let lines = logged.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("sqm's settings: "), "{lines:?}");
+        r.sqm(SQM);
+        r.refresh();
+        assert_eq!(logged.lines(), [""; 0]);
+    }
 }
 
 #[test]
@@ -525,11 +537,8 @@ fn a_queue_on_the_port_probes_through_the_connection_over_it() {
     assert_eq!(r.engine.devices().collect::<Vec<_>>(), [("eth1.35", 22)]);
 }
 
-/// Its daemon on a queue of the loopback device's, until `seen` in its status.
-async fn daemon(
-    open: impl Fn(&str) -> io::Result<std::net::UdpSocket>,
-    seen: State,
-) -> (tempfile::TempDir, wire::Line) {
+/// A queue of the loopback device's.
+fn on_loopback() -> Router {
     let mut r = Router::new();
     r.sqm(
         &SQM.replace("pppoe-wan", "lo")
@@ -538,6 +547,15 @@ async fn daemon(
     r.device("lo", 1);
     r.device("ifb4lo", IFB);
     r.engine.shaper.cakes = vec![cake(1, 1, 20_000), cake(IFB, 2, 80_000)];
+    r
+}
+
+/// Its daemon on that queue, until `seen` in its status.
+async fn daemon(
+    open: impl Fn(&str) -> io::Result<std::net::UdpSocket>,
+    seen: State,
+) -> (tempfile::TempDir, wire::Line) {
+    let r = on_loopback();
     let shared = std::sync::Mutex::default();
     let line = || {
         milkflint_core::lock::<Status>(&shared)
@@ -556,6 +574,79 @@ async fn daemon(
         .await
         .unwrap();
     (r.dir, line().unwrap())
+}
+
+#[tokio::test]
+async fn a_socket_refused_at_every_look_is_logged_once() {
+    let logged = Logged::by(env!("CARGO_CRATE_NAME"));
+    let asked = std::cell::Cell::new(0);
+    let no = |_: &str| {
+        asked.set(asked.get() + 1);
+        Err(io::ErrorKind::Unsupported.into())
+    };
+    let looks = async {
+        while asked.get() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let r = on_loopback();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let shared = std::sync::Mutex::default();
+    let vary = crate::autorate::vary(r.engine, &clock, &shared, no, looks);
+    tokio::time::timeout(Duration::from_secs(20), vary)
+        .await
+        .unwrap();
+    let lines = logged.lines();
+    let refused = |l: &&String| l.starts_with("lo: no socket to probe with: ");
+    assert_eq!(lines.iter().filter(refused).count(), 1, "{lines:?}");
+}
+
+/// tokio's time, paused: as a clock.
+#[derive(Debug)]
+struct Paused(tokio::time::Instant);
+
+impl Clock for Paused {
+    fn unix_micros(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_micros()).unwrap()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// A device's error is forgotten with the device: one made anew under its
+/// name says its own, and those that come and go don't add up.
+#[tokio::test(start_paused = true)]
+async fn a_refused_socket_is_news_again_on_a_new_device() {
+    let logged = Logged::by(env!("CARGO_CRATE_NAME"));
+    let mut r = on_loopback();
+    r.engine.shaper.cakes.push(cake(21, 1, 20_000));
+    let (dir, engine) = (r.dir, r.engine);
+    let write = |path: &str, text: &str| std::fs::write(dir.path().join(path), text).unwrap();
+    let sqm = std::fs::read_to_string(dir.path().join("etc/config/sqm")).unwrap();
+    let off = sqm.replace("option enabled '1'", "option enabled '0'");
+    let steps = async {
+        for (index, queue, lines, what) in [
+            ("1", &sqm, 1, "refused"),
+            ("1", &sqm, 0, "still refused"),
+            ("1", &off, 0, "not tried"),
+            ("1", &sqm, 1, "back"),
+            ("21", &sqm, 1, "made anew between two looks"),
+            ("21", &sqm, 0, "still refused"),
+            ("1", &sqm, 1, "a number it had before"),
+        ] {
+            write("sys/class/net/lo/ifindex", index);
+            write("etc/config/sqm", queue);
+            tokio::time::sleep(5 * REFRESH).await;
+            let mut said = logged.lines();
+            said.retain(|l| l.starts_with("lo: no socket to probe with: "));
+            assert_eq!(said.len(), lines, "{what}");
+        }
+    };
+    let clock: Arc<dyn Clock> = Arc::new(Paused(tokio::time::Instant::now()));
+    let no = |_: &str| Err(io::ErrorKind::Unsupported.into());
+    crate::autorate::vary(engine, &clock, &std::sync::Mutex::default(), no, steps).await;
 }
 
 #[tokio::test]
@@ -652,8 +743,13 @@ fn qdiscs_that_cannot_be_read_are_left_alone() {
     let varied = r.rates();
     assert_ne!(varied, rates(20_000, 80_000));
     r.engine.shaper.silent = true;
+    let logged = Logged::by(env!("CARGO_CRATE_NAME"));
+    r.refresh();
     r.refresh();
     assert_eq!(r.line().state, State::Measuring, "as it was");
+    let lines = logged.lines();
+    assert_eq!(lines.len(), 1, "once, not at each look: {lines:?}");
+    assert!(lines[0].starts_with("the qdiscs: "), "{lines:?}");
     // nor put back, when they may be others by now
     r.engine.restore();
     assert_eq!(r.rates(), varied);

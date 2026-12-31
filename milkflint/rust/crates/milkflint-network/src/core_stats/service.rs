@@ -552,6 +552,7 @@ impl<R: Runner> Sys<R> {
                 Some(json!({
                     "ip": n.dst?.to_string(), "mac": mac, "dev": dev, "state": n.state,
                     "active": bridge::online(&n, &heard),
+                    "answered": bridge::answered(&n),
                     "via_wifi": bridge::source(&n, &heard).is_some_and(|h| h.wireless),
                 }))
             })

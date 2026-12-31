@@ -282,6 +282,17 @@ pub fn fw_trouble(rest: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     }
 }
 
+/// What the kernel says of a packet banIP dropped or refused, with its time
+/// in front or without (`/^(\[ *[0-9.]+\] )?banIP\//`).
+fn banip_packet(msg: &[u8]) -> bool {
+    let Some(t) = msg.strip_prefix(b"[") else {
+        return msg.starts_with(b"banIP/");
+    };
+    let t = from(t, run(t, |b| b == b' '));
+    let d = run(t, |b| b.is_ascii_digit() || b == b'.');
+    d > 0 && from(t, d).starts_with(b"] banIP/")
+}
+
 /// The kernel's line for a packet banIP dropped or refused
 /// (`/^kern\.[a-z]+ kernel: (\[ *[0-9.]+\] )?banIP\//`).
 pub fn banip_drop(rest: &[u8]) -> bool {
@@ -292,23 +303,24 @@ pub fn banip_drop(rest: &[u8]) -> bool {
         return false;
     };
     let lv = run(r, |b| b.is_ascii_lowercase());
-    let Some(mut r) = from(r, lv).strip_prefix(b" kernel: ").filter(|_| lv > 0) else {
+    lv > 0
+        && from(r, lv)
+            .strip_prefix(b" kernel: ")
+            .is_some_and(banip_packet)
+}
+
+/// A line about banIP's work, as logread, the saved system log or dmesg has
+/// it: a packet it dropped or refused, or its own (`banIP-1.9.2[77]: ...`).
+/// Another program's that only names banIP isn't one.
+pub fn banip_line(line: &[u8]) -> bool {
+    if !has(line, b"banIP") {
         return false;
-    };
-    if r.starts_with(b"banIP/") {
-        return true;
     }
-    if let Some(t) = r.strip_prefix(b"[") {
-        let sp = run(t, |b| b == b' ');
-        let t = from(t, sp);
-        let d = run(t, |b| b.is_ascii_digit() || b == b'.');
-        match from(t, d).strip_prefix(b"] ").filter(|_| d > 0) {
-            Some(after) => r = after,
-            None => return false,
-        }
-        return r.starts_with(b"banIP/");
-    }
-    false
+    // after "Thu Dec 31 12:00:00 2026 "
+    let rest = from(line, 25);
+    banip_packet(line)
+        || banip_drop(rest)
+        || tagged(rest).is_some_and(|t| t.tag.starts_with(b"banIP-"))
 }
 
 /// An ASCII letter in either case.
@@ -736,6 +748,19 @@ mod tests {
         // a line about banIP isn't one of its drops
         assert!(banip_drop(b"kern.warn kernel: [ 1.0] banIP/x: IN=eth1"));
         assert!(!banip_drop(b"kern.warn kernel: set banIP/x is full"));
+    }
+
+    /// The same cases as the demo's router has.
+    #[test]
+    fn banips_lines_in_every_log() {
+        let cases: Value = serde_json::from_str(include_str!("banip-lines.json")).unwrap();
+        for (which, is_one) in [("banip", true), ("other", false)] {
+            let lines = cases[which].as_array().unwrap();
+            assert!(lines.len() > 5);
+            for line in lines.iter().map(|l| l.as_str().unwrap()) {
+                assert_eq!(banip_line(line.as_bytes()), is_one, "{line}");
+            }
+        }
     }
 
     #[test]

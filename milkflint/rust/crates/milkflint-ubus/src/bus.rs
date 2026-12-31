@@ -10,7 +10,7 @@
 //! big for ubusd is never sent (ubusd would drop the whole connection): the
 //! caller gets [`Status::NoMemory`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -286,27 +286,33 @@ impl Bus {
 async fn supervise(bus: Bus) {
     let mut stop = bus.inner.stop.subscribe();
     let mut backoff = BACKOFF_MIN;
-    let mut quiet_failures = 0_u32;
+    // why there's no connection, each reason said once until there is one:
+    // ubusd may be gone at one try and there but not answering at the next
+    let mut said = HashSet::new();
     while !*stop.borrow() {
-        match UnixStream::connect(&bus.inner.path).await {
+        let failed = match UnixStream::connect(&bus.inner.path).await {
             Ok(stream) => match Conn::open(stream).await {
                 Ok(link) => {
-                    if quiet_failures > 0 {
+                    if !said.is_empty() {
                         info!("connected to ubusd again");
+                        said.clear();
                     }
-                    quiet_failures = 0;
                     backoff = BACKOFF_MIN;
                     serve(&bus, link, &mut stop).await;
+                    None
                 }
-                Err(e) => warn!("ubusd's greeting: {e}"),
+                Err(e) => Some(format!("ubusd's greeting: {e}")),
             },
             Err(e) => {
-                // ubusd restarting: say so once, not every 200 ms
-                if quiet_failures == 0 {
-                    warn!("can't reach ubusd at {}: {e}", bus.inner.path.display());
-                }
-                quiet_failures = quiet_failures.saturating_add(1);
+                let path = bus.inner.path.display();
+                Some(format!("can't reach ubusd at {path}: {e}"))
             }
+        };
+        if let Some(why) = failed
+            && !said.contains(&why)
+        {
+            warn!("{why}");
+            let _new = said.insert(why);
         }
         if *stop.borrow() {
             break;
@@ -353,6 +359,8 @@ async fn serve(bus: &Bus, link: Link, stop: &mut watch::Receiver<bool>) {
 /// only a new connection gets the object back.
 async fn register(bus: &Bus, conn: &Arc<Conn>) {
     let mut waiting = bus.inner.objects.clone();
+    // why each was refused last, to say it once
+    let mut refused = HashMap::new();
     loop {
         let mut left = Vec::new();
         for object in waiting {
@@ -365,7 +373,9 @@ async fn register(bus: &Bus, conn: &Arc<Conn>) {
                 }
                 Err(status) => {
                     let name = object.name();
-                    error!("can't register {name}: {status} (another process holds it?)");
+                    if refused.insert(name.to_owned(), status) != Some(status) {
+                        error!("can't register {name}: {status} (another process holds it?)");
+                    }
                     left.push(object);
                 }
             }
@@ -1127,8 +1137,14 @@ mod tests {
     #[tokio::test]
     async fn a_name_taken_is_retried() {
         let (fake, server, _client) = setup().await;
+        let logged = crate::testing::Logged::by(env!("CARGO_CRATE_NAME"));
         let second = Bus::start_at(fake.path(), vec![object("test.obj")]);
         second.connected(Duration::from_secs(5)).await.unwrap();
+        // refused twice, and logged once
+        tokio::time::sleep(REGISTER_RETRY + Duration::from_millis(500)).await;
+        let lines = logged.lines();
+        let refused = |l: &&String| l.starts_with("can't register test.obj: ");
+        assert_eq!(lines.iter().filter(refused).count(), 1, "{lines:?}");
         server.stop();
         // the second registers it once the first lets go (its retry)
         let deadline = Instant::now() + REGISTER_RETRY + Duration::from_secs(3);
@@ -1377,6 +1393,58 @@ mod tests {
         let ubusd = Script { listener, dir };
         let _stream = ubusd.greeted(Duration::from_secs(5)).await.unwrap();
         bus.connected(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// ubusd gone, there but not greeting as it should, gone again: each is
+    /// logged once, and once more after a connection that worked.
+    #[tokio::test(start_paused = true)]
+    async fn each_reason_theres_no_connection_is_logged_once() {
+        async fn unwelcome(ubusd: &Script) {
+            let (mut to, _) = ubusd.listener.accept().await.unwrap();
+            send(&mut to, msg::STATUS, 0, 7, &BlobBuf::new()).await;
+            assert_eq!(receive(&mut to).await, None, "hung up");
+        }
+        let logged = crate::testing::Logged::by(env!("CARGO_CRATE_NAME"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let gone = format!(
+            "can't reach ubusd at {}: No such file or directory (os error 2)",
+            path.display()
+        );
+        let greeting = "ubusd's greeting: malformed ubus data: not ubusd's greeting";
+        // long enough for several tries at the longest wait
+        let several = Duration::from_secs(30);
+        let bus = Bus::start_at(&path, Vec::new());
+        tokio::time::sleep(several).await;
+        assert_eq!(logged.lines(), [gone.as_str()]);
+
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let ubusd = Script { listener, dir };
+        for _ in 0..3 {
+            unwelcome(&ubusd).await;
+        }
+        assert_eq!(logged.lines(), [greeting]);
+        // gone and back in turns: neither is news
+        for _ in 0..3 {
+            std::fs::rename(&path, path.with_extension("away")).unwrap();
+            tokio::time::sleep(several).await;
+            std::fs::rename(path.with_extension("away"), &path).unwrap();
+            unwelcome(&ubusd).await;
+        }
+        assert_eq!(logged.lines(), [""; 0]);
+
+        for _ in 0..2 {
+            let stream = ubusd.greeted(several).await.unwrap();
+            bus.connected(Duration::from_secs(5)).await.unwrap();
+            assert_eq!(logged.lines(), ["connected to ubusd again"]);
+            drop(stream);
+            unwelcome(&ubusd).await;
+            unwelcome(&ubusd).await;
+            let lines = logged.lines();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].starts_with("ubus connection lost: "), "{lines:?}");
+            assert_eq!(lines[1], greeting);
+        }
     }
 
     /// There's none on a computer that tests this.

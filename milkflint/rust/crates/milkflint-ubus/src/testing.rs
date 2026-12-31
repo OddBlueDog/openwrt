@@ -8,6 +8,8 @@
 //! `UNSUBSCRIBE` of a target that went away, and can restart (dropping every
 //! client and object, as ubusd's restart does).
 
+mod logged;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,6 +25,8 @@ use crate::bus::Bus;
 use crate::object::Object;
 use crate::proto::{self, Fields, Header, attr, msg};
 use crate::status::Status;
+
+pub use logged::Logged;
 
 /// ubusd's event object.
 const EVENT_OBJECT: u32 = 1;

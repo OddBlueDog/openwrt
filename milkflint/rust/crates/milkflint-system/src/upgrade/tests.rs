@@ -1,3 +1,4 @@
+mod files;
 #[allow(
     clippy::too_many_lines,
     clippy::single_match_else,
@@ -511,6 +512,7 @@ async fn erasing_or_forcing_takes_no_packages() {
             packages: Some(true),
             keep: args.keep,
             force: args.force,
+            ..StartArgs::default()
         };
         assert_eq!(up.start(with).await, Started::no(Code::Packages));
         let option = if args.force.is_some() { "-F" } else { "-n" };
@@ -1581,7 +1583,7 @@ async fn apk_is_asked_with_the_routers_own_feeds_and_the_new_pins() {
     let (_dir, router) = Pretend::new();
     let own = "/etc/apk/repositories.d/customfeeds.list";
     put(router.root(), own, "https://own.example/packages.adb\n").unwrap();
-    router.keeps(&format!("/etc/config/app\n{own}\n/etc/apk/world\n"));
+    router.keeps(format!("/etc/config/app\n{own}\n/etc/apk/world\n").as_bytes());
     let (_up, _) = next_upgrade(&router).await;
     let state = |path: &str| {
         router

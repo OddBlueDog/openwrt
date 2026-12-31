@@ -31,7 +31,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use milkflint_core::lock;
+use milkflint_core::{Failing, lock};
 use milkflint_sys::{Clock, Root, SystemClock, icmp as sockets, uci};
 use milkflint_ubus::{Bus, Call, HandlerError, NO_ARGS, Object};
 use tokio::sync::mpsc;
@@ -165,6 +165,8 @@ async fn vary<S: Shaper>(
     let mut sockets: HashMap<String, Socket> = HashMap::new();
     // devices a socket couldn't be opened on: tried again at the next look
     let mut refused: HashSet<String> = HashSet::new();
+    // by the device's index too: a new one may be made under an old name
+    let mut failing: Failing<(String, u32)> = Failing::new();
     let mut refresh = Duration::ZERO;
     let mut stop = pin!(stop);
     'run: loop {
@@ -173,7 +175,9 @@ async fn vary<S: Shaper>(
             refresh = at.mono.saturating_add(REFRESH);
             engine.refresh(at);
             refused.clear();
-            sockets.retain(|device, s| engine.devices().any(|d| d == (device.as_str(), s.ifindex)));
+            let there = |device: &str, ifindex| engine.devices().any(|d| d == (device, ifindex));
+            sockets.retain(|device, s| there(device, s.ifindex));
+            failing.retain(|(device, ifindex)| there(device, *ifindex));
         }
         for probe in engine.step(at) {
             if !sockets.contains_key(&probe.device) && !refused.contains(&probe.device) {
@@ -181,9 +185,14 @@ async fn vary<S: Shaper>(
                     let clock = Arc::clone(clock);
                     Socket::new(s, &probe.device, probe.ifindex, clock, into.clone())
                 }) {
-                    Ok(s) => drop(sockets.insert(probe.device.clone(), s)),
+                    Ok(s) => {
+                        failing.worked(&(probe.device.clone(), probe.ifindex));
+                        drop(sockets.insert(probe.device.clone(), s));
+                    }
                     Err(e) => {
-                        warn!("{}: no socket to probe with: {e}", probe.device);
+                        if failing.news((probe.device.clone(), probe.ifindex), e.to_string()) {
+                            warn!("{}: no socket to probe with: {e}", probe.device);
+                        }
                         let _ = refused.insert(probe.device.clone());
                     }
                 }

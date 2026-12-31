@@ -8,15 +8,18 @@
 //! copied and it's unmounted again. The test VM's image is a whole disk,
 //! compressed: there the root's partition is written out first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use milkflint_sys::{Cmd, Host, Root, Runner};
 
 use super::added::{Installed, parse_database, world_name};
+use super::files::packaged;
 use super::wire::Firmware;
 use super::{IMAGE, carry, plan};
 
@@ -47,6 +50,8 @@ pub(super) struct Contents {
     pub(super) packages: BTreeMap<String, Installed>,
     /// The parcel format its first start installs, if it does.
     pub(super) carries: Option<u32>,
+    /// Every file and folder its packages have.
+    pub(super) paths: Arc<HashSet<String>>,
 }
 
 /// Where the root's squashfs starts in the image, when it's a sysupgrade
@@ -225,7 +230,10 @@ fn files(base: &Path, dir: &str) -> Vec<String> {
 /// router's settings bring along (`kept`).
 fn take(root: &Root, kept: &[String]) -> io::Result<Contents> {
     let (new, scratch) = (root.path(MOUNT), root.path(SCRATCH));
-    let packages = parse_database(&read_text(&new, "lib/apk/db/installed"));
+    let database = read_text(&new, "lib/apk/db/installed");
+    let packages = parse_database(&database);
+    let (mut paths, folders) = packaged(&database).unwrap_or_default();
+    paths.extend(folders);
     let contents = Contents {
         firmware: firmware(&read_text(&new, "etc/openwrt_release"), &packages),
         carries: read_text(&new, INSTALLER)
@@ -233,6 +241,7 @@ fn take(root: &Root, kept: &[String]) -> io::Result<Contents> {
             .find_map(|l| l.strip_prefix("PARCEL="))
             .and_then(|v| v.trim().parse().ok()),
         packages,
+        paths: Arc::new(paths),
     };
     if contents.packages.is_empty() {
         return Ok(contents);
@@ -275,13 +284,14 @@ fn take(root: &Root, kept: &[String]) -> io::Result<Contents> {
 
 /// The kept files that change what apk sees: feeds and keys, not its world
 /// (the new firmware's own counts).
-pub(super) fn apk_files(kept: &[String]) -> Vec<String> {
+pub(super) fn apk_files(kept: &[OsString]) -> Vec<String> {
     kept.iter()
+        .filter_map(|p| p.to_str())
         .filter(|p| {
             (p.starts_with("/etc/apk/keys/") || p.starts_with("/etc/apk/repositories.d/"))
                 && !p.split('/').any(|part| part == "..")
         })
-        .cloned()
+        .map(str::to_owned)
         .collect()
 }
 
@@ -351,7 +361,7 @@ async fn partition<R: Runner>(host: &Host<R>) -> io::Result<()> {
 ///
 /// # Errors
 /// It isn't an image this can read; it may still be one to install.
-pub(super) async fn open<R: Runner>(host: &Host<R>, kept: &[String]) -> io::Result<Contents> {
+pub(super) async fn open<R: Runner>(host: &Host<R>, kept: &[OsString]) -> io::Result<Contents> {
     let root = &host.root;
     unmount(host).await;
     for dir in [MOUNT, SCRATCH] {
@@ -536,6 +546,7 @@ mod tests {
             "/etc/config/network",
         ]
         .map(str::to_owned);
-        assert_eq!(apk_files(&kept), kept[..2]);
+        let kept_as_listed: Vec<OsString> = kept.iter().map(Into::into).collect();
+        assert_eq!(apk_files(&kept_as_listed), kept[..2]);
     }
 }

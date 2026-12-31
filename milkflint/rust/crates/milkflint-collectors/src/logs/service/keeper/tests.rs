@@ -1370,6 +1370,104 @@ async fn reports_that_say_little() {
     );
 }
 
+/// A device's scan table can have a network several times over.
+#[tokio::test]
+async fn a_beacon_report_that_repeats_is_said_once_a_sample() {
+    let r = rig(0).await;
+    let mut k = keeper(&r, FakeRunner::new(), args("wifi=1 interval=10")).await;
+    let report = |mac: &str, level: &str, last: &str| {
+        let zeros = "00".repeat(11);
+        format!(
+            "daemon.notice hostapd: phy1-ap0: BEACON-RESP-RX {mac} 1 00 \
+             5124{zeros}{level}501122334455{last}0000"
+        )
+    };
+    let (one, two) = ("02:00:00:00:02:98", "02:00:00:00:02:99");
+    let mut at = 0;
+    let mut sample = |k: &mut Keeper<_>, reports: &[String]| {
+        for l in reports {
+            at += 1;
+            k.on_log_line(&line(at, 0, l));
+        }
+        k.rrm_replies();
+    };
+    // the same again, then another network, another level, another device
+    let same = report(one, "c8", "66");
+    let first = [
+        same.clone(),
+        same.clone(),
+        report(one, "c8", "67"),
+        report(one, "78", "66"),
+        same.clone(),
+        report(two, "c8", "66"),
+    ];
+    sample(&mut k, &first);
+    sample(&mut k, &[same]);
+    let wifi = read(&r.root, WIFI);
+    let said: Vec<_> = wifi.lines().filter(|l| l.contains("wifi-stats")).collect();
+    let line = |mac: &str, last: &str, level: &str| {
+        format!(
+            "daemon.info wifi-stats: phy1-ap0 {mac}: its scan table has 11:22:33:44:55:{last} \
+             on ch 36 at {level} dBm, SNR 30.0 dB (beacon report)"
+        )
+    };
+    assert_eq!(
+        bodies(&said.join("\n")),
+        [
+            line(one, "66", "-10.0"),
+            line(one, "67", "-10.0"),
+            line(one, "66", "-50.0"),
+            line(two, "66", "-10.0"),
+            line(one, "66", "-10.0"),
+        ]
+    );
+    assert_eq!(wifi.matches("BEACON-RESP-RX").count(), 7, "hostapd's stay");
+}
+
+/// So many reports are kept until a sample, and repeats aren't among them:
+/// two thousand of one don't lose another device's.
+#[tokio::test]
+async fn beacon_reports_that_repeat_take_no_others_place() {
+    let r = rig(0).await;
+    let mut k = keeper(&r, FakeRunner::new(), args("wifi=1 interval=10")).await;
+    // the token goes up, and isn't said
+    let report = |mac: &str, token: usize, channel: usize| {
+        let body = format!(
+            "51{:02x}{}c850{channel:012x}0000",
+            channel % 256,
+            "00".repeat(11)
+        );
+        format!("daemon.notice hostapd: phy1-ap0: BEACON-RESP-RX {mac} {token} 00 {body}")
+    };
+    let (one, two) = ("02:00:00:00:02:98", "02:00:00:00:02:99");
+    let mut at = 0;
+    let mut hear = |k: &mut Keeper<_>, l: &str| {
+        at += 1;
+        k.on_log_line(&line(at, 0, l));
+    };
+    for token in 1..=2000 {
+        hear(&mut k, &report(one, token, 36));
+    }
+    hear(&mut k, &report(two, 1, 36));
+    k.rrm_replies();
+    let said = || {
+        let wifi = read(&r.root, WIFI);
+        let of = |mac: &str| {
+            let who = format!("wifi-stats: phy1-ap0 {mac}: its scan table");
+            wifi.lines().filter(|l| l.contains(&who)).count()
+        };
+        (of(one), of(two))
+    };
+    assert_eq!(said(), (1, 1));
+    // no more than 1,024 that differ
+    for network in 0..1100 {
+        hear(&mut k, &report(one, 1, network));
+    }
+    hear(&mut k, &report(two, 1, 36));
+    k.rrm_replies();
+    assert_eq!(said(), (1025, 1));
+}
+
 #[tokio::test]
 async fn logs_that_cant_be_written_start_again_when_they_can() {
     let r = rig(0).await;

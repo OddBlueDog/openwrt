@@ -12,6 +12,9 @@ pub(super) const START: &Policy = &[
     ("keep", ArgType::Bool),
     ("force", ArgType::Bool),
     ("packages", ArgType::Bool),
+    ("files", ArgType::Array),
+    ("image", ArgType::String),
+    ("names", ArgType::Array),
 ];
 
 /// `check`'s arguments.
@@ -41,7 +44,7 @@ pub(super) struct NamesArgs {
 }
 
 /// `start`'s arguments.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(super) struct StartArgs {
     /// `false`: don't keep the settings (`-n`).
@@ -53,6 +56,32 @@ pub(super) struct StartArgs {
     /// `true`: take the downloaded packages along.
     #[serde(default)]
     pub(super) packages: Option<bool>,
+    /// The user's own files to keep, each as `files` described it.
+    #[serde(default)]
+    pub(super) files: Vec<Pick>,
+    /// The image that was reviewed, by its SHA-256: another one isn't
+    /// installed in its place.
+    #[serde(default)]
+    pub(super) image: Option<String>,
+    /// The packages that were reviewed: downloaded ones that differ don't
+    /// come along in their place.
+    #[serde(default)]
+    pub(super) names: Option<BTreeSet<String>>,
+}
+
+/// One of the user's own files, as it was when it was chosen. Any file an
+/// upgrade leaves behind may be, shown among the first 300 or not; one that
+/// is something else by now isn't what was chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(super) struct Pick {
+    /// Where it is.
+    pub(super) path: String,
+    /// What it was.
+    pub(super) kind: Kind,
+    /// Where it led, for a link.
+    #[serde(default)]
+    pub(super) target: Option<String>,
 }
 
 /// Whether something was started, and why not.
@@ -126,8 +155,17 @@ pub(super) enum Code {
     Storage,
     /// A downloaded package is missing or changed.
     Packages,
+    /// The files chosen couldn't be put on the list of what's kept.
+    Files,
+    /// What was reviewed isn't what's there now: the image, the packages or
+    /// one of the files.
+    Changed,
+    /// sysupgrade couldn't say what it keeps.
+    Listing,
     /// sysupgrade stopped before writing anything.
     Flash,
+    /// It did, and the list of what's kept couldn't be put back as it was.
+    Unrestored,
 }
 
 /// A failure and what the program that failed said.
@@ -518,6 +556,97 @@ pub(super) struct Change {
 pub(super) struct Changes {
     /// By name.
     pub(super) packages: Vec<Change>,
+}
+
+/// What one of the user's own files is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(super) enum Kind {
+    File,
+    /// With everything in it, now and later.
+    Folder,
+    /// The link alone, not what it leads to.
+    Link,
+    /// A service that's kept already, whose links in `/etc/rc.d` aren't:
+    /// without them it doesn't start by itself.
+    Service,
+}
+
+/// Why one of them can't come along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(super) enum Cant {
+    /// sysupgrade's list can't have its name, or that of a file in it.
+    Name,
+    /// A disk is mounted in it, which would come along whole.
+    Disk,
+    /// It has thousands of files: `files` and `size` are what was counted
+    /// before the router stopped.
+    Many,
+    /// It's bigger than there's room for.
+    Size,
+}
+
+/// A file of the user's own that an upgrade leaves behind, or a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(super) struct Own {
+    /// Where it is.
+    pub(super) path: String,
+    /// What it is.
+    pub(super) kind: Kind,
+    /// Where it leads, for a link.
+    pub(super) target: Option<String>,
+    /// The files in it (1 for a file, and a service's links).
+    pub(super) files: u32,
+    /// Their bytes.
+    pub(super) size: u64,
+    /// A line of a crontab names it.
+    pub(super) scheduled: bool,
+    /// The new firmware has a file of that name, or of one in it: the
+    /// user's would take its place.
+    pub(super) replaces: bool,
+    /// Why it can't come along; none when it can.
+    pub(super) cant: Option<Cant>,
+}
+
+/// The room there is for the user's own files, in bytes. Packages take of it
+/// too: twice their files of `now` while they aren't downloaded, once after,
+/// their files of `start`, and those and what's in them of `storage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(super) struct Space {
+    /// In memory, while the settings' archive is made.
+    pub(super) now: u64,
+    /// In memory at the new firmware's first start.
+    pub(super) start: u64,
+    /// On the new firmware's storage.
+    pub(super) storage: u64,
+}
+
+impl Space {
+    /// What files alone can take.
+    pub(super) fn least(self) -> u64 {
+        self.now.min(self.start).min(self.storage)
+    }
+}
+
+/// The user's own files that an upgrade leaves behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub(super) struct Behind {
+    /// The router could tell which they are, all of them.
+    pub(super) known: bool,
+    /// Why it couldn't.
+    pub(super) problem: Option<Problem>,
+    /// Those a crontab names first, then by name.
+    pub(super) files: Vec<Own>,
+    /// How many more there are.
+    pub(super) more: u32,
+    /// The room there is for them.
+    pub(super) room: Space,
 }
 
 /// One of MilkFlint's published releases.

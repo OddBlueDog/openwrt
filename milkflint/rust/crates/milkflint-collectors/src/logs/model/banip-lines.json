@@ -1,0 +1,33 @@
+{
+  "about": "Which lines of a log are banIP's work, as banip_line (lines.rs) and the demo's router (ui/src/demo/fake-router.ts) tell: each has a test that reads this.",
+  "banip": [
+    "Thu Dec 31 12:00:00 2026 kern.warn kernel: [  100.5] banIP/inbound/drop/x.v4: IN=eth1",
+    "Thu Dec  3 12:00:00 2026 kern.warn kernel: banIP/outbound/reject/x.v4: IN=br-lan",
+    "Thu Dec 31 12:00:00 2026 user.info banIP-1.9.2-r1006[77]: start banIP processing",
+    "Thu Dec 31 12:00:00 2026 user.info banIP-1.9.2: finished",
+    "Thu Dec 31 12:00:00 2026 local0.info banIP-[1]: x",
+    "[  100.500001] banIP/pre-ct/drop: IN=eth1",
+    "[100.5] banIP/pre-ct/drop: IN=eth1",
+    "banIP/pre-ct/drop: IN=eth1"
+  ],
+  "other": [
+    "",
+    "banIP",
+    "banIP-1.9.2[77]: no time and no level",
+    "Thu Dec 31 12:00:00 2026",
+    "Thu Dec 31 12:00:00 2026 kern.warn kernel: [  100.5] eth1: link up",
+    "Thu Dec 31 12:00:00 2026 kern.warn kernel: [  100.5] nf_tables: set banIP/x is full",
+    "Thu Dec 31 12:00:00 2026 daemon.info milkflintd[9]: banIP-1.9.2[77]: is on",
+    "Thu Dec 31 12:00:00 2026 daemon.info x: banIP/inbound/drop/x.v4: IN=eth1",
+    "Thu Dec 31 12:00:00 2026 daemon.info dnsmasq[1]: 5 10.0.0.2/5 query[A] banIP/x from 10.0.0.2",
+    "Thu Dec 31 12:00:00 2026 user.info banIPs-1.9.2[77]: another program",
+    "Thu Dec 31 12:00:00 2026 user.info banIP-1.9.2[x]: x",
+    "Thu Dec 31 12:00:00 2026 user.info banIP-1.9.2[77] x",
+    "Thu Dec 31 12:00:00 2026  user.info banIP-1.9.2[77]: x",
+    "[  100.5] nf_tables: set banIP/x is full",
+    "[] banIP/x",
+    "[  ] banIP/x",
+    "[100.5]banIP/x",
+    "[100.5x] banIP/x"
+  ]
+}

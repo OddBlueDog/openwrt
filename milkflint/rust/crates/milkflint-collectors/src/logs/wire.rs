@@ -4,8 +4,12 @@
 use milkflint_ubus::{ArgType, Policy};
 use serde::{Deserialize, Serialize};
 
-/// `read`: `{ kind: 'system', lines: 500 }`.
-pub const READ: &Policy = &[("kind", ArgType::String), ("lines", ArgType::Int32)];
+/// `read`: `{ kind: 'system', lines: 500, hide_banip: true }`.
+pub const READ: &Policy = &[
+    ("kind", ArgType::String),
+    ("lines", ArgType::Int32),
+    ("hide_banip", ArgType::Bool),
+];
 
 /// `read`'s arguments.
 #[derive(Debug, Deserialize)]
@@ -16,6 +20,9 @@ pub struct ReadArgs {
     pub kind: Option<String>,
     /// How many of the newest lines: 1 to 5000, else 500.
     pub lines: Option<i64>,
+    /// Leave banIP's lines out of the system and kernel logs, before the
+    /// newest are counted.
+    pub hide_banip: Option<bool>,
 }
 
 /// `read`'s reply.
@@ -57,6 +64,9 @@ pub struct Status {
     pub snapshot: bool,
     /// The DNS log.
     pub dns: bool,
+    /// banIP is on or has run since the last restart: its lines may be in
+    /// the system and kernel logs.
+    pub banip: bool,
     /// The memory error checker is turned on.
     pub kfence: bool,
     /// KFENCE watches allocations now; `null` when the kernel has none.
@@ -65,7 +75,8 @@ pub struct Status {
     pub recording: bool,
     /// Where the logs are written.
     pub dir: &'static str,
-    /// The saved system log's size (both halves); `null` when not saved.
+    /// The saved system log's size (both halves); `null` when there's none,
+    /// and what's read is the live one.
     pub system_bytes: Option<u64>,
     /// The Wi-Fi log's.
     pub wifi_bytes: Option<u64>,

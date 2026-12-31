@@ -1,6 +1,7 @@
 //! The checks on an image, what's in it, and what it means for the packages.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use milkflint_core::lock;
 use milkflint_sys::{Cmd, Runner};
 use serde::Deserialize;
 
-use super::wire::{CheckArgs, Code, Image, Plan, Problem, Reason, Stage, Started};
+use super::wire::{CheckArgs, Code, Image, Plan, Problem, Reason, Room, Stage, Started};
 use super::{IMAGE, UPLOAD, Upgrade, added, carry, image, plan, releases, restore};
 
 /// OpenWrt's own check of an image (`validate_firmware_image`).
@@ -95,8 +96,9 @@ impl<R: Runner + 'static> Upgrade<R> {
                     .timeout(long),
             )
             .await;
-        let kept = self.kept().await;
-        let contents = match image::open(&self.host, &kept).await {
+        let kept = self.kept(None).await;
+        let own = kept.as_deref().unwrap_or_default();
+        let contents = match image::open(&self.host, own).await {
             Ok(c) => Some(c),
             Err(e) => {
                 tracing::info!("couldn't look into the image: {e}");
@@ -135,7 +137,7 @@ impl<R: Runner + 'static> Upgrade<R> {
             s.image = Some(image);
             s.contents = contents;
         });
-        let (plan, problem) = self.plan(&packages, &kept, asks).await;
+        let (plan, problem) = self.plan(&packages, kept, asks).await;
         self.with(turn, |s| {
             s.take_in(plan);
             s.problem = problem;
@@ -148,7 +150,7 @@ impl<R: Runner + 'static> Upgrade<R> {
     async fn plan(
         &self,
         included: &BTreeMap<String, added::Installed>,
-        kept: &[String],
+        kept: Result<Vec<OsString>, Problem>,
         asks: bool,
     ) -> (Option<Plan>, Option<Problem>) {
         let list = match added::additions(&self.root)
@@ -159,7 +161,15 @@ impl<R: Runner + 'static> Upgrade<R> {
                 return (None, Some(Problem::said(Code::Database, &e.to_string())));
             }
         };
-        let room = plan::room(plan::sizes(&self.root, kept));
+        let kept = match kept {
+            Ok(kept) => kept,
+            // nobody knows what room the settings leave
+            Err(problem) => {
+                let plan = plan::unknown(&list, included, Room::default(), None);
+                return (Some(plan), Some(problem));
+            }
+        };
+        let room = plan::room(plan::sizes(&self.root, &kept));
         let all_included = list.iter().all(|a| included.contains_key(&a.name));
         if !asks || all_included {
             return (Some(plan::unknown(&list, included, room, None)), None);

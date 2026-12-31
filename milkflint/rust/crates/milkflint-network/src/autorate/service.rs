@@ -2,10 +2,12 @@
 //! and the speed each CAKE is set to. Synchronous: the sockets and the
 //! timing are the caller's.
 
+use std::fmt::Display;
 use std::io;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use milkflint_core::Failing;
 use milkflint_sys::Root;
 use milkflint_sys::netlink::cake::{self, Cake};
 use milkflint_sys::uci::{Package, Section, Uci};
@@ -160,6 +162,8 @@ pub struct Engine<S> {
     probe_id: u16,
     /// A change was refused: look again at once.
     stale: bool,
+    /// What can't be read, which each look tries again.
+    failing: Failing<&'static str>,
 }
 
 impl<S: Shaper> Engine<S> {
@@ -170,17 +174,29 @@ impl<S: Shaper> Engine<S> {
             lines: Vec::new(),
             probe_id: 0,
             stale: false,
+            failing: Failing::new(),
         }
     }
 
-    fn sqm(&self) -> Option<Package> {
-        match Uci::new(self.root.clone()).load("sqm") {
-            Ok(p) => p,
+    /// What `read` gave; that it couldn't is logged once, until it can.
+    fn read<T, E: Display>(&mut self, what: &'static str, read: Result<T, E>) -> Option<T> {
+        match read {
+            Ok(got) => {
+                self.failing.worked(&what);
+                Some(got)
+            }
             Err(e) => {
-                warn!("sqm's settings: {e}");
+                if self.failing.news(what, e.to_string()) {
+                    warn!("{what}: {e}");
+                }
                 None
             }
         }
+    }
+
+    fn sqm(&mut self) -> Option<Package> {
+        let sqm = Uci::new(self.root.clone()).load("sqm");
+        self.read("sqm's settings", sqm)?
     }
 
     fn ifindex(&self, device: &str) -> Option<u32> {
@@ -258,12 +274,9 @@ impl<S: Shaper> Engine<S> {
     /// speeds; a speed something else set is set again at the next step.
     pub fn refresh(&mut self, now: Now) {
         self.stale = false;
-        let cakes = match self.shaper.cakes() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("the qdiscs: {e}");
-                return;
-            }
+        let cakes = self.shaper.cakes();
+        let Some(cakes) = self.read("the qdiscs", cakes) else {
+            return;
         };
         // unreadable settings say nothing: keep on with what was read
         let (Some(sqm), Ok(network)) = (self.sqm(), self.network()) else {

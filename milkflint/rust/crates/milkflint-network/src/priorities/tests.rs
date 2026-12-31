@@ -1108,7 +1108,7 @@ fn many_ways() -> (Package, Package, Value, Value) {
         {"interface":"wan","up":true,"proto":"static","l3_device":"eth1","route":[{"mask":0}]},
         {"interface":"wwan","up":true,"l3_device":"wwan0","route":[{"mask":0}]},
         {"interface":"down","up":false,"l3_device":"eth2","route":[{"mask":0}]},
-        {"interface":"wg_out","up":true,"l3_device":"wg_out","route":[{"mask":0,"table":2100}]}
+        tunnel("wg_out", 2100)
     ]});
     let addresses = json!([
         {"ifname":"br-lan","addr_info":[{"local":"192.168.1.1","prefixlen":24}]},
@@ -1142,6 +1142,137 @@ fn a_way_out_has_a_devices_name() {
     for dev in ["", "sixteen-letters1", "eth 1", "eth1\"", "größe"] {
         assert_eq!(way(dev), 0, "{dev}");
     }
+}
+
+/// A WireGuard tunnel of Send through a VPN, as netifd has it. The table its
+/// routes are in is the interface's, and no route says it.
+fn tunnel(name: &str, table: u32) -> Value {
+    json!({
+        "interface": name, "up": true, "l3_device": name, "proto": "wireguard",
+        "ip4table": table, "ip6table": table, "metric": 0,
+        "ipv4-address": [ { "address": "10.2.0.2", "mask": 32 } ],
+        "route": [
+            { "target": "::", "mask": 0, "nexthop": "::", "source": "::/0" },
+            { "target": "0.0.0.0", "mask": 0, "nexthop": "0.0.0.0", "source": "0.0.0.0/0" },
+        ],
+    })
+}
+
+/// A line on a VLAN and two such tunnels, each for one TV: `(firewall,
+/// network, dump)`, as that page saves them.
+pub(crate) fn tvs_on_two_tunnels() -> (String, String, Value) {
+    let mut fw = vec![
+        "config zone\n option name lan\n list network lan\n\
+                  config zone\n option name wan\n option masq 1\n list network wan\n"
+            .to_owned(),
+    ];
+    let mut net = Vec::new();
+    for (name, slot, tv) in [("wg_out", 1, 51), ("wg_out2", 2, 52)] {
+        let mark = format!("option mark 0x{slot}0000000/0xf0000000");
+        let table = 2099 + slot;
+        fw.push(format!(
+            "config zone '{name}'\n option name {name}\n list network {name}\n option masq 1\n\
+             config rule '{name}_mark_lan'\n option src lan\n option dest *\n option proto all\n \
+             list src_mac 02:00:00:00:00:{tv}\n option target MARK\n \
+             option set_xmark 0x{slot}0000000/0xf0000000\n\
+             config rule '{name}_leak_lan'\n option src lan\n option dest wan\n {mark}\n option target DROP\n"
+        ));
+        net.push(format!(
+            "config interface '{name}'\n option proto wireguard\n option ip4table {table}\n option ip6table {table}\n\
+             config rule '{name}_main'\n {mark}\n option lookup main\n option suppress_prefixlength 0\n\
+             config rule '{name}_via'\n {mark}\n option lookup {table}\n\
+             config rule '{name}_kill'\n {mark}\n option action unreachable\n\
+             config rule6 '{name}_main6'\n {mark}\n option lookup main\n option suppress_prefixlength 0\n\
+             config rule6 '{name}_kill6'\n {mark}\n option action unreachable\n\
+             config rule '{name}_out'\n option out {name}\n option lookup {table}\n"
+        ));
+    }
+    let dump = json!({ "interface": [
+        { "interface": "lan", "up": true, "proto": "static", "l3_device": "br-lan", "route": [] },
+        { "interface": "wan", "up": true, "proto": "dhcp", "l3_device": "eth1.31", "device": "eth1.31",
+          "metric": 0,
+          "route": [ { "target": "0.0.0.0", "mask": 0, "nexthop": "203.0.113.1", "source": "203.0.113.9/32" } ] },
+        tunnel("wg_out", 2100),
+        tunnel("wg_out2", 2101),
+    ] });
+    (fw.concat(), net.concat(), dump)
+}
+
+#[test]
+fn a_way_out_has_its_default_route_in_the_main_table() {
+    let (v4, v6) = ("0.0.0.0", "::");
+    for (tables, routes, counts) in [
+        (json!({}), json!([[v4]]), true),
+        (json!({}), json!([[v6]]), true),
+        (
+            json!({"ip4table":2100,"ip6table":2100}),
+            json!([[v4], [v6]]),
+            false,
+        ),
+        // each family's own
+        (json!({"ip4table":2100}), json!([[v4]]), false),
+        (json!({"ip4table":2100}), json!([[v4], [v6]]), true),
+        (json!({"ip6table":2100}), json!([[v6]]), false),
+        (json!({"ip6table":2100}), json!([[v4], [v6]]), true),
+        // main by its name: netifd has looked its number up
+        (json!({"ip4table":254,"ip6table":254}), json!([[v4]]), true),
+        (json!({"ip4table":254,"ip6table":254}), json!([[v6]]), true),
+        // a table of the route's own, as an OpenVPN tunnel's
+        (json!({}), json!([[v4, 2101], [v6, 2101]]), false),
+        (json!({"ip4table":254}), json!([[v4, 2101]]), false),
+        (json!({"ip4table":2100}), json!([[v4, 254]]), true),
+    ] {
+        let mut way = json!({"interface":"wg_out","up":true,"l3_device":"wg_out"});
+        for (key, table) in tables.as_object().unwrap() {
+            way[key] = table.clone();
+        }
+        way["route"] = routes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let mut route = json!({"target":r[0],"mask":0});
+                if let Some(table) = r.get(1) {
+                    route["table"] = table.clone();
+                }
+                route
+            })
+            .collect();
+        let dump = json!({ "interface": [way] });
+        assert_eq!(lan::wans(&dump).len(), usize::from(counts), "{dump}");
+    }
+}
+
+#[test]
+fn tunnels_for_the_tvs_leave_a_consoles_rules_in_place() {
+    let (fw, net, mut dump) = tvs_on_two_tunnels();
+    let fw = Package::parse("firewall", &fw).unwrap();
+    let net = Package::parse("network", &net).unwrap();
+    let addresses = json!([
+        {"ifname":"br-lan","addr_info":[{"local":"192.168.1.1","prefixlen":24}]},
+        {"ifname":"wg_out","addr_info":[{"local":"10.2.0.2","prefixlen":32}]}
+    ]);
+    let read = |dump: &Value| Layout::read(&fw, &net, dump, &addresses, Ways::Queue);
+    assert_eq!(lan::wans(&dump), BTreeSet::from(["eth1.31"]));
+    let layout = read(&dump).unwrap();
+    let lan = &layout.lans["br-lan"];
+    assert!(!lan.skipped(Some("02:00:00:00:00:50")));
+    assert!(lan.skipped(Some("02:00:00:00:00:51")));
+    assert!(lan.skipped(Some("02:00:00:00:00:52")));
+    assert!(layout.warning.is_some());
+    // A tunnel in the main table takes everyone's traffic, for one family or both.
+    let several = Err("Multiple internet connections are active");
+    for key in ["ip4table", "ip6table"] {
+        let mut one = dump.clone();
+        let _table = one["interface"][2].as_object_mut().unwrap().remove(key);
+        assert_eq!(read(&one).map(drop), several, "{key}");
+    }
+    // So does a second line, beside the tunnels.
+    dump["interface"].as_array_mut().unwrap().push(json!({
+        "interface":"wwan","up":true,"proto":"dhcp","l3_device":"wwan0","metric":20,
+        "route":[{"target":"0.0.0.0","mask":0,"nexthop":"192.0.2.1","source":"192.0.2.7/32"}]
+    }));
+    assert_eq!(read(&dump).map(drop), several);
 }
 
 #[test]
@@ -2337,7 +2468,7 @@ fn tagged_pppoe_and_usb_failover_ignore_tunnel_and_vlan_queues() {
                 {"interface":"mfwan_lan4","device":"lan4.40","l3_device":primary,"up":wired,"route":[{"mask":0}]},
                 {"interface":"wan6","l3_device":primary,"up":wired,"route":[{"target":"::","mask":0}]},
                 {"interface":"wan_usb","l3_device":usb,"up":!wired,"route":[{"mask":0}]},
-                {"interface":"wg_out","l3_device":"wg_out","up":true,"route":[{"mask":0,"table":2100}]},
+                tunnel("wg_out", 2100),
                 {"interface":"net3","l3_device":"br-net3","up":true,"route":[{"mask":24}]}
             ]});
             let wans = lan::wans(&dump);

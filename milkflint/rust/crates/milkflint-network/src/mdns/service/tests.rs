@@ -4,6 +4,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use milkflint_sys::FakeClock;
+use milkflint_ubus::testing::Logged;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::*;
@@ -61,6 +62,8 @@ struct FakeNetwork {
     /// None: they can't be listed.
     interfaces: Arc<Mutex<Option<Vec<Interface>>>>,
     joins: Arc<Mutex<Vec<Far>>>,
+    /// The groups that can't be joined.
+    refused: Arc<Mutex<Vec<IpAddr>>>,
     jammed: Jammed,
 }
 
@@ -83,7 +86,7 @@ impl Network for FakeNetwork {
     }
 
     fn join(&self, interface: &Interface, group: IpAddr) -> io::Result<Pretend> {
-        if interface.v4[0].1 == 0 {
+        if interface.v4[0].1 == 0 || locked(&self.refused).contains(&group) {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         let (hear, heard) = unbounded_channel();
@@ -170,6 +173,7 @@ async fn passes_messages_on_and_follows_a_new_address() {
 #[tokio::test(start_paused = true)]
 async fn goes_on_through_what_fails_and_counts_what_it_drops() {
     let network = FakeNetwork::default();
+    let logged = Logged::by(env!("CARGO_CRATE_NAME"));
     let clock = FakeClock::new(0);
     let reflector = Reflector::new(&[Link::from_arg("br-lan,br-net1,all").unwrap()]);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -177,13 +181,19 @@ async fn goes_on_through_what_fails_and_counts_what_it_drops() {
         drop(stopped.await);
     }));
     // the interfaces can't be listed, then one can't be joined
-    tokio::time::sleep(LOOK_EVERY).await;
+    tokio::time::sleep(3 * LOOK_EVERY).await;
+    let lines = logged.lines();
+    assert_eq!(lines.len(), 1, "once, not at each look: {lines:?}");
+    assert!(lines[0].starts_with("couldn't list the interfaces: "));
     let mut refuses = interface("br-lan", 1);
     refuses.v4[0].1 = 0;
     network.set(vec![refuses, interface("br-net1", 20)]);
     let mut net1 = joined(&network, "br-net1", [192, 168, 20, 1]).await;
-    tokio::time::sleep(LOOK_EVERY).await;
+    tokio::time::sleep(3 * LOOK_EVERY).await;
     assert!(network.joins.lock().unwrap().is_empty());
+    let told = logged.lines();
+    let no_join = |l: &&String| l.starts_with("br-lan: couldn't join ");
+    assert_eq!(told.iter().filter(no_join).count(), 1, "{told:?}");
     // what comes in meanwhile has nowhere to go
     let device = SocketAddr::from(([192, 168, 20, 9], PORT));
     let said = |n: usize| response(&[ptr("_x._tcp.local", &format!("a{n}._x._tcp.local"))], &[]);
@@ -207,6 +217,49 @@ async fn goes_on_through_what_fails_and_counts_what_it_drops() {
     stop.send(()).unwrap();
     service.await.unwrap();
     assert!(net1.hear.is_closed(), "its sockets are closed");
+}
+
+/// IPv4 and IPv6 fail and leave each by itself: one that works says nothing
+/// about the other, and one that left is news when it's back.
+#[tokio::test(start_paused = true)]
+async fn a_family_that_cannot_be_joined_is_logged_once_until_it_leaves() {
+    let (v4, v6) = (IpAddr::from(GROUP_V4), IpAddr::from(GROUP_V6));
+    let network = FakeNetwork::default();
+    let logged = Logged::by(env!("CARGO_CRATE_NAME"));
+    let reflector = Reflector::new(&[Link::from_arg("br-lan,br-net1,all").unwrap()]);
+    let service = tokio::spawn(run(
+        reflector,
+        network.clone(),
+        FakeClock::new(0),
+        std::future::pending(),
+    ));
+    let both = Interface {
+        v6: vec![("fd00::1".parse().unwrap(), 64)],
+        ..interface("br-lan", 1)
+    };
+    let only_v4 = interface("br-lan", 1);
+    let no = |group| format!("br-lan: couldn't join {group}: address not available");
+    let yes = |group| format!("listening on br-lan for {group}");
+    for (seen, refused, lines) in [
+        (vec![both.clone()], vec![v6], vec![yes(v4), no(v6)]),
+        (vec![both.clone()], vec![v6], vec![]),
+        // IPv6 left, and is back
+        (vec![only_v4], vec![v6], vec![yes(v4)]),
+        (vec![both.clone()], vec![v6], vec![yes(v4), no(v6)]),
+        (vec![both.clone()], vec![], vec![yes(v6)]),
+        // the whole network was away, and now neither works
+        (vec![], vec![v4, v6], vec![]),
+        (vec![both.clone()], vec![v4, v6], vec![no(v4), no(v6)]),
+        // one that works doesn't make the other news
+        (vec![both.clone()], vec![v4], vec![yes(v6)]),
+        (vec![both], vec![v4], vec![]),
+    ] {
+        *locked(&network.refused) = refused;
+        network.set(seen);
+        tokio::time::sleep(3 * LOOK_EVERY).await;
+        assert_eq!(logged.lines(), lines);
+    }
+    service.abort();
 }
 
 #[tokio::test(start_paused = true)]

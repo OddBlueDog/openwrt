@@ -13,7 +13,7 @@ use super::super::model::debug::{
     service_label, softirq_text, softirqs, softnet, softnet_now, softnet_text, wan_of, wan_text,
     xmit_queues,
 };
-use super::super::model::fmt::{int, int_of, lines_of, number, span, trim};
+use super::super::model::fmt::{int, int_of, number, span, trim};
 use super::super::model::read;
 use super::DMESG;
 use super::keeper::{DEBUGFS, Keeper, Slow, Tick};
@@ -649,8 +649,8 @@ impl<R: Runner + 'static> Keeper<R> {
             .run(Cmd::new(DMESG).max_stdout(64 << 20))
             .await
             .map_or_else(Vec::new, |o| o.stdout);
-        for l in lines_of(read::tail(&dmesg, 20)).filter(|l| !l.is_empty()) {
-            out.push(("info", format!("dmesg: {}", String::from_utf8_lossy(l))));
+        for l in read::last(&dmesg, 20, |_| true) {
+            out.push(("info", format!("dmesg: {}", String::from_utf8_lossy(&l))));
         }
     }
 

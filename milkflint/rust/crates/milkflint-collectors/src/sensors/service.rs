@@ -207,13 +207,13 @@ mod tests {
         std::fs::write(root.path(DIR), "").unwrap();
         let bus = Bus::start_at("/none", Vec::new());
         let host = host(&root, SystemClock);
-        let logged = crate::told::tests::Logged::count();
+        let logged = milkflint_ubus::testing::Logged::by(env!("CARGO_CRATE_NAME"));
         let work = run(&host, &bus);
         let ended = tokio::time::timeout(Duration::from_secs(60), work).await;
         assert!(ended.is_err());
         assert_eq!(root.read(DIR).unwrap().as_deref(), Some(""));
         // the folder, the radios' sensors and the samples: each said once
-        assert_eq!(logged.lines(), 3);
+        assert_eq!(logged.lines().len(), 3);
     }
 
     #[tokio::test]

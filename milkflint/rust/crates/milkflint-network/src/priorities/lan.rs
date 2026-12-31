@@ -70,18 +70,35 @@ pub(super) enum Ways {
 
 const SKIPPED: &str = "Devices that may use a VPN or policy route are skipped.";
 
+/// The main routing table's number.
+const MAIN: u64 = 254;
+
 /// The devices with a default route in the main table.
 pub(super) fn wans(dump: &Value) -> BTreeSet<&str> {
     interfaces(dump)
         .filter(|(_, _, i)| {
-            i.get("route").and_then(Value::as_array).is_some_and(|rs| {
-                rs.iter().any(|r| {
-                    r.get("mask").and_then(Value::as_u64) == Some(0) && r.get("table").is_none()
-                })
-            })
+            i.get("route")
+                .and_then(Value::as_array)
+                .is_some_and(|rs| rs.iter().any(|r| main_default(i, r)))
         })
         .map(|(_, dev, _)| dev)
         .collect()
+}
+
+/// Whether a network's route is a default one in the main table. netifd gives
+/// a route a `table` only when the route names one itself. The others are in
+/// the network's own, if it has one for that family: a VPN tunnel's are.
+fn main_default(network: &Value, route: &Value) -> bool {
+    let v6 = route
+        .get("target")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.contains(':'));
+    let own = network.get(if v6 { "ip6table" } else { "ip4table" });
+    route.get("mask").and_then(Value::as_u64) == Some(0)
+        && route
+            .get("table")
+            .or(own)
+            .is_none_or(|t| t.as_u64() == Some(MAIN))
 }
 
 /// Each network that's up: its name, its device and all netifd says of it.

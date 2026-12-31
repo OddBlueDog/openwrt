@@ -2,10 +2,10 @@
 //! classification enter these kernel counters. No flow or payload inspection.
 use std::collections::BTreeMap;
 
-use milkflint_sys::{Host, Runner};
+use milkflint_sys::Runner;
 use serde::Serialize;
 
-use super::{NFT, Result, nft::TABLE, policy::mac, run};
+use super::{Env, NFT, Result, nft::TABLE, policy::mac, run};
 
 const SAMPLE_MS: u64 = 4000;
 const MIN_MS: u64 = 12000;
@@ -63,19 +63,19 @@ fn parse(text: &str, class: &'static str, counts: &mut BTreeMap<Key, u64>) -> Op
     Some(n >= 256)
 }
 
-async fn read<R: Runner>(host: &Host<R>) -> Result<(BTreeMap<Key, u64>, bool)> {
+async fn read<R: Runner>(env: &Env<R>) -> Result<(BTreeMap<Key, u64>, bool)> {
     let mut counts = BTreeMap::new();
     let mut full = false;
     for (name, class) in [("watch_game", "gaming"), ("watch_voice", "voice")] {
         let args = ["-n", "list", "set", "inet", TABLE, name];
-        let output = run(host, name, NFT, &args, None).await?;
+        let output = run(env, name, NFT, &args, None).await?;
         full |= parse(&output, class, &mut counts).ok_or("Incomplete device counters")?;
     }
     Ok((counts, full))
 }
 
 impl Watch {
-    pub(super) async fn sample<R: Runner>(&mut self, host: &Host<R>, ms: u64) {
+    pub(super) async fn sample<R: Runner>(&mut self, env: &Env<R>, ms: u64) {
         if self
             .last
             .is_some_and(|last| ms.saturating_sub(last) < SAMPLE_MS.saturating_sub(500))
@@ -84,7 +84,7 @@ impl Watch {
         }
         // No slow or failed diagnostic read may stall the transfer detector.
         if let Ok(Ok((counts, full))) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), read(host)).await
+            tokio::time::timeout(std::time::Duration::from_millis(500), read(env)).await
         {
             self.update(ms, counts, full);
         } else {
@@ -139,7 +139,7 @@ impl Watch {
 
 #[cfg(test)]
 mod tests {
-    use milkflint_sys::{FakeClock, FakeRunner, Output, Root};
+    use milkflint_sys::{FakeClock, FakeRunner, Host, Output, Root};
 
     use super::*;
 
@@ -158,10 +158,9 @@ mod tests {
             let runner = FakeRunner::new()
                 .answer(&list("watch_game"), set("watch_game", game))
                 .answer(&list("watch_voice"), set("watch_voice", voice));
+            let env = Env::new(Host::new(Root::system(), runner, FakeClock::new(0)));
             let mut watch = Watch::default();
-            watch
-                .sample(&Host::new(Root::system(), runner, FakeClock::new(0)), 0)
-                .await;
+            watch.sample(&env, 0).await;
             assert_eq!(watch.report.full, full, "{game} {voice}");
         }
     }

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use milkflint_core::lock;
 use milkflint_sys::{Cmd, FakeRunner, Host, Lines, Output, RawLines, Root, Runner, SystemClock};
 
+use super::super::files::{LIST, OTHER_LIST, TRIAL};
 use super::added::fixtures::put;
 use super::image::{MOUNT, SCRATCH};
 use super::plan::CACHE;
@@ -57,7 +58,7 @@ struct World {
     /// A package pinned at a version that isn't its newest.
     pinned: Option<&'static str>,
     /// The files the settings' archive takes.
-    kept: String,
+    kept: Vec<u8>,
     /// What commands with this text in them end with instead.
     refused: Vec<(&'static str, Result<Output, io::ErrorKind>)>,
     /// What happens to the router while commands with this text in them run.
@@ -74,11 +75,43 @@ pub(super) struct Pretend {
 
 pub(super) const VALID: &str =
     r#"{"tests":{"fwtool_signature":true},"valid":true,"forceable":true,"allow_backup":true}"#;
+/// Whether the shell's pattern fits all of `name`.
+fn fits(pattern: &str, name: &str) -> bool {
+    let blank = "[[:blank:]]";
+    let mut chars = name.chars();
+    let Some(first) = pattern.chars().next() else {
+        return name.is_empty();
+    };
+    let after = |n: usize| pattern.get(n..).unwrap();
+    if first == '*' {
+        return (0..=name.len())
+            .filter_map(|i| name.get(i..))
+            .any(|rest| fits(after(1), rest));
+    }
+    let Some(c) = chars.next() else { return false };
+    let (one, used) = if pattern.starts_with(blank) {
+        (c == ' ' || c == '\t', blank.len())
+    } else if let Some((set, _)) = pattern
+        .strip_prefix('[')
+        .and_then(|p| p.split_once(']'))
+        .filter(|(set, _)| !set.is_empty())
+    {
+        let set_has = set.replace("\\\\", "\\").contains(c);
+        (set_has, set.len().saturating_add(2))
+    } else if first == '\\' && pattern.contains(['*', '?', '[']) {
+        let escaped = pattern.chars().nth(1).unwrap();
+        (c == escaped, escaped.len_utf8().saturating_add(1))
+    } else {
+        (first == '?' || c == first, first.len_utf8())
+    };
+    one && fits(after(used), chars.as_str())
+}
+
 /// What the firmware image in the tests has.
 const NEW: &[(&str, &str)] = &[
     (
         "lib/apk/db/installed",
-        "P:base\nV:2\n\nP:kernel\nV:6.12.122~abc-r1\n\nP:nowincluded\nV:3\n",
+        "P:base\nV:2\nF:usr/bin\nR:newtool\n\nP:kernel\nV:6.12.122~abc-r1\n\nP:nowincluded\nV:3\n",
     ),
     ("etc/apk/arch", "aarch64\n"),
     ("etc/apk/world", "base\nkernel\n"),
@@ -135,6 +168,7 @@ impl Pretend {
             "MemTotal: 1000000 kB\nMemAvailable: 800000 kB\n",
         );
         file("/overlay/x", "");
+        file("/proc/mounts", "");
         file("/etc/rc.d/S99milkflint-upgrade", "");
         let listed = |version, size, needs, service| Listed {
             version,
@@ -151,7 +185,7 @@ impl Pretend {
                 ("tagged", listed("9", 100, &[], None)),
             ]),
             validation: VALID.to_owned(),
-            kept: "/etc/config/app\n".to_owned(),
+            kept: b"/etc/config/app\n".to_vec(),
             ..World::default()
         };
         let world = Arc::new(Mutex::new(world));
@@ -217,7 +251,7 @@ impl Pretend {
         lock(&self.world).pinned = Some(name);
     }
 
-    pub(super) fn keeps(&self, files: &str) {
+    pub(super) fn keeps(&self, files: &[u8]) {
         files.clone_into(&mut lock(&self.world).kept);
     }
 
@@ -254,6 +288,11 @@ impl Pretend {
     /// Commands with `text` in them end like this from now on.
     pub(super) fn refuse(&self, text: &'static str, end: Result<Output, io::ErrorKind>) {
         lock(&self.world).refused.push((text, end));
+    }
+
+    /// They all end as they should again.
+    pub(super) fn relent(&self) {
+        lock(&self.world).refused.clear();
     }
 
     /// `what` happens to the router while a command with `text` in it runs.
@@ -544,7 +583,57 @@ impl Pretend {
         }
     }
 
-    fn answer(&self, line: &str) -> Output {
+    /// The files `list` names, as sysupgrade finds them: the shell splits
+    /// the lines at spaces and tabs, fits each word as a pattern to what's
+    /// there (one that fits nothing is a name itself), and `find` takes every
+    /// file and link under each. A name with a line's end in it is two lines.
+    fn on_the_list(&self, list: &str) -> String {
+        let text = self.root.read_bytes(list).unwrap().unwrap_or_default();
+        let text = String::from_utf8(text).unwrap();
+        let mut files = BTreeSet::new();
+        for word in text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .flat_map(|l| l.split([' ', '\t']))
+            .filter(|w| !w.is_empty())
+        {
+            let folder = word.ends_with('/');
+            let mut found = vec![String::new()];
+            for part in word.split('/').filter(|p| !p.is_empty()) {
+                found = found
+                    .iter()
+                    .flat_map(|dir| {
+                        let names = self.root.list(format!("/{dir}"));
+                        names
+                            .into_iter()
+                            .filter(|n| fits(part, n))
+                            .map(move |n| format!("{dir}/{n}"))
+                    })
+                    .collect();
+            }
+            if found.is_empty() {
+                found.push(word.trim_end_matches('/').to_owned());
+            }
+            let is_dir = |p: &String| self.root.path(p).is_dir();
+            found.retain(|p| !folder || is_dir(p));
+            while let Some(path) = found.pop() {
+                let Ok(is) = fs::symlink_metadata(self.root.path(&path)) else {
+                    continue;
+                };
+                if is.is_dir() {
+                    let names = self.root.list(&path);
+                    found.extend(names.iter().map(|n| format!("{path}/{n}")));
+                } else {
+                    let _ = files.insert(path);
+                }
+            }
+        }
+        files.iter().flat_map(|f| [f, "\n"]).collect()
+    }
+
+    /// `other_list`: sysupgrade was told to read the one with the chosen
+    /// files on it.
+    fn answer(&self, line: &str, other_list: bool) -> Output {
         let world = lock(&self.world);
         // the mounts now, without `path`'s, and with one there if it's new
         let mounts = |path: &str, new: bool| {
@@ -581,7 +670,11 @@ impl Pretend {
                 Output::ok("")
             }
             "/usr/libexec/validate_firmware_image" => Output::ok(world.validation.clone()),
-            "/sbin/sysupgrade" if line.ends_with(" -l") => Output::ok(world.kept.clone()),
+            "/sbin/sysupgrade" if line.ends_with(" -l") => {
+                let list = if other_list { TRIAL } else { LIST };
+                let own = self.on_the_list(list);
+                Output::ok([world.kept.as_slice(), own.as_bytes()].concat())
+            }
             "/sbin/sysupgrade" if line.contains("--test") => Output::ok("Image OK\n"),
             "/sbin/sysupgrade" => {
                 if let Some(output) = &world.upgrade {
@@ -625,20 +718,21 @@ impl Pretend {
 impl Runner for Pretend {
     async fn run(&self, cmd: Cmd) -> io::Result<Output> {
         let line = cmd.display();
+        let env = format!("{cmd:?}");
+        // told that there's a parcel to take, or to read another list
+        let with = |name: &str, says| if env.contains(name) { says } else { "" };
+        let trial = with(OTHER_LIST, " +trial");
+        let whole = format!("{line}{}{trial}", with(super::carry::TAKE, " +packages"));
         let hangs = {
             let mut world = lock(&self.world);
-            // sysupgrade's hook only takes a parcel it's told about
-            let told = format!("{cmd:?}").contains(super::carry::TAKE);
-            world
-                .seen
-                .push(format!("{line}{}", if told { " +packages" } else { "" }));
+            world.seen.push(whole.clone());
             let step = line.contains(" fetch ") || line.contains(" add ");
             step && !line.contains("--simulate")
                 && line
                     .split(' ')
                     .any(|word| world.hangs.iter().any(|h| *h == word))
         };
-        while lock(&self.world).held.iter().any(|h| line.starts_with(h)) {
+        while lock(&self.world).held.iter().any(|h| whole.starts_with(h)) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         if hangs {
@@ -653,12 +747,15 @@ impl Runner for Pretend {
         }
         let (refused, happens) = {
             let world = lock(&self.world);
-            let refused = world.refused.iter().find(|(text, _)| line.contains(text));
-            let happens = world.meanwhile.iter().find(|(text, _)| line.contains(text));
+            let refused = world.refused.iter().find(|(text, _)| whole.contains(text));
+            let happens = world
+                .meanwhile
+                .iter()
+                .find(|(text, _)| whole.contains(text));
             (refused.cloned(), happens.copied())
         };
         let end = refused.map_or_else(
-            || Ok(self.answer(&line)),
+            || Ok(self.answer(&line, !trial.is_empty())),
             |(_, end)| end.map_err(io::Error::from),
         );
         if let Some((_, what)) = happens {

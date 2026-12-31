@@ -22,8 +22,10 @@ use status::{Classifier, Detection};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use milkflint_core::{Failing, lock};
 use milkflint_sys::nft::{BatchSender, SystemNft};
 use milkflint_sys::uci::{self, Package};
 use milkflint_sys::{Cmd, Host, Output, Runner, SystemRunner, block_on};
@@ -116,17 +118,56 @@ fn log(line: &str) {
     writeln!(std::io::stderr(), "{line}").unwrap_or(());
 }
 
+/// One that isn't an error, which it takes from stdout.
+fn note(line: &str) {
+    writeln!(std::io::stdout(), "{line}").unwrap_or(());
+}
+
 /// What the worker works on: the router, or a test's.
 #[derive(Debug)]
 struct Env<R = SystemRunner> {
     host: Host<R>,
     /// Takes the connections held at Background.
     nft: Box<dyn BatchSender>,
+    /// Takes the lines for the system log.
+    log: fn(&str),
+    /// Takes those that aren't errors.
+    note: fn(&str),
+    /// What was tried and hasn't worked since. Each thing goes by its own
+    /// name here: one that works says nothing about another.
+    failing: Mutex<Failing<&'static str>>,
+}
+
+impl<R> Env<R> {
+    fn new(host: Host<R>) -> Self {
+        Self {
+            host,
+            nft: Box::new(SystemNft),
+            log,
+            note,
+            failing: Mutex::default(),
+        }
+    }
+
+    /// Logs `line`, once however often `what` is tried again: until it fails
+    /// another way or has worked. `how` is what doesn't change between tries.
+    /// Whether it was logged.
+    fn failed(&self, what: &'static str, how: String, line: &str) -> bool {
+        let news = lock(&self.failing).news(what, how);
+        if news {
+            (self.log)(line);
+        }
+        news
+    }
+
+    fn worked(&self, what: &'static str) {
+        lock(&self.failing).worked(&what);
+    }
 }
 
 async fn run<R: Runner>(
-    host: &Host<R>,
-    op: &str,
+    env: &Env<R>,
+    op: &'static str,
     prog: &str,
     args: &[&str],
     input: Option<&str>,
@@ -139,58 +180,63 @@ async fn run<R: Runner>(
         cmd = cmd.stdin(data.as_bytes().to_vec());
     }
     let started = Instant::now();
-    let done = host.runner.run(cmd).await;
+    let done = env.host.runner.run(cmd).await;
     let elapsed_ms = started.elapsed().as_millis();
     let o = done.map_err(|e| {
         let detail = collapse_stderr(&e.to_string());
         let batch = batch_bytes.map_or_else(String::new, |n| format!(" batch_bytes={n}"));
-        log(&format!(
-            "op={op} prog={prog} elapsed_ms={elapsed_ms}{batch} spawn_error={detail}"
-        ));
+        let line =
+            format!("op={op} prog={prog} elapsed_ms={elapsed_ms}{batch} spawn_error={detail}");
+        let _logged = env.failed(op, detail, &line);
         "Could not read router state"
     })?;
     // A successful command can still have exceeded the capture limit.
     // Never base a network layout or a counter reading on a partial reply.
     if !o.success() || o.truncated {
-        log(&format_cmd_failure(op, prog, elapsed_ms, &o, batch_bytes));
+        let how = format_cmd_failure(op, prog, 0, &o, None);
+        let line = format_cmd_failure(op, prog, elapsed_ms, &o, batch_bytes);
+        let _logged = env.failed(op, how, &line);
         return Err(if o.success() {
             "Incomplete router state"
         } else {
             "Could not apply traffic priorities. Check the system log."
         });
     }
+    env.worked(op);
     // netifd's dump has the provider's text in it, which can be any bytes
     Ok(o.stdout_text())
 }
 
-async fn apply<R: Runner>(host: &Host<R>, op: &str, batch: &str) -> Result<()> {
-    run(host, op, NFT, &["-f", "-"], Some(batch))
-        .await
-        .map(drop)
+async fn apply<R: Runner>(env: &Env<R>, op: &'static str, batch: &str) -> Result<()> {
+    run(env, op, NFT, &["-f", "-"], Some(batch)).await.map(drop)
 }
 
-fn refresh_bulk(nft: &dyn BatchSender, flows: &[(detect::Flow, u64)]) -> Result<()> {
+fn refresh_bulk<R>(env: &Env<R>, flows: &[(detect::Flow, u64)]) -> Result<()> {
     let started = Instant::now();
     let (mut v4, mut v6, mut size) = (0, 0, 0);
     let sent = nft::refresh_batch(flows).and_then(|batch| {
         (v4, v6, size) = (batch.v4, batch.v6, batch.bytes.len());
-        nft.send_batch(&batch.bytes, batch.ack_seq)
+        env.nft.send_batch(&batch.bytes, batch.ack_seq)
     });
     sent.map_err(|e| {
         let elapsed_ms = started.elapsed().as_millis();
-        log(&format_refresh_failure(elapsed_ms, v4, v6, size, &e));
+        let line = format_refresh_failure(elapsed_ms, v4, v6, size, &e);
+        let _logged = env.failed("refresh", e.to_string(), &line);
         "Could not apply traffic priorities. Check the system log."
-    })
+    })?;
+    env.worked("refresh");
+    Ok(())
 }
 
-async fn accounting<R: Runner>(host: &Host<R>, software: bool) -> bool {
-    let on = host
+async fn accounting<R: Runner>(env: &Env<R>, software: bool) -> bool {
+    let on = env
+        .host
         .root
         .read_line("/proc/sys/net/netfilter/nf_conntrack_acct");
     let args = ["list", "flowtable", "inet", "fw4", "ft"];
     on.as_deref() == Some("1")
         && (!software
-            || run(host, "check_flowtable", NFT, &args, None)
+            || run(env, "check_flowtable", NFT, &args, None)
                 .await
                 .is_ok_and(|s| s.lines().any(|l| l.trim() == "counter")))
 }
@@ -198,13 +244,14 @@ async fn accounting<R: Runner>(host: &Host<R>, software: bool) -> bool {
 /// A table still there, with a chain hooked on each network's device. None
 /// when it's gone.
 async fn chains_in_place<R: Runner>(
-    host: &Host<R>,
+    env: &Env<R>,
+    op: &'static str,
     family: &str,
     hooks: &[status::Hook],
     layout: &Layout,
 ) -> Option<bool> {
     let args = ["-t", "list", "table", family, nft::TABLE];
-    let table = run(host, "check_table", NFT, &args, None).await.ok()?;
+    let table = run(env, op, NFT, &args, None).await.ok()?;
     Some(
         hooks
             .iter()
@@ -215,11 +262,12 @@ async fn chains_in_place<R: Runner>(
 // Stopping the firewall deletes both tables. The kernel can also drop
 // one network's hooks when a bridge or VLAN is recreated under the same
 // name. A reload sees an unchanged plan, so ask the kernel directly.
-async fn check_rules<R: Runner>(host: &Host<R>, layout: &Layout, restored: Restored) -> Result<()> {
-    let mut there = chains_in_place(host, "inet", &[status::CLASSIFY], layout).await;
+async fn check_rules<R: Runner>(env: &Env<R>, layout: &Layout, restored: Restored) -> Result<()> {
+    let classify = [status::CLASSIFY];
+    let restore = [status::LEARN, status::RESTORE];
+    let mut there = chains_in_place(env, "check_table", "inet", &classify, layout).await;
     if there == Some(true) && restored == Restored::Router {
-        let hooks = [status::LEARN, status::RESTORE];
-        there = chains_in_place(host, "netdev", &hooks, layout).await;
+        there = chains_in_place(env, "check_restore", "netdev", &restore, layout).await;
     }
     match there {
         None => Err("The priority rules were removed. Putting them back."),
@@ -228,15 +276,33 @@ async fn check_rules<R: Runner>(host: &Host<R>, layout: &Layout, restored: Resto
     }
 }
 
+/// What ended a watch over the rules.
+#[derive(Debug)]
+struct Lost {
+    why: &'static str,
+    /// It was logged, as news.
+    logged: bool,
+}
+
+/// What came of `what`, which the watch ends with when it failed.
+fn still_good<R>(env: &Env<R>, what: &'static str, done: Result<()>) -> Option<Lost> {
+    let Err(why) = done else {
+        env.worked(what);
+        return None;
+    };
+    let logged = env.failed(what, why.to_owned(), why);
+    Some(Lost { why, logged })
+}
+
 /// Watches for transfers and alerts, and that the rules stay, until
-/// something is wrong with them: why.
+/// something is wrong with them.
 async fn monitor<R: Runner>(
     env: &Env<R>,
     plan: &Plan,
     watch_available: bool,
     mut marks: Marks<'_>,
     generation: &str,
-) -> &'static str {
+) -> Lost {
     let host = &env.host;
     let Plan {
         layout, policy: p, ..
@@ -258,19 +324,20 @@ async fn monitor<R: Runner>(
         let _tick = timer.tick().await;
         // Leaving with an error has the caller put the rules back.
         if seen.elapsed() >= Duration::from_secs(10) {
-            if let Err(e) = check_rules(host, layout, marks.restored).await {
-                return e;
+            let there = check_rules(env, layout, marks.restored).await;
+            if let Some(lost) = still_good(env, "rules", there) {
+                return lost;
             }
             seen = Instant::now();
             if marks.restored == Restored::Retrying {
-                marks.restored = restored(host, plan.put_back.as_deref()).await;
+                marks.restored = restored(env, plan.put_back.as_deref()).await;
                 written = false;
             }
         }
         let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let watching = p.watch && watch_available;
         if watching {
-            watch.sample(host, ms).await;
+            watch.sample(env, ms).await;
         }
         let report = p.watch.then_some(&watch.report);
         let publish = |state, message, hits: &[detect::Hit]| {
@@ -286,7 +353,7 @@ async fn monitor<R: Runner>(
             continue;
         }
         if checked.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(10)) {
-            checked = accounting(host, plan.software).await.then(Instant::now);
+            checked = accounting(env, plan.software).await.then(Instant::now);
         }
         let counters = || reader::read(&host.root, layout, p, ms);
         let read = checked
@@ -320,9 +387,9 @@ async fn monitor<R: Runner>(
             .map(|h| (h.flow, h.remaining_ms))
             .collect();
         if (published || !eligible.is_empty())
-            && let Err(e) = refresh_bulk(env.nft.as_ref(), &eligible)
+            && let Some(lost) = still_good(env, "background", refresh_bulk(env, &eligible))
         {
-            return e;
+            return lost;
         }
         published = !eligible.is_empty();
         let state = if message.is_some() {
@@ -334,10 +401,10 @@ async fn monitor<R: Runner>(
     }
 }
 
-async fn clear<R: Runner>(host: &Host<R>, reason: Option<&str>) -> Result<()> {
-    status::stopped(&host.root, Classifier::Uncertain, None);
-    apply(host, "clear", nft::CLEAR).await?;
-    status::stopped(&host.root, Classifier::Off, reason);
+async fn clear<R: Runner>(env: &Env<R>, reason: Option<&str>) -> Result<()> {
+    status::stopped(&env.host.root, Classifier::Uncertain, None);
+    apply(env, "clear", nft::CLEAR).await?;
+    status::stopped(&env.host.root, Classifier::Off, reason);
     Ok(())
 }
 
@@ -359,27 +426,27 @@ fn off_reason(milk: &Package, fw: &Package) -> Option<&'static str> {
 }
 
 async fn state<R: Runner>(
-    host: &Host<R>,
-    op: &str,
+    env: &Env<R>,
+    op: &'static str,
     prog: &str,
     args: &[&str],
     problem: &'static str,
 ) -> Result<Value> {
-    serde_json::from_str(&run(host, op, prog, args, None).await?).map_err(|_| problem)
+    serde_json::from_str(&run(env, op, prog, args, None).await?).map_err(|_| problem)
 }
 
 /// Installs what puts downloads' marks back, unless Smart Queue does it.
 ///
 /// In a transaction of its own: a kernel without egress hooks refuses it,
 /// and the classifier must not go with it.
-async fn restored<R: Runner>(host: &Host<R>, table: Option<&str>) -> Restored {
+async fn restored<R: Runner>(env: &Env<R>, table: Option<&str>) -> Restored {
     let Some(table) = table else {
         return Restored::Queue;
     };
-    if apply(host, "install_restore", table).await.is_ok() {
+    if apply(env, "install_restore", table).await.is_ok() {
         return Restored::Router;
     }
-    Restored::failed(egress_hooks(host).await)
+    Restored::failed(egress_hooks(&env.host).await)
 }
 
 /// Whether this kernel has egress hooks at all. None when nft gave no answer.
@@ -420,8 +487,9 @@ enum Decision {
 }
 
 /// Works out what to do; an error leaves what's installed as it is.
-async fn decide<R: Runner>(host: &Host<R>) -> Result<Decision> {
+async fn decide<R: Runner>(env: &Env<R>) -> Result<Decision> {
     const UNAVAILABLE: &str = "Router settings unavailable";
+    let host = &env.host;
     let get = |name: &str| host.uci(name).ok_or(UNAVAILABLE);
     let milk = get("milkflint")?;
     let fw = get("firewall")?;
@@ -433,7 +501,7 @@ async fn decide<R: Runner>(host: &Host<R>) -> Result<Decision> {
         .load("sqm")
         .map_err(|_| UNAVAILABLE)?;
     let dump = state(
-        host,
+        env,
         "network_dump",
         "/bin/ubus",
         &["call", "network.interface", "dump"],
@@ -447,7 +515,7 @@ async fn decide<R: Runner>(host: &Host<R>) -> Result<Decision> {
     let kbit = queue.line(&milk)?;
     let policy = Policy::read(&milk, kbit)?;
     let addresses = state(
-        host,
+        env,
         "ip_addr",
         "/sbin/ip",
         &["-j", "addr", "show"],
@@ -475,8 +543,8 @@ async fn decide<R: Runner>(host: &Host<R>) -> Result<Decision> {
 /// reads once. The init script restarts the worker only when this text
 /// changes, so its counters and what it has learned about transfers outlive a
 /// save or a network event that changes none of it.
-async fn plan<R: Runner>(host: &Host<R>) -> Result<String> {
-    let plan = match decide(host).await? {
+async fn plan<R: Runner>(env: &Env<R>) -> Result<String> {
+    let plan = match decide(env).await? {
         Decision::Off(_) => return Ok(String::new()),
         Decision::Unclear(problem) => return Err(problem),
         Decision::Install(plan) => plan,
@@ -496,56 +564,74 @@ async fn plan<R: Runner>(host: &Host<R>) -> Result<String> {
     ))
 }
 
-/// Puts the rules in place and keeps them there; back without an error only
-/// when there are none to keep.
-async fn start<R: Runner>(env: &Env<R>, previous: &mut Option<String>) -> Result<()> {
-    let host = &env.host;
-    let mut plan = match decide(host).await? {
-        Decision::Off(reason) => return clear(host, Some(reason)).await,
+/// Installs the rules: the plan they're from, and whether what the alerts
+/// need went in. None when there are none to have.
+async fn install<R: Runner>(env: &Env<R>) -> Result<Option<(Box<Plan>, bool)>> {
+    let mut plan = match decide(env).await? {
+        Decision::Off(reason) => {
+            clear(env, Some(reason)).await?;
+            return Ok(None);
+        }
         Decision::Unclear(problem) => {
-            clear(host, Some(problem)).await?;
+            clear(env, Some(problem)).await?;
             return Err(problem);
         }
         Decision::Install(plan) => plan,
     };
     // A read racing the atomic replacement must never pair new counters
     // with the previous installation. A failed batch can leave it intact.
-    status::stopped(&host.root, Classifier::Uncertain, None);
+    status::stopped(&env.host.root, Classifier::Uncertain, None);
     let batch = |p: &Plan| nft::render(&p.layout, &p.policy);
-    let watch_available = match apply(host, "install", &batch(&plan)).await {
+    let watch_available = match apply(env, "install", &batch(&plan)).await {
         Ok(()) => true,
         Err(_) if plan.policy.watch => {
             // Some images lack dynamic set counters. The first transaction
             // was atomic. Retry only without the optional measurement.
             plan.policy.watch = false;
-            apply(host, "install_no_watch", &batch(&plan)).await?;
+            apply(env, "install_no_watch", &batch(&plan)).await?;
             plan.policy.watch = true;
             false
         }
         Err(e) => return Err(e),
     };
+    Ok(Some((plan, watch_available)))
+}
+
+/// Puts the rules in place and keeps them there; back without an error only
+/// when there are none to keep. `previous` is the installation that was
+/// lost, until it's logged that there's another.
+async fn start<R: Runner>(env: &Env<R>, previous: &mut Option<String>) -> Result<()> {
+    let installed = install(env).await.inspect_err(|e| {
+        let _logged = env.failed("install_rules", (*e).to_owned(), e);
+    })?;
+    // Only this has worked now. What ended the last watch can end the next
+    // one too, and is logged again only once that has worked.
+    env.worked("install_rules");
+    let Some((plan, watch_available)) = installed else {
+        return Ok(());
+    };
     let marks = Marks {
         queue: plan.queue.name(),
-        restored: restored(host, plan.put_back.as_deref()).await,
+        restored: restored(env, plan.put_back.as_deref()).await,
         line_kbit: plan.kbit,
         warning: plan.layout.warning,
     };
-    let generation = format!("{:x}-{:x}", host.clock.unix_micros(), std::process::id());
-    if let Some(previous) = previous.replace(generation.clone()) {
-        writeln!(
-            std::io::stdout(),
+    let clock = &env.host.clock;
+    let generation = format!("{:x}-{:x}", clock.unix_micros(), std::process::id());
+    if let Some(previous) = previous.take() {
+        (env.note)(&format!(
             "priorities recovered: previous_generation={previous} generation={generation}"
-        )
-        .unwrap_or(());
+        ));
     }
-    Err(monitor(env, &plan, watch_available, marks, &generation).await)
+    let lost = monitor(env, &plan, watch_available, marks, &generation).await;
+    *previous = lost.logged.then_some(generation);
+    Err(lost.why)
 }
 
 /// The worker: the rules put back whenever something is wrong with them.
 async fn work<R: Runner>(env: &Env<R>) -> Result<()> {
     let mut previous = None;
     while let Err(e) = start(env, &mut previous).await {
-        log(e);
         status::stopped(&env.host.root, Classifier::Uncertain, Some(e));
         tokio::time::sleep(Duration::from_secs(15)).await;
     }
@@ -554,14 +640,11 @@ async fn work<R: Runner>(env: &Env<R>) -> Result<()> {
 
 /// The procd worker, its read-only preview, and the service's stop action.
 pub fn main(args: &[OsString]) -> u8 {
-    let host = Host::system();
+    let env = Env::new(Host::system());
     let done = match args.first().and_then(|s| s.to_str()) {
-        Some("run") => block_on(work(&Env {
-            host,
-            nft: Box::new(SystemNft),
-        })),
-        Some("clear") => block_on(clear(&host, Some("Off"))),
-        Some("plan") => block_on(plan(&host))
+        Some("run") => block_on(work(&env)),
+        Some("clear") => block_on(clear(&env, Some("Off"))),
+        Some("plan") => block_on(plan(&env))
             .map(|p| p.map(|text| write!(std::io::stdout(), "{text}").unwrap_or(()))),
         _ => return 2,
     };

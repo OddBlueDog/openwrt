@@ -12,16 +12,20 @@
 //! 2. `check` runs OpenWrt's checks on it, reads what's in it (`image`) and
 //!    asks apk what it means for each added package (`plan`);
 //! 3. `download` gets the chosen ones (`carry`);
-//! 4. `start` hands the image, and the packages, to sysupgrade;
+//! 4. `start` hands the image, and the packages, to sysupgrade, once the
+//!    user's own files that are to stay are on its list (`files`);
 //! 5. the new firmware installs them at its first start ([`install`]), and
 //!    its page says how it went (`restore` tries again what didn't).
 //!
-//! Until sysupgrade writes the image nothing on the router's storage has
-//! changed: images, indexes and packages are all in `/tmp`.
+//! Until `start` nothing on the router's storage has changed: images, indexes
+//! and packages are all in `/tmp`. When sysupgrade doesn't take the image
+//! after all, the list of files to keep is as it was.
 
 mod added;
 mod carry;
 mod check;
+mod crontab;
+mod files;
 mod image;
 pub mod install;
 mod plan;
@@ -42,8 +46,10 @@ mod tests;
 mod wire;
 
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::ops::Deref;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -92,6 +98,9 @@ struct Upgrade<R> {
     /// The Packages page's reinstall. The last upgrade's record is only
     /// changed while this is held. Locked before `state`, never after.
     restore: Mutex<Progress>,
+    /// Held during a look for the user's own files: one is enough for the
+    /// router at a time.
+    looking: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<R> Deref for Upgrade<R> {
@@ -110,6 +119,7 @@ impl<R: Runner + 'static> Upgrade<R> {
             now: OnceLock::new(),
             state: Mutex::default(),
             restore: Mutex::default(),
+            looking: Arc::default(),
         })
     }
 
@@ -187,17 +197,41 @@ impl<R: Runner + 'static> Upgrade<R> {
             .map_or_else(|e| e.to_string(), |o| o.stdout_text())
     }
 
-    /// The files an upgrade that keeps the settings brings along.
-    async fn kept(&self) -> Vec<String> {
-        let cmd = Cmd::new("/sbin/sysupgrade")
+    /// The files an upgrade that keeps the settings brings along, as the
+    /// file system names them. `list`: with another list in the place of the
+    /// user's. All of them or an error: a part of the list would pass for
+    /// less than there is.
+    async fn kept(&self, list: Option<&str>) -> Result<Vec<OsString>, Problem> {
+        let mut cmd = Cmd::new("/sbin/sysupgrade")
             .arg("-l")
-            .timeout(Duration::from_secs(60));
-        self.runner
-            .run(cmd)
-            .await
-            .ok()
-            .filter(milkflint_sys::Output::success)
-            .map_or_default(|o| o.stdout_text().lines().map(str::to_owned).collect())
+            .timeout(Duration::from_secs(60))
+            .max_stdout(4 << 20);
+        if let Some(list) = list {
+            cmd = cmd.env(files::OTHER_LIST, list);
+        }
+        let failed = |why: &str| Problem::said(Code::Listing, why);
+        let out = self.runner.run(cmd).await;
+        let out = out.map_err(|e| failed(&e.to_string()))?;
+        if out.timed_out {
+            return Err(failed("sysupgrade -l: no answer"));
+        }
+        if !out.success() {
+            return Err(failed(&format!("sysupgrade -l: {}", out.stderr_text())));
+        }
+        if out.truncated {
+            return Err(failed("sysupgrade -l: too many files"));
+        }
+        let kept: Vec<OsString> = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| OsStr::from_bytes(l).to_owned())
+            .collect();
+        // there's always something: the router's name, its passwords
+        if kept.is_empty() {
+            return Err(failed("sysupgrade -l: nothing"));
+        }
+        Ok(kept)
     }
 
     fn status(&self) -> Status {
@@ -656,6 +690,13 @@ fn objects_with<R: Runner + 'static>(host: Host<R>, later: Duration) -> Vec<Obje
             .method_on(&up, "changes", NO_ARGS, |up, _: Call, (): ()| async move {
                 Ok::<_, HandlerError>(up.changes())
             })
+            .method_on_with_timeout(
+                &up,
+                "files",
+                NO_ARGS,
+                long,
+                |up, _: Call, (): ()| async move { Ok::<_, HandlerError>(up.files().await) },
+            )
             .method_on(
                 &up,
                 "check",

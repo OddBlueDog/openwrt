@@ -8,6 +8,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use milkflint_core::Failing;
 use milkflint_sys::Clock;
 use milkflint_sys::multicast::{Group, Interface, Multicast, interfaces};
 use tokio::sync::mpsc;
@@ -102,6 +103,7 @@ fn join<N: Network>(
     network: &N,
     reflector: &Reflector,
     joined: &mut HashMap<Which, Joined<N::Group>>,
+    failing: &mut Failing<Which>,
     to: &mpsc::Sender<Message>,
 ) {
     for (port, interface) in reflector.interfaces().enumerate() {
@@ -122,12 +124,16 @@ fn join<N: Network>(
                 continue;
             }
             drop(joined.remove(&which));
-            let Some(here) = wanted else { continue };
+            let Some(here) = wanted else {
+                failing.worked(&which);
+                continue;
+            };
             let group: IpAddr = if v6 { GROUP_V6.into() } else { GROUP_V4.into() };
             match network.join(here, group) {
                 Ok(socket) => {
                     let socket = Arc::new(socket);
                     info!("listening on {} for {group}", here.name);
+                    failing.worked(&which);
                     drop(joined.insert(
                         which,
                         Joined {
@@ -138,7 +144,11 @@ fn join<N: Network>(
                         },
                     ));
                 }
-                Err(e) => warn!("{}: couldn't join {group}: {e}", here.name),
+                Err(e) => {
+                    if failing.news(which, e.to_string()) {
+                        warn!("{}: couldn't join {group}: {e}", here.name);
+                    }
+                }
             }
         }
     }
@@ -154,6 +164,8 @@ pub async fn run<N: Network, C: Clock>(
     let mut stop = pin!(stop);
     let (to, mut from) = mpsc::channel(WAITING);
     let mut joined: HashMap<Which, Joined<N::Group>> = HashMap::new();
+    // what each look tries again
+    let (mut unjoined, mut unlisted) = (Failing::new(), Failing::new());
     let mut look = tokio::time::interval(LOOK_EVERY);
     let mut reported = clock.monotonic();
     loop {
@@ -163,9 +175,14 @@ pub async fn run<N: Network, C: Clock>(
                 match network.interfaces() {
                     Ok(seen) => {
                         reflector.see(&seen);
-                        join(&network, &reflector, &mut joined, &to);
+                        unlisted.all_worked();
+                        join(&network, &reflector, &mut joined, &mut unjoined, &to);
                     }
-                    Err(e) => warn!("couldn't list the interfaces: {e}"),
+                    Err(e) => {
+                        if unlisted.news((), e.to_string()) {
+                            warn!("couldn't list the interfaces: {e}");
+                        }
+                    }
                 }
                 if clock.monotonic().saturating_sub(reported) >= REPORT_EVERY {
                     reported = clock.monotonic();

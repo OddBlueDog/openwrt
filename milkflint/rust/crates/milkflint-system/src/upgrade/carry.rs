@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::added::{valid_name, valid_service};
-use super::plan::{CACHE, apk};
+use super::plan::{self, CACHE, apk};
 use super::wire::{Code, File, Later, Problem, Reason, tail};
 
 /// Where the parcel is made up.
@@ -263,7 +263,7 @@ pub(super) fn sums(root: &Root, files: &[&File]) -> Option<BTreeMap<String, Stri
 }
 
 /// Bytes free for the archive: memory, and `/tmp`, which is made of it.
-pub(super) const fn fits(archive: u64, sizes: super::plan::Sizes) -> bool {
+pub(super) const fn fits(archive: u64, sizes: plan::Sizes) -> bool {
     let needs = archive.saturating_add(sizes.settings).saturating_add(SPARE);
     needs <= sizes.available && needs <= sizes.tmp_free
 }
@@ -271,12 +271,13 @@ pub(super) const fn fits(archive: u64, sizes: super::plan::Sizes) -> bool {
 /// Makes the parcel up: everything else out of the cache, each file checked
 /// once more, the list written. A file that isn't what was downloaded goes,
 /// so downloading again gets it, not this one; with an index goes everything
-/// checked against it.
+/// checked against it. `installed`: what the packages take once installed.
 pub(super) fn pack(
     root: &Root,
     parcel: &Parcel,
     sums: &BTreeMap<String, String>,
-    sizes: super::plan::Sizes,
+    installed: u64,
+    sizes: plan::Sizes,
 ) -> Result<(), Problem> {
     let cache = root.path(CACHE);
     let failed = |e: io::Error| Problem::said(Code::Packages, &e.to_string());
@@ -299,9 +300,7 @@ pub(super) fn pack(
         }
         total = total.saturating_add(std::fs::metadata(&path).map_or(0, |m| m.len()));
     }
-    if !fits(total, sizes) {
-        return Err(Problem::new(Code::Memory));
-    }
+    plan::holds(total, installed, sizes).map_err(Problem::new)?;
     let list = serde_json::to_value(parcel).map_err(|e| failed(e.into()))?;
     root.write_json(format!("{CARRY}/{MANIFEST}"), &list, 0o600)
         .map_err(failed)

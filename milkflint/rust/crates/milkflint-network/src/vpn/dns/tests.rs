@@ -134,7 +134,7 @@ fn normal_mode() {
 
     // the DNS page's records, rebind domains, a list domain, junk cache size
     let dhcp = "config dnsmasq\n\toption cachesize '150'\n\toption rebind_localhost '1'\n\
-                \tlist rebind_domain '/plex.direct/'\n\tlist rebind_domain '//x.example//'\n\tlist rebind_domain 'bad/one'\n\
+                \tlist rebind_domain '/plex.direct/'\n\tlist rebind_domain '/a.example/b.example/'\n\tlist rebind_domain '/bad name/x.example//'\n\tlist rebind_domain '/'\n\
                 config domain 'r1'\n\toption name 'nas.home'\nconfig domain 'r2'\n\toption name 'bad name'\n\
                 config domain 'r3'\n\toption name 'nas.home'\n";
     let dc = conf(dhcp, "", "", None, on);
@@ -153,9 +153,14 @@ fn normal_mode() {
             "--rebind-localhost-ok",
             "--rebind-domain-ok=/lan/",
             "--rebind-domain-ok=/nas.home/",
-            "--rebind-domain-ok=/plex.direct/"
+            "--rebind-domain-ok=/plex.direct/",
+            "--rebind-domain-ok=/a.example/",
+            "--rebind-domain-ok=/b.example/",
+            "--rebind-domain-ok=/x.example/",
+            "--rebind-domain-ok=//",
+            "--rebind-domain-ok=//"
         ],
-        "one slash each side comes off: //x.example// keeps one, and isn't a name"
+        "each name of an entry, and what isn't a name left out"
     );
     let odd = "config dnsmasq\n\tlist domain 'lan'\n\tlist domain 'home'\n\toption cachesize '12abc'\n\toption rebind_protection '0'\n";
     let oc = conf(odd, "", "", None, on);
@@ -165,6 +170,68 @@ fn normal_mode() {
         !a.iter()
             .any(|x| x.contains("rebind") || x.contains("/lan/") || x.contains("/home/"))
     );
+}
+
+/// The exceptions a forwarder starts with for `dnsmasq`'s options, its own
+/// domain's left out.
+fn exceptions(options: &str) -> Vec<String> {
+    let c = conf(
+        &format!("config dnsmasq\n{options}"),
+        "",
+        "",
+        None,
+        Some("\toption use_vpn_dns '1'\n\toption dns '10.0.0.1'\n"),
+    );
+    let args = dnsmasq_args(&c, &wg(&c), Mode::Normal).unwrap();
+    args.iter()
+        .filter_map(|a| a.strip_prefix("--rebind-domain-ok="))
+        .filter(|d| *d != "/lan/")
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn exceptions_are_split_as_dnsmasq_splits_them() {
+    // what dnsmasq 2.93 let through for each, asked for names under both
+    // domains, one that only ends the same, and one without a dot ("//")
+    for (entry, want) in [
+        ("/a.example/", &["/a.example/"][..]),
+        ("a.example", &["/a.example/"]),
+        ("/a.example", &["/a.example/"]),
+        ("/a.example/b.example/", &["/a.example/", "/b.example/"]),
+        ("a.example/b.example", &["/a.example/", "/b.example/"]),
+        ("/a.example / b.example/", &["/a.example/", "/b.example/"]),
+        ("/my_nas.example/", &["/my_nas.example/"]),
+        // names without a dot: only where an entry asks for them
+        ("/", &["//"]),
+        ("//", &["//"]),
+        ("//a.example/", &["//", "/a.example/"]),
+        ("/a.example//", &["/a.example/", "//"]),
+        (
+            "/a.example//b.example/",
+            &["/a.example/", "//", "/b.example/"],
+        ),
+        // not a name, so nothing, rather than the names without a dot
+        ("/two words/", &[]),
+        ("/*.a.example/", &[]),
+    ] {
+        let list = format!("\tlist rebind_domain '{entry}'\n");
+        assert_eq!(exceptions(&list), want, "{entry}");
+    }
+}
+
+#[test]
+fn an_exception_that_isnt_in_a_list_is_none() {
+    // the router's own DNS passes over it (config_list_foreach)
+    let one = "\toption rebind_domain '/a.example/ /b.example/'\n";
+    assert_eq!(exceptions(one), Vec::<String>::new());
+    assert_eq!(exceptions(""), Vec::<String>::new());
+    // uci makes one list of an option and a list by the same name
+    let both = "\toption rebind_domain '/a.example/'\n\tlist rebind_domain '/b.example/'\n";
+    assert_eq!(exceptions(both), ["/a.example/", "/b.example/"]);
+    // with the protection off there's nothing to be excepted from
+    let off = "\toption rebind_protection '0'\n\tlist rebind_domain '/a.example/'\n";
+    assert_eq!(exceptions(off), Vec::<String>::new());
 }
 
 #[test]

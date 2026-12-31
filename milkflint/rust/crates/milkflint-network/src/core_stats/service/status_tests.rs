@@ -736,9 +736,9 @@ fn neighbours_with_an_address_and_a_name() {
     assert_eq!(
         sys(root).neighbors(table),
         json!({ "neighbors": [
-            { "ip": "192.168.1.7", "mac": "02:00:00:00:00:07", "dev": "br-lan", "state": 4, "active": true, "via_wifi": true },
-            { "ip": "192.168.1.8", "mac": "02:00:00:00:00:08", "dev": "br-lan", "state": 4, "active": false, "via_wifi": false },
-            { "ip": "10.0.0.1", "mac": "02:00:00:00:00:01", "dev": "eth1", "state": 2, "active": true, "via_wifi": false },
+            { "ip": "192.168.1.7", "mac": "02:00:00:00:00:07", "dev": "br-lan", "state": 4, "active": true, "answered": 1000, "via_wifi": true },
+            { "ip": "192.168.1.8", "mac": "02:00:00:00:00:08", "dev": "br-lan", "state": 4, "active": false, "answered": 1000, "via_wifi": false },
+            { "ip": "10.0.0.1", "mac": "02:00:00:00:00:01", "dev": "eth1", "state": 2, "active": true, "answered": 0, "via_wifi": false },
         ] })
     );
 }

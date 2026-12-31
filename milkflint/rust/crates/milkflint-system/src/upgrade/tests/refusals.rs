@@ -27,11 +27,31 @@ async fn every_method_answers_on_the_bus() {
     let no = |code: &str| json!({ "started": false, "error": code });
     for (method, args, reply) in [
         ("changes", json!({}), json!({ "packages": [] })),
+        (
+            "files",
+            json!({}),
+            json!({
+                "known": false,
+                "problem": { "code": "files", "detail": "no /overlay/upper" },
+                "files": [],
+                "more": 0,
+                "room": { "now": 0, "start": 0, "storage": 0 },
+            }),
+        ),
         ("check", json!({ "name": "x.bin" }), no("no_image")),
         ("fetch", json!({ "version": "1.0.0" }), no("no_release")),
         ("download", json!({ "names": ["app"] }), no("no_image")),
         ("cancel", json!({}), json!({ "done": true })),
-        ("start", json!({ "keep": true }), no("no_image")),
+        (
+            "start",
+            json!({
+                "keep": true,
+                "files": [{ "path": "/bin/x", "kind": "file" }],
+                "image": "0a",
+                "names": ["app"],
+            }),
+            no("no_image"),
+        ),
         ("discard", json!({}), json!({ "done": true })),
         ("restore_packages", json!({ "names": ["x"] }), no("missing")),
         (
@@ -59,7 +79,7 @@ async fn every_method_answers_on_the_bus() {
     // and those are all there are
     let real = objects();
     let names: BTreeSet<&str> = real.iter().flat_map(Object::method_names).collect();
-    assert_eq!(names.len(), 14, "{names:?}");
+    assert_eq!(names.len(), 15, "{names:?}");
 }
 
 #[tokio::test]

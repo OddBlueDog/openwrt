@@ -1391,7 +1391,7 @@ mod tests {
         std::fs::remove_dir(root.path(DIR)).unwrap();
         std::fs::write(root.path(DIR), "").unwrap();
         let runner = FakeRunner::new();
-        let logged = crate::told::tests::Logged::count();
+        let logged = milkflint_ubus::testing::Logged::by(env!("CARGO_CRATE_NAME"));
         let mut p = Probe::new(Host::new(
             root.clone(),
             runner.clone(),
@@ -1404,7 +1404,7 @@ mod tests {
         assert_eq!(p.samples().len(), 3);
         assert_eq!(root.read(DIR).unwrap().as_deref(), Some(""));
         // the folder, and the state: said once
-        assert_eq!(logged.lines(), 2);
+        assert_eq!(logged.lines().len(), 2);
     }
 
     /// Pings over a raw socket where there may be one, by /bin/ping where

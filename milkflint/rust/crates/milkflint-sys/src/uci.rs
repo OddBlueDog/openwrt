@@ -108,6 +108,15 @@ pub fn values(v: Option<&UciValue>) -> Vec<String> {
     }
 }
 
+/// A list's items as an init script's `config_list_foreach` walks them:
+/// none for one written as an option, which it passes over.
+pub fn list_items(v: Option<&UciValue>) -> &[String] {
+    match v {
+        Some(UciValue::List(l)) => l,
+        _ => &[],
+    }
+}
+
 /// A section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
@@ -714,6 +723,9 @@ mod tests {
         assert_eq!(values(Some(&one("a b"))), ["a b"]);
         assert_eq!(values(Some(&one(""))), Vec::<String>::new());
         assert_eq!(values(None), Vec::<String>::new());
+        // an init script's config_list_foreach sees only a list
+        assert_eq!(list_items(Some(&list)), ["a b", ""]);
+        assert!(list_items(Some(&one("a b"))).is_empty() && list_items(None).is_empty());
         // split into words, unlike the above; blanks alone are one empty word
         assert_eq!(as_list(Some(&one(" a\t b "))), ["a", "b"]);
         assert_eq!(as_list(Some(&one("  "))), [""]);

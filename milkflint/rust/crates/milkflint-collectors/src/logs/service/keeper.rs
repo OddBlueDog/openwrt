@@ -36,7 +36,7 @@ use super::super::model::lines::{
     WifiLines, banip_drop, dns_service, fw_trouble, notable, stamped, tagged,
 };
 use super::super::model::net::Net;
-use super::super::model::rrm::is_beacon_line;
+use super::super::model::rrm::{Beacon, beacon};
 use super::super::model::wifi::{Counters, Mu, Survey};
 use super::sample::{Ask, Radio, StationSample};
 use super::{DISK, LOGREAD, RAM};
@@ -287,7 +287,8 @@ pub struct Keeper<R: Runner + 'static> {
     pub(crate) debug_log: Option<Target>,
     pub(crate) dns_log: Option<Target>,
     wifi_lines: WifiLines,
-    pub(crate) beacon_lines: Vec<Vec<u8>>,
+    /// The beacon reports since the last sample, each once.
+    pub(crate) beacons: Vec<Beacon>,
     dns: Option<Dns>,
     pub(crate) quiet_until: i64,
     pub(crate) names: HashMap<String, String>,
@@ -494,7 +495,7 @@ impl<R: Runner + 'static> Keeper<R> {
             debug_log: None,
             dns_log: None,
             wifi_lines: WifiLines::default(),
-            beacon_lines: Vec::new(),
+            beacons: Vec::new(),
             dns: args.dns.then(|| Dns::new(now)),
             quiet_until: 0,
             names: HashMap::new(),
@@ -702,8 +703,14 @@ impl<R: Runner + 'static> Keeper<R> {
             }
             mark(&mut self.state, self.wifi_log.as_ref(), ms);
             wrote = true;
-            if self.args.rrm && is_beacon_line(m.rest) && self.beacon_lines.len() < 1024 {
-                self.beacon_lines.push(m.rest.to_vec());
+            // A device's scan table can have a network several times over:
+            // one that says the same again takes no other's place.
+            if self.args.rrm
+                && self.beacons.len() < 1024
+                && let Some(b) = beacon(m.rest)
+                && !self.beacons.contains(&b)
+            {
+                self.beacons.push(b);
             }
         }
         if self.args.counters

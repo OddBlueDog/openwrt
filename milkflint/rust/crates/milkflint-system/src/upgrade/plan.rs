@@ -4,6 +4,7 @@
 //! what it already has. The router's own packages aren't touched.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use serde::Deserialize;
 
 use super::added::{Added, Installed, valid_name};
 use super::image::SCRATCH;
-use super::wire::{Fate, File, Package, Plan, Reason, Room, tail};
+use super::wire::{Code, Fate, File, Package, Plan, Reason, Room, Space, tail};
 
 /// The feeds' indexes and the packages downloaded for the new firmware. It's
 /// what an upgrade brings along, so it's laid out as apk's own cache.
@@ -345,32 +346,63 @@ pub(super) struct Sizes {
 /// firmware's storage, which is as big as this one's: an upgrade starts it
 /// empty.
 pub(super) fn room(s: Sizes) -> Room {
-    let now = s
-        .available
-        .min(s.tmp_free)
-        .saturating_sub(SPARE_MEMORY)
-        .saturating_sub(s.settings)
-        .checked_div(2)
-        .unwrap_or(0);
-    let first_start = s
-        .total
-        .checked_div(2)
-        .unwrap_or(0)
-        .saturating_sub(SPARE_MEMORY)
-        .saturating_sub(s.settings);
+    let left = space(s);
+    let now = left.now.checked_div(2).unwrap_or(0);
     Room {
-        memory: now.min(first_start),
-        // a new file system keeps up to a fifth of itself for its own use
-        storage: s
-            .storage
-            .saturating_sub(s.storage.checked_div(4).unwrap_or(0))
-            .saturating_sub(SPARE_STORAGE)
-            .saturating_sub(s.settings),
+        memory: now.min(left.start),
+        storage: left.storage,
     }
 }
 
+/// The same for files of the user's own, which are in memory once, in the
+/// settings' archive.
+pub(super) fn space(s: Sizes) -> Space {
+    Space {
+        now: s
+            .available
+            .min(s.tmp_free)
+            .saturating_sub(SPARE_MEMORY)
+            .saturating_sub(s.settings),
+        start: at_start(s).saturating_sub(s.settings),
+        storage: stored(s).saturating_sub(s.settings),
+    }
+}
+
+/// The largest archive the first start can unpack.
+fn at_start(s: Sizes) -> u64 {
+    s.total
+        .checked_div(2)
+        .unwrap_or(0)
+        .saturating_sub(SPARE_MEMORY)
+}
+
+/// What the new firmware's storage has for all that's brought: a new file
+/// system keeps up to a fifth of itself for its own use.
+fn stored(s: Sizes) -> u64 {
+    s.storage
+        .saturating_sub(s.storage.checked_div(4).unwrap_or(0))
+        .saturating_sub(SPARE_STORAGE)
+}
+
+/// Whether everything fits together, asked once it's all here: the settings
+/// with the user's own files among them (`s.settings`, as sysupgrade lists
+/// them), and packages of `parcel` bytes, already in `/tmp`, that take
+/// `installed` more once installed. What only a flash adds (the parcel's
+/// list, Network Quality's history, the archive's own headers) comes out of
+/// the memory left alone.
+pub(super) fn holds(parcel: u64, installed: u64, s: Sizes) -> Result<(), Code> {
+    let archive = s.settings.saturating_add(parcel);
+    if !super::carry::fits(parcel, s) || archive > at_start(s) {
+        return Err(Code::Memory);
+    }
+    if archive.saturating_add(installed) > stored(s) {
+        return Err(Code::Storage);
+    }
+    Ok(())
+}
+
 /// Reads [`Sizes`]. `kept`: the files the settings' archive has.
-pub(super) fn sizes(root: &Root, kept: &[String]) -> Sizes {
+pub(super) fn sizes(root: &Root, kept: &[OsString]) -> Sizes {
     let info = root.read_or_empty("/proc/meminfo");
     let space = |path: &str| {
         rustix::fs::statvfs(root.path(path)).map_or((0, 0), |v| {
@@ -488,5 +520,85 @@ mod tests {
             9216
         );
         assert_eq!(memory("MemAvailable: x\n", "MemAvailable"), 0);
+    }
+
+    /// Each limit by itself, to the byte: the others have plenty.
+    #[test]
+    fn everything_together_fits_to_the_byte() {
+        const MB: u64 = 1 << 20;
+        let plenty = Sizes {
+            available: 9000 * MB,
+            total: 9000 * MB,
+            tmp_free: 9000 * MB,
+            storage: 9000 * MB,
+            settings: 3 * MB,
+        };
+        let (parcel, installed) = (5 * MB, 11 * MB);
+        // the archive, and what's left alone beside it
+        let now = (3 + 5 + 32) * MB;
+        let start = 2 * (3 + 5 + 64) * MB;
+        // three quarters of it, less what's left free, is all that's brought
+        let storage = (3 + 5 + 11 + 24) * MB * 4 / 3;
+        for (tight, short, code) in [
+            (
+                Sizes {
+                    available: now,
+                    ..plenty
+                },
+                Sizes {
+                    available: now - 1,
+                    ..plenty
+                },
+                Code::Memory,
+            ),
+            (
+                Sizes {
+                    tmp_free: now,
+                    ..plenty
+                },
+                Sizes {
+                    tmp_free: now - 1,
+                    ..plenty
+                },
+                Code::Memory,
+            ),
+            (
+                Sizes {
+                    total: start,
+                    ..plenty
+                },
+                Sizes {
+                    total: start - 1,
+                    ..plenty
+                },
+                Code::Memory,
+            ),
+            (
+                Sizes { storage, ..plenty },
+                Sizes {
+                    storage: storage - 1,
+                    ..plenty
+                },
+                Code::Storage,
+            ),
+        ] {
+            assert_eq!(holds(parcel, installed, tight), Ok(()), "{tight:?}");
+            assert_eq!(holds(parcel, installed, short), Err(code), "{short:?}");
+            // a byte more of anything is too much where there was just enough
+            assert_eq!(holds(parcel + 1, installed, tight), Err(code), "{tight:?}");
+        }
+        // installed bytes count on the storage only
+        assert_eq!(holds(0, 5000 * MB, plenty), Ok(()));
+        assert_eq!(holds(0, 7000 * MB, plenty), Err(Code::Storage));
+        assert_eq!(holds(u64::MAX, u64::MAX, plenty), Err(Code::Memory));
+        // what room() lets through fits here too, downloaded by then
+        let picked = room(plenty);
+        let then = Sizes {
+            available: plenty.available - picked.memory,
+            tmp_free: plenty.tmp_free - picked.memory,
+            ..plenty
+        };
+        let left = picked.storage.saturating_sub(picked.memory);
+        assert_eq!(holds(picked.memory, left, then), Ok(()));
     }
 }

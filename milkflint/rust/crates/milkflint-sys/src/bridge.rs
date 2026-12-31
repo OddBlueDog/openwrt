@@ -103,6 +103,19 @@ pub fn online(n: &Neighbor, heard: &Learned) -> bool {
     source(n, heard).is_some_and(|h| h.recent() || (checking && h.age == 0))
 }
 
+/// Seconds since this very address last answered. `online` also takes a frame
+/// from its MAC, which says nothing of one address among several on it: a
+/// Wi-Fi repeater's own, and those of what's behind it.
+pub fn answered(n: &Neighbor) -> Option<u32> {
+    match n.state {
+        // reachable
+        0x02 => Some(0),
+        // stale, or being checked
+        0x04 | 0x08 | 0x10 => n.confirmed.map(|age| age / 100),
+        _ => None,
+    }
+}
+
 const NET: &str = "/sys/class/net";
 /// The kernel's `struct __fdb_entry`: the address (6 bytes), the port's
 /// number (low byte), whether it's the router's own, its age (4), the
@@ -269,6 +282,20 @@ mod tests {
         }
         for age in [0, 1, FRESH - 1] {
             assert!(online(&client(4, Some(age)), &none));
+        }
+    }
+
+    #[test]
+    fn an_address_answered_when_it_was_confirmed_whoever_its_mac_was_heard_for() {
+        assert_eq!(answered(&client(2, Some(9000))), Some(0));
+        assert_eq!(answered(&client(2, None)), Some(0));
+        for state in [4, 8, 16] {
+            assert_eq!(answered(&client(state, Some(12_345))), Some(123));
+            assert_eq!(answered(&client(state, None)), None);
+        }
+        // failed, incomplete, set by hand
+        for state in [0x01, 0x20, 0x40, 0x80] {
+            assert_eq!(answered(&client(state, Some(1))), None);
         }
     }
 

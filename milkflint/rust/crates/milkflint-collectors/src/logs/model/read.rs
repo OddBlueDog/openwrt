@@ -53,25 +53,17 @@ pub fn nonempty(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split(|b| *b == b'\n').filter(|l| !l.is_empty())
 }
 
-/// `tail -n <n>` of `text`: its last `n` lines (a last line without its
-/// newline counts).
-pub fn tail(text: &[u8], n: usize) -> &[u8] {
-    if n == 0 {
-        return &[];
-    }
-    // the newlines that end lines, from the end; a final newline ends the
-    // last line rather than starting another
-    let body = text.strip_suffix(b"\n").unwrap_or(text);
-    let mut seen = 0_usize;
-    for (i, b) in body.iter().enumerate().rev() {
-        if *b == b'\n' {
-            seen = seen.saturating_add(1);
-            if seen == n {
-                return text.get(i.saturating_add(1)..).unwrap_or_default();
-            }
-        }
-    }
-    text
+/// The last `n` lines of `text` that have anything in them and that `keep`
+/// says yes to: only those are copied, however much there is.
+pub fn last(text: &[u8], n: usize, keep: impl Fn(&[u8]) -> bool) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = text
+        .rsplit(|b| *b == b'\n')
+        .filter(|l| !l.is_empty() && keep(l))
+        .take(n)
+        .map(<[u8]>::to_vec)
+        .collect();
+    lines.reverse();
+    lines
 }
 
 /// The pstore files that are crash reports or consoles
@@ -208,12 +200,16 @@ mod tests {
     }
 
     #[test]
-    fn tail_as_busybox() {
-        assert_eq!(tail(b"a\nb\nc\n", 2), b"b\nc\n");
-        assert_eq!(tail(b"a\nb\nc", 2), b"b\nc");
-        assert_eq!(tail(b"a\nb\n", 5), b"a\nb\n");
-        assert_eq!(tail(b"a\n\n\nb\n", 2), b"\nb\n");
-        assert_eq!(tail(b"", 3), b"");
+    fn the_last_lines_that_say_something() {
+        let any = |_: &[u8]| true;
+        assert_eq!(last(b"a\nb\nc\n", 2, any), [b"b", b"c"]);
+        assert_eq!(last(b"a\nb\nc", 2, any), [b"b", b"c"]);
+        assert_eq!(last(b"a\nb\n", 5, any), [b"a", b"b"]);
+        // neither an empty line nor one left out takes another's place
+        assert_eq!(last(b"\na\n\n\nb\n\n", 2, any), [b"a", b"b"]);
+        assert_eq!(last(b"a\nb\n\nc\nx\nx\n", 2, |l| l != b"x"), [b"b", b"c"]);
+        assert_eq!(last(b"a\n", 0, any), [b""; 0]);
+        assert_eq!(last(b"", 3, any), [b""; 0]);
         assert_eq!(
             nonempty(b"\na\n\nb\n").collect::<Vec<_>>(),
             vec![&b"a"[..], b"b"]
@@ -284,7 +280,9 @@ mod tests {
     proptest! {
         #[test]
         fn never_panic(bytes in prop::collection::vec(any::<u8>(), 0..400), n in 0_usize..20) {
-            let _ = tail(&bytes, n);
+            let all: Vec<&[u8]> = nonempty(&bytes).collect();
+            let from = all.len().saturating_sub(n);
+            prop_assert_eq!(last(&bytes, n, |_| true), &all[from..]);
             let _ = kfence_enabled(&bytes);
         }
     }

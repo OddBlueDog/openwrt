@@ -159,6 +159,7 @@ mod tests {
     use super::*;
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::process::{Child, Command};
+    use tokio::signal::unix::{SignalKind, signal};
 
     fn sleeper() -> io::Result<Child> {
         Command::new("/bin/sleep")
@@ -167,8 +168,11 @@ mod tests {
             .spawn()
     }
 
-    #[test]
-    fn each_signal_ends_a_process_or_its_group() -> io::Result<()> {
+    #[tokio::test]
+    async fn each_signal_ends_a_process_or_its_group() -> io::Result<()> {
+        // a program started with SIGHUP ignored, as `nohup` does, passes that on;
+        // one that it handles itself is back to normal in those it starts
+        let _handled = signal(SignalKind::hangup())?;
         for (signal, number) in [
             (Signal::Hup, 1),
             (Signal::Kill, 9),
